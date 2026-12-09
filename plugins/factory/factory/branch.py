@@ -1,0 +1,599 @@
+"""Create and export bounded review branches without touching a checkout index."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from . import sources
+from .sources import Repository
+
+
+MAX_EDIT_FILES = 2_000
+MAX_EDIT_BLOB_BYTES = 1_048_576
+MAX_EDIT_TOTAL_BYTES = 16_777_216
+MAX_SNAPSHOT_FILES = 2_000
+MAX_SNAPSHOT_TOTAL_BYTES = 16_777_216
+MAX_PATH_BYTES = 1_024
+MAX_COMPONENT_BYTES = 255
+MAX_PATH_DEPTH = 64
+_OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_BRANCH_RE = re.compile(r"factory/[0-9a-f]{32}\Z")
+_AGENT_CONTROL_NAMES = {
+    "agent.md",
+    "agents.md",
+    "claude.md",
+    "codex.md",
+    "gemini.md",
+}
+_AGENT_CONTROL_DIRS = {".agents", ".codex", ".omc"}
+
+
+class BranchError(ValueError):
+    """Raised when an edit or snapshot cannot be represented safely."""
+
+
+def _git(
+    repo: Repository,
+    *args: str,
+    index_file: Path | None = None,
+    input_bytes: bytes | None = None,
+    env_overrides: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a built-in Git command with ambient Git configuration disabled."""
+
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_NO_LAZY_FETCH"] = "1"
+    if index_file is not None:
+        environment["GIT_INDEX_FILE"] = str(index_file)
+    if env_overrides:
+        environment.update(env_overrides)
+    command = [
+        "git",
+        "--no-replace-objects",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-C",
+        str(repo.root),
+        *args,
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            timeout=sources.DEFAULT_COMMAND_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BranchError("Git command could not be completed") from exc
+    if check and result.returncode != 0:
+        name = args[0] if args else "command"
+        raise BranchError(f"Git {name} failed")
+    return result
+
+
+def _decode_oid(result: subprocess.CompletedProcess[bytes], label: str) -> str:
+    try:
+        value = result.stdout.decode("ascii", "strict").strip()
+    except UnicodeDecodeError as exc:
+        raise BranchError(f"Git returned an invalid {label}") from exc
+    if not _OID_RE.fullmatch(value):
+        raise BranchError(f"Git returned an invalid {label}")
+    return value
+
+
+def _resolve_revision(repo: Repository, revision: str) -> str:
+    if not isinstance(repo, Repository):
+        raise BranchError("repo must be a Repository")
+    if not isinstance(revision, str) or not _OID_RE.fullmatch(revision):
+        raise BranchError("revision must be a full lowercase Git object ID")
+    result = _git(
+        repo,
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        f"{revision}^{{commit}}",
+    )
+    commit = _decode_oid(result, "commit identifier")
+    if commit != revision:
+        raise BranchError("revision does not identify a commit")
+    return commit
+
+
+def _path_violations(path: str) -> list[str]:
+    if not sources._safe_relative_path(path):
+        return ["invalid_relative_path"]
+    components = path.split("/")
+    try:
+        encoded = path.encode("utf-8", "strict")
+        component_sizes = [len(part.encode("utf-8", "strict")) for part in components]
+    except UnicodeEncodeError:
+        return ["invalid_unicode_path"]
+    reasons: list[str] = []
+    if len(encoded) > MAX_PATH_BYTES:
+        reasons.append("path_too_long")
+    if len(components) > MAX_PATH_DEPTH:
+        reasons.append("path_too_deep")
+    if any(size > MAX_COMPONENT_BYTES for size in component_sizes):
+        reasons.append("component_too_long")
+    for component in components:
+        reasons.extend(sources._windows_component_violations(component))
+    return reasons
+
+
+def _is_control_path(path: str) -> bool:
+    components = [part.casefold() for part in path.split("/")]
+    if ".git" in components or any(part in _AGENT_CONTROL_DIRS for part in components):
+        return True
+    if any(part in _AGENT_CONTROL_NAMES for part in components):
+        return True
+    if components[0] == ".github" and len(components) > 1 and components[1] == "workflows":
+        return True
+    # This plugin is the code that enforces the edit boundary for its agents.
+    return len(components) >= 2 and components[:2] == ["plugins", "factory"]
+
+
+def _tree_entries(repo: Repository, revision: str) -> dict[str, tuple[str, str, str, int | None]]:
+    result = _git(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", revision)
+    entries: dict[str, tuple[str, str, str, int | None]] = {}
+    for record in result.stdout.split(b"\0"):
+        if not record:
+            continue
+        metadata, separator, raw_path = record.partition(b"\t")
+        if not separator:
+            raise BranchError("Git returned an invalid tree entry")
+        try:
+            mode, kind, object_id, size_text = metadata.decode("ascii", "strict").split()
+            path = raw_path.decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise BranchError("The source tree contains an invalid path entry") from exc
+        if size_text == "-":
+            size = None
+        elif size_text.isdecimal():
+            size = int(size_text)
+        else:
+            raise BranchError("Git returned an invalid tree blob size")
+        if (kind == "blob" and size is None) or not _OID_RE.fullmatch(object_id) or path in entries:
+            raise BranchError("Git returned an invalid tree entry")
+        entries[path] = (mode, kind, object_id, size)
+        if len(entries) > MAX_SNAPSHOT_FILES:
+            raise BranchError("Source tree exceeds the file-count limit")
+    return entries
+
+
+def _collision_key(name: str) -> str:
+    return sources._windows_collision_key(name)
+
+
+def _validate_tree_paths(entries: dict[str, tuple[str, str, str, int | None]]) -> None:
+    siblings: dict[tuple[str, str], str] = {}
+    ordered_paths = sorted(entries)
+    for path in ordered_paths:
+        reasons = _path_violations(path)
+        if reasons:
+            raise BranchError(f"Source tree has an unsafe path: {path!r} ({reasons[0]})")
+        normalized_parent = ""
+        for component in path.split("/"):
+            key = (normalized_parent, _collision_key(component))
+            previous = siblings.get(key)
+            if previous is not None and previous != component:
+                raise BranchError(
+                    "Source tree has a case or Unicode-normalization path collision"
+                )
+            siblings[key] = component
+            normalized_parent = f"{normalized_parent}/{_collision_key(component)}"
+
+    paths = set(entries)
+    for path in paths:
+        parts = path.split("/")
+        for index in range(1, len(parts)):
+            ancestor = "/".join(parts[:index])
+            if ancestor in paths:
+                raise BranchError("Source tree has a file/directory path collision")
+
+
+def _normalized_edits(
+    repo: Repository, revision: str, edits: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str, int | None]]]:
+    commit = _resolve_revision(repo, revision)
+    if not isinstance(edits, list):
+        raise BranchError("edits must be a list")
+    if len(edits) > MAX_EDIT_FILES:
+        raise BranchError("Edit list exceeds the file-count limit")
+    base = _tree_entries(repo, commit)
+    _validate_tree_paths(base)
+    normalized: list[dict[str, Any]] = []
+    touched: set[str] = set()
+    total_bytes = 0
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"path", "content"}:
+            raise BranchError("Each edit must contain only path and content")
+        path = edit["path"]
+        content = edit["content"]
+        if not isinstance(path, str):
+            raise BranchError("Edit path must be a string")
+        reasons = _path_violations(path)
+        if reasons:
+            raise BranchError(f"Unsafe edit path {path!r}: {reasons[0]}")
+        if _is_control_path(path):
+            raise BranchError(f"Edit path is reserved for agent or workflow control: {path!r}")
+        if path in touched:
+            raise BranchError(f"Duplicate edit path: {path!r}")
+        touched.add(path)
+        existing = base.get(path)
+        if existing is not None and (
+            existing[0] not in {"100644", "100755"} or existing[1] != "blob"
+        ):
+            raise BranchError(f"Edit target is not a regular file: {path!r}")
+        components = path.split("/")
+        for index in range(1, len(components)):
+            ancestor_path = "/".join(components[:index])
+            ancestor_entry = base.get(ancestor_path)
+            if ancestor_entry is not None:
+                raise BranchError(f"Edit path traverses an existing file: {ancestor_path!r}")
+        if content is None:
+            if existing is None:
+                raise BranchError(f"Cannot delete a file absent from the pinned revision: {path!r}")
+            normalized.append({"path": path, "content": None, "mode": existing[0]})
+            continue
+        if not isinstance(content, str):
+            raise BranchError("Edit content must be UTF-8 text or null for deletion")
+        try:
+            content_bytes = content.encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:
+            raise BranchError("Edit content is not valid UTF-8 text") from exc
+        if len(content_bytes) > MAX_EDIT_BLOB_BYTES:
+            raise BranchError(f"Edit exceeds the per-file byte limit: {path!r}")
+        total_bytes += len(content_bytes)
+        if total_bytes > MAX_EDIT_TOTAL_BYTES:
+            raise BranchError("Edits exceed the total byte limit")
+        normalized.append(
+            {"path": path, "content": content, "mode": existing[0] if existing else "100644"}
+        )
+
+    final_paths = set(base)
+    for edit in normalized:
+        if edit["content"] is None:
+            final_paths.remove(edit["path"])
+        else:
+            final_paths.add(edit["path"])
+    final = {path: base[path] for path in base if path in final_paths}
+    for edit in normalized:
+        if edit["content"] is not None:
+            final[edit["path"]] = (edit["mode"], "blob", "0" * len(commit), 0)
+    _validate_tree_paths(final)
+    return normalized, base
+
+
+def validate_edits(
+    repo: Repository, revision: str, edits: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Validate path/content edits against an immutable committed tree.
+
+    The returned entries contain ``path``, ``content``, and the preserved or
+    defaulted Git file ``mode``. No worktree file or index is read or changed.
+    """
+
+    normalized, _base = _normalized_edits(repo, revision, edits)
+    return normalized
+
+
+def _branch_ref(repo: Repository, branch: str) -> str:
+    if not isinstance(branch, str) or not _BRANCH_RE.fullmatch(branch):
+        raise BranchError("branch result has an invalid review branch name")
+    target_key = unicodedata.normalize("NFC", branch.casefold())
+    refs = _git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/")
+    try:
+        names = refs.stdout.decode("utf-8", "strict").splitlines()
+    except UnicodeDecodeError as exc:
+        raise BranchError("Git returned an invalid branch name") from exc
+    target_ref = f"refs/heads/{branch}"
+    target_full_key = unicodedata.normalize("NFC", target_ref.casefold())
+    target_parts = target_full_key.split("/")
+    for existing in names:
+        normalized = unicodedata.normalize("NFC", existing.casefold())
+        parts = normalized.split("/")
+        if normalized == target_full_key or parts == target_parts[: len(parts)] or target_parts == parts[: len(target_parts)]:
+            if existing != target_ref:
+                raise BranchError("A case-insensitive or namespace-colliding branch already exists")
+    return target_ref
+
+
+def _ref_oid(repo: Repository, ref: str) -> str | None:
+    existence = _git(repo, "show-ref", "--exists", ref, check=False)
+    if existence.returncode == 2:
+        return None
+    if existence.returncode != 0:
+        raise BranchError("Unable to inspect the review branch ref")
+    result = _git(repo, "show-ref", "--verify", "--hash", ref, check=False)
+    if result.returncode != 0:
+        raise BranchError("Unable to read the review branch ref")
+    return _decode_oid(result, "branch commit identifier")
+
+
+def _commit_parent_and_tree(repo: Repository, commit: str) -> tuple[str | None, str]:
+    result = _git(repo, "rev-list", "--parents", "-n", "1", commit)
+    try:
+        fields = result.stdout.decode("ascii", "strict").split()
+    except UnicodeDecodeError as exc:
+        raise BranchError("Git returned an invalid commit record") from exc
+    if not fields or fields[0] != commit or len(fields) not in {1, 2}:
+        raise BranchError("Review branch commit must have at most one parent")
+    tree = _decode_oid(_git(repo, "rev-parse", "--verify", f"{commit}^{{tree}}"), "tree identifier")
+    return (fields[1] if len(fields) == 2 else None), tree
+
+
+def _file_fingerprints(
+    repo: Repository,
+    entries: dict[str, tuple[str, str, str, int | None]],
+    edited_paths: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    results = []
+    for path, (mode, kind, object_id, expected_size) in sorted(entries.items()):
+        if edited_paths is not None and path not in edited_paths:
+            continue
+        if mode not in {"100644", "100755"} or kind != "blob":
+            continue
+        blob = _git(repo, "cat-file", "blob", object_id).stdout
+        if expected_size is None or len(blob) != expected_size:
+            raise BranchError("Git blob size did not match its tree entry")
+        results.append(
+            {
+                "path": path,
+                "mode": mode,
+                "blob": object_id,
+                "size": expected_size,
+                "sha256": hashlib.sha256(blob).hexdigest(),
+            }
+        )
+    return results
+
+
+def create_review_branch(
+    repo: Repository, revision: str, run_id: str, edits: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Commit approved structured edits on ``factory/<run_id>`` from revision.
+
+    Only the temporary index is changed. The existing branch, index, and
+    worktree remain untouched. A retry reuses an existing branch only when its
+    commit has the same one-parent ancestry and exact tree.
+    """
+
+    if not isinstance(repo, Repository):
+        raise BranchError("repo must be a Repository")
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        raise BranchError("run_id must be 32 lowercase hexadecimal characters")
+    base_commit = _resolve_revision(repo, revision)
+    normalized, base_entries = _normalized_edits(repo, base_commit, edits)
+    branch = f"factory/{run_id}"
+    ref = _branch_ref(repo, branch)
+    index_dir = Path(tempfile.mkdtemp(prefix="dark-factory-index-"))
+    index_file = index_dir / "index"
+    try:
+        _git(repo, "read-tree", base_commit, index_file=index_file)
+        edit_records = bytearray()
+        edited_paths: set[str] = set()
+        for edit in normalized:
+            path_bytes = edit["path"].encode("utf-8", "strict")
+            edited_paths.add(edit["path"])
+            if edit["content"] is None:
+                object_id = "0" * len(base_commit)
+                edit_records.extend(b"0 " + object_id.encode("ascii") + b"\t" + path_bytes + b"\0")
+                continue
+            raw = edit["content"].encode("utf-8", "strict")
+            object_id = _decode_oid(
+                _git(repo, "hash-object", "-w", "--no-filters", "--stdin", input_bytes=raw),
+                "blob identifier",
+            )
+            edit_records.extend(
+                edit["mode"].encode("ascii")
+                + b" "
+                + object_id.encode("ascii")
+                + b"\t"
+                + path_bytes
+                + b"\0"
+            )
+        if edit_records:
+            _git(repo, "update-index", "-z", "--index-info", input_bytes=bytes(edit_records), index_file=index_file)
+        tree = _decode_oid(_git(repo, "write-tree", index_file=index_file), "tree identifier")
+
+        existing = _ref_oid(repo, ref)
+        if existing is not None:
+            parent, existing_tree = _commit_parent_and_tree(repo, existing)
+            if parent != base_commit or existing_tree != tree:
+                raise BranchError("Review branch exists with a different parent or tree")
+            commit = existing
+        else:
+            epoch = str(int(time.time()))
+            identity = {
+                "GIT_AUTHOR_NAME": "Dark Factory",
+                "GIT_AUTHOR_EMAIL": "dark-factory@localhost",
+                "GIT_COMMITTER_NAME": "Dark Factory",
+                "GIT_COMMITTER_EMAIL": "dark-factory@localhost",
+                "GIT_AUTHOR_DATE": f"@{epoch} +0000",
+                "GIT_COMMITTER_DATE": f"@{epoch} +0000",
+            }
+            candidate = _decode_oid(
+                _git(
+                    repo,
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    base_commit,
+                    "-m",
+                    f"Dark Factory review {run_id}",
+                    env_overrides=identity,
+                ),
+                "review commit identifier",
+            )
+            zero_oid = "0" * len(base_commit)
+            updated = _git(repo, "update-ref", ref, candidate, zero_oid, check=False)
+            if updated.returncode == 0:
+                commit = candidate
+            else:
+                # Another process may have installed the same valid review ref.
+                current = _ref_oid(repo, ref)
+                if current is None:
+                    raise BranchError("Unable to create the review branch")
+                parent, current_tree = _commit_parent_and_tree(repo, current)
+                if parent != base_commit or current_tree != tree:
+                    raise BranchError("Review branch was concurrently created with different content")
+                commit = current
+
+        final_entries = _tree_entries(repo, commit)
+        _validate_tree_paths(final_entries)
+        return {
+            "branch": branch,
+            "commit": commit,
+            "revision": base_commit,
+            "tree": tree,
+            "edits": _file_fingerprints(repo, final_entries, edited_paths),
+            "deleted_paths": sorted(
+                edit["path"] for edit in normalized if edit["content"] is None
+            ),
+        }
+    finally:
+        shutil.rmtree(index_dir, ignore_errors=True)
+
+
+def _validate_export_tree(
+    repo: Repository, entries: dict[str, tuple[str, str, str, int | None]]
+) -> tuple[int, list[dict[str, Any]]]:
+    _validate_tree_paths(entries)
+    total_bytes = 0
+    metadata = []
+    for path, (mode, kind, object_id, expected_size) in sorted(entries.items()):
+        if mode not in {"100644", "100755"} or kind != "blob":
+            raise BranchError(f"Snapshot contains a non-regular file: {path!r}")
+        if sources._is_sensitive_path(path):
+            raise BranchError(f"Snapshot contains a sensitive-looking path: {path!r}")
+        if expected_size is None:
+            raise BranchError(f"Snapshot has no verified size for {path!r}")
+        total_bytes += expected_size
+        if total_bytes > MAX_SNAPSHOT_TOTAL_BYTES:
+            raise BranchError("Snapshot exceeds the total byte limit")
+        if len(metadata) >= MAX_SNAPSHOT_FILES:
+            raise BranchError("Snapshot exceeds the file-count limit")
+        metadata.append(
+            {
+                "path": path,
+                "mode": mode,
+                "blob": object_id,
+                "size": expected_size,
+            }
+        )
+
+    # All tree-reported sizes pass the total cap before any blob content is read.
+    for item in metadata:
+        blob = _git(repo, "cat-file", "blob", item["blob"]).stdout
+        if len(blob) != item["size"]:
+            raise BranchError("Git blob size did not match its tree entry")
+        if sources._contains_obvious_secret(blob.decode("utf-8", "ignore")):
+            raise BranchError(f"Snapshot contains content matching a secret pattern: {item['path']!r}")
+        item["sha256"] = hashlib.sha256(blob).hexdigest()
+        item["content"] = blob
+    return total_bytes, metadata
+
+
+def export_snapshot(
+    repo: Repository, branch_result: dict[str, Any], destination: Path
+) -> Path:
+    """Export the verified committed review branch into a new directory.
+
+    Contents are read from Git objects, never from the mutable worktree. The
+    caller owns the destination's private parent; exported directories and
+    files receive traversal/read bits so a non-root read-only container can
+    use the mounted snapshot.
+    """
+
+    if not isinstance(repo, Repository):
+        raise BranchError("repo must be a Repository")
+    if not isinstance(branch_result, dict):
+        raise BranchError("branch_result must be a mapping")
+    if not isinstance(destination, Path) or not destination.is_absolute():
+        raise BranchError("destination must be an absolute pathlib.Path")
+    branch = branch_result.get("branch")
+    branch_ref = _branch_ref(repo, branch)
+    revision = branch_result.get("revision")
+    commit = branch_result.get("commit")
+    expected_tree = branch_result.get("tree")
+    if not isinstance(revision, str) or not _OID_RE.fullmatch(revision):
+        raise BranchError("branch result has an invalid pinned revision")
+    if not isinstance(commit, str) or not _OID_RE.fullmatch(commit):
+        raise BranchError("branch result has an invalid commit")
+    if not isinstance(expected_tree, str) or not _OID_RE.fullmatch(expected_tree):
+        raise BranchError("branch result has an invalid tree")
+    _resolve_revision(repo, revision)
+    if _ref_oid(repo, branch_ref) != commit:
+        raise BranchError("Review branch ref no longer matches the branch result")
+    parent, actual_tree = _commit_parent_and_tree(repo, commit)
+    if parent != revision or actual_tree != expected_tree:
+        raise BranchError("Review branch commit does not match its pinned parent and tree")
+    entries = _tree_entries(repo, commit)
+    _total_bytes, metadata = _validate_export_tree(repo, entries)
+
+    try:
+        parent_dir = destination.parent.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise BranchError("Destination parent does not exist") from exc
+    if not parent_dir.is_dir():
+        raise BranchError("Destination parent must be a directory")
+    target = parent_dir / destination.name
+    if target.exists() or target.is_symlink():
+        raise BranchError("Destination must not already exist")
+    common_dir_text = _git(repo, "rev-parse", "--git-common-dir").stdout.decode().strip()
+    common_dir = Path(common_dir_text)
+    if not common_dir.is_absolute():
+        common_dir = repo.root / common_dir
+    repository_paths = (repo.root, common_dir.resolve())
+    for protected in repository_paths:
+        try:
+            target.relative_to(protected)
+        except ValueError:
+            continue
+        raise BranchError("Destination must be outside the repository and Git metadata")
+
+    created = False
+    try:
+        target.mkdir(mode=0o700)
+        created = True
+        for item in metadata:
+            path = target.joinpath(*item["path"].split("/"))
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # The tree was validated and the root starts private, so no repo
+            # symlink or preexisting destination component is followed here.
+            blob = item["content"]
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            descriptor = os.open(path, flags, 0o600)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(blob)
+            os.chmod(path, 0o755 if item["mode"] == "100755" else 0o644)
+        for directory, _subdirs, _files in os.walk(target, topdown=False):
+            os.chmod(directory, 0o755)
+        return target
+    except Exception:
+        if created:
+            shutil.rmtree(target, ignore_errors=True)
+        raise

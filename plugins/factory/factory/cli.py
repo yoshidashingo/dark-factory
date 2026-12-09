@@ -1,0 +1,606 @@
+"""Command line interface for the local factory workflow."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from .agents import CodexAgents
+from . import sources
+from .preview import load_recipe
+from .sources import Repository
+from .state import STAGES
+
+
+_RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
+_MAX_QUERY_EDGES_PER_HIT = 50
+_REVIEW_REASON_CODES = {
+    "none",
+    "insufficient_context",
+    "requirement_mismatch",
+    "missing_acceptance_mapping",
+    "unsafe_edit",
+    "branch_mismatch",
+    "failed_check",
+    "report_mismatch",
+    "other",
+}
+_STOP_REASONS = {
+    "independent_review_or_deterministic_gate_blocked": "review_blocked",
+    "stage_failed; inspect bounded checks and persisted attempt history": "stage_failed",
+    "issue is not bound": "issue_required",
+    "operator-authored preview recipe is required": "recipe_required",
+    "waiting for this stage and its independent review": "stage_pending",
+}
+
+
+def _run_id(value: str) -> str:
+    if not _RUN_ID_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("run must be 32 lowercase hexadecimal characters")
+    return value
+
+
+def _port(value: str) -> int:
+    try:
+        port = int(value, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 through 65535") from exc
+    if not 0 <= port <= 65_535:
+        raise argparse.ArgumentTypeError("port must be an integer from 0 through 65535")
+    return port
+
+
+def _add_consent(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--allow-model-data",
+        action="store_true",
+        required=True,
+        help="explicitly permit sending bounded stage data to the configured model",
+    )
+
+
+def _add_repo(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--repo", required=True, help="target Git repository")
+
+
+def _add_run(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
+    parser.add_argument("--run", type=_run_id, required=required, help="32-character run ID")
+
+
+def _add_recipe(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--recipe",
+        type=Path,
+        help="operator-authored preview recipe JSON stored outside the target repository",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="factory", description="Run a local, gated factory workflow.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    start = commands.add_parser("start", help="create or resume a run")
+    _add_repo(start)
+    _add_run(start, required=False)
+    start.add_argument("--issue", help="exact issue reference to bind after analysis")
+    start.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
+    _add_recipe(start)
+    start.add_argument("--through", choices=STAGES, help="run through this stage (inclusive)")
+    _add_consent(start)
+
+    stage = commands.add_parser("stage", help="run one stage directly on a gated run")
+    stage.add_argument("phase", choices=STAGES)
+    _add_repo(stage)
+    _add_run(stage, required=False)
+    _add_recipe(stage)
+    _add_consent(stage)
+
+    issue = commands.add_parser("issue", help="bind one issue and resume the workflow")
+    _add_repo(issue)
+    _add_run(issue)
+    issue.add_argument("--issue", required=True, help="exact issue reference")
+    issue.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
+    _add_recipe(issue)
+    issue.add_argument("--through", choices=STAGES, help="resume through this stage (inclusive)")
+    issue.add_argument(
+        "--allow-model-data",
+        action="store_true",
+        help="explicitly permit sending bounded stage data to the configured model",
+    )
+
+    status = commands.add_parser("status", help="show safe run status")
+    _add_repo(status)
+    _add_run(status)
+
+    graph = commands.add_parser("graph", help="query a run's pinned source graph")
+    graph_commands = graph.add_subparsers(dest="graph_command", required=True)
+    query = graph_commands.add_parser("query", help="find files and evidence edges")
+    query.add_argument("term")
+    _add_repo(query)
+    _add_run(query)
+
+    serve = commands.add_parser("serve", help="serve a verified local review preview")
+    _add_repo(serve)
+    _add_run(serve)
+    _add_recipe(serve)
+    serve.add_argument("--port", type=_port, default=0, help="loopback port (0 chooses an ephemeral port)")
+
+    return parser
+
+
+def _default_factory_factory(repo: Repository, agents: CodexAgents, recipe: dict[str, Any] | None):
+    # Lazy import keeps help and argument validation independent of the workflow
+    # implementation and also makes the factory dependency directly injectable.
+    from .workflow import Factory
+
+    return Factory(repo, agents, recipe=recipe)
+
+
+def _preflight_issue(repo: Repository, reference: str, fixture: Path | None) -> None:
+    """Reject malformed issue references and fixtures before run state changes."""
+    if fixture is not None:
+        # This is a local bounded read. The workflow repeats validation while
+        # binding, so a changed fixture still fails closed at the mutation point.
+        sources.read_issue(repo, reference, fixture)
+        return
+    origin = sources._github_origin(repo)
+    sources._parse_issue_reference(reference, origin)
+    if origin is None:
+        raise sources.SourceError("Live issue lookup requires a GitHub origin")
+
+
+def _load_inputs(args: argparse.Namespace) -> tuple[Repository, dict[str, Any] | None]:
+    repo = Repository(args.repo)
+    recipe = load_recipe(args.recipe, repo.root) if getattr(args, "recipe", None) else None
+    if getattr(args, "issue", None):
+        _preflight_issue(repo, args.issue, getattr(args, "issue_fixture", None))
+    elif getattr(args, "issue_fixture", None):
+        raise ValueError("--issue-fixture requires --issue")
+    return repo, recipe
+
+
+def _factory(
+    args: argparse.Namespace,
+    repo: Repository,
+    recipe: dict[str, Any] | None,
+    factory_factory: Callable[..., Any] | None,
+) -> Any:
+    builder = factory_factory or _default_factory_factory
+    agents = CodexAgents(bool(getattr(args, "allow_model_data", False)))
+    return builder(repo, agents, recipe)
+
+
+def _safe_issue(issue: Any) -> dict[str, Any] | None:
+    if not isinstance(issue, dict):
+        return None
+    result: dict[str, Any] = {}
+    for key in ("number", "url", "state", "repository"):
+        value = issue.get(key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            result[key] = value
+    return result
+
+
+def _safe_status(value: Any) -> dict[str, Any]:
+    """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
+    if not isinstance(value, dict):
+        raise ValueError("Factory returned invalid status data")
+    summary: dict[str, Any] = {}
+    for key in ("run_id", "revision"):
+        item = value.get(key)
+        if isinstance(item, str):
+            summary[key] = item
+    revision = value.get("revision")
+    if isinstance(revision, str) and not _OBJECT_ID_RE.fullmatch(revision):
+        summary.pop("revision", None)
+    if "issue" in value:
+        summary["issue"] = _safe_issue(value.get("issue"))
+    branch = value.get("branch")
+    if isinstance(branch, dict):
+        safe_branch: dict[str, str] = {}
+        name = branch.get("name")
+        commit = branch.get("commit")
+        if isinstance(name, str) and re.fullmatch(r"factory/[0-9a-f]{32}", name):
+            safe_branch["name"] = name
+        if isinstance(commit, str) and _OBJECT_ID_RE.fullmatch(commit):
+            safe_branch["commit"] = commit
+            summary["commit"] = commit
+        summary["branch"] = safe_branch or None
+    elif isinstance(branch, str) and re.fullmatch(r"factory/[0-9a-f]{32}", branch):
+        summary["branch"] = {"name": branch}
+    elif "branch" in value and branch is None:
+        summary["branch"] = None
+    commit = value.get("commit")
+    if isinstance(commit, str) and _OBJECT_ID_RE.fullmatch(commit):
+        summary["commit"] = commit
+    report_path = value.get("report_path")
+    if isinstance(report_path, str) and len(report_path) <= 4_096 and not any(ord(char) < 32 for char in report_path):
+        summary["report_path"] = report_path
+    preview = value.get("preview")
+    if isinstance(preview, dict):
+        safe_preview = {
+            key: preview[key]
+            for key in ("health_status", "recipe_digest", "snapshot_digest", "url_state")
+            if isinstance(preview.get(key), str) and len(preview[key]) <= 256
+        }
+        summary["preview"] = safe_preview or None
+    elif "preview" in value and preview is None:
+        summary["preview"] = None
+    stages = value.get("stages")
+    if isinstance(stages, dict):
+        safe_stages: dict[str, Any] = {}
+        stop_gate = None
+        for name in STAGES:
+            stage = stages.get(name)
+            if not isinstance(stage, dict):
+                continue
+            safe_stage: dict[str, Any] = {}
+            status = stage.get("status")
+            attempts = stage.get("attempts")
+            if isinstance(status, str):
+                safe_stage["status"] = status
+                if stop_gate is None and status in {"blocked", "failed"}:
+                    stop_gate = name
+            if isinstance(attempts, int) and not isinstance(attempts, bool):
+                safe_stage["attempts"] = attempts
+            review = stage.get("review")
+            if isinstance(review, dict):
+                safe_review: dict[str, Any] = {}
+                verdict = review.get("verdict")
+                session_id = review.get("session_id")
+                if isinstance(verdict, str) and verdict in {"PASS", "BLOCK"}:
+                    safe_review["verdict"] = verdict
+                if (
+                    isinstance(session_id, str)
+                    and 0 < len(session_id) <= 256
+                    and not any(ord(char) < 32 for char in session_id)
+                ):
+                    safe_review["session_id"] = session_id
+                reason_code = review.get("reason_code")
+                if isinstance(reason_code, str) and reason_code in _REVIEW_REASON_CODES:
+                    safe_review["reason_code"] = reason_code
+                for key in ("feedback_ids", "failed_check_ids"):
+                    identifiers = review.get(key)
+                    if isinstance(identifiers, list):
+                        safe_identifiers = [
+                            identifier
+                            for identifier in identifiers[:10]
+                            if isinstance(identifier, str) and _STATUS_ID_RE.fullmatch(identifier)
+                        ]
+                        if safe_identifiers:
+                            safe_review[key] = safe_identifiers
+                if safe_review:
+                    safe_stage["review"] = safe_review
+            if safe_stage:
+                safe_stages[name] = safe_stage
+        summary["stages"] = safe_stages
+        if stop_gate is not None:
+            summary["stop_gate"] = stop_gate
+    if "stop_gate" in value:
+        stop_gate = value.get("stop_gate")
+        if isinstance(stop_gate, dict):
+            stage = stop_gate.get("stage")
+            status = stop_gate.get("status")
+            safe_gate: dict[str, str] = {}
+            if isinstance(stage, str) and stage in STAGES:
+                safe_gate["stage"] = stage
+            if isinstance(status, str) and status in {"pending", "running", "passed", "failed", "blocked"}:
+                safe_gate["status"] = status
+            reason = stop_gate.get("reason")
+            safe_gate["reason"] = _STOP_REASONS.get(reason, "gate_blocked") if isinstance(reason, str) else "gate_blocked"
+            summary["stop_gate"] = safe_gate
+        else:
+            summary["stop_gate"] = None
+    elif "stop_gate" not in summary:
+        for name, stage in summary.get("stages", {}).items():
+            if stage.get("status") in {"blocked", "failed"}:
+                summary["stop_gate"] = {
+                    "stage": name,
+                    "status": stage["status"],
+                    "reason": "review_blocked" if stage["status"] == "blocked" else "stage_failed",
+                }
+                break
+    checks = value.get("checks")
+    if isinstance(checks, dict):
+        safe_checks: dict[str, list[dict[str, Any]]] = {}
+        for stage, items in checks.items():
+            if stage not in STAGES or not isinstance(items, list):
+                continue
+            safe_items = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                safe_item: dict[str, Any] = {
+                    key: item[key]
+                    for key in ("id", "category", "status", "verdict")
+                    if isinstance(item.get(key), str)
+                    and len(item[key]) <= 128
+                    and (key != "id" or _STATUS_ID_RE.fullmatch(item[key]))
+                }
+                if type(item.get("passed")) is bool:
+                    safe_item["passed"] = item["passed"]
+                if safe_item:
+                    safe_items.append(safe_item)
+            safe_checks[stage] = safe_items
+        summary["checks"] = safe_checks
+        for stage, safe_stage in summary.get("stages", {}).items():
+            review = safe_stage.get("review")
+            if not isinstance(review, dict) or "failed_check_ids" in review:
+                continue
+            failed_check_ids = [
+                item["id"]
+                for item in safe_checks.get(stage, [])
+                if item.get("passed") is False
+                and isinstance(item.get("id"), str)
+                and _STATUS_ID_RE.fullmatch(item["id"])
+            ][:10]
+            if failed_check_ids:
+                review["failed_check_ids"] = failed_check_ids
+    return summary
+
+
+def _safe_query(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("Factory returned invalid graph query data")
+    result: dict[str, Any] = {}
+    for key in ("revision", "term", "omitted_hits"):
+        item = value.get(key)
+        if isinstance(item, (str, int)) and not isinstance(item, bool):
+            result[key] = item
+    hits = value.get("hits")
+    safe_hits: list[dict[str, Any]] = []
+    if isinstance(hits, list):
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            node = hit.get("node")
+            if not isinstance(node, dict):
+                continue
+            safe_node = {
+                key: node[key]
+                for key in ("id", "path", "revision", "blob")
+                if isinstance(node.get(key), str)
+            }
+            safe_edges = []
+            edges = hit.get("edges")
+            if isinstance(edges, list):
+                for edge in edges[:_MAX_QUERY_EDGES_PER_HIT]:
+                    if not isinstance(edge, dict):
+                        continue
+                    evidence = edge.get("evidence")
+                    safe_evidence: dict[str, Any] = {}
+                    if isinstance(evidence, dict):
+                        for key in ("revision", "path", "line"):
+                            item = evidence.get(key)
+                            if isinstance(item, (str, int)) and not isinstance(item, bool):
+                                safe_evidence[key] = item
+                    safe_edges.append(
+                        {
+                            key: edge[key]
+                            for key in ("id", "kind", "source", "target", "revision")
+                            if isinstance(edge.get(key), str)
+                        }
+                        | {"evidence": safe_evidence}
+                    )
+            safe_hits.append(
+                {
+                    "node": safe_node,
+                    "edges": safe_edges,
+                    "omitted_edges": max(0, len(edges) - len(safe_edges)) if isinstance(edges, list) else 0,
+                }
+            )
+    result["hits"] = safe_hits
+    result["hit_count"] = len(safe_hits)
+    return result
+
+
+def _emit(value: Any, stream: Any = None) -> None:
+    if stream is None:
+        stream = sys.stdout
+    print(json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True), file=stream)
+
+
+def _through_stages(start: str, through: str) -> tuple[str, ...]:
+    if _STAGE_INDEX[through] < _STAGE_INDEX[start]:
+        return ()
+    return STAGES[_STAGE_INDEX[start] : _STAGE_INDEX[through] + 1]
+
+
+def _stage_summary(factory: Any, run_id: str, stage: str) -> dict[str, Any]:
+    status = _safe_status(factory.status(run_id))
+    stage_info = status.get("stages", {}).get(stage, {})
+    result: dict[str, Any] = {"run_id": run_id, "stage": stage}
+    if isinstance(stage_info, dict):
+        result.update(stage_info)
+    stage_checks = status.get("checks", {}).get(stage)
+    if isinstance(stage_checks, list):
+        result["checks"] = stage_checks
+    if status.get("report_path"):
+        result["report_path"] = status["report_path"]
+    if status.get("branch"):
+        result["branch"] = status["branch"]
+    if status.get("commit"):
+        result["commit"] = status["commit"]
+    if status.get("preview"):
+        result["preview"] = status["preview"]
+    return result
+
+
+def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
+    run_id: str | None = getattr(args, "run", None)
+    current_stage: str | None = args.phase if args.command == "stage" else None
+    try:
+        if args.command == "stage" and args.phase != "analyze" and run_id is None:
+            raise ValueError("--run is required unless stage is analyze")
+        if args.command == "issue" and args.through is not None and not args.allow_model_data:
+            raise ValueError("--allow-model-data is required when --through is set")
+        if args.command == "issue" and args.through is not None and _STAGE_INDEX[args.through] < _STAGE_INDEX["graph"]:
+            raise ValueError("--through must be graph or later when resuming an issue-bound run")
+        if args.command == "start" and args.issue and args.through is not None and _STAGE_INDEX[args.through] < _STAGE_INDEX["graph"]:
+            raise ValueError("--through must be graph or later when binding an issue")
+        if args.command == "stage" and args.phase == "preview" and args.recipe is None:
+            raise ValueError("--recipe is required for the preview stage")
+
+        repo, recipe = _load_inputs(args)
+        if (
+            args.command == "start"
+            and args.issue
+            and _STAGE_INDEX[args.through or "report"] >= _STAGE_INDEX["preview"]
+            and recipe is None
+        ):
+            raise ValueError("--recipe is required when running through preview or later")
+        if (
+            (args.command == "issue" or (args.command == "start" and args.issue))
+            and args.through is not None
+            and _STAGE_INDEX[args.through] >= _STAGE_INDEX["preview"]
+            and recipe is None
+        ):
+            raise ValueError("--recipe is required when running through preview or later")
+        factory = _factory(args, repo, recipe, factory_factory)
+
+        if args.command == "start":
+            current_stage = "analyze"
+            if run_id is None:
+                run_id = factory.new_run()
+                bound_before = False
+            else:
+                existing_status = factory.status(run_id)
+                if not isinstance(existing_status, dict):
+                    raise ValueError("Unknown run ID")
+                bound_before = existing_status.get("issue") is not None
+            through = args.through or ("report" if (args.issue or bound_before) else "graph")
+            if (args.issue or bound_before) and _STAGE_INDEX[through] >= _STAGE_INDEX["preview"] and recipe is None:
+                raise ValueError("--recipe is required when running through preview or later")
+            factory.run_stage(run_id, "analyze")
+            state = factory.status(run_id)
+            issue_bound = bool(state.get("issue")) if isinstance(state, dict) else False
+            if args.issue:
+                current_stage = "issue"
+                factory.bind_issue(run_id, args.issue, args.issue_fixture)
+                issue_bound = True
+            if not issue_bound:
+                stages = ("graph",) if _STAGE_INDEX[through] >= _STAGE_INDEX["graph"] else ()
+                for current_stage in stages:
+                    factory.run_stage(run_id, current_stage)
+
+                progress = factory.status(run_id)
+                progress_stages = progress.get("stages", {}) if isinstance(progress, dict) else {}
+                completed_through = "analyze"
+                paused_at = "graph"
+                for index, stage_name in enumerate(STAGES):
+                    stage_status = progress_stages.get(stage_name, {})
+                    if not isinstance(stage_status, dict) or stage_status.get("status") != "passed":
+                        paused_at = stage_name
+                        break
+                    completed_through = stage_name
+                    paused_at = STAGES[index + 1] if index + 1 < len(STAGES) else "requirements"
+                _emit(
+                    {
+                        "run_id": run_id,
+                        "state": "paused_for_issue",
+                        "completed_through": completed_through,
+                        "paused_at": paused_at,
+                        "status": _safe_status(progress),
+                    }
+                )
+                return 0
+            stages = _through_stages("graph", through)
+            for current_stage in stages:
+                factory.run_stage(run_id, current_stage)
+            _emit(
+                {
+                    "run_id": run_id,
+                    "state": "completed_through",
+                    "completed_through": stages[-1] if stages else "analyze",
+                    "status": _safe_status(factory.status(run_id)),
+                }
+            )
+            return 0
+
+        if args.command == "stage":
+            if run_id is None:
+                run_id = factory.new_run()
+            current_stage = args.phase
+            factory.run_stage(run_id, args.phase)
+            _emit({"run_id": run_id, "result": _stage_summary(factory, run_id, args.phase)})
+            return 0
+
+        if args.command == "issue":
+            current_stage = "issue"
+            factory.bind_issue(run_id, args.issue, args.issue_fixture)
+            if args.through is None:
+                _emit(
+                    {
+                        "run_id": run_id,
+                        "state": "issue_bound",
+                        "status": _safe_status(factory.status(run_id)),
+                    }
+                )
+                return 0
+            stages = _through_stages("graph", args.through)
+            for current_stage in stages:
+                factory.run_stage(run_id, current_stage)
+            _emit(
+                {
+                    "run_id": run_id,
+                    "state": "completed_through",
+                    "completed_through": stages[-1] if stages else None,
+                    "status": _safe_status(factory.status(run_id)),
+                }
+            )
+            return 0
+
+        if args.command == "status":
+            _emit({"run_id": run_id, "status": _safe_status(factory.status(run_id))})
+            return 0
+
+        if args.command == "graph" and args.graph_command == "query":
+            _emit({"run_id": run_id, "query": _safe_query(factory.query(run_id, args.term))})
+            return 0
+
+        if args.command == "serve":
+            result = factory.serve(run_id, port=args.port)
+            safe_result: dict[str, Any] = {}
+            if isinstance(result, dict):
+                for key in ("status", "url", "active_while_command_ran"):
+                    value = result.get(key)
+                    if isinstance(value, (str, bool)):
+                        safe_result[key] = value
+            elif isinstance(result, str):
+                safe_result["url"] = result
+            _emit({"run_id": run_id, "result": safe_result})
+            return 0
+
+        raise ValueError("Unsupported command")
+    except Exception as exc:
+        diagnostic: dict[str, Any] = {
+            "error": "operation_failed",
+            "error_type": type(exc).__name__,
+            "message": "Inspect the run status for the recorded gate diagnostic.",
+        }
+        if run_id is not None:
+            diagnostic["run_id"] = run_id
+        if current_stage is not None:
+            diagnostic["stage"] = current_stage
+        _emit(diagnostic, sys.stderr)
+        return 1
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    factory_factory: Callable[..., Any] | None = None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    return _dispatch(args, factory_factory)
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised by the module launcher
+    raise SystemExit(main())

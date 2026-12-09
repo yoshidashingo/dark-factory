@@ -1,0 +1,478 @@
+import http.client
+import json
+import os
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from factory.preview import (
+    PreviewDeployment,
+    PreviewError,
+    _IMAGE_ID_RE,
+    _bounded_process,
+    _docker_environment,
+    _image_reference,
+    _local_socket,
+    deployment,
+    load_recipe,
+    normalize_recipe,
+    _validate_image_config,
+)
+
+
+def _recipe(*, checks=None, argv=None, image="python:3.12-slim"):
+    return {
+        "version": 1,
+        "image": image,
+        "argv": argv
+        or [
+            "python3",
+            "-I",
+            "-m",
+            "http.server",
+            "8765",
+            "--bind",
+            "127.0.0.1",
+            "--directory",
+            "/workspace",
+        ],
+        "port": 8765,
+        "health_path": "/",
+        "checks": checks or [],
+    }
+
+
+class PreviewRecipeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "target-repo"
+        self.root.mkdir()
+        self.recipe_path = Path(self.temporary.name) / "preview-recipe.json"
+
+    def write_recipe(self, value):
+        self.recipe_path.write_text(json.dumps(value), encoding="utf-8")
+        return self.recipe_path
+
+    def test_loads_operator_recipe_outside_repo_and_normalizes_timeout(self):
+        recipe = _recipe(
+            checks=[
+                {
+                    "id": "static-compile",
+                    "category": "static",
+                    "description": "Check the exported Python source without network access.",
+                    "argv": ["python3", "-I", "-m", "compileall", "-q", "/workspace"],
+                }
+            ]
+        )
+        normalized = load_recipe(self.write_recipe(recipe), self.root)
+        self.assertEqual(normalized["image"], "python:3.12-slim")
+        self.assertEqual(normalized["checks"][0]["timeout_seconds"], 30.0)
+        self.assertEqual(normalized["checks"][0]["argv"], recipe["checks"][0]["argv"])
+        self.assertEqual(list(normalized), ["version", "image", "argv", "port", "health_path", "checks"])
+
+    def test_recipe_inside_repo_duplicate_keys_and_symlink_are_rejected(self):
+        inside = self.root / "recipe.json"
+        inside.write_text(json.dumps(_recipe()), encoding="utf-8")
+        with self.assertRaisesRegex(PreviewError, "outside"):
+            load_recipe(inside, self.root)
+
+        self.recipe_path.write_text('{"version":1,"version":1}', encoding="utf-8")
+        with self.assertRaisesRegex(PreviewError, "duplicate"):
+            load_recipe(self.recipe_path, self.root)
+
+        self.recipe_path.unlink()
+        self.recipe_path.symlink_to(inside)
+        with self.assertRaisesRegex(PreviewError, "symlink"):
+            load_recipe(self.recipe_path, self.root)
+
+    def test_recipe_rejects_bad_schema_and_untrusted_command_data(self):
+        invalid = []
+        item = _recipe()
+        item["version"] = True
+        invalid.append(item)
+        item = _recipe()
+        item["port"] = True
+        invalid.append(item)
+        item = _recipe()
+        item["health_path"] = "//example.invalid/"
+        invalid.append(item)
+        item = _recipe()
+        item["argv"] = ["python3", "-c", "password=synthetic-value"]
+        invalid.append(item)
+        item = _recipe(checks=[{"id": "same", "category": "static", "description": "one", "argv": ["true"]}])
+        item["checks"].append(dict(item["checks"][0], description="two"))
+        invalid.append(item)
+        item = _recipe(checks=[{"id": "bad", "category": [], "description": "one", "argv": ["true"]}])
+        invalid.append(item)
+
+        for recipe in invalid:
+            with self.subTest(recipe=recipe), self.assertRaises(PreviewError):
+                normalize_recipe(recipe)
+
+    def test_startup_and_check_argv_reject_url_userinfo(self):
+        credential_url = "https://user:opaque@registry.invalid"
+        startup = _recipe()
+        startup["argv"].append(credential_url)
+        with self.assertRaisesRegex(PreviewError, "credential-like"):
+            normalize_recipe(startup)
+
+        check = _recipe(
+            checks=[
+                {
+                    "id": "url-credential",
+                    "category": "static",
+                    "description": "Reject URL userinfo in check argv.",
+                    "argv": ["python3", "-c", f"registry={credential_url}"],
+                }
+            ]
+        )
+        with self.assertRaisesRegex(PreviewError, "credential-like"):
+            normalize_recipe(check)
+
+    def test_image_references_are_syntax_checked_and_include_digest_forms(self):
+        image_id = "sha256:" + "a" * 64
+        self.assertEqual(_image_reference("python:3.12-slim"), "python:3.12-slim")
+        self.assertEqual(_image_reference(image_id), image_id)
+        self.assertEqual(
+            _image_reference(f"ghcr.io/example/app:preview@{image_id}"),
+            f"ghcr.io/example/app:preview@{image_id}",
+        )
+        for bad in (
+            "https://registry.invalid/app:latest",
+            "-python:latest",
+            "Python:latest",
+            "python@sha256:bad",
+            "ghcr.io//example/app:latest",
+            "localhost:99999/app:dev",
+            "python:tag with spaces",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(PreviewError):
+                _image_reference(bad)
+
+    def test_image_metadata_rejects_extra_volumes_and_url_credentials(self):
+        _validate_image_config({"Env": ["PATH=/usr/local/bin", "HOME=/tmp"], "Volumes": None})
+        bad_configs = (
+            {"Env": ["DATABASE_URL=postgres://user:synthetic-password@db.invalid/app"]},
+            {"Env": ["REDIS_URL=redis://:synthetic-password@cache.invalid/0"]},
+            {"Env": ["SESSION_COOKIE=synthetic-value"]},
+            {"Env": [], "Volumes": {"/data": {}}},
+        )
+        for config in bad_configs:
+            with self.subTest(config=config), self.assertRaises(PreviewError):
+                _validate_image_config(config)
+
+    def test_snapshot_rejects_symlinks_git_metadata_hard_links_and_oversized_files(self):
+        snapshot = Path(self.temporary.name) / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "index.html").write_text("ok", encoding="utf-8")
+        self.assertEqual(PreviewDeployment(snapshot, _recipe()).snapshot, snapshot.resolve())
+
+        linked = snapshot / "linked"
+        linked.symlink_to(snapshot / "index.html")
+        with self.assertRaisesRegex(PreviewError, "symlinked"):
+            PreviewDeployment(snapshot, _recipe())
+        linked.unlink()
+
+        git_dir = snapshot / ".git"
+        git_dir.mkdir()
+        with self.assertRaisesRegex(PreviewError, "Git metadata"):
+            PreviewDeployment(snapshot, _recipe())
+        git_dir.rmdir()
+
+        hardlink = snapshot / "hardlink"
+        os.link(snapshot / "index.html", hardlink)
+        with self.assertRaisesRegex(PreviewError, "hard links"):
+            PreviewDeployment(snapshot, _recipe())
+        hardlink.unlink()
+        with patch("factory.preview.MAX_SNAPSHOT_BYTES", 1):
+            with self.assertRaisesRegex(PreviewError, "size limits"):
+                PreviewDeployment(snapshot, _recipe())
+
+    def test_docker_environment_drops_connection_overrides(self):
+        with patch.dict(
+            os.environ,
+            {
+                "DOCKER_HOST": "tcp://remote.invalid:2375",
+                "DOCKER_CONTEXT": "remote",
+                "DOCKER_CONFIG": "/tmp/explicit-docker-config",
+            },
+        ):
+            environment = _docker_environment()
+        self.assertNotIn("DOCKER_HOST", environment)
+        self.assertNotIn("DOCKER_CONTEXT", environment)
+        self.assertEqual(environment["DOCKER_CONFIG"], "/tmp/explicit-docker-config")
+
+    def test_docker_context_rejects_remote_and_accepts_a_local_socket(self):
+        for endpoint in (
+            "tcp://docker.example.invalid:2376",
+            "ssh://docker.example.invalid",
+            "unix://relative/socket",
+        ):
+            with self.subTest(endpoint=endpoint), self.assertRaises(PreviewError):
+                _local_socket(endpoint)
+
+        socket_path = Path(self.temporary.name) / "docker.sock"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(socket_path))
+        self.assertEqual(_local_socket(f"unix://{socket_path}"), socket_path.resolve())
+
+    def test_subprocess_capture_is_bounded_and_timeout_is_a_failure(self):
+        noisy = _bounded_process(
+            [sys.executable, "-c", "print('x' * 10000)"], timeout=2, output_limit=32
+        )
+        self.assertEqual(noisy["returncode"], 0)
+        self.assertTrue(noisy["stdout_truncated"])
+        self.assertLessEqual(len(noisy["stdout"].encode("utf-8")), 32)
+
+        timed = _bounded_process(
+            [sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.1, output_limit=32
+        )
+        self.assertTrue(timed["timed_out"])
+        self.assertNotEqual(timed["returncode"], 0)
+
+    def test_check_evidence_omits_untrusted_output_and_failure_is_not_passed(self):
+        recipe = _recipe(
+            checks=[
+                {"id": "failed-check", "category": "static", "description": "must fail", "argv": ["false"]},
+                {"id": "timed-check", "category": "red_team", "description": "must time out", "argv": ["sleep", "3"]},
+            ]
+        )
+        preview = PreviewDeployment.__new__(PreviewDeployment)
+        preview.recipe = normalize_recipe(recipe)
+        preview.container_id = "a" * 64
+        preview._closed = False
+        failures = [
+            {"returncode": 1, "timed_out": False, "stdout": "Authorization: Negotiate negotiate-secret-value", "stderr": "Cookie: session=session-secret-value", "stdout_bytes": 45, "stderr_bytes": 37, "stdout_truncated": False, "stderr_truncated": False, "duration_seconds": 0.01},
+            {"returncode": -9, "timed_out": True, "stdout": "Authorization: OAuth oauth-secret-value", "stderr": "Set-Cookie: auth=cookie-secret-value", "stdout_bytes": 38, "stderr_bytes": 37, "stdout_truncated": False, "stderr_truncated": False, "duration_seconds": 0.1},
+        ]
+        with patch.object(preview, "_docker", side_effect=failures) as docker:
+            result = preview.run_checks()
+        self.assertEqual([item["passed"] for item in result], [False, False])
+        self.assertEqual([item["argv"] for item in result], [check["argv"] for check in recipe["checks"]])
+        self.assertEqual([item["category"] for item in result], ["static", "red_team"])
+        serialized = json.dumps(result)
+        for secret in (
+            "negotiate-secret-value",
+            "session-secret-value",
+            "oauth-secret-value",
+            "cookie-secret-value",
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, serialized)
+        for item in result:
+            self.assertNotIn("stdout", item)
+            self.assertNotIn("stderr", item)
+        self.assertEqual(docker.call_count, 2)
+
+    def test_cleanup_failure_is_reported_and_can_be_retried(self):
+        preview = PreviewDeployment.__new__(PreviewDeployment)
+        preview._closed = False
+        preview._start_attempted = True
+        preview.context = "default"
+        preview._docker_host = "unix:///tmp/fake-docker.sock"
+        preview._environment = {}
+        preview.container_name = "dark-factory-preview-" + "a" * 32
+        preview.container_id = None
+        preview._proxy = None
+        preview._proxy_thread = None
+
+        still_present = [
+            {"returncode": 0, "stdout": "", "timed_out": False},
+            {"returncode": 0, "stdout": "", "timed_out": False},
+            {"returncode": 0, "stdout": preview.container_name + "\n", "timed_out": False},
+        ]
+        with patch.object(preview, "_docker", side_effect=still_present):
+            with self.assertRaisesRegex(PreviewError, "cleanup could not be confirmed"):
+                preview.close()
+        self.assertEqual(preview.cleanup_status["status"], "failed")
+
+        absent = [
+            {"returncode": 1, "stdout": "", "timed_out": False},
+            {"returncode": 0, "stdout": "", "timed_out": False},
+            {"returncode": 0, "stdout": "", "timed_out": False},
+        ]
+        with patch.object(preview, "_docker", side_effect=absent):
+            preview.close()
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+
+
+@unittest.skipUnless(os.environ.get("FACTORY_TEST_DOCKER") == "1", "set FACTORY_TEST_DOCKER=1 for the local Docker integration check")
+class DockerPreviewIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.snapshot = Path(self.temporary.name) / "snapshot"
+        self.snapshot.mkdir(mode=0o755)
+        (self.snapshot / "index.html").write_text("<h1>local preview fixture</h1>", encoding="utf-8")
+        (self.snapshot / "server.py").write_text(
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/redirect':\n"
+            "            self.send_response(302)\n"
+            "            self.send_header('Location', 'https://example.invalid/outside')\n"
+            "            self.send_header('Set-Cookie', 'preview=synthetic')\n"
+            "            self.end_headers()\n"
+            "            return\n"
+            "        body = b'<h1>local preview fixture</h1>'\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'text/html; charset=utf-8')\n"
+            "        self.send_header('Set-Cookie', 'preview=synthetic')\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "    def log_message(self, format, *args):\n"
+            "        pass\n"
+            "HTTPServer(('127.0.0.1', 8765), Handler).serve_forever()\n",
+            encoding="utf-8",
+        )
+
+    def _recipe(self):
+        recipe = _recipe(
+            checks=[
+                {
+                    "id": "static-index",
+                    "category": "static",
+                    "description": "Check the exact exported fixture file.",
+                    "argv": ["python3", "-I", "-c", "from pathlib import Path; assert 'local preview fixture' in Path('/workspace/index.html').read_text()"],
+                },
+                {
+                    "id": "acceptance-readonly",
+                    "category": "acceptance",
+                    "description": "Confirm the mounted snapshot is read-only.",
+                    "argv": ["python3", "-I", "-c", "exec(\"from pathlib import Path\\np=Path('/workspace/blocked-write')\\ntry:\\n p.write_text('x')\\nexcept OSError:\\n pass\\nelse:\\n raise SystemExit(1)\")"],
+                },
+                {
+                    "id": "red-team-egress",
+                    "category": "red_team",
+                    "description": "Confirm an external TCP connection cannot leave the preview network.",
+                    "argv": ["python3", "-I", "-c", "exec(\"import socket\\ns=socket.socket()\\ns.settimeout(0.5)\\ntry:\\n s.connect(('203.0.113.1', 80))\\nexcept OSError:\\n pass\\nelse:\\n raise SystemExit(1)\\nfinally:\\n s.close()\")"],
+                },
+                {
+                    "id": "host-environment",
+                    "category": "red_team",
+                    "description": "Confirm host environment values are not passed into the container.",
+                    "argv": ["python3", "-I", "-c", "import os; assert 'DARK_FACTORY_HOST_MARKER' not in os.environ"],
+                },
+            ]
+        )
+        recipe["argv"] = ["python3", "-I", "/workspace/server.py"]
+        return recipe
+
+    def test_local_preview_health_checks_proxy_and_cleanup(self):
+        with patch.dict(os.environ, {"DARK_FACTORY_HOST_MARKER": "must-not-enter-container"}):
+            preview = deployment(self.snapshot, self._recipe())
+            with preview as environment:
+                self.assertEqual(environment.health["status"], "healthy")
+                self.assertRegex(environment.health["image_id"], _IMAGE_ID_RE)
+                self.assertEqual(environment.health["http_status"], 200)
+                host_config_result = environment._docker(
+                    "inspect", "--format", "{{json .HostConfig}}", environment.container_id
+                )
+                config_result = environment._docker(
+                    "inspect", "--format", "{{json .Config}}", environment.container_id
+                )
+                mounts_result = environment._docker(
+                    "inspect", "--format", "{{json .Mounts}}", environment.container_id
+                )
+                self.assertEqual(host_config_result["returncode"], 0)
+                self.assertEqual(config_result["returncode"], 0)
+                self.assertEqual(mounts_result["returncode"], 0)
+                host_config = json.loads(host_config_result["stdout"])
+                container_config = json.loads(config_result["stdout"])
+                mounts = json.loads(mounts_result["stdout"])
+                self.assertEqual(host_config["NetworkMode"], "none")
+                self.assertTrue(host_config["ReadonlyRootfs"])
+                self.assertEqual(host_config["CapDrop"], ["ALL"])
+                self.assertIn("no-new-privileges:true", host_config["SecurityOpt"])
+                self.assertEqual(host_config["PidsLimit"], 64)
+                self.assertEqual(host_config["Memory"], 512 * 1024 * 1024)
+                self.assertEqual(host_config["MemorySwap"], 512 * 1024 * 1024)
+                self.assertEqual(host_config["NanoCpus"], 1_000_000_000)
+                self.assertFalse(host_config["Privileged"])
+                self.assertFalse(host_config["PublishAllPorts"])
+                self.assertFalse(host_config["PortBindings"])
+                self.assertEqual(container_config["User"], "65534:65534")
+                self.assertEqual(container_config["Image"], environment.health["image_id"])
+                self.assertFalse(any("DARK_FACTORY_HOST_MARKER" in item for item in container_config["Env"]))
+                self.assertEqual(environment.health["docker_context"], environment.context)
+                self.assertTrue(environment._docker_host.startswith("unix:///"))
+                workspace_mount = next(item for item in mounts if item["Destination"] == "/workspace")
+                self.assertEqual(workspace_mount["Source"], str(self.snapshot.resolve()))
+                self.assertFalse(workspace_mount["RW"])
+                self.assertEqual({item["Destination"] for item in mounts} - {"/workspace", "/tmp"}, set())
+                self.assertEqual([item for item in mounts if item["Type"] == "bind"], [workspace_mount])
+                results = environment.run_checks()
+                self.assertTrue(all(item["passed"] for item in results), results)
+                self.assertEqual({item["category"] for item in results}, {"static", "acceptance", "red_team"})
+
+                url = environment.start_proxy()
+                parsed = urlsplit(url)
+                self.assertEqual(parsed.hostname, "127.0.0.1")
+                self.assertEqual(environment._proxy.server_address[0], "127.0.0.1")
+                connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+                connection.request("GET", "/")
+                response = connection.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b"local preview fixture", body)
+                policy = response.getheader("Content-Security-Policy")
+                self.assertIn("connect-src 'self'", policy)
+                self.assertNotIn("https:", policy)
+                self.assertIsNone(response.getheader("Location"))
+                self.assertIsNone(response.getheader("Set-Cookie"))
+                connection.close()
+
+                redirect = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+                redirect.request("GET", "/redirect")
+                redirect_response = redirect.getresponse()
+                self.assertEqual(redirect_response.status, 502)
+                redirect_response.read()
+                self.assertIsNone(redirect_response.getheader("Location"))
+                self.assertIsNone(redirect_response.getheader("Set-Cookie"))
+                redirect.close()
+
+                wrong_host = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+                wrong_host.request("GET", "/", headers={"Host": "attacker.invalid"})
+                wrong_response = wrong_host.getresponse()
+                self.assertEqual(wrong_response.status, 400)
+                wrong_response.read()
+                wrong_host.close()
+
+                duplicate_host = socket.create_connection((parsed.hostname, parsed.port), timeout=5)
+                duplicate_host.sendall(
+                    (
+                        f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{parsed.port}\r\n"
+                        "Host: attacker.invalid\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii")
+                )
+                self.assertTrue(duplicate_host.recv(4096).startswith(b"HTTP/1.1 400"))
+                duplicate_host.close()
+                self.assertEqual(environment.cleanup_status["status"], "not_started")
+                self.container_name = environment.container_name
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+        leftovers = preview._docker(
+            "ps", "--all", "--filter", f"name={self.container_name}", "--format", "{{.Names}}", timeout=8.0
+        )
+        self.assertEqual(leftovers["returncode"], 0)
+        remaining_names = {line.strip().removeprefix("/") for line in leftovers["stdout"].splitlines()}
+        self.assertNotIn(self.container_name, remaining_names)
+
+    def test_failed_startup_is_removed(self):
+        recipe = self._recipe()
+        recipe["argv"] = ["python3", "-I", "-c", "raise SystemExit(7)"]
+        with patch("factory.preview.HEALTH_TIMEOUT", 2.0):
+            preview = deployment(self.snapshot, recipe)
+            with self.assertRaisesRegex(PreviewError, "health check"):
+                preview.__enter__()
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+
+
+if __name__ == "__main__":
+    unittest.main()

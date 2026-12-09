@@ -1,0 +1,1066 @@
+"""Local, no-egress Docker previews for exported source snapshots.
+
+Recipes are explicit operator-authored JSON. Commands are always passed as
+argv vectors; this module never interpolates values into a shell command.
+Only the exported snapshot is mounted in the preview container, read-only.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import json
+import math
+import os
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import threading
+import time
+import unicodedata
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+
+MAX_RECIPE_BYTES = 64 * 1024
+MAX_SNAPSHOT_FILES = 20_000
+MAX_SNAPSHOT_BYTES = 512 * 1024 * 1024
+MAX_ARGUMENTS = 128
+MAX_ARGUMENT_LENGTH = 4_096
+MAX_ARGUMENT_BYTES = 16 * 1024
+MAX_CHECKS = 100
+MAX_DESCRIPTION_LENGTH = 500
+MAX_HEALTH_PATH_LENGTH = 2_048
+MAX_REQUEST_PATH_LENGTH = 4_096
+MAX_EVIDENCE_BYTES = 4_096
+MAX_PROXY_BODY_BYTES = 1_048_576
+MAX_PROXY_OUTPUT_BYTES = 1_500_000
+DEFAULT_CHECK_TIMEOUT = 30.0
+MAX_CHECK_TIMEOUT = 120.0
+HEALTH_TIMEOUT = 30.0
+HEALTH_REQUEST_TIMEOUT = 2.0
+_DOCKER_TIMEOUT = 15.0
+_IMAGE_INSPECT_FORMAT = "{{.Id}}"
+_CONTEXT_ENDPOINT_FORMAT = "{{.Endpoints.docker.Host}}"
+
+_IMAGE_COMPONENT_RE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*\Z")
+_IMAGE_DOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\Z")
+_IMAGE_TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_CONTEXT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_CATEGORIES = {"static", "acceptance", "red_team"}
+_RECIPE_KEYS = {"version", "image", "argv", "port", "health_path", "checks"}
+_CHECK_KEYS = {"id", "category", "description", "argv", "timeout_seconds"}
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----.*?"
+    r"-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+_TOKEN_RES = (
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{30,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+)
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
+    r"client[_-]?secret|credentials?|private[_-]?key|password|passwd|secret|"
+    r"token|authorization|cookie|aws_secret_access_key)\b\s*[:=]\s*)"
+    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"
+)
+_AUTH_CREDENTIAL_RE = re.compile(
+    r"(?i)(\b(?:authorization|proxy-authorization)\b\s*[:=]\s*)"
+    r"(?:\"(?:bearer|basic)\s+[^\"\r\n]*\"|"
+    r"'(?:bearer|basic)\s+[^'\r\n]*'|"
+    r"(?:bearer|basic)\s+[^\s,;]+)"
+)
+_ARG_SECRET_RE = re.compile(
+    r"(?i)(?:^|[=:_-])(?:api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"client[_-]?secret|credentials?|private[_-]?key|password|passwd|secret|"
+    r"token|authorization|cookie)(?:$|[=:_-])"
+)
+_SECRET_ENV_NAME_RE = re.compile(
+    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?key|auth(?:orization)?|"
+    r"cookie|credentials?|private[_-]?key|passwd|password|secret|token)(?:$|[_-])"
+)
+_URL_CREDENTIAL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/@\s]*@")
+
+
+class PreviewError(ValueError):
+    """Raised when a recipe, snapshot, or local preview cannot be handled safely."""
+
+
+class _DuplicateRecipeKey(ValueError):
+    pass
+
+
+def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateRecipeKey("duplicate key")
+        result[key] = value
+    return result
+
+
+def _safe_text(value: Any, label: str, *, max_length: int) -> str:
+    if not isinstance(value, str) or not value or len(value) > max_length:
+        raise PreviewError(f"{label} must be a nonempty string of at most {max_length} characters")
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise PreviewError(f"{label} must be valid UTF-8 text") from exc
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise PreviewError(f"{label} must not contain control characters")
+    return value
+
+
+def _image_reference(value: Any) -> str:
+    image = _safe_text(value, "image", max_length=255)
+    if image != image.strip() or image.startswith("-") or "://" in image:
+        raise PreviewError("image must be a local Docker image reference")
+    if _IMAGE_ID_RE.fullmatch(image):
+        return image
+
+    name, separator, digest = image.partition("@")
+    if separator and (not digest or not _DIGEST_RE.fullmatch(digest)):
+        raise PreviewError("image digest must be a lowercase sha256 digest")
+    if "@" in digest:
+        raise PreviewError("image reference contains multiple digests")
+
+    last_slash = name.rfind("/")
+    last_colon = name.rfind(":")
+    tag: str | None = None
+    if last_colon > last_slash:
+        name, tag = name[:last_colon], name[last_colon + 1 :]
+        if not _IMAGE_TAG_RE.fullmatch(tag):
+            raise PreviewError("image tag is invalid")
+
+    if not name or len(name) > 230:
+        raise PreviewError("image name is invalid")
+    parts = name.split("/")
+    if any(not part for part in parts):
+        raise PreviewError("image name is invalid")
+
+    # A first component containing a dot, colon, or "localhost" is a registry.
+    first = parts[0]
+    has_registry = len(parts) > 1 and (
+        "." in first or ":" in first or first == "localhost"
+    )
+    if has_registry:
+        host = first
+        port: str | None = None
+        if ":" in host:
+            host, port = host.rsplit(":", 1)
+            if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+                raise PreviewError("image registry port is invalid")
+        if not _IMAGE_DOMAIN_RE.fullmatch(host):
+            raise PreviewError("image registry host is invalid")
+        component_parts = parts[1:]
+    else:
+        component_parts = parts
+
+    if not component_parts or any(not _IMAGE_COMPONENT_RE.fullmatch(part) for part in component_parts):
+        raise PreviewError("image name is invalid")
+    return image
+
+
+def _argv(value: Any, label: str) -> list[str]:
+    if not isinstance(value, list) or not value or len(value) > MAX_ARGUMENTS:
+        raise PreviewError(f"{label} must be a nonempty argv list of at most {MAX_ARGUMENTS} items")
+    result: list[str] = []
+    total_bytes = 0
+    for index, item in enumerate(value):
+        arg = _safe_text(item, f"{label}[{index}]", max_length=MAX_ARGUMENT_LENGTH)
+        if arg != arg.strip():
+            raise PreviewError(f"{label}[{index}] must not have surrounding whitespace")
+        if (
+            _ARG_SECRET_RE.search(arg)
+            or _URL_CREDENTIAL_RE.search(arg)
+            or any(token_re.search(arg) for token_re in _TOKEN_RES)
+        ):
+            raise PreviewError(f"{label} must not contain credential-like arguments")
+        total_bytes += len(arg.encode("utf-8"))
+        result.append(arg)
+    if total_bytes > MAX_ARGUMENT_BYTES:
+        raise PreviewError(f"{label} exceeds the argv size limit")
+    return result
+
+
+def _health_path(value: Any) -> str:
+    path = _safe_text(value, "health_path", max_length=MAX_HEALTH_PATH_LENGTH)
+    if not path.startswith("/") or path.startswith("//") or "\\" in path or "#" in path:
+        raise PreviewError("health_path must be an absolute URL path")
+    parsed = urlsplit(path)
+    if parsed.scheme or parsed.netloc or parsed.fragment or not parsed.path.startswith("/"):
+        raise PreviewError("health_path must be an absolute URL path")
+    if (
+        _SECRET_ASSIGNMENT_RE.search(path)
+        or _URL_CREDENTIAL_RE.search(path)
+        or any(token_re.search(path) for token_re in _TOKEN_RES)
+    ):
+        raise PreviewError("health_path must not contain credential-like data")
+    return path
+
+
+def normalize_recipe(recipe: Any) -> dict[str, Any]:
+    """Validate a recipe and return a stable JSON-ready normalized copy."""
+    if not isinstance(recipe, dict) or set(recipe) != _RECIPE_KEYS:
+        raise PreviewError("recipe must contain exactly version, image, argv, port, health_path, and checks")
+    if type(recipe["version"]) is not int or recipe["version"] != 1:
+        raise PreviewError("recipe version must be integer 1")
+    image = _image_reference(recipe["image"])
+    command = _argv(recipe["argv"], "argv")
+    port = recipe["port"]
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise PreviewError("port must be an integer from 1 to 65535")
+    health_path = _health_path(recipe["health_path"])
+    raw_checks = recipe["checks"]
+    if not isinstance(raw_checks, list) or len(raw_checks) > MAX_CHECKS:
+        raise PreviewError(f"checks must be a list of at most {MAX_CHECKS} items")
+    checks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for index, check in enumerate(raw_checks):
+        if not isinstance(check, dict):
+            raise PreviewError(f"checks[{index}] must be an object")
+        if set(check) - _CHECK_KEYS or not {"id", "category", "description", "argv"}.issubset(check):
+            raise PreviewError(f"checks[{index}] has missing or unexpected keys")
+        check_id = _safe_text(check["id"], f"checks[{index}].id", max_length=64)
+        if not _CHECK_ID_RE.fullmatch(check_id) or check_id in seen_ids:
+            raise PreviewError(f"checks[{index}].id must be unique lowercase stable text")
+        seen_ids.add(check_id)
+        category = check["category"]
+        if not isinstance(category, str) or category not in _CATEGORIES:
+            raise PreviewError(f"checks[{index}].category must be static, acceptance, or red_team")
+        description = _safe_text(
+            check["description"], f"checks[{index}].description", max_length=MAX_DESCRIPTION_LENGTH
+        )
+        if (
+            _SECRET_ASSIGNMENT_RE.search(description)
+            or _URL_CREDENTIAL_RE.search(description)
+            or _PRIVATE_KEY_RE.search(description)
+            or any(token_re.search(description) for token_re in _TOKEN_RES)
+        ):
+            raise PreviewError(f"checks[{index}].description must not contain credential-like data")
+        check_argv = _argv(check["argv"], f"checks[{index}].argv")
+        timeout = check.get("timeout_seconds", DEFAULT_CHECK_TIMEOUT)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise PreviewError(f"checks[{index}].timeout_seconds must be a finite number")
+        try:
+            numeric_timeout = float(timeout)
+        except (OverflowError, ValueError) as exc:
+            raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}") from exc
+        if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_CHECK_TIMEOUT:
+            raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}")
+        checks.append(
+            {
+                "id": check_id,
+                "category": category,
+                "description": description,
+                "argv": check_argv,
+                "timeout_seconds": numeric_timeout,
+            }
+        )
+    return {
+        "version": 1,
+        "image": image,
+        "argv": command,
+        "port": port,
+        "health_path": health_path,
+        "checks": checks,
+    }
+
+
+def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
+    """Load operator-authored UTF-8 JSON from outside the target repository."""
+    try:
+        recipe_path = Path(path).expanduser()
+        if recipe_path.is_symlink():
+            raise PreviewError("recipe path must not be a symlink")
+        recipe_path = recipe_path.resolve(strict=True)
+        root = Path(repo_root).expanduser().resolve(strict=True)
+    except PreviewError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PreviewError("recipe or repository path does not exist") from exc
+    if not root.is_dir() or not recipe_path.is_file():
+        raise PreviewError("repo_root must be a directory and recipe path must be a file")
+    try:
+        recipe_path.relative_to(root)
+    except ValueError:
+        pass
+    else:
+        raise PreviewError("operator recipe must be outside the target repository")
+    try:
+        with recipe_path.open("rb") as source:
+            raw = source.read(MAX_RECIPE_BYTES + 1)
+    except OSError as exc:
+        raise PreviewError("recipe file could not be read") from exc
+    if len(raw) > MAX_RECIPE_BYTES:
+        raise PreviewError("recipe file exceeds the size limit")
+    try:
+        parsed = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_pairs_no_duplicates)
+    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateRecipeKey) as exc:
+        raise PreviewError("recipe must be valid UTF-8 JSON with no duplicate keys") from exc
+    return normalize_recipe(parsed)
+
+
+def _snapshot_path(snapshot: Path | str) -> Path:
+    try:
+        candidate = Path(snapshot).expanduser()
+        if candidate.is_symlink():
+            raise PreviewError("snapshot root must not be a symlink")
+        root = candidate.resolve(strict=True)
+    except PreviewError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PreviewError("snapshot directory does not exist") from exc
+    if not root.is_dir() or "," in str(root) or any(ord(c) < 0x20 for c in str(root)):
+        raise PreviewError("snapshot must be a directory with a Docker-safe path")
+
+    file_count = 0
+    byte_count = 0
+    entry_count = 0
+    try:
+        def walk_error(_error: OSError) -> None:
+            raise PreviewError("snapshot could not be inspected safely")
+
+        for base, directories, files in os.walk(root, followlinks=False, onerror=walk_error):
+            for name in directories:
+                path = Path(base) / name
+                mode = path.lstat().st_mode
+                if not stat.S_ISDIR(mode):
+                    raise PreviewError("snapshot must not contain symlinked or special directories")
+                if name.casefold() == ".git":
+                    raise PreviewError("snapshot must not include Git metadata")
+                entry_count += 1
+                if entry_count > MAX_SNAPSHOT_FILES:
+                    raise PreviewError("snapshot exceeds preview size limits")
+                if len(str(path.relative_to(root)).encode("utf-8")) > MAX_REQUEST_PATH_LENGTH:
+                    raise PreviewError("snapshot path exceeds preview path limits")
+            for name in files:
+                if name.casefold() == ".git":
+                    raise PreviewError("snapshot must not include Git metadata")
+                path = Path(base) / name
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise PreviewError("snapshot must not contain symlinked or special files")
+                if info.st_nlink > 1:
+                    raise PreviewError("snapshot must not contain files with hard links")
+                file_count += 1
+                entry_count += 1
+                byte_count += info.st_size
+                if entry_count > MAX_SNAPSHOT_FILES or byte_count > MAX_SNAPSHOT_BYTES:
+                    raise PreviewError("snapshot exceeds preview size limits")
+                if len(str(path.relative_to(root)).encode("utf-8")) > MAX_REQUEST_PATH_LENGTH:
+                    raise PreviewError("snapshot path exceeds preview path limits")
+    except PreviewError:
+        raise
+    except OSError as exc:
+        raise PreviewError("snapshot could not be inspected safely") from exc
+    return root
+
+
+def _docker_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    for key in tuple(environment):
+        if key.startswith("DOCKER_") and key != "DOCKER_CONFIG":
+            environment.pop(key, None)
+    return environment
+
+
+def _terminate_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=0.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _bounded_process(
+    command: list[str],
+    *,
+    timeout: float,
+    output_limit: int = MAX_EVIDENCE_BYTES,
+    environment: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run a vector command while continuously draining bounded captured output."""
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise PreviewError("local preview command could not be started") from exc
+
+    captured = {"stdout": bytearray(), "stderr": bytearray()}
+    totals = {"stdout": 0, "stderr": 0}
+    truncated = {"stdout": False, "stderr": False}
+    selector = selectors.DefaultSelector()
+    assert process.stdout is not None and process.stderr is not None
+    selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+    deadline = started + timeout
+    timed_out = False
+    try:
+        while selector.get_map() or process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and not timed_out:
+                timed_out = True
+                _terminate_process(process)
+            if selector.get_map():
+                events = selector.select(0.1 if timed_out else max(0.001, min(0.1, remaining)))
+            else:
+                time.sleep(0.05 if timed_out else max(0.001, min(0.05, remaining)))
+                events = []
+            if not events and process.poll() is not None and timed_out:
+                # Continue until both pipe ends close so inherited descriptors cannot hang us.
+                continue
+            for key, _mask in events:
+                name = key.data
+                try:
+                    chunk = os.read(key.fd, 8192)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                totals[name] += len(chunk)
+                room = max(0, output_limit - len(captured[name]))
+                if room:
+                    captured[name].extend(chunk[:room])
+                if len(chunk) > room:
+                    truncated[name] = True
+        if not timed_out:
+            process.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except BaseException:
+        _terminate_process(process)
+        raise
+    finally:
+        selector.close()
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def decode(name: str) -> str:
+        return bytes(captured[name]).decode("utf-8", "replace")
+
+    return {
+        "returncode": process.returncode,
+        "timed_out": timed_out,
+        "stdout": decode("stdout"),
+        "stderr": decode("stderr"),
+        "stdout_bytes": totals["stdout"],
+        "stderr_bytes": totals["stderr"],
+        "stdout_truncated": truncated["stdout"],
+        "stderr_truncated": truncated["stderr"],
+        "duration_seconds": round(time.monotonic() - started, 3),
+    }
+
+
+def _local_socket(endpoint: str) -> Path:
+    try:
+        parts = urlsplit(endpoint)
+        if parts.scheme != "unix" or parts.netloc or parts.query or parts.fragment:
+            raise PreviewError("Docker context must use a local Unix socket")
+        raw_path = unquote(parts.path)
+        socket_path = Path(raw_path)
+        if not socket_path.is_absolute():
+            raise PreviewError("Docker Unix socket path must be absolute")
+        resolved = socket_path.resolve(strict=True)
+        if not resolved.is_socket():
+            raise PreviewError("Docker context endpoint is not a local socket")
+        return resolved
+    except PreviewError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PreviewError("Docker context endpoint is not a valid local socket") from exc
+
+
+def _validate_image_config(config: Any) -> None:
+    """Reject extra volumes and credential-like defaults in local image metadata.
+
+    This metadata check does not inspect image layers. Recipe authors must select
+    a trusted local image; the preview runtime never imports host credentials.
+    """
+    if not isinstance(config, dict):
+        raise PreviewError("local image configuration is invalid")
+    volumes = config.get("Volumes")
+    if volumes not in (None, {}) and volumes != []:
+        raise PreviewError("local preview image must not declare persistent volumes")
+    environment = config.get("Env") or []
+    if not isinstance(environment, list):
+        raise PreviewError("local image environment configuration is invalid")
+    for item in environment:
+        if not isinstance(item, str) or "=" not in item:
+            raise PreviewError("local image environment configuration is invalid")
+        name, _separator, _value = item.partition("=")
+        if (
+            _SECRET_ENV_NAME_RE.search(name)
+            or _URL_CREDENTIAL_RE.search(item)
+            or _PRIVATE_KEY_RE.search(item)
+            or _SECRET_ASSIGNMENT_RE.search(item)
+            or _AUTH_CREDENTIAL_RE.search(item)
+            or any(token_re.search(item) for token_re in _TOKEN_RES)
+        ):
+            raise PreviewError("local preview image contains credential-like environment data")
+
+
+def _check_local_docker(environment: dict[str, str]) -> tuple[str, str, dict[str, str]]:
+    context_result = _bounded_process(
+        ["docker", "context", "show"], timeout=_DOCKER_TIMEOUT, environment=environment
+    )
+    if context_result["timed_out"] or context_result["returncode"] != 0:
+        raise PreviewError("Docker context could not be inspected")
+    context = context_result["stdout"].strip()
+    if not _CONTEXT_NAME_RE.fullmatch(context):
+        raise PreviewError("Docker returned an invalid context name")
+    endpoint_result = _bounded_process(
+        ["docker", "context", "inspect", context, "--format", _CONTEXT_ENDPOINT_FORMAT],
+        timeout=_DOCKER_TIMEOUT,
+        environment=environment,
+    )
+    if endpoint_result["timed_out"] or endpoint_result["returncode"] != 0:
+        raise PreviewError("Docker context endpoint could not be inspected")
+    socket_path = _local_socket(endpoint_result["stdout"].strip())
+    endpoint = f"unix://{socket_path}"
+    docker = ["docker", "--host", endpoint]
+    server_result = _bounded_process(
+        [*docker, "version", "--format", "{{.Server.Os}}"],
+        timeout=_DOCKER_TIMEOUT,
+        environment=environment,
+    )
+    if server_result["timed_out"] or server_result["returncode"] != 0:
+        raise PreviewError("local Docker Engine is unavailable")
+    if server_result["stdout"].strip() != "linux":
+        raise PreviewError("preview requires a local Linux Docker Engine")
+    return context, endpoint, environment
+
+
+_HEALTH_PROBE = r"""
+import http.client, sys
+port = int(sys.argv[1])
+path = sys.argv[2]
+connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+try:
+    connection.request("GET", path, headers={"Host": "127.0.0.1"})
+    response = connection.getresponse()
+    print(response.status)
+finally:
+    connection.close()
+"""
+
+_PROXY_REQUEST = r"""
+import base64, http.client, json, sys
+port = int(sys.argv[1])
+method = sys.argv[2]
+path = sys.argv[3]
+connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+try:
+    connection.request(method, path, headers={"Host": "127.0.0.1"})
+    response = connection.getresponse()
+    status = response.status
+    if 300 <= status < 400:
+        body = b"Preview redirects are not forwarded."
+        status = 502
+        content_type = "text/plain; charset=utf-8"
+    else:
+        body = b"" if method == "HEAD" else response.read(1048577)
+        content_type = response.getheader("Content-Type", "application/octet-stream")
+        if len(body) > 1048576:
+            body = b"Preview response exceeds the size limit."
+            status = 502
+            content_type = "text/plain; charset=utf-8"
+    print(json.dumps({"status": status, "content_type": content_type, "body": base64.b64encode(body).decode("ascii")}, separators=(",", ":")))
+finally:
+    connection.close()
+"""
+
+
+class _LoopbackProxy(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "DarkFactoryPreview"
+    sys_version = ""
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        # Request paths can contain user data; do not write them to host logs.
+        return
+
+    def do_GET(self) -> None:
+        self._forward("GET")
+
+    def do_HEAD(self) -> None:
+        self._forward("HEAD")
+
+    def _send_error(self, status: int, message: str) -> None:
+        body = message.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _forward(self, method: str) -> None:
+        host_values = self.headers.get_all("Host", [])
+        expected_host = f"127.0.0.1:{self.server.server_port}"
+        if len(host_values) != 1 or host_values[0] != expected_host:
+            self._send_error(400, "Invalid preview host.")
+            return
+        target = self.path
+        if (
+            len(target) > MAX_REQUEST_PATH_LENGTH
+            or not target.startswith("/")
+            or target.startswith("//")
+            or "\\" in target
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in target)
+        ):
+            self._send_error(400, "Invalid preview path.")
+            return
+        parsed = urlsplit(target)
+        if parsed.scheme or parsed.netloc or parsed.fragment:
+            self._send_error(400, "Invalid preview path.")
+            return
+        deployment = self.server.deployment  # type: ignore[attr-defined]
+        try:
+            response = deployment._request_preview(method, target)
+        except PreviewError:
+            self._send_error(502, "Preview request failed.")
+            return
+        status = response["status"]
+        body = response["body"]
+        content_type = response["content_type"]
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", _CSP)
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if method != "HEAD" and body:
+            self.wfile.write(body)
+
+
+_CSP = (
+    "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "
+    "media-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; "
+    "form-action 'self'; base-uri 'self'; object-src 'none'"
+)
+
+
+class PreviewDeployment:
+    """A scoped Docker preview with unconditional stop/remove cleanup."""
+
+    def __init__(self, snapshot: Path | str, recipe: dict[str, Any]):
+        self.snapshot = _snapshot_path(snapshot)
+        self.recipe = normalize_recipe(recipe)
+        self.context: str | None = None
+        self._docker_host: str | None = None
+        self.container_name = f"dark-factory-preview-{uuid.uuid4().hex}"
+        self.container_id: str | None = None
+        self.image_id: str | None = None
+        self.health: dict[str, Any] = {
+            "status": "pending",
+            "image": self.recipe["image"],
+            "image_id": None,
+            "docker_context": None,
+            "docker_endpoint": "local_unix_socket",
+            "port": self.recipe["port"],
+            "path": self.recipe["health_path"],
+            "url": f"http://127.0.0.1:{self.recipe['port']}{self.recipe['health_path']}",
+            "http_status": None,
+        }
+        self._environment: dict[str, str] | None = None
+        self._proxy: _LoopbackProxy | None = None
+        self._proxy_thread: threading.Thread | None = None
+        self._closed = False
+        self._start_attempted = False
+        self.cleanup_status: dict[str, Any] = {"status": "not_started"}
+
+    def __enter__(self) -> "PreviewDeployment":
+        try:
+            environment = _docker_environment()
+            self.context, self._docker_host, self._environment = _check_local_docker(environment)
+            self.health["docker_context"] = self.context
+            image_result = self._docker(
+                "image",
+                "inspect",
+                self.recipe["image"],
+                "--format",
+                _IMAGE_INSPECT_FORMAT,
+            )
+            image_id = image_result["stdout"].strip()
+            if image_result["timed_out"] or image_result["returncode"] != 0 or not _IMAGE_ID_RE.fullmatch(image_id):
+                raise PreviewError("recipe image is not available locally as an immutable image")
+            self.image_id = image_id
+            self.health["image_id"] = image_id
+            config_result = self._docker(
+                "image",
+                "inspect",
+                image_id,
+                "--format",
+                "{{json .Config}}",
+                output_limit=64 * 1024,
+            )
+            if (
+                config_result["timed_out"]
+                or config_result["returncode"] != 0
+                or config_result["stdout_truncated"]
+            ):
+                raise PreviewError("local image configuration could not be inspected safely")
+            try:
+                image_config = json.loads(config_result["stdout"])
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise PreviewError("local image configuration is invalid") from exc
+            _validate_image_config(image_config)
+            self._start_container()
+            self._wait_healthy()
+            return self
+        except BaseException as exc:
+            self.close(raise_on_failure=False)
+            if self.cleanup_status.get("status") not in {"removed", "not_started"}:
+                raise PreviewError("preview startup failed and container cleanup could not be confirmed") from exc
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
+        self.close(raise_on_failure=exc_type is None)
+        if exc is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
+            try:
+                exc.add_note("Preview container cleanup could not be confirmed.")
+            except AttributeError:
+                pass
+        return False
+
+    def _docker(self, *args: str, timeout: float = _DOCKER_TIMEOUT, output_limit: int = MAX_EVIDENCE_BYTES) -> dict[str, Any]:
+        if self.context is None or self._docker_host is None or self._environment is None:
+            raise PreviewError("preview Docker context is not initialized")
+        return _bounded_process(
+            ["docker", "--host", self._docker_host, *args],
+            timeout=timeout,
+            output_limit=output_limit,
+            environment=self._environment,
+        )
+
+    def _start_container(self) -> None:
+        assert self.image_id is not None
+        if "," in str(self.snapshot):
+            raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
+        mount = f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate"
+        self._start_attempted = True
+        command = [
+            "run",
+            "--detach",
+            "--rm",
+            "--pull=never",
+            f"--name={self.container_name}",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user=65534:65534",
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=1",
+            "--pids-limit=64",
+            "--ulimit=nofile=256:256",
+            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
+            "--log-driver=none",
+            "--workdir=/workspace",
+            "--mount",
+            mount,
+            "--env=HOME=/tmp",
+            "--env=PYTHONDONTWRITEBYTECODE=1",
+            f"--entrypoint={self.recipe['argv'][0]}",
+            self.image_id,
+            *self.recipe["argv"][1:],
+        ]
+        result = self._docker(*command, timeout=60.0)
+        container_id = result["stdout"].strip()
+        if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
+            raise PreviewError("Docker preview container could not be started")
+        self.container_id = container_id
+
+    def _wait_healthy(self) -> None:
+        assert self.container_id is not None
+        deadline = time.monotonic() + HEALTH_TIMEOUT
+        last_status: int | None = None
+        while time.monotonic() < deadline:
+            remaining = max(1.0, min(6.0, deadline - time.monotonic()))
+            try:
+                result = self._docker(
+                    "exec",
+                    self.container_id,
+                    "python3",
+                    "-I",
+                    "-c",
+                    _HEALTH_PROBE,
+                    str(self.recipe["port"]),
+                    self.recipe["health_path"],
+                    timeout=remaining,
+                )
+                status_text = result["stdout"].strip()
+                if not result["timed_out"] and result["returncode"] == 0 and re.fullmatch(r"[1-5][0-9]{2}", status_text):
+                    last_status = int(status_text)
+                    if 200 <= last_status < 300:
+                        self.health.update({"status": "healthy", "http_status": last_status})
+                        return
+            except PreviewError:
+                pass
+            time.sleep(0.25)
+        self.health.update({"status": "failed", "http_status": last_status})
+        raise PreviewError("preview container did not pass its local HTTP health check")
+
+    def _request_preview(self, method: str, path: str) -> dict[str, Any]:
+        if self._closed or self.container_id is None:
+            raise PreviewError("preview deployment is not running")
+        result = self._docker(
+            "exec",
+            self.container_id,
+            "python3",
+            "-I",
+            "-c",
+            _PROXY_REQUEST,
+            str(self.recipe["port"]),
+            method,
+            path,
+            timeout=8.0,
+            output_limit=MAX_PROXY_OUTPUT_BYTES,
+        )
+        if result["timed_out"] or result["returncode"] != 0:
+            raise PreviewError("preview request could not be completed")
+        try:
+            payload = json.loads(result["stdout"])
+            status = payload["status"]
+            content_type = payload["content_type"]
+            body = base64.b64decode(payload["body"], validate=True)
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise PreviewError("preview returned an invalid proxy response") from exc
+        if (
+            isinstance(status, bool)
+            or not isinstance(status, int)
+            or not 100 <= status <= 599
+            or not isinstance(content_type, str)
+            or len(content_type) > 256
+            or any(ord(char) < 0x20 or ord(char) > 0x7E for char in content_type)
+            or len(body) > MAX_PROXY_BODY_BYTES
+        ):
+            raise PreviewError("preview returned an invalid proxy response")
+        return {"status": status, "content_type": content_type, "body": body}
+
+    def run_checks(self) -> list[dict[str, Any]]:
+        """Run recipe checks in order and return bounded evidence for every check."""
+        if self._closed or self.container_id is None:
+            raise PreviewError("preview deployment is not running")
+        evidence: list[dict[str, Any]] = []
+        for check in self.recipe["checks"]:
+            command = [
+                "exec",
+                "--workdir",
+                "/workspace",
+                self.container_id,
+                *check["argv"],
+            ]
+            started = time.monotonic()
+            try:
+                result = self._docker(
+                    *command,
+                    timeout=check["timeout_seconds"],
+                    output_limit=MAX_EVIDENCE_BYTES,
+                )
+            except PreviewError:
+                result = {
+                    "returncode": None,
+                    "timed_out": False,
+                    "stdout": "",
+                    "stderr": "local preview command could not be completed",
+                    "stdout_bytes": 0,
+                    "stderr_bytes": 0,
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                }
+            passed = result["returncode"] == 0 and not result["timed_out"]
+            evidence.append(
+                {
+                    "id": check["id"],
+                    "category": check["category"],
+                    "description": check["description"],
+                    "argv": list(check["argv"]),
+                    "exit_code": result["returncode"],
+                    "timed_out": result["timed_out"],
+                    "duration_seconds": result["duration_seconds"],
+                    "passed": passed,
+                    "stdout_bytes": result["stdout_bytes"],
+                    "stderr_bytes": result["stderr_bytes"],
+                    "stdout_truncated": result["stdout_truncated"],
+                    "stderr_truncated": result["stderr_truncated"],
+                }
+            )
+        return evidence
+
+    def start_proxy(self, port: int = 0) -> str:
+        """Start the local review proxy in the background and return its URL."""
+        if self._closed or self.container_id is None:
+            raise PreviewError("preview deployment is not running")
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+            raise PreviewError("host proxy port must be an integer from 0 to 65535")
+        if self._proxy is not None:
+            raise PreviewError("preview proxy is already running")
+        try:
+            server = _LoopbackProxy(("127.0.0.1", port), _ProxyHandler)
+        except OSError as exc:
+            raise PreviewError("local preview proxy could not bind its loopback port") from exc
+        server.deployment = self  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, name="dark-factory-preview-proxy", daemon=True)
+        self._proxy = server
+        self._proxy_thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            self._proxy = None
+            self._proxy_thread = None
+            server.server_close()
+            raise
+        selected_port = server.server_address[1]
+        return f"http://127.0.0.1:{selected_port}/"
+
+    def stop_proxy(self) -> None:
+        server = self._proxy
+        thread = self._proxy_thread
+        self._proxy = None
+        self._proxy_thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def serve(self, port: int = 0) -> str:
+        """Serve a loopback-only preview in the foreground until interrupted."""
+        url = self.start_proxy(port)
+        assert self._proxy_thread is not None
+        print(f"Review URL: {url}", flush=True)
+        try:
+            while self._proxy_thread.is_alive():
+                self._proxy_thread.join(timeout=0.25)
+        finally:
+            self.stop_proxy()
+        return url
+
+    def close(self, *, raise_on_failure: bool = True) -> None:
+        if self._closed and self.cleanup_status.get("status") in {"removed", "not_started"}:
+            if raise_on_failure and self.cleanup_status.get("status") not in {"removed", "not_started"}:
+                raise PreviewError("preview container cleanup could not be confirmed")
+            return
+        self._closed = True
+        self.stop_proxy()
+        if not self._start_attempted:
+            self.cleanup_status = {"status": "not_started"}
+            return
+        if self.context is None or self._docker_host is None or self._environment is None:
+            self.cleanup_status = {"status": "unknown", "reason": "Docker context unavailable"}
+            if raise_on_failure:
+                raise PreviewError("preview container cleanup could not be confirmed")
+            return
+        target = self.container_id or self.container_name
+        stop_result: dict[str, Any] | None = None
+        remove_result: dict[str, Any] | None = None
+        try:
+            stop_result = self._docker("stop", "--time=2", target, timeout=8.0)
+        except PreviewError:
+            pass
+        try:
+            remove_result = self._docker("rm", "--force", target, timeout=8.0)
+        except PreviewError:
+            pass
+        try:
+            state = self._docker(
+                "ps",
+                "--all",
+                "--filter",
+                f"name={self.container_name}",
+                "--format",
+                "{{.Names}}",
+                timeout=8.0,
+            )
+        except PreviewError:
+            state = {"returncode": None, "stdout": "", "timed_out": False}
+        returned_names = {
+            line.strip().removeprefix("/")
+            for line in state["stdout"].splitlines()
+            if line.strip()
+        }
+        if state["returncode"] == 0 and self.container_name not in returned_names:
+            self.cleanup_status = {
+                "status": "removed",
+                "stop_exit_code": None if stop_result is None else stop_result["returncode"],
+                "remove_exit_code": None if remove_result is None else remove_result["returncode"],
+            }
+            self.container_id = None
+        else:
+            self.cleanup_status = {
+                "status": "failed" if state["returncode"] == 0 else "unknown",
+                "reason": "container still exists" if state["returncode"] == 0 else "Docker removal state unavailable",
+            }
+            if raise_on_failure:
+                raise PreviewError("preview container cleanup could not be confirmed")
+
+
+def deployment(snapshot: Path | str, recipe: dict[str, Any]) -> PreviewDeployment:
+    """Construct a context-managed Docker preview deployment."""
+    return PreviewDeployment(snapshot, recipe)
+
+
+def serve(snapshot: Path | str, recipe: dict[str, Any], *, port: int = 0) -> str:
+    """Start a health-checked preview and serve it at a loopback URL."""
+    with deployment(snapshot, recipe) as environment:
+        return environment.serve(port=port)

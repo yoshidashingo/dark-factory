@@ -1,0 +1,436 @@
+import contextlib
+import io
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from factory import cli
+from factory.state import STAGES
+
+
+RUN_ID = "0123456789abcdef0123456789abcdef"
+
+
+class FixtureFactory:
+    def __init__(self):
+        self.calls = []
+        self.issue = None
+        self.stages = {
+            stage: {"status": "pending", "attempts": 0, "review": None}
+            for stage in STAGES
+        }
+        self.checks = {
+            "analyze": [
+                {"id": "analysis_revision", "category": "static", "passed": True}
+            ]
+        }
+
+    def new_run(self):
+        self.calls.append(("new_run",))
+        return RUN_ID
+
+    def bind_issue(self, run_id, reference, fixture=None):
+        self.calls.append(("bind_issue", run_id, reference, fixture))
+        self.issue = {
+            "number": 9,
+            "title": "untrusted issue title",
+            "body": "untrusted issue body",
+            "url": "https://github.com/example/repo/issues/9",
+            "state": "open",
+            "repository": "example/repo",
+        }
+        return self.issue
+
+    def run_stage(self, run_id, stage):
+        self.calls.append(("run_stage", run_id, stage))
+        self.stages[stage] = {
+            "status": "passed",
+            "attempts": 1,
+            "review": {"verdict": "PASS", "session_id": f"session-{stage}"},
+        }
+        return {"artifact_secret": "untrusted artifact body"}
+
+    def status(self, run_id):
+        self.calls.append(("status", run_id))
+        stop_gate = None
+        for stage in STAGES:
+            stage_info = self.stages[stage]
+            if stage_info["status"] == "passed":
+                continue
+            if stage == "requirements" and self.issue is None:
+                reason = "issue is not bound"
+            else:
+                reason = "waiting for this stage and its independent review"
+            stop_gate = {
+                "stage": stage,
+                "status": stage_info["status"],
+                "reason": reason,
+            }
+            break
+        preview_passed = self.stages["preview"]["status"] == "passed"
+        return {
+            "run_id": run_id,
+            "revision": "a" * 40,
+            "issue": self.issue,
+            "stages": self.stages,
+            "stop_gate": stop_gate,
+            "checks": self.checks,
+            "branch": (
+                {"name": "factory/" + run_id, "commit": "b" * 40}
+                if preview_passed
+                else None
+            ),
+            "preview": (
+                {
+                    "health_status": "healthy",
+                    "recipe_digest": "d" * 64,
+                    "snapshot_digest": "e" * 64,
+                    "url_state": "available only while serve command is running",
+                }
+                if preview_passed
+                else None
+            ),
+            "report_path": "/safe/report.md",
+            "artifact": {"body": "must not be printed"},
+        }
+
+    def query(self, run_id, term):
+        self.calls.append(("query", run_id, term))
+        return {
+            "revision": "a" * 40,
+            "term": term,
+            "omitted_hits": 0,
+            "hits": [
+                {
+                    "node": {
+                        "id": "file:src/app.py",
+                        "path": "src/app.py",
+                        "revision": "a" * 40,
+                        "blob": "c" * 40,
+                        "excerpt": "private source excerpt",
+                    },
+                    "edges": [
+                        {
+                            "id": "edge:1",
+                            "kind": "imports",
+                            "source": "file:src/app.py",
+                            "target": "file:src/lib.py",
+                            "revision": "a" * 40,
+                            "evidence": {
+                                "revision": "a" * 40,
+                                "path": "src/app.py",
+                                "line": 4,
+                                "text": "private source line",
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def serve(self, run_id, port=0):
+        self.calls.append(("serve", run_id, port))
+        return {"status": "stopped", "url": "http://127.0.0.1:45678", "active_while_command_ran": True}
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.factory = FixtureFactory()
+        self.builder_calls = []
+
+        def builder(repo, agents, recipe=None):
+            self.builder_calls.append((repo, agents.allow_model_data, recipe))
+            return self.factory
+
+        self.factory_builder = builder
+
+    def run_cli(self, args):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.cli.Repository", return_value=object()),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(args, factory_factory=self.factory_builder)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_start_without_issue_runs_analysis_and_graph_then_pauses_for_issue(self):
+        code, stdout, stderr = self.run_cli(
+            ["start", "--repo", ".", "--allow-model-data"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["run_id"], RUN_ID)
+        self.assertEqual(output["state"], "paused_for_issue")
+        self.assertEqual(output["completed_through"], "graph")
+        self.assertEqual(output["paused_at"], "requirements")
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_start_without_issue_can_stop_after_analysis(self):
+        code, stdout, stderr = self.run_cli(
+            ["start", "--repo", ".", "--through", "analyze", "--allow-model-data"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["state"], "paused_for_issue")
+        self.assertEqual(output["completed_through"], "analyze")
+        self.assertEqual(output["paused_at"], "graph")
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze"],
+        )
+
+    def test_start_without_issue_can_run_through_graph(self):
+        code, stdout, stderr = self.run_cli(
+            ["start", "--repo", ".", "--through", "graph", "--allow-model-data"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["state"], "paused_for_issue")
+        self.assertEqual(output["completed_through"], "graph")
+        self.assertEqual(output["paused_at"], "requirements")
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_start_binds_fixture_and_runs_through_requested_stage(self):
+        with patch("factory.cli._preflight_issue"):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "start",
+                    "--repo",
+                    ".",
+                    "--issue",
+                    "example/repo#9",
+                    "--issue-fixture",
+                    "/tmp/issue.json",
+                    "--through",
+                    "requirements",
+                    "--allow-model-data",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["completed_through"], "requirements")
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph", "requirements"],
+        )
+        self.assertNotIn("untrusted issue body", stdout)
+        self.assertNotIn("untrusted artifact body", stdout)
+
+    def test_start_with_issue_defaults_through_report(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        repo = SimpleNamespace(root=Path("/target/repo"))
+        with (
+            patch("factory.cli.Repository", return_value=repo),
+            patch("factory.cli.load_recipe", return_value={"version": 1}),
+            patch("factory.cli._preflight_issue"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "start",
+                    "--repo",
+                    ".",
+                    "--issue",
+                    "example/repo#9",
+                    "--recipe",
+                    "/tmp/recipe.json",
+                    "--allow-model-data",
+                ],
+                factory_factory=self.factory_builder,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue())["completed_through"], "report")
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            list(STAGES),
+        )
+
+    def test_start_without_issue_pauses_at_requirements_even_when_report_is_requested(self):
+        code, stdout, stderr = self.run_cli(
+            ["start", "--repo", ".", "--through", "report", "--allow-model-data"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["state"], "paused_for_issue")
+        self.assertEqual(output["completed_through"], "graph")
+        self.assertEqual(output["paused_at"], "requirements")
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_stage_analyze_allocates_a_run_and_direct_stage_requires_run(self):
+        code, stdout, _stderr = self.run_cli(
+            ["stage", "analyze", "--repo", ".", "--allow-model-data"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["run_id"], RUN_ID)
+
+        self.factory.calls.clear()
+        with patch("factory.cli.Repository") as repository:
+            code, _stdout, stderr = self.run_cli(
+                ["stage", "implement", "--repo", ".", "--allow-model-data"]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(repository.call_count, 0)
+        diagnostic = json.loads(stderr)
+        self.assertEqual(diagnostic["stage"], "implement")
+        self.assertEqual(self.factory.calls, [])
+
+    def test_consent_is_required_before_factory_construction(self):
+        with patch("factory.cli.Repository") as repository:
+            with self.assertRaises(SystemExit):
+                cli.main(["start", "--repo", "."], factory_factory=self.factory_builder)
+        self.assertEqual(repository.call_count, 0)
+        self.assertEqual(self.builder_calls, [])
+
+    def test_status_and_query_whitelist_sensitive_payloads(self):
+        for stage in ("analyze", "graph", "preview"):
+            self.factory.stages[stage] = {
+                "status": "passed",
+                "attempts": 1,
+                "review": {"verdict": "PASS", "session_id": f"session-{stage}"},
+            }
+        code, stdout, _stderr = self.run_cli(["status", "--repo", ".", "--run", RUN_ID])
+        self.assertEqual(code, 0)
+        status = json.loads(stdout)
+        self.assertEqual(status["status"]["branch"]["name"], "factory/" + RUN_ID)
+        self.assertEqual(status["status"]["commit"], "b" * 40)
+        self.assertEqual(status["status"]["stop_gate"]["reason"], "issue_required")
+        self.assertIs(status["status"]["checks"]["analyze"][0]["passed"], True)
+        self.assertEqual(status["status"]["preview"]["health_status"], "healthy")
+        self.assertNotIn("must not be printed", stdout)
+        self.assertNotIn("untrusted issue body", stdout)
+
+        code, stdout, _stderr = self.run_cli(
+            ["graph", "query", "app", "--repo", ".", "--run", RUN_ID]
+        )
+        self.assertEqual(code, 0)
+        query = json.loads(stdout)["query"]
+        self.assertEqual(query["hits"][0]["edges"][0]["evidence"]["line"], 4)
+        self.assertNotIn("private source excerpt", stdout)
+        self.assertNotIn("private source line", stdout)
+
+    def test_stage_result_includes_safe_review_and_exact_check_result(self):
+        code, stdout, _stderr = self.run_cli(
+            ["stage", "analyze", "--repo", ".", "--allow-model-data"]
+        )
+        self.assertEqual(code, 0)
+        result = json.loads(stdout)["result"]
+        self.assertEqual(result["review"]["verdict"], "PASS")
+        self.assertEqual(result["review"]["session_id"], "session-analyze")
+        self.assertIs(result["checks"][0]["passed"], True)
+        self.assertNotIn("untrusted artifact body", stdout)
+
+    def test_status_projects_bounded_retry_feedback_and_failed_check_ids(self):
+        self.factory.stages["implement"] = {
+            "status": "blocked",
+            "attempts": 2,
+            "review": {
+                "verdict": "BLOCK",
+                "session_id": "session-implement",
+                "reason_code": "failed_check",
+                "feedback_ids": ["review:lint", "free text with spaces", "x" * 65],
+                "reason": "must never be emitted: API_KEY=secret",
+            },
+        }
+        self.factory.checks["implement"] = [
+            {"id": "check:ruff", "category": "static", "passed": False},
+            {"id": "untrusted check name", "category": "static", "passed": False},
+        ]
+
+        code, stdout, _stderr = self.run_cli(["status", "--repo", ".", "--run", RUN_ID])
+
+        self.assertEqual(code, 0)
+        review = json.loads(stdout)["status"]["stages"]["implement"]["review"]
+        self.assertEqual(review["reason_code"], "failed_check")
+        self.assertEqual(review["feedback_ids"], ["review:lint"])
+        self.assertEqual(review["failed_check_ids"], ["check:ruff"])
+        self.assertNotIn("API_KEY", stdout)
+        self.assertNotIn("free text with spaces", stdout)
+        self.assertNotIn("untrusted check name", stdout)
+
+        self.factory.stages["implement"]["review"]["reason_code"] = "unknown reason with secrets"
+        code, stdout, _stderr = self.run_cli(["status", "--repo", ".", "--run", RUN_ID])
+        self.assertEqual(code, 0)
+        review = json.loads(stdout)["status"]["stages"]["implement"]["review"]
+        self.assertNotIn("reason_code", review)
+
+    def test_serve_emits_json_lifecycle_status(self):
+        code, stdout, _stderr = self.run_cli(
+            ["serve", "--repo", ".", "--run", RUN_ID, "--port", "1234"]
+        )
+        self.assertEqual(code, 0)
+        value = json.loads(stdout)
+        self.assertEqual(value["result"]["status"], "stopped")
+        self.assertEqual(value["result"]["url"], "http://127.0.0.1:45678")
+
+    def test_issue_can_bind_without_model_consent_and_resume_requires_it(self):
+        with patch("factory.cli._preflight_issue"):
+            code, stdout, stderr = self.run_cli(
+                ["issue", "--repo", ".", "--run", RUN_ID, "--issue", "example/repo#9"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(json.loads(stdout)["state"], "issue_bound")
+        self.assertFalse(self.builder_calls[-1][1])
+        self.assertFalse(any(call[0] == "run_stage" for call in self.factory.calls))
+
+        self.factory.calls.clear()
+        self.builder_calls.clear()
+        with patch("factory.cli._preflight_issue"):
+            code, _stdout, stderr = self.run_cli(
+                [
+                    "issue",
+                    "--repo",
+                    ".",
+                    "--run",
+                    RUN_ID,
+                    "--issue",
+                    "example/repo#9",
+                    "--through",
+                    "graph",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(self.builder_calls, [])
+        self.assertEqual(self.factory.calls, [])
+        self.assertEqual(json.loads(stderr)["error"], "operation_failed")
+
+    def test_launcher_help_works_without_installing_plugin(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        launcher = repo_root / "plugins" / "factory" / "bin" / "factory"
+        result = subprocess.run(
+            [sys.executable, str(launcher), "--help"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("start", result.stdout)
+        self.assertIn("graph", result.stdout)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

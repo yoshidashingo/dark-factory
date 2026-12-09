@@ -1,0 +1,24 @@
+---
+name: stage
+description: Run one factory stage on a gated run in a target Git repository.
+---
+
+# Run one factory stage
+
+Use the factory CLI to request exactly one stage. The CLI enforces the stage order, independent review, and other run gates. Never edit run state or bypass a blocked or pending gate.
+
+## Run the CLI
+
+Resolve the absolute path of this loaded `SKILL.md`. Set the plugin root to `Path(skill_md).resolve().parents[2]`, the directory containing `plugin.json`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
+
+The target repository and a known run ID are required except that `analyze` can create a run when `--run` is omitted. The command requires `--allow-model-data`, which permits bounded stage data to be sent to the configured Codex model. Check whether the user has already explicitly authorized that data transfer; ask only if authorization is absent, and do not ask twice.
+
+Run:
+
+```text
+python3 <plugin-root>/bin/factory stage <stage> --repo <target-repository> --run <run-id> --allow-model-data
+```
+
+`<stage>` must be one of `analyze`, `graph`, `requirements`, `spec`, `implement`, `preview`, `verify`, or `report`. Omit `--run` only for `analyze`. For `preview`, pass the user's operator-authored recipe using `--recipe <path>`; do not invent a recipe.
+
+Report the stage result, review verdict, checks, and any stop reason from the CLI. If a gate is blocked or pending, stop and report it; do not retry by changing run state or moving to a later stage.

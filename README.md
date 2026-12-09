@@ -1,31 +1,123 @@
 # dark-factory
 
-dark-factoryは、AIソフトウェアファクトリーの実装プロジェクトです。
-既存システムを調査し、開発チケットを起点に要求開発からレビュー環境での検証までをエージェントで進めます。
-このリポジトリで開発する機能をプラグインなどの形で配布し、チケット管理、ソースコード管理、CI/CDを各システムの開発環境に接続して使えるようにします。
+dark-factoryは、チケットを起点に、既存システムの調査、要求と仕様の整理、実装、独立レビュー、ローカル検証までを進めるAIソフトウェアファクトリーの実装プロジェクトです。現在は固定したGitコミットに含まれるファイルをnodeとし、Python importとMarkdown相対linkから根拠付きedgeを作るsource graphを実装しています。業務ルールやサービス全体の知識を長期保存するナレッジグラフ、各種開発サービスとの連携は今後の目標です。
 
-現在は構想を記述する初期段階です。
+## 現在の実装
 
-## システムごとのナレッジグラフ
+v0.1.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
 
-既存のソースコード、設計資料、テスト、チケットなどを調べ、システムの構成、依存関係、業務ルール、実装から読み取れる振る舞いをリバースエンジニアリングします。
-得られた知識を、根拠となるコードや文書をたどれる**ナレッジグラフ**としてシステムごとに蓄積します。
-エージェントはチケットに関連する知識をグラフから取得し、要求の具体化、変更の影響範囲の調査、テスト項目の選定に使います。
+既存ソースの調査は開始時に固定したGitコミットから行い、コミット済みファイルと、Python importまたはMarkdown相対linkから推定した関係をsource graphに記録します。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
 
-## チケットからレビューまでの開発フロー
+モデルへ段階データを送る `start`、`stage`、再開用の `issue --through` では、`--allow-model-data` による明示的な許可が必要です。issueをbindするだけの`issue`はこの許可を必要とせず、model requestも行いません。送信するのは各段階に必要な範囲のデータです。プレビューには対象リポジトリの外に置いたoperator recipeを使います。trusted local Docker上でrecipeのイメージを検査して実際のimage IDを固定し、レビュー済みsnapshotだけをread-onlyでマウントしたネットワークなしのcontainerを起動します。
 
-開発チケットの発行を起点に、オーケストレーターが各工程を担当するエージェントを起動し、成果物を後続工程へ引き渡します。
+preview stageはrecipeによる検査の間だけcontainerを起動し、検査後に停止・削除します。`serve`は同じ検証済みsnapshotを使うreview previewをforegroundで提供します。そのloopback URLは`serve`コマンドの実行中だけ利用できます。このリリースはローカルでの実装と検証を対象とし、外部のレビュー環境へのdeployやCI/CD接続は提供しません。受け入れ検証の記録は[docs/verification.md](docs/verification.md)、条件の一覧は[docs/acceptance.md](docs/acceptance.md)を参照してください。
 
-1. **要求開発**では、チケットと既存システムの知識をもとに、変更の目的、対象範囲、未決事項を整理します。
-2. **仕様策定**では、変更後の振る舞いと受け入れ条件を定義します。
-3. **コード生成**では、仕様に沿ってコードとテストを作成し、レビュー用ブランチを作って変更をまとめます。
-4. **レビュー環境の構築**では、レビュアーが実際の動作を確認できる環境を用意し、レビュー用ブランチの変更をデプロイします。
-5. **テストと検証**では、自動テストを実行し、レビュー環境で変更が受け入れ条件を満たすかを確認します。
-6. **結果報告**では、変更の要約、ブランチ、レビュー環境のURL、テスト結果、未確認事項をまとめたレポートを作成します。
+## 必要な環境
 
-## Leanによる仕様の形式化
+- Python 3.11以降、Git、GitHub issueを読む場合は認証済みの `gh`
+- Codex CLI。検証した版は `0.162.1` です。
+- previewとserveには、operatorが信頼するローカルDocker Engine（Linux containers）と、recipeが指定するローカルイメージが必要です。イメージにはpreview用のPython 3を含めてください。
+- Leanは任意です。検証pilotで使ったLean 4.31.0と対象範囲は[docs/lean.md](docs/lean.md)を参照してください。
 
-仕様策定では、厳密に確認したい性質に絞って、定理証明支援系のLeanを使うことを検討します。
-たとえば、注文の有効な状態遷移をモデル化し、キャンセル済みの注文が出荷済みに遷移しないことを、そのモデル上で証明する使い方です。
-モデル化した性質に対応する受け入れ条件を定め、実装の振る舞いをテストで確認します。
-[Lean公式ドキュメント](https://lean-lang.org/doc/reference/latest/)
+## Codex pluginの導入
+
+ローカルcheckoutまたは展開済みの配布ZIPをmarketplaceとして登録し、pluginを有効にします。
+
+```sh
+codex plugin marketplace add /path/to/dark-factory
+codex plugin add factory@dark-factory
+```
+
+開発者はsource checkoutのrootから次のコマンドで配布ZIPを作成できます。このbuild commandはsource tree用で、配布ZIPを使うだけの利用者は実行不要です。
+
+```sh
+python3 scripts/package_factory.py
+```
+
+出力先は `dist/factory-0.1.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
+
+pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
+
+## CLIの使い方
+
+checkout内のCLIを直接使う場合は次のように実行します。
+
+```sh
+python3 plugins/factory/bin/factory --help
+```
+
+issueなしで開始すると、固定コミットの解析とgraph作成・reviewを行い、issueが必要な`requirements`の直前で停止します。`--through analyze`を指定すればgraphより前で止められます。
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --allow-model-data
+```
+
+出力されたrun IDにissueだけをbindする操作は、GitHubからのissue読み取りとローカルstate更新を行います。`--through`を指定しないこの操作ではモデル呼び出しをしません。後続の実行は `start --repo ... --run RUN_ID --recipe ... --allow-model-data` で再開できます。
+
+```sh
+python3 plugins/factory/bin/factory issue \
+  --repo /path/to/application \
+  --run RUN_ID \
+  --issue "owner/repository#123"
+```
+
+issue、recipe、明示的なモデルデータ許可を指定して全段階を実行する例です。`--through` を追加すると指定した段階までで停止します。
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --issue "owner/repository#123" \
+  --recipe /absolute/path/to/preview-recipe.json \
+  --allow-model-data
+```
+
+`stage` は1段階を直接実行し、`status` は安全に絞ったrun状態を表示します。`graph query` は固定コミットに基づくsource graphを検索します。`serve` は検証済みの同じsnapshotをloopbackで提供し、終了時にcontainerを停止・削除します。
+
+```sh
+python3 plugins/factory/bin/factory stage verify --repo /path/to/application --run RUN_ID --allow-model-data
+python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
+python3 plugins/factory/bin/factory graph query "payment" --repo /path/to/application --run RUN_ID
+python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_ID
+```
+
+## Preview recipeの例
+
+recipeはUTF-8 JSONで作成し、対象リポジトリの外に保存してください。次の例は `index.html` を返す静的preview用です。3種類の検査を明示し、ホストの環境変数や認証情報をrecipeに含めません。イメージは先にoperatorが検査してローカルに用意してください。実行時には実際のimage IDとsnapshot digestが固定され、別のイメージやsnapshotに置き換わるとgateが停止します。
+
+```json
+{
+  "version": 1,
+  "image": "python:3.12-slim",
+  "argv": ["python3", "-I", "-m", "http.server", "8080", "--bind", "127.0.0.1", "--directory", "/workspace"],
+  "port": 8080,
+  "health_path": "/",
+  "checks": [
+    {
+      "id": "static-index",
+      "category": "static",
+      "description": "Confirm the exported site entrypoint exists.",
+      "argv": ["python3", "-I", "-c", "from pathlib import Path; assert Path('/workspace/index.html').is_file()"]
+    },
+    {
+      "id": "acceptance-http",
+      "category": "acceptance",
+      "description": "Confirm the preview responds with HTTP success.",
+      "argv": ["python3", "-I", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2).status == 200"]
+    },
+    {
+      "id": "red-team-egress",
+      "category": "red_team",
+      "description": "Confirm the preview container cannot reach an external TCP endpoint.",
+      "argv": ["python3", "-I", "-c", "import socket; s=socket.socket(); s.settimeout(1); result=s.connect_ex(('203.0.113.1', 80)); s.close(); raise SystemExit(result == 0)"]
+    }
+  ]
+}
+```
+
+recipeの形式と実行制約は[plugins/factory/factory/preview.py](plugins/factory/factory/preview.py)で定義しています。任意のcheck commandもoperatorが作成し、recipeで明示します。
+
+## Lean検証pilot
+
+このプロジェクトには、注文状態遷移の性質をLeanで検証し、mutantとPython runtime fixtureで反例を確かめる小さなpilotがあります。証明の範囲はその有限モデルに限られ、factoryや顧客アプリケーション全体の正しさは証明しません。詳細は[docs/lean.md](docs/lean.md)を参照してください。
