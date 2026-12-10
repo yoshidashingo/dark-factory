@@ -59,6 +59,53 @@ def recipe(*, include_red_team=True):
     }
 
 
+def analysis_artifact(revision, *, paths=None, omitted=0):
+    paths = paths or [f"src/module_{index:02}.py" for index in range(34)]
+    files = []
+    for index, path in enumerate(paths):
+        excerpt = f"source {index}"
+        files.append(
+            {
+                "path": path,
+                "blob": f"{index + 1:040x}",
+                "size": len(excerpt),
+                "excerpt": excerpt,
+                "excerpt_truncated": False,
+                "excerpt_lines": 1,
+            }
+        )
+    tracked = len(files) + omitted
+    return {
+        "revision": revision,
+        "files": files,
+        "summary": {
+            "tracked_entries": tracked,
+            "included_files": len(files),
+            "omitted_files": omitted,
+            "omissions": {"non_regular_file": omitted} if omitted else {},
+            "omission_details": [],
+            "omission_details_truncated": omitted,
+            "scanned_blob_bytes": sum(item["size"] for item in files),
+            "included_text_bytes": sum(item["size"] for item in files),
+            "truncated_excerpts": 0,
+            "caps": {
+                "source_files": workflow.sources.MAX_SOURCE_FILES,
+                "blob_bytes": workflow.sources.MAX_BLOB_BYTES,
+                "total_bytes": workflow.sources.MAX_TOTAL_BYTES,
+                "excerpt_chars": workflow.sources.MAX_EXCERPT_CHARS,
+            },
+        },
+        "path_validation": {
+            "revision": revision,
+            "path_count": tracked,
+            "valid": True,
+            "violations": [],
+            "collisions": [],
+        },
+        "producer": {"kind": "deterministic_source", "operation": "analyze"},
+    }
+
+
 class FixtureAgents:
     def __init__(self, *, block_once=None):
         self.calls = []
@@ -273,6 +320,117 @@ class WorkflowTests(unittest.TestCase):
         self.factory.bind_issue(run_id, "example/project#7", self.fixture)
         for stage in ("requirements", "spec", "implement"):
             self.factory.run_stage(run_id, stage)
+
+    def test_analyze_review_summary_reports_full_bounded_inventory_and_excerpt_omissions(self):
+        analysis = analysis_artifact("a" * 40, omitted=4)
+        summary = workflow._review_summary("analyze", analysis)
+        self.assertEqual(summary["summary"]["tracked_entries"], 38)
+        self.assertEqual(
+            (summary["file_inventory"]["total"], summary["file_inventory"]["shown"],
+             summary["file_inventory"]["omitted"], summary["file_inventory"]["truncated"]),
+            (34, 34, 0, False),
+        )
+        self.assertEqual(len(summary["file_inventory"]["items"]), 34)
+        self.assertEqual(
+            (summary["file_details"]["total"], summary["file_details"]["shown"],
+             summary["file_details"]["omitted"], summary["file_details"]["truncated"]),
+            (34, 12, 22, True),
+        )
+
+    def test_graph_review_summary_closes_sample_edges_and_reaches_late_edges(self):
+        nodes = [
+            {
+                "id": f"file:src/module_{index:02}.py",
+                "path": f"src/module_{index:02}.py",
+                "blob": f"{index + 1:040x}",
+            }
+            for index in range(16)
+        ]
+        edges = []
+
+        def edge(name, source, target):
+            edges.append(
+                {
+                    "id": f"edge:{name}",
+                    "kind": "imports",
+                    "source": source,
+                    "target": target,
+                    "evidence": {"path": source, "line": 1, "text": "import source"},
+                }
+            )
+
+        edge("first", nodes[0]["id"], nodes[15]["id"])
+        for index in range(1, 11, 2):
+            edge(f"pair-{index}", nodes[index]["id"], nodes[index + 1]["id"])
+        for index in range(18):
+            edge(f"skipped-{index}", nodes[11]["id"], nodes[12]["id"])
+        edge("late", nodes[0]["id"], nodes[15]["id"])
+        artifact = {
+            "revision": "a" * 40,
+            "nodes": nodes,
+            "edges": edges,
+            "summary": {"node_count": len(nodes), "edge_count": len(edges), "omitted_edges": 0},
+        }
+
+        summary = workflow._review_summary("graph", artifact)
+        node_ids = {item["id"] for item in summary["nodes"]["items"]}
+        self.assertIn("file:src/module_15.py", node_ids)
+        self.assertIn("edge:late", {item["id"] for item in summary["edges"]["items"]})
+        self.assertEqual(
+            (summary["nodes"]["total"], summary["nodes"]["shown"], summary["nodes"]["omitted"]),
+            (16, 12, 4),
+        )
+        self.assertEqual(
+            (summary["edges"]["total"], summary["edges"]["shown"], summary["edges"]["omitted"]),
+            (25, 7, 18),
+        )
+        for item in summary["edges"]["items"]:
+            self.assertIn(item["source"], node_ids)
+            self.assertIn(item["target"], node_ids)
+
+    def test_graph_review_validation_rejects_bad_counts_endpoints_and_evidence(self):
+        analysis = analysis_artifact(
+            self.repo.revision,
+            paths=["pkg/first.py", "pkg/second.py"],
+        )
+        analysis["files"][0]["excerpt"] = "import pkg.second"
+        analysis["files"][0]["size"] = len("import pkg.second")
+        analysis["summary"]["included_text_bytes"] += len("import pkg.second") - len("source 0")
+        analysis["summary"]["scanned_blob_bytes"] = analysis["summary"]["included_text_bytes"]
+        graph = workflow.sources.build_graph(analysis)
+        graph["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+        self.assertTrue(graph["edges"])
+        workflow._validate_graph_review_artifact(graph, analysis, self.repo.revision)
+
+        bad_count = json.loads(json.dumps(graph))
+        bad_count["summary"]["edge_count"] += 1
+        with self.assertRaisesRegex(WorkflowError, "counts"):
+            workflow._validate_graph_review_artifact(bad_count, analysis, self.repo.revision)
+
+        bad_revision = json.loads(json.dumps(graph))
+        bad_revision["revision"] = "b" * 40
+        with self.assertRaisesRegex(WorkflowError, "pinned revision"):
+            workflow._validate_graph_review_artifact(bad_revision, analysis, self.repo.revision)
+
+        bad_endpoint = json.loads(json.dumps(graph))
+        bad_endpoint["edges"][0]["target"] = "file:pkg/missing.py"
+        with self.assertRaisesRegex(WorkflowError, "endpoints or evidence"):
+            workflow._validate_graph_review_artifact(bad_endpoint, analysis, self.repo.revision)
+
+        bad_evidence = json.loads(json.dumps(graph))
+        bad_evidence["edges"][0]["evidence"]["text"] = "changed evidence"
+        with self.assertRaisesRegex(WorkflowError, "endpoints or evidence"):
+            workflow._validate_graph_review_artifact(bad_evidence, analysis, self.repo.revision)
+
+    def test_malformed_analysis_counts_fail_closed_before_reviewer_call(self):
+        malformed = analysis_artifact(self.repo.revision, paths=["index.html", "README.md"])
+        malformed["summary"]["included_files"] = 1
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.sources.analyze", return_value=malformed):
+            with self.assertRaisesRegex(StateError, "file counts"):
+                self.factory.run_stage(run_id, "analyze")
+        self.assertEqual(self.agent.calls, [])
+        self.assertEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "failed")
 
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()

@@ -193,6 +193,81 @@ class BranchTests(unittest.TestCase):
         with self.assertRaisesRegex(BranchError, "does not match"):
             export_snapshot(self.repo, changed, export_parent / "forged")
 
+    def test_export_accepts_the_complete_tracked_checkout_tree(self):
+        checkout_root = Path(__file__).resolve().parents[1]
+        fixture_root = self.temp_root / "tracked-self"
+        fixture_root.mkdir()
+        listing = subprocess.run(
+            ["git", "-C", str(checkout_root), "ls-files", "--stage", "-z"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout
+        tracked_paths = []
+        for record in listing.split(b"\0"):
+            if not record:
+                continue
+            metadata, separator, raw_path = record.partition(b"\t")
+            self.assertTrue(separator)
+            mode, _object_id, stage = metadata.decode("ascii").split()
+            self.assertEqual(stage, "0")
+            self.assertIn(mode, {"100644", "100755"})
+            relative = raw_path.decode("utf-8", "strict")
+            source = checkout_root / relative
+            self.assertTrue(source.is_file())
+            self.assertFalse(source.is_symlink())
+            destination = fixture_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(source.read_bytes())
+            os.chmod(destination, 0o755 if mode == "100755" else 0o644)
+            tracked_paths.append(relative)
+
+        def fixture_git(*args):
+            return subprocess.run(
+                ["git", "-C", str(fixture_root), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+
+        fixture_git("init", "--initial-branch=main")
+        fixture_git("config", "user.email", "codex-tests@example.invalid")
+        fixture_git("config", "user.name", "Codex Tests")
+        fixture_git("add", "--all")
+        fixture_git("commit", "-m", "tracked checkout snapshot")
+        repository = Repository(fixture_root)
+        result = create_review_branch(repository, repository.revision, "1" * 32, [])
+
+        exported = export_snapshot(repository, result, self.temp_root / "tracked-export")
+        exported_paths = sorted(
+            path.relative_to(exported).as_posix()
+            for path in exported.rglob("*")
+            if path.is_file()
+        )
+        self.assertEqual(exported_paths, sorted(tracked_paths))
+        for relative in tracked_paths:
+            self.assertEqual((exported / relative).read_bytes(), (fixture_root / relative).read_bytes())
+
+    def test_export_rejects_secret_content_on_arbitrary_paths(self):
+        positive_contents = (
+            "-----BEGIN " "PRIVATE KEY-----\n",
+            "pass" "word = " '"synthetic-secret-value"\n',
+        )
+        for index, content in enumerate(positive_contents):
+            with self.subTest(index=index):
+                result = create_review_branch(
+                    self.repo,
+                    self.base,
+                    f"{index + 1:032x}",
+                    [{"path": f"docs/example-{index}.txt", "content": content}],
+                )
+                with self.assertRaisesRegex(BranchError, "secret pattern"):
+                    export_snapshot(
+                        self.repo,
+                        result,
+                        self.temp_root / f"secret-export-{index}",
+                    )
+
     def test_oversized_snapshot_is_rejected_before_blob_contents_are_read(self):
         result = create_review_branch(
             self.repo,

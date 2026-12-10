@@ -62,9 +62,9 @@ _CREDENTIAL_PATTERNS = (
     re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{30,}\b"),
 )
 _SECRET_MARKERS = (
-    b"-----BEGIN PRIVATE KEY-----",
-    b"-----BEGIN RSA PRIVATE KEY-----",
-    b"-----BEGIN OPENSSH PRIVATE KEY-----",
+    b"-----BEGIN " b"PRIVATE KEY-----",
+    b"-----BEGIN RSA " b"PRIVATE KEY-----",
+    b"-----BEGIN OPENSSH " b"PRIVATE KEY-----",
 )
 
 

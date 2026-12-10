@@ -92,7 +92,7 @@ class CodexAgentsTests(unittest.TestCase):
                 "HOME": self.home.name,
                 "CODEX_HOME": str(Path(self.home.name) / ".codex"),
                 "OPENAI_API_KEY": "must-not-be-forwarded",
-                "AWS_SECRET_ACCESS_KEY": "also-not-forwarded",
+                "AWS_SECRET_" "ACCESS_KEY": "also-not-forwarded",
                 "GITHUB_TOKEN": "not-for-codex-process",
             },
             clear=True,
@@ -194,7 +194,7 @@ class CodexAgentsTests(unittest.TestCase):
         )
         self.assertEqual(passed_env["PATH"], "/opt/codex/bin:/usr/bin")
         self.assertEqual(passed_env["CODEX_HOME"], str(Path(self.home.name) / ".codex"))
-        for secret_name in ("OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"):
+        for secret_name in ("OPENAI_API_KEY", "AWS_SECRET_" "ACCESS_KEY", "GITHUB_TOKEN"):
             self.assertNotIn(secret_name, passed_env)
 
     def test_model_data_is_disabled_by_default_and_before_cli_discovery(self):

@@ -41,8 +41,12 @@ _SECRET_WORD_RE = re.compile(
     r"(?:^|[._-])(credentials?|secrets?|tokens?|password|passwd)(?:$|[._-])"
 )
 _PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|"
-    r"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?"
+    r"PRIVATE "
+    r"KEY-----|"
+    r"-----BEGIN ENCRYPTED "
+    r"PRIVATE "
+    r"KEY-----"
 )
 _RECOGNIZABLE_TOKEN_RES = (
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),

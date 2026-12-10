@@ -74,8 +74,10 @@ class SourcesTests(unittest.TestCase):
         self.write("src/pkg/helper.py", "def run():\n    return 'committed'\n")
         self.write("tests/test_app.py", "from pkg.app import app\n")
         self.write(".env", "PASSWORD=do-not-include-this\n")
-        self.write("credentials.json", '{"token":"do-not-include-this"}\n')
-        self.write("private-config.py", 'password = "synthetic-secret-value"\n')
+        self.write("credentials.json", '{"token"' ':"do-not-include-this"}\n')
+        self.write("private-config.py", "pass" "word = " '"synthetic-secret-value"\n')
+        self.write("docs/key-example.md", "-----BEGIN " "PRIVATE KEY-----\n")
+        self.write("docs/config-example.md", "pass" "word = " '"synthetic-secret-value"\n')
         self.write("binary.dat", b"\x00\x01\x02")
         self.write("linked.txt", "target\n")
         (self.root / "symlink.txt").symlink_to("linked.txt")
@@ -91,12 +93,23 @@ class SourcesTests(unittest.TestCase):
         self.assertEqual(result["revision"], captured)
         self.assertIn("return 'committed'", by_path["src/pkg/helper.py"]["excerpt"])
         self.assertIn("return run()", by_path["src/pkg/app.py"]["excerpt"])
-        for excluded in (".env", "credentials.json", "private-config.py", "binary.dat", "symlink.txt", "untracked.py"):
+        for excluded in (
+            ".env",
+            "credentials.json",
+            "private-config.py",
+            "docs/key-example.md",
+            "docs/config-example.md",
+            "binary.dat",
+            "symlink.txt",
+            "untracked.py",
+        ):
             self.assertNotIn(excluded, by_path)
         details = result["summary"]["omission_details"]
         by_omitted_path = {detail.get("path"): detail for detail in details if "path" in detail}
         self.assertEqual(by_omitted_path[".env"]["reason"], "sensitive_name")
         self.assertEqual(by_omitted_path["private-config.py"]["reason"], "obvious_secret_content")
+        self.assertEqual(by_omitted_path["docs/key-example.md"]["reason"], "obvious_secret_content")
+        self.assertEqual(by_omitted_path["docs/config-example.md"]["reason"], "obvious_secret_content")
         self.assertNotIn("excerpt", by_omitted_path["private-config.py"])
         self.assertGreaterEqual(result["summary"]["omitted_files"], 4)
 
