@@ -677,6 +677,139 @@ class CliTests(unittest.TestCase):
         self.assertEqual(value["result"]["status"], "stopped")
         self.assertEqual(value["result"]["url"], "http://127.0.0.1:45678")
 
+    def test_self_host_identity_emits_only_the_current_runner_fingerprint(self):
+        fingerprint = "a" * 64
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.self_host.runner_sha256", return_value=fingerprint),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(["self-host", "identity"])
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue()), {"runner_sha256": fingerprint})
+
+    def test_scoped_cli_passes_grant_by_keyword_and_keeps_recipe_consent(self):
+        repo = SimpleNamespace(root=Path("/target/repo"), revision="a" * 40)
+        recipe_value = {"normalized": "fixture"}
+        grant = SimpleNamespace(
+            check=lambda target, revision: self.assertEqual((target, revision), (repo, repo.revision)),
+        )
+        builder_calls = []
+
+        def builder(target, agents, recipe, *, self_host):
+            builder_calls.append((target, agents.allow_model_data, recipe, self_host))
+            return self.factory
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.cli.Repository", return_value=repo),
+            patch("factory.cli.load_recipe", return_value=recipe_value),
+            patch("factory.self_host.load_grant", return_value=grant),
+            patch("factory.workflow.validate_self_host_recipe"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "start",
+                    "--repo",
+                    "/target/repo",
+                    "--self-host-grant",
+                    "/tmp/grant.json",
+                    "--recipe",
+                    "/tmp/recipe.json",
+                    "--allow-model-data",
+                ],
+                factory_factory=builder,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(len(builder_calls), 1)
+        self.assertEqual(builder_calls[0], (repo, True, recipe_value, grant))
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_scoped_issue_content_mismatch_is_rejected_before_factory_construction(self):
+        repo = SimpleNamespace(root=Path("/target/repo"), revision="a" * 40)
+        issue = {
+            "number": 9,
+            "title": "Approved title",
+            "body": "Changed issue body",
+            "url": "https://github.com/example/repo/issues/9",
+            "state": "open",
+            "repository": "example/repo",
+        }
+        grant = SimpleNamespace(
+            check=lambda _target, _revision: None,
+            base_revision=repo.revision,
+            issue="example/repo#9",
+            issue_sha256="0" * 64,
+        )
+        builder_calls = []
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.cli.Repository", return_value=repo),
+            patch("factory.cli.load_recipe", return_value={"normalized": "fixture"}),
+            patch("factory.self_host.load_grant", return_value=grant),
+            patch("factory.workflow.validate_self_host_recipe"),
+            patch("factory.cli.sources.read_issue", return_value=issue),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "issue",
+                    "--repo",
+                    "/target/repo",
+                    "--run",
+                    RUN_ID,
+                    "--issue",
+                    "example/repo#9",
+                    "--self-host-grant",
+                    "/tmp/grant.json",
+                    "--recipe",
+                    "/tmp/recipe.json",
+                ],
+                factory_factory=lambda *_args, **_kwargs: builder_calls.append("called"),
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(builder_calls, [])
+        self.assertNotIn("Changed issue body", stderr.getvalue())
+
+    def test_self_host_receipt_projection_drops_paths_and_requires_passing_checks(self):
+        evidence = {
+            "schema_version": 1,
+            "run_id": RUN_ID,
+            "base_revision": "a" * 40,
+            "commit": "b" * 40,
+            "tree": "c" * 40,
+            "delta_sha256": "d" * 64,
+            "scope_sha256": "e" * 64,
+            "issue_sha256": "f" * 64,
+            "recipe_sha256": "1" * 64,
+            "snapshot_sha256": "2" * 64,
+            "runner_sha256": "3" * 64,
+            "image_id": "sha256:" + "4" * 64,
+            "verify_checks": [{"id": "test:html-structure", "passed": True}],
+            "grant_path": "/tmp/secret-grant.json",
+            "paths": ["plugins/factory/factory/workflow.py"],
+        }
+        projected = cli._safe_self_host_receipt(evidence)
+        self.assertNotIn("grant_path", projected)
+        self.assertNotIn("paths", projected)
+        self.assertEqual(projected["verify_checks"], [{"id": "test:html-structure", "passed": True}])
+        evidence["verify_checks"][0]["passed"] = False
+        with self.assertRaisesRegex(ValueError, "verification checks"):
+            cli._safe_self_host_receipt(evidence)
+
     def test_issue_can_bind_without_model_consent_and_resume_requires_it(self):
         with patch("factory.cli._preflight_issue"):
             code, stdout, stderr = self.run_cli(

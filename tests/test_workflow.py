@@ -5,10 +5,12 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from factory import workflow
+from factory import self_host
 from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -314,6 +316,30 @@ class WorkflowTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def scoped_factory(self, *, paths=("index.html",)):
+        scoped_recipe = recipe()
+        scoped_recipe["image"] = _IMAGE_ID
+        issue = workflow.sources.read_issue(
+            self.repo, "example/project#7", self.fixture
+        )
+        grant_payload = {
+            "schema_version": 1,
+            "repo_root": str(self.repo.root),
+            "git_common_dir": str(self.repo.state_dir.parent),
+            "base_revision": self.repo.revision,
+            "issue": "example/project#7",
+            "issue_sha256": self_host.issue_digest(issue, self.repo.revision),
+            "paths": list(paths),
+            "runner_sha256": self_host.runner_sha256(),
+            "recipe_sha256": self_host.recipe_digest(scoped_recipe),
+            "image_id": _IMAGE_ID,
+        }
+        grant_path = self.root.resolve() / f"grant-{len(paths)}.json"
+        grant_path.write_text(json.dumps(grant_payload), encoding="utf-8")
+        grant_path.chmod(0o600)
+        grant = self_host.load_grant(grant_path, self.repo)
+        return Factory(self.repo, self.agent, scoped_recipe, self_host=grant), grant
+
     def run_before_issue(self, run_id):
         self.factory.run_stage(run_id, "analyze")
         self.factory.run_stage(run_id, "graph")
@@ -508,6 +534,224 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.agent.calls, [])
         self.assertEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "failed")
 
+    def test_scoped_model_payloads_omit_out_of_scope_source_text(self):
+        marker = "OUTSIDE_SCOPE_SENTINEL_7e42a91f"
+        (self.repo_root / "README.md").write_text(
+            marker + "\nThis file is outside the approved scope.\n", encoding="utf-8"
+        )
+        self.git("add", "README.md")
+        self.git("commit", "-m", "add distinct out-of-scope source marker")
+        self.repo = Repository(self.repo_root)
+        factory, _grant = self.scoped_factory(paths=("index.html",))
+        run_id = factory.new_run()
+
+        with patch("factory.workflow.tempfile.gettempdir", return_value=str(self.root)):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            for stage in ("requirements", "spec", "implement", "preview", "verify", "report"):
+                factory.run_stage(run_id, stage)
+
+        for call in self.agent.calls:
+            with self.subTest(stage=call["stage"], role=call["role"]):
+                self.assertNotIn(marker, json.dumps(call, ensure_ascii=False))
+
+        analyze_review = next(
+            call for call in self.agent.calls
+            if call["stage"] == "analyze" and call["role"] == "reviewer"
+        )
+        self.assertIn(
+            "README.md",
+            json.dumps(analyze_review["data"]["artifact"]["file_inventory"]),
+        )
+        self.assertEqual(
+            [item["path"] for item in analyze_review["data"]["artifact"]["file_details"]["items"]],
+            ["index.html"],
+        )
+
+        graph_review = next(
+            call for call in self.agent.calls
+            if call["stage"] == "graph" and call["role"] == "reviewer"
+        )
+        approved_analysis = graph_review["data"]["prerequisites"]["approved_analysis"]
+        self.assertEqual(
+            [item["path"] for item in approved_analysis["file_details"]["items"]],
+            ["index.html"],
+        )
+
+        requirements_worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        requirements_review = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        worker_context = requirements_worker["data"]["source_files"]
+        reviewer_context = requirements_review["data"]["prerequisites"]["pinned_source_files"]
+        self.assertEqual(worker_context, reviewer_context)
+        self.assertEqual([item["path"] for item in worker_context], ["index.html"])
+        self.assertEqual(worker_context[0]["content"], "<h1>Checkout</h1>\n")
+
+    def test_scoped_requirements_support_approved_new_file_evidence(self):
+        factory, _grant = self.scoped_factory(paths=("index.html", "new_feature.html"))
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+
+        original_respond = self.agent.respond
+
+        def cite_approved_new_path(stage, role, instructions, data, schema):
+            response, metadata = original_respond(stage, role, instructions, data, schema)
+            if stage == "requirements" and role == "worker":
+                response["requirements"][0]["evidence_paths"] = ["new_feature.html"]
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=cite_approved_new_path):
+            result = factory.run_stage(run_id, "requirements")
+
+        self.assertEqual(result["requirements"][0]["evidence_paths"], ["new_feature.html"])
+        worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        reviewer = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        worker_context = worker["data"]["source_files"]
+        reviewer_context = reviewer["data"]["prerequisites"]["pinned_source_files"]
+        self.assertEqual(worker_context, reviewer_context)
+        self.assertEqual(
+            worker_context,
+            [
+                {
+                    "path": "index.html",
+                    "blob": self.git_text("rev-parse", "HEAD:index.html"),
+                    "content": "<h1>Checkout</h1>\n",
+                },
+                {"path": "new_feature.html", "blob": None, "content": None},
+            ],
+        )
+
+    def test_scoped_run_uses_one_exact_full_context_and_returns_read_only_receipt(self):
+        factory, grant = self.scoped_factory()
+        run_id = factory.new_run()
+        created = factory.store.load(run_id)
+        self.assertEqual(created["schema_version"], 2)
+        self.assertEqual(created["self_host_scope"], grant.record())
+
+        with (
+            patch("factory.workflow.tempfile.gettempdir", return_value=str(self.root)),
+            patch.object(
+                workflow.branch,
+                "scoped_source_context",
+                wraps=workflow.branch.scoped_source_context,
+            ) as scoped_context,
+        ):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            for stage in ("requirements", "spec", "implement", "preview", "verify"):
+                factory.run_stage(run_id, stage)
+            self.assertEqual(scoped_context.call_count, 1)
+
+            implementation_worker = next(
+                call
+                for call in self.agent.calls
+                if call["stage"] == "implement" and call["role"] == "worker"
+            )
+            implementation_review = next(
+                call
+                for call in self.agent.calls
+                if call["stage"] == "implement" and call["role"] == "reviewer"
+            )
+            worker_context = implementation_worker["data"]["source_files"]
+            reviewer_context = implementation_review["data"]["prerequisites"]["pinned_source_files"]
+            self.assertEqual(worker_context, reviewer_context)
+            self.assertEqual([item["path"] for item in worker_context], ["index.html"])
+            self.assertEqual(worker_context[0]["content"], "<h1>Checkout</h1>\n")
+            self.assertRegex(worker_context[0]["blob"], r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+            self.assertNotIn("README.md", json.dumps(worker_context))
+            self.assertNotIn("grant_path", json.dumps(implementation_worker["data"]))
+            self.assertNotIn("argv", json.dumps(implementation_worker["data"]))
+            scope_digest = workflow._canonical_digest(["index.html"])
+            self.assertEqual(implementation_worker["data"]["scope_sha256"], scope_digest)
+            self.assertEqual(
+                implementation_review["data"]["prerequisites"]["scope_sha256"],
+                scope_digest,
+            )
+
+            state = factory.store.load(run_id)
+            for stage in ("implement", "preview", "verify"):
+                self.assertEqual(state["stages"][stage]["status"], "passed")
+            preview_artifact = state["stages"]["preview"]["artifact"]
+            state_bytes_before = (factory.store.run_dir(run_id) / "state.sqlite3").read_bytes()
+            refs_before = self.git_text("for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/factory/")
+            deployments_before = len(FakeDeployment.instances)
+            receipt = factory.self_host_receipt(run_id)
+            self.assertEqual(receipt["base_revision"], self.repo.revision)
+            self.assertEqual(receipt["commit"], preview_artifact["commit"])
+            self.assertEqual(receipt["tree"], preview_artifact["tree"])
+            self.assertEqual(receipt["delta_sha256"], preview_artifact["scoped_delta_sha256"])
+            self.assertEqual(receipt["image_id"], _IMAGE_ID)
+            self.assertTrue(receipt["verify_checks"])
+            self.assertTrue(all(item["passed"] for item in receipt["verify_checks"]))
+            self.assertNotIn("index.html", json.dumps(receipt))
+            self.assertNotIn("snapshot_path", receipt)
+            self.assertEqual((factory.store.run_dir(run_id) / "state.sqlite3").read_bytes(), state_bytes_before)
+            self.assertEqual(
+                self.git_text("for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/factory/"),
+                refs_before,
+            )
+            self.assertEqual(len(FakeDeployment.instances), deployments_before)
+
+            served = factory.serve(run_id)
+            self.assertTrue(served["active_while_command_ran"])
+
+    def test_scoped_issue_and_stale_grant_fail_before_binding_or_cached_pass(self):
+        factory, grant = self.scoped_factory()
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        attempts_before = factory.store.load(run_id)["stages"]["analyze"]["attempts"]
+        stale_grant = replace(grant, runner_sha256="0" * 64)
+        factory._self_host_grant = stale_grant
+        with self.assertRaisesRegex(WorkflowError, "Self-host grant or runtime"):
+            factory.run_stage(run_id, "analyze")
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["attempts"], attempts_before)
+
+        factory._self_host_grant = grant
+        factory.run_stage(run_id, "graph")
+        self.write_issue(body="The approved body changed after the grant was pinned.")
+        with self.assertRaisesRegex(WorkflowError, "Issue content"):
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+        state = factory.store.load(run_id)
+        self.assertIsNone(state["issue"])
+
+    def test_scoped_implementation_rejects_unlisted_path_before_branch_creation(self):
+        factory, _grant = self.scoped_factory()
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        factory.run_stage(run_id, "requirements")
+        factory.run_stage(run_id, "spec")
+        original_respond = self.agent.respond
+
+        def out_of_scope(stage, role, instructions, data, schema):
+            response, metadata = original_respond(stage, role, instructions, data, schema)
+            if stage == "implement" and role == "worker":
+                response["edits"][0]["path"] = "README.md"
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=out_of_scope):
+            with patch.object(workflow.branch, "create_review_branch") as create_branch:
+                with self.assertRaisesRegex(StateError, "Stage implement failed"):
+                    factory.run_stage(run_id, "implement")
+                create_branch.assert_not_called()
+        self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["status"], "failed")
+
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -547,6 +791,38 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertIn("Please change the heading", req_review["data"]["prerequisites"]["issue"]["body_excerpt"])
             self.assertTrue(req_review["data"]["prerequisites"]["pinned_source_files"])
+            analysis_artifact = state["stages"]["analyze"]["artifact"]
+            graph_artifact = state["stages"]["graph"]["artifact"]
+            expected_source_context = workflow._source_context(
+                analysis_artifact, graph_artifact, state["issue"]
+            )
+            requirements_worker = next(
+                call for call in self.agent.calls
+                if call["stage"] == "requirements" and call["role"] == "worker"
+            )
+            self.assertEqual(
+                requirements_worker["data"]["source_files"], expected_source_context
+            )
+            self.assertEqual(
+                req_review["data"]["prerequisites"]["pinned_source_files"],
+                expected_source_context,
+            )
+            analyze_review = next(
+                call for call in self.agent.calls
+                if call["stage"] == "analyze" and call["role"] == "reviewer"
+            )
+            self.assertEqual(
+                analyze_review["data"]["artifact"],
+                workflow._review_summary("analyze", analysis_artifact),
+            )
+            graph_review = next(
+                call for call in self.agent.calls
+                if call["stage"] == "graph" and call["role"] == "reviewer"
+            )
+            self.assertEqual(
+                graph_review["data"]["prerequisites"]["approved_analysis"],
+                workflow._review_summary("analyze", analysis_artifact),
+            )
             spec_review = next(
                 call for call in self.agent.calls
                 if call["stage"] == "spec" and call["role"] == "reviewer"

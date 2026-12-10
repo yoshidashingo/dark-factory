@@ -1,4 +1,5 @@
 import os
+import json
 import subprocess
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import factory.branch as branch_module
+import factory.self_host as self_host_module
 from factory.branch import (
     BranchError,
     create_review_branch,
@@ -13,6 +15,7 @@ from factory.branch import (
     validate_edits,
 )
 from factory.sources import Repository
+from factory.self_host import SelfHostError, issue_digest, load_grant, runner_sha256
 
 
 class BranchTests(unittest.TestCase):
@@ -49,6 +52,43 @@ class BranchTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
         return path
+
+    def issue(self):
+        return {
+            "number": 12,
+            "title": "Keep the checkout flow scoped",
+            "body": "Replace only the requested checkout behavior.",
+            "url": "https://github.com/example/project/issues/12",
+            "state": "open",
+        }
+
+    def grant_payload(self, paths, **overrides):
+        common = Path(self.git_text("rev-parse", "--git-common-dir"))
+        if not common.is_absolute():
+            common = self.root / common
+        payload = {
+            "schema_version": 1,
+            "repo_root": str(self.root.resolve()),
+            "git_common_dir": str(common.resolve()),
+            "base_revision": self.base,
+            "issue": "example/project#12",
+            "issue_sha256": issue_digest(self.issue(), self.base),
+            "paths": list(paths),
+            "runner_sha256": runner_sha256(),
+            "recipe_sha256": "4" * 64,
+            "image_id": "sha256:" + "5" * 64,
+        }
+        payload.update(overrides)
+        return payload
+
+    def write_grant(self, paths, *, name="grant.json", **overrides):
+        grant_path = self.temp_root.resolve() / name
+        grant_path.write_text(
+            json.dumps(self.grant_payload(paths, **overrides), sort_keys=True),
+            encoding="utf-8",
+        )
+        os.chmod(grant_path, 0o600)
+        return grant_path
 
     def test_pinned_parent_exact_approved_bytes_and_checkout_preservation(self):
         # Move HEAD after Repository captured its immutable base revision.
@@ -291,6 +331,202 @@ class BranchTests(unittest.TestCase):
             if call.args[1:3] == ("cat-file", "blob")
         ]
         self.assertEqual(blob_reads, [])
+
+    def test_external_grant_is_pinned_and_rejects_stale_paths_and_unsafe_files(self):
+        grant_path = self.write_grant(["app.py"])
+        grant = load_grant(grant_path, self.repo)
+        self.assertEqual(grant.base_revision, self.base)
+        self.assertEqual(grant.paths, ("app.py",))
+        self.assertEqual(set(grant.record()), {
+            "schema_version", "repo_sha256", "grant_sha256", "base_revision", "issue",
+            "issue_sha256", "paths", "runner_sha256", "recipe_sha256", "image_id",
+        })
+        self.assertNotIn("repo_root", grant.record())
+        self.assertNotIn("git_common_dir", grant.record())
+        denied_path = self.write_grant(
+            ["plugins/factory/factory/self_host.py"], name="denied-control.json"
+        )
+        with self.assertRaisesRegex(SelfHostError, "hard-denied"):
+            load_grant(denied_path, self.repo)
+
+        for index, paths in enumerate(
+            (
+                ["README.md", "readme.md"],
+                ["caf\u00e9.md", "cafe\u0301.md"],
+                ["docs", "docs/child.md"],
+            )
+        ):
+            bad_paths = self.write_grant(paths, name=f"path-collision-{index}.json")
+            with self.subTest(paths=paths), self.assertRaises(SelfHostError):
+                load_grant(bad_paths, self.repo)
+
+        for name, overrides in (
+            ("stale.json", {"base_revision": "f" * 40}),
+            ("wrong-root.json", {"repo_root": str(self.temp_root.resolve())}),
+            ("wrong-runner.json", {"runner_sha256": "9" * 64}),
+            ("float-version.json", {"schema_version": 1.0}),
+        ):
+            bad_path = self.write_grant(["app.py"], name=name, **overrides)
+            with self.subTest(name=name), self.assertRaises(SelfHostError):
+                load_grant(bad_path, self.repo)
+
+        writable = self.write_grant(["app.py"], name="writable.json")
+        os.chmod(writable, 0o666)
+        with self.assertRaisesRegex(SelfHostError, "caller-owned"):
+            load_grant(writable, self.repo)
+
+        symlink = self.temp_root / "grant-link.json"
+        symlink.symlink_to(grant_path)
+        with self.assertRaises(SelfHostError):
+            load_grant(symlink, self.repo)
+
+        race = self.write_grant(["app.py"], name="race.json")
+        replacement = self.write_grant(["app.py"], name="replacement.json")
+        real_open = os.open
+
+        def replace_before_open(path, flags, *args, **kwargs):
+            if Path(path) == race:
+                os.replace(replacement, race)
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch.object(self_host_module.os, "open", side_effect=replace_before_open):
+            with self.assertRaisesRegex(SelfHostError, "changed between"):
+                load_grant(race, self.repo)
+
+        inside = self.root.resolve() / "inside-grant.json"
+        inside.write_text(grant_path.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(inside, 0o600)
+        with self.assertRaisesRegex(SelfHostError, "outside"):
+            load_grant(inside, self.repo)
+
+        self.write("moved.txt", "advance head\n")
+        self.git("add", "moved.txt")
+        self.git("commit", "-m", "move live head")
+        with self.assertRaisesRegex(SelfHostError, "Live repository HEAD"):
+            grant.check(self.repo, self.base)
+
+    def test_grant_rejects_runner_loaded_from_inside_target_repository(self):
+        target_root = Path(__file__).resolve().parents[1]
+        target_repo = Repository(target_root)
+        common = subprocess.run(
+            ["git", "-C", str(target_root), "rev-parse", "--git-common-dir"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout.decode("utf-8", "strict").strip()
+        common_path = Path(common)
+        if not common_path.is_absolute():
+            common_path = target_root / common_path
+        payload = {
+            "schema_version": 1,
+            "repo_root": str(target_root),
+            "git_common_dir": str(common_path.resolve()),
+            "base_revision": target_repo.revision,
+            "issue": "example/project#12",
+            "issue_sha256": issue_digest(self.issue(), target_repo.revision),
+            "paths": ["README.md"],
+            "runner_sha256": runner_sha256(),
+            "recipe_sha256": "4" * 64,
+            "image_id": "sha256:" + "5" * 64,
+        }
+        grant_path = self.temp_root.resolve() / "target-runner-grant.json"
+        grant_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        os.chmod(grant_path, 0o600)
+        with self.assertRaisesRegex(SelfHostError, "outside"):
+            load_grant(grant_path, target_repo)
+
+    def test_scoped_edit_allowlist_and_branch_recheck_are_exact(self):
+        self.write("plugins/factory/factory/state.py", "base module = True\n")
+        self.git("add", "plugins/factory/factory/state.py")
+        self.git("commit", "-m", "add protected module fixture")
+        self.repo = Repository(self.root)
+        self.base = self.repo.revision
+        grant = load_grant(
+            self.write_grant(
+                ["app.py", "docs/new.md", "plugins/factory/factory/state.py"],
+                name="scoped.json",
+            ),
+            self.repo,
+        )
+        edits = [
+            {"path": "app.py", "content": "value = 'scoped approved'\n"},
+            {"path": "plugins/factory/factory/state.py", "content": "scoped module = True\n"},
+            {"path": "docs/new.md", "content": "ordinary exact new file\n"},
+        ]
+        normalized = validate_edits(self.repo, self.base, edits, self_host=grant)
+        digest = branch_module.scoped_delta_digest(normalized)
+        result = create_review_branch(self.repo, self.base, "8" * 32, edits, self_host=grant)
+        self.assertEqual(result["delta_sha256"], digest)
+        checked = branch_module.check_scoped_branch(
+            self.repo, self.base, "8" * 32, result, edits, grant
+        )
+        self.assertEqual(checked["delta_sha256"], digest)
+
+        context = branch_module.scoped_source_context(
+            self.repo, self.base, grant, max_bytes=100_000
+        )
+        self.assertEqual([item["path"] for item in context], list(grant.paths))
+        absent = next(item for item in context if item["path"] == "docs/new.md")
+        self.assertEqual((absent["blob"], absent["content"]), (None, None))
+        with self.assertRaisesRegex(BranchError, "max_bytes"):
+            branch_module.scoped_source_context(self.repo, self.base, grant, max_bytes=1)
+
+        export_root = self.temp_root / "scoped-export-parent"
+        export_root.mkdir()
+        exported = export_snapshot(
+            self.repo,
+            result,
+            export_root / "snapshot",
+            self_host=grant,
+            expected_edits=edits,
+        )
+        self.assertEqual((exported / "docs/new.md").read_text(encoding="utf-8"), "ordinary exact new file\n")
+
+        tampered = dict(result, delta_sha256="0" * 64)
+        with self.assertRaisesRegex(BranchError, "delta digest"):
+            branch_module.check_scoped_branch(self.repo, self.base, "8" * 32, tampered, edits, grant)
+        with self.assertRaises(BranchError):
+            branch_module.check_scoped_branch(self.repo, self.base, "9" * 32, result, edits, grant)
+
+        for denied in (
+            "AGENTS.md",
+            ".gitignore",
+            ".github/settings.yml",
+            "plugins/factory/factory/self_host.py",
+            "plugins/factory/skills/stage/SKILL.md",
+            "plugins/factory/bin/factory",
+        ):
+            with self.subTest(denied=denied), self.assertRaises(BranchError):
+                validate_edits(
+                    self.repo,
+                    self.base,
+                    [{"path": denied, "content": "forbidden\n"}],
+                    self_host=grant,
+                )
+        with self.assertRaisesRegex(BranchError, "no-op"):
+            validate_edits(
+                self.repo,
+                self.base,
+                [{"path": "app.py", "content": "value = 'base'\n"}],
+                self_host=grant,
+            )
+        with self.assertRaisesRegex(BranchError, "no-op"):
+            validate_edits(
+                self.repo,
+                self.base,
+                [
+                    {"path": "app.py", "content": "value = 'base'\n"},
+                    {"path": "docs/new.md", "content": "effective change\n"},
+                ],
+                self_host=grant,
+            )
+        with self.assertRaisesRegex(BranchError, "cannot delete"):
+            validate_edits(
+                self.repo,
+                self.base,
+                [{"path": "plugins/factory/factory/state.py", "content": None}],
+                self_host=grant,
+            )
 
 
 if __name__ == "__main__":

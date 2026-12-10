@@ -11,6 +11,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
+from . import self_host as _self_host
+
 
 STAGES = (
     "analyze",
@@ -32,6 +34,7 @@ _GITHUB_ISSUE_URL_RE = re.compile(
     r"(?P<number>[0-9]+)\Z"
 )
 _SCHEMA_VERSION = 1
+_SELF_HOST_SCHEMA_VERSION = 2
 _DB_NAME = "state.sqlite3"
 _BUSY_TIMEOUT_MS = 30_000
 _MAX_CAUSE_LENGTH = 1_000
@@ -117,9 +120,17 @@ class Store:
         self.state_dir = state_dir
         self.runs_dir = state_dir / "runs"
 
-    def create(self, revision: str) -> str:
+    def create(self, revision: str, *, self_host: dict[str, Any] | None = None) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
+        scope = None
+        if self_host is not None:
+            try:
+                scope = _self_host.validate_record(self_host)
+            except _self_host.SelfHostError as exc:
+                raise StateError(str(exc)) from exc
+            if scope["base_revision"] != revision:
+                raise StateError("Self-host scope base does not match the run revision")
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(8):
             run_id = uuid.uuid4().hex
@@ -129,7 +140,7 @@ class Store:
             except FileExistsError:
                 continue
             state = {
-                "schema_version": _SCHEMA_VERSION,
+                "schema_version": _SELF_HOST_SCHEMA_VERSION if scope is not None else _SCHEMA_VERSION,
                 "run_id": run_id,
                 "revision": revision,
                 "issue": None,
@@ -142,6 +153,8 @@ class Store:
                 "reviews": {},
                 "evidence": [],
             }
+            if scope is not None:
+                state["self_host_scope"] = scope
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -170,12 +183,18 @@ class Store:
 
     def load(self, run_id: str) -> dict[str, Any]:
         """Load and validate a run snapshot, including saved stage digests."""
-        with closing(self._connect(run_id)) as db:
+        with closing(self._connect(run_id, read_only=True)) as db:
             state = self._read_state(db, run_id)
         self._validate_state(state, run_id)
         return state
 
-    def bind_issue(self, run_id: str, issue: dict[str, Any]) -> dict[str, Any]:
+    def bind_issue(
+        self,
+        run_id: str,
+        issue: dict[str, Any],
+        *,
+        self_host: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Bind an issue once, before the requirements stage is entered."""
         issue = _issue_record(issue)
         with closing(self._connect(run_id)) as db:
@@ -183,6 +202,20 @@ class Store:
             try:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
+                scope = self._check_self_host_scope(state, self_host)
+                if scope is not None:
+                    try:
+                        actual_issue_ref = _self_host.issue_reference(issue)
+                        actual_issue_sha256 = _self_host.issue_digest(
+                            issue, state["revision"]
+                        )
+                    except _self_host.SelfHostError as exc:
+                        raise StateError(str(exc)) from exc
+                    if (
+                        actual_issue_ref != scope["issue"]
+                        or actual_issue_sha256 != scope["issue_sha256"]
+                    ):
+                        raise StateError("Issue content does not match the self-host grant")
                 if state["issue"] is not None:
                     if state["issue"] != issue:
                         raise StateError("Issue binding is immutable")
@@ -220,6 +253,8 @@ class Store:
         stage: str,
         produce: Callable[[dict[str, Any]], dict[str, Any]],
         review: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+        *,
+        self_host: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run one gated stage; same-run workers serialize for the full callback."""
         if stage not in STAGES:
@@ -234,6 +269,7 @@ class Store:
             try:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
+                self._check_self_host_scope(state, self_host)
                 stage_state = state["stages"][stage]
 
                 if stage_state["status"] == "passed":
@@ -327,11 +363,40 @@ class Store:
             raise StateError(f"Cannot resolve run directory: {exc}") from exc
         return run_dir
 
-    def _connect(self, run_id: str) -> sqlite3.Connection:
+    @staticmethod
+    def _check_self_host_scope(
+        state: dict[str, Any], supplied: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Check an immutable persisted scope before any operation can reuse it."""
+        if state["schema_version"] == _SCHEMA_VERSION:
+            if supplied is not None:
+                raise StateError("Cannot add a self-host scope to an existing v1 run")
+            return None
+        if supplied is None:
+            raise StateError("Self-host scope must be supplied for this run")
+        try:
+            expected = _self_host.validate_record(state["self_host_scope"])
+            actual = _self_host.validate_record(supplied)
+        except _self_host.SelfHostError as exc:
+            raise StateError(str(exc)) from exc
+        if actual != expected:
+            raise StateError("Self-host scope is immutable for this run")
+        return expected
+
+    def _connect(self, run_id: str, *, read_only: bool = False) -> sqlite3.Connection:
         run_dir = self.run_dir(run_id)
         db_path = run_dir / _DB_NAME
         try:
-            db = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_MS / 1_000)
+            if read_only:
+                # mode=ro prevents a vanished database from being recreated by
+                # a read-only receipt/status lookup after the path check.
+                db = sqlite3.connect(
+                    f"{db_path.as_uri()}?mode=ro",
+                    timeout=_BUSY_TIMEOUT_MS / 1_000,
+                    uri=True,
+                )
+            else:
+                db = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_MS / 1_000)
             db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
             return db
         except sqlite3.Error as exc:
@@ -410,16 +475,28 @@ class Store:
             "reviews",
             "evidence",
         }
+        version = state.get("schema_version")
+        if type(version) is not int or version not in {
+            _SCHEMA_VERSION,
+            _SELF_HOST_SCHEMA_VERSION,
+        }:
+            raise StateError("Unsupported run state schema version")
+        if version == _SELF_HOST_SCHEMA_VERSION:
+            required.add("self_host_scope")
         if set(state) != required:
             raise StateError("Run state schema is invalid")
-        if (
-            isinstance(state["schema_version"], bool)
-            or state["schema_version"] != _SCHEMA_VERSION
-        ):
-            raise StateError("Unsupported run state schema version")
         if state["run_id"] != expected_run_id:
             raise StateError("Run state ID does not match its directory")
         _revision(state["revision"])
+        if version == _SELF_HOST_SCHEMA_VERSION:
+            try:
+                scope = _self_host.validate_record(state["self_host_scope"])
+            except _self_host.SelfHostError as exc:
+                raise StateError(str(exc)) from exc
+            if scope != state["self_host_scope"]:
+                raise StateError("Self-host scope is not normalized")
+            if scope["base_revision"] != state["revision"]:
+                raise StateError("Self-host scope base does not match the run revision")
         issue = state["issue"]
         if issue is None:
             if state["issue_sha256"] is not None:
@@ -430,6 +507,19 @@ class Store:
                 raise StateError("Issue binding is not normalized")
             if state["issue_sha256"] != _digest(issue):
                 raise StateError("Issue binding digest is invalid")
+            if version == _SELF_HOST_SCHEMA_VERSION:
+                try:
+                    approved_issue_ref = _self_host.issue_reference(issue)
+                    approved_issue_sha256 = _self_host.issue_digest(
+                        issue, state["revision"]
+                    )
+                except _self_host.SelfHostError as exc:
+                    raise StateError(str(exc)) from exc
+                if (
+                    approved_issue_ref != scope["issue"]
+                    or approved_issue_sha256 != scope["issue_sha256"]
+                ):
+                    raise StateError("Bound issue content differs from the self-host grant")
 
         stages = state["stages"]
         if not isinstance(stages, dict) or set(stages) != set(STAGES):

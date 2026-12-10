@@ -8,8 +8,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from factory.state import STAGES, StateError, Store
+from factory.self_host import issue_digest
 
 
 def issue_record(number=12):
@@ -36,6 +38,22 @@ def review_for(stage, verdict="PASS", reviewer_session=None):
         "session_id": reviewer_session or f"reviewer-{stage}",
         "checks": [{"name": "fixture-check", "passed": verdict == "PASS"}],
         "request_settings": {"model": "fixture-model", "effort": "standard"},
+    }
+
+
+def self_host_record(issue=None, revision="a" * 40):
+    issue = issue or issue_record()
+    return {
+        "schema_version": 1,
+        "repo_sha256": "1" * 64,
+        "grant_sha256": "2" * 64,
+        "base_revision": revision,
+        "issue": "example/project#12",
+        "issue_sha256": issue_digest(issue, revision),
+        "paths": ["README.md"],
+        "runner_sha256": "3" * 64,
+        "recipe_sha256": "4" * 64,
+        "image_id": "sha256:" + "5" * 64,
     }
 
 
@@ -68,6 +86,113 @@ class StoreTests(unittest.TestCase):
             run_id = store.create("b" * 40)
             self.assertTrue(store.runs_dir.is_dir())
             self.assertEqual(store.load(run_id)["revision"], "b" * 40)
+
+    def test_read_only_load_does_not_recreate_a_vanished_database(self):
+        run_dir = self.store.run_dir(self.run_id)
+        db_path = run_dir / "state.sqlite3"
+        db_path.unlink()
+        with patch.object(self.store, "run_dir", return_value=run_dir):
+            with self.assertRaises(StateError):
+                self.store.load(self.run_id)
+        self.assertFalse(db_path.exists())
+
+    def test_v1_runs_remain_unchanged_and_reject_scope_injection(self):
+        state = self.store.load(self.run_id)
+        self.assertEqual(state["schema_version"], 1)
+        self.assertNotIn("self_host_scope", state)
+        with self.assertRaisesRegex(StateError, "Cannot add"):
+            self.store.bind_issue(self.run_id, issue_record(), self_host=self_host_record())
+        with self.assertRaisesRegex(StateError, "Cannot add"):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: artifact_for("analyze"),
+                lambda artifact, _state: review_for(artifact["stage"]),
+                self_host=self_host_record(),
+            )
+        self.assertEqual(self.store.load(self.run_id)["schema_version"], 1)
+
+    def test_scoped_v2_run_requires_exact_scope_before_issue_or_cached_stage(self):
+        scope = self_host_record()
+        with self.assertRaisesRegex(StateError, "base does not match"):
+            self.store.create("b" * 40, self_host=scope)
+        run_id = self.store.create("a" * 40, self_host=scope)
+        state = self.store.load(run_id)
+        self.assertEqual(state["schema_version"], 2)
+        self.assertEqual(state["self_host_scope"], scope)
+
+        with self.assertRaisesRegex(StateError, "must be supplied"):
+            self.store.bind_issue(run_id, issue_record())
+        changed = dict(scope, recipe_sha256="6" * 64)
+        with self.assertRaisesRegex(StateError, "immutable"):
+            self.store.bind_issue(run_id, issue_record(), self_host=changed)
+        changed_issue = issue_record()
+        changed_issue["body"] += " Changed after approval."
+        with self.assertRaisesRegex(StateError, "content"):
+            self.store.bind_issue(run_id, changed_issue, self_host=scope)
+        other_reference = dict(scope, issue="example/other#12")
+        other_reference["issue_sha256"] = issue_digest(issue_record(), "a" * 40)
+        other_run = self.store.create("a" * 40, self_host=other_reference)
+        with self.assertRaisesRegex(StateError, "content"):
+            self.store.bind_issue(other_run, issue_record(), self_host=other_reference)
+        self.assertIsNone(self.store.load(run_id)["issue"])
+
+        bound = self.store.bind_issue(run_id, issue_record(), self_host=scope)
+        self.assertEqual(bound["issue"]["number"], 12)
+        calls = []
+        with self.assertRaisesRegex(StateError, "must be supplied"):
+            self.store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: calls.append("produce") or artifact_for("analyze"),
+                lambda artifact, _state: review_for(artifact["stage"]),
+            )
+        self.assertEqual(calls, [])
+        self.store.run_stage(
+            run_id,
+            "analyze",
+            lambda _state: calls.append("produce") or artifact_for("analyze", "worker"),
+            lambda artifact, _state: review_for(artifact["stage"], reviewer_session="reviewer"),
+            self_host=scope,
+        )
+        passed = self.store.load(run_id)["stages"]["analyze"]
+        self.assertEqual(passed["status"], "passed")
+        attempts = passed["attempts"]
+        with self.assertRaisesRegex(StateError, "immutable"):
+            self.store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: calls.append("second") or artifact_for("analyze"),
+                lambda artifact, _state: review_for(artifact["stage"]),
+                self_host=changed,
+            )
+        self.assertEqual(calls, ["produce"])
+        self.assertEqual(self.store.load(run_id)["stages"]["analyze"]["attempts"], attempts)
+        cached = self.store.run_stage(
+            run_id,
+            "analyze",
+            lambda _state: calls.append("cached") or artifact_for("analyze"),
+            lambda artifact, _state: review_for(artifact["stage"]),
+            self_host=scope,
+        )
+        self.assertEqual(cached["stage"], "analyze")
+        self.assertEqual(calls, ["produce"])
+
+    def test_self_host_v2_rejects_malformed_version_types_and_scope_records(self):
+        scope = self_host_record()
+        run_id = self.store.create("a" * 40, self_host=scope)
+        for version in ([], {}, 2.0, True):
+            state = self.store.load(run_id)
+            state["schema_version"] = version
+            with self.subTest(version=version), self.assertRaisesRegex(
+                StateError, "Unsupported run state schema version"
+            ):
+                self.store._validate_state(state, run_id)
+
+        missing_field = dict(scope)
+        missing_field.pop("repo_sha256")
+        with self.assertRaises(StateError):
+            self.store.create("a" * 40, self_host=missing_field)
 
     def test_positive_walkthrough_and_success_is_idempotent(self):
         initial = self.store.load(self.run_id)

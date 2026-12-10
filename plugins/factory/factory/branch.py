@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import sources
+from . import self_host as self_host_policy
 from .sources import Repository
 
 
@@ -37,6 +39,10 @@ _AGENT_CONTROL_NAMES = {
     "gemini.md",
 }
 _AGENT_CONTROL_DIRS = {".agents", ".codex", ".omc"}
+_SELF_HOST_MODULE_PATHS = {
+    f"plugins/factory/factory/{name}.py"
+    for name in ("agents", "branch", "cli", "preview", "sources", "state", "workflow")
+}
 
 
 class BranchError(ValueError):
@@ -213,7 +219,11 @@ def _validate_tree_paths(entries: dict[str, tuple[str, str, str, int | None]]) -
 
 
 def _normalized_edits(
-    repo: Repository, revision: str, edits: list[dict[str, Any]]
+    repo: Repository,
+    revision: str,
+    edits: list[dict[str, Any]],
+    *,
+    self_host: self_host_policy.Grant | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str, int | None]]]:
     commit = _resolve_revision(repo, revision)
     if not isinstance(edits, list):
@@ -235,7 +245,9 @@ def _normalized_edits(
         reasons = _path_violations(path)
         if reasons:
             raise BranchError(f"Unsafe edit path {path!r}: {reasons[0]}")
-        if _is_control_path(path):
+        if _is_control_path(path) and not (
+            self_host is not None and path in _SELF_HOST_MODULE_PATHS
+        ):
             raise BranchError(f"Edit path is reserved for agent or workflow control: {path!r}")
         if path in touched:
             raise BranchError(f"Duplicate edit path: {path!r}")
@@ -286,7 +298,11 @@ def _normalized_edits(
 
 
 def validate_edits(
-    repo: Repository, revision: str, edits: list[dict[str, Any]]
+    repo: Repository,
+    revision: str,
+    edits: list[dict[str, Any]],
+    *,
+    self_host: self_host_policy.Grant | None = None,
 ) -> list[dict[str, Any]]:
     """Validate path/content edits against an immutable committed tree.
 
@@ -294,8 +310,112 @@ def validate_edits(
     defaulted Git file ``mode``. No worktree file or index is read or changed.
     """
 
-    normalized, _base = _normalized_edits(repo, revision, edits)
+    normalized, base = _normalized_edits(repo, revision, edits, self_host=self_host)
+    if self_host is not None:
+        _validate_scoped_edits(repo, revision, edits, normalized, base, self_host)
     return normalized
+
+
+def _scoped_hard_denied(path: str) -> bool:
+    if self_host_policy.hard_denied_path(path):
+        return True
+    if path in _SELF_HOST_MODULE_PATHS:
+        return False
+    # Preserve all established control-path checks outside the protected plugin.
+    return _is_control_path(path)
+
+
+def _validate_scoped_edits(
+    repo: Repository,
+    revision: str,
+    edits: list[dict[str, Any]],
+    normalized: list[dict[str, Any]],
+    base: dict[str, tuple[str, str, str, int | None]],
+    grant: self_host_policy.Grant,
+) -> None:
+    if not isinstance(grant, self_host_policy.Grant):
+        raise BranchError("self_host must be a loaded Grant")
+    try:
+        grant.check(repo, revision)
+    except self_host_policy.SelfHostError as exc:
+        raise BranchError(str(exc)) from exc
+    allowed = set(grant.paths)
+    touched = {item["path"] for item in normalized}
+    if not touched:
+        raise BranchError("A scoped self-host change must contain an effective edit")
+    for path in touched:
+        if _scoped_hard_denied(path):
+            raise BranchError(f"Scoped edit targets a hard-denied control path: {path!r}")
+    if not touched.issubset(allowed):
+        raise BranchError("Scoped edits exceed the exact paths in the self-host grant")
+    raw_by_path = {item["path"]: item for item in edits}
+    effective = 0
+    for item in normalized:
+        path = item["path"]
+        if path in _SELF_HOST_MODULE_PATHS:
+            existing = base.get(path)
+            if existing is None or existing[0] not in {"100644", "100755"} or existing[1] != "blob":
+                raise BranchError("Self-host code changes must replace an existing regular Python module")
+            if item["content"] is None:
+                raise BranchError("Scoped self-host changes cannot delete protected plugin code")
+        if item["content"] is None:
+            raise BranchError("Scoped self-host changes cannot delete files")
+        content = item["content"]
+        if sources._contains_obvious_secret(content):
+            raise BranchError(f"Scoped edit contains content matching a secret pattern: {path!r}")
+        current = base.get(path)
+        if current is not None and current[0] == item["mode"]:
+            current_bytes = _git(repo, "cat-file", "blob", current[2]).stdout
+            if current_bytes == content.encode("utf-8", "strict"):
+                raise BranchError(f"Scoped edit is a no-op: {path!r}")
+        effective += 1
+        # Confirm this exact path was present in the caller's normalized input.
+        if path not in raw_by_path:
+            raise BranchError("Scoped edit normalization lost a requested path")
+    if effective == 0:
+        raise BranchError("Scoped self-host edit set contains no effective changes")
+
+
+def scoped_delta_records(normalized_edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the canonical path/mode/byte digest records for scoped edits."""
+    if not isinstance(normalized_edits, list) or not normalized_edits:
+        raise BranchError("Scoped edits must be a nonempty normalized list")
+    records = []
+    seen: set[str] = set()
+    for item in normalized_edits:
+        if not isinstance(item, dict) or set(item) != {"path", "content", "mode"}:
+            raise BranchError("Scoped edit is not normalized")
+        path = item["path"]
+        content = item["content"]
+        mode = item["mode"]
+        if not isinstance(path, str) or path in seen or not isinstance(content, str):
+            raise BranchError("Scoped delta records require unique paths and text content")
+        if mode not in {"100644", "100755"}:
+            raise BranchError("Scoped delta records require regular file modes")
+        seen.add(path)
+        raw = content.encode("utf-8", "strict")
+        records.append(
+            {
+                "path": path,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "size": len(raw),
+                "mode": mode,
+            }
+        )
+    return sorted(records, key=lambda item: item["path"])
+
+
+def scoped_delta_digest(normalized_edits: list[dict[str, Any]]) -> str:
+    """Hash the canonical sorted path/byte/mode records for operator review."""
+    records = scoped_delta_records(normalized_edits)
+    encoded = json.dumps(
+        records,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8", "strict")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _branch_ref(repo: Repository, branch: str) -> str:
@@ -370,7 +490,12 @@ def _file_fingerprints(
 
 
 def create_review_branch(
-    repo: Repository, revision: str, run_id: str, edits: list[dict[str, Any]]
+    repo: Repository,
+    revision: str,
+    run_id: str,
+    edits: list[dict[str, Any]],
+    *,
+    self_host: self_host_policy.Grant | None = None,
 ) -> dict[str, Any]:
     """Commit approved structured edits on ``factory/<run_id>`` from revision.
 
@@ -384,7 +509,11 @@ def create_review_branch(
     if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
         raise BranchError("run_id must be 32 lowercase hexadecimal characters")
     base_commit = _resolve_revision(repo, revision)
-    normalized, base_entries = _normalized_edits(repo, base_commit, edits)
+    normalized, base_entries = _normalized_edits(
+        repo, base_commit, edits, self_host=self_host
+    )
+    if self_host is not None:
+        _validate_scoped_edits(repo, base_commit, edits, normalized, base_entries, self_host)
     branch = f"factory/{run_id}"
     ref = _branch_ref(repo, branch)
     index_dir = Path(tempfile.mkdtemp(prefix="dark-factory-index-"))
@@ -462,7 +591,7 @@ def create_review_branch(
 
         final_entries = _tree_entries(repo, commit)
         _validate_tree_paths(final_entries)
-        return {
+        result = {
             "branch": branch,
             "commit": commit,
             "revision": base_commit,
@@ -472,8 +601,163 @@ def create_review_branch(
                 edit["path"] for edit in normalized if edit["content"] is None
             ),
         }
+        if self_host is not None:
+            result["delta_sha256"] = scoped_delta_digest(normalized)
+        return result
     finally:
         shutil.rmtree(index_dir, ignore_errors=True)
+
+
+def check_scoped_branch(
+    repo: Repository,
+    revision: str,
+    run_id: str,
+    branch_result: dict[str, Any],
+    edits: list[dict[str, Any]],
+    grant: self_host_policy.Grant,
+) -> dict[str, Any]:
+    """Recheck the exact approved delta against the committed review branch."""
+    if not isinstance(repo, Repository):
+        raise BranchError("repo must be a Repository")
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        raise BranchError("run_id must be 32 lowercase hexadecimal characters")
+    if not isinstance(branch_result, dict):
+        raise BranchError("branch_result must be a mapping")
+    normalized = validate_edits(repo, revision, edits, self_host=grant)
+    base_commit = _resolve_revision(repo, revision)
+    if base_commit != grant.base_revision:
+        raise BranchError("Scoped branch revision differs from the granted base")
+    branch_name = f"factory/{run_id}"
+    ref = _branch_ref(repo, branch_name)
+    commit = branch_result.get("commit")
+    if (
+        branch_result.get("branch") != branch_name
+        or branch_result.get("revision") != base_commit
+        or not isinstance(commit, str)
+        or not _OID_RE.fullmatch(commit)
+        or _ref_oid(repo, ref) != commit
+    ):
+        raise BranchError("Scoped branch result does not identify the pinned review branch")
+    parent, tree = _commit_parent_and_tree(repo, commit)
+    if parent != base_commit or branch_result.get("tree") != tree:
+        raise BranchError("Scoped branch has a mismatched parent or tree")
+
+    base_entries = _tree_entries(repo, base_commit)
+    final_entries = _tree_entries(repo, commit)
+    _validate_tree_paths(final_entries)
+    expected_records = scoped_delta_records(normalized)
+    expected_paths = {item["path"] for item in expected_records}
+    changed_paths = {
+        path
+        for path in set(base_entries) | set(final_entries)
+        if base_entries.get(path) != final_entries.get(path)
+    }
+    if changed_paths != expected_paths:
+        raise BranchError("Scoped review branch contains an unapproved added, changed, or deleted path")
+    total_bytes = 0
+    actual_records = []
+    for path in sorted(changed_paths):
+        entry = final_entries.get(path)
+        if entry is None:
+            raise BranchError("Scoped review branch cannot delete a file")
+        mode, kind, blob_id, size = entry
+        if mode not in {"100644", "100755"} or kind != "blob" or size is None:
+            raise BranchError("Scoped review branch contains a non-regular file")
+        if size > MAX_EDIT_BLOB_BYTES:
+            raise BranchError("Scoped review branch edit exceeds the per-file byte limit")
+        total_bytes += size
+        if total_bytes > MAX_EDIT_TOTAL_BYTES:
+            raise BranchError("Scoped review branch exceeds the total byte limit")
+        raw = _git(repo, "cat-file", "blob", blob_id).stdout
+        if len(raw) != size:
+            raise BranchError("Scoped review blob size does not match its tree entry")
+        try:
+            content = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise BranchError("Scoped review branch contains a non-UTF-8 blob") from exc
+        if sources._contains_obvious_secret(content):
+            raise BranchError(f"Scoped review branch contains a secret pattern: {path!r}")
+        actual_records.append(
+            {
+                "path": path,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "size": len(raw),
+                "mode": mode,
+            }
+        )
+    actual_records.sort(key=lambda item: item["path"])
+    if actual_records != expected_records:
+        raise BranchError("Scoped review branch bytes or modes differ from the approved edits")
+    expected_digest = scoped_delta_digest(normalized)
+    if branch_result.get("delta_sha256") != expected_digest:
+        raise BranchError("Scoped branch result has a mismatched approved delta digest")
+    expected_fingerprints = _file_fingerprints(repo, final_entries, expected_paths)
+    if branch_result.get("edits") != expected_fingerprints or branch_result.get("deleted_paths") != []:
+        raise BranchError("Scoped branch result metadata does not match the committed delta")
+    return {
+        "revision": base_commit,
+        "commit": commit,
+        "tree": tree,
+        "delta_sha256": expected_digest,
+        "edits": actual_records,
+    }
+
+
+def scoped_source_context(
+    repo: Repository,
+    revision: str,
+    grant: self_host_policy.Grant,
+    *,
+    max_bytes: int,
+) -> list[dict[str, Any]]:
+    """Read only the grant's pinned regular UTF-8 blobs, within a byte cap."""
+    if not isinstance(repo, Repository):
+        raise BranchError("repo must be a Repository")
+    if not isinstance(grant, self_host_policy.Grant):
+        raise BranchError("grant must be a loaded Grant")
+    if (
+        not isinstance(max_bytes, int)
+        or isinstance(max_bytes, bool)
+        or max_bytes < 1
+        or max_bytes > MAX_EDIT_TOTAL_BYTES
+    ):
+        raise BranchError("max_bytes must be a positive bounded integer")
+    try:
+        grant.check(repo, revision)
+    except self_host_policy.SelfHostError as exc:
+        raise BranchError(str(exc)) from exc
+    commit = _resolve_revision(repo, revision)
+    entries = _tree_entries(repo, commit)
+    result: list[dict[str, Any]] = []
+    total_bytes = 0
+    for path in grant.paths:
+        if _scoped_hard_denied(path):
+            raise BranchError(f"Grant includes a hard-denied context path: {path!r}")
+        entry = entries.get(path)
+        if entry is None:
+            if path in _SELF_HOST_MODULE_PATHS:
+                raise BranchError("Granted self-host module is absent from the pinned revision")
+            result.append({"path": path, "blob": None, "content": None})
+            continue
+        mode, kind, blob_id, size = entry
+        if mode not in {"100644", "100755"} or kind != "blob" or size is None:
+            raise BranchError(f"Granted context path is not a regular blob: {path!r}")
+        if size > MAX_EDIT_BLOB_BYTES:
+            raise BranchError(f"Granted context blob exceeds the per-file limit: {path!r}")
+        total_bytes += size
+        if total_bytes > max_bytes:
+            raise BranchError("Granted context exceeds max_bytes")
+        raw = _git(repo, "cat-file", "blob", blob_id).stdout
+        if len(raw) != size:
+            raise BranchError("Granted context blob size does not match its tree entry")
+        try:
+            content = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise BranchError(f"Granted context blob is not UTF-8 text: {path!r}") from exc
+        if sources._contains_obvious_secret(content):
+            raise BranchError(f"Granted context contains a secret pattern: {path!r}")
+        result.append({"path": path, "blob": blob_id, "content": content})
+    return result
 
 
 def _validate_export_tree(
@@ -516,7 +800,12 @@ def _validate_export_tree(
 
 
 def export_snapshot(
-    repo: Repository, branch_result: dict[str, Any], destination: Path
+    repo: Repository,
+    branch_result: dict[str, Any],
+    destination: Path,
+    *,
+    self_host: self_host_policy.Grant | None = None,
+    expected_edits: list[dict[str, Any]] | None = None,
 ) -> Path:
     """Export the verified committed review branch into a new directory.
 
@@ -532,6 +821,23 @@ def export_snapshot(
         raise BranchError("branch_result must be a mapping")
     if not isinstance(destination, Path) or not destination.is_absolute():
         raise BranchError("destination must be an absolute pathlib.Path")
+    if self_host is None:
+        if expected_edits is not None:
+            raise BranchError("expected_edits requires a self-host grant")
+    else:
+        if expected_edits is None:
+            raise BranchError("Scoped snapshot export requires the approved expected_edits")
+        scoped_branch_name = branch_result.get("branch")
+        if not isinstance(scoped_branch_name, str) or not _BRANCH_RE.fullmatch(scoped_branch_name):
+            raise BranchError("Scoped snapshot branch name is invalid")
+        check_scoped_branch(
+            repo,
+            branch_result.get("revision"),
+            scoped_branch_name.split("/", 1)[1],
+            branch_result,
+            expected_edits,
+            self_host,
+        )
     branch = branch_result.get("branch")
     branch_ref = _branch_ref(repo, branch)
     revision = branch_result.get("revision")

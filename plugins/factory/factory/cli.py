@@ -83,6 +83,16 @@ def _add_recipe(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_self_host_grant(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
+    parser.add_argument(
+        "--self-host-grant",
+        type=Path,
+        required=required,
+        metavar="ABS",
+        help="explicit external self-host grant JSON (absolute path)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="factory", description="Run a local, gated factory workflow.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -93,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--issue", help="exact issue reference to bind after analysis")
     start.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
     _add_recipe(start)
+    _add_self_host_grant(start)
     start.add_argument("--through", choices=STAGES, help="run through this stage (inclusive)")
     _add_consent(start)
 
@@ -101,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(stage)
     _add_run(stage, required=False)
     _add_recipe(stage)
+    _add_self_host_grant(stage)
     _add_consent(stage)
 
     issue = commands.add_parser("issue", help="bind one issue and resume the workflow")
@@ -109,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     issue.add_argument("--issue", required=True, help="exact issue reference")
     issue.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
     _add_recipe(issue)
+    _add_self_host_grant(issue)
     issue.add_argument("--through", choices=STAGES, help="resume through this stage (inclusive)")
     issue.add_argument(
         "--allow-model-data",
@@ -134,17 +147,38 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(serve)
     _add_run(serve)
     _add_recipe(serve)
+    _add_self_host_grant(serve)
     serve.add_argument("--port", type=_port, default=0, help="loopback port (0 chooses an ephemeral port)")
+
+    self_host = commands.add_parser("self-host", help="inspect the verified self-host runner")
+    self_host_commands = self_host.add_subparsers(dest="self_host_command", required=True)
+    self_host_commands.add_parser("identity", help="show the current runner fingerprint")
+    receipt = self_host_commands.add_parser("receipt", help="verify a completed scoped run")
+    _add_repo(receipt)
+    _add_run(receipt)
+    _add_self_host_grant(receipt, required=True)
+    receipt.add_argument(
+        "--recipe",
+        type=Path,
+        required=True,
+        help="operator-authored pinned preview recipe JSON",
+    )
 
     return parser
 
 
-def _default_factory_factory(repo: Repository, agents: CodexAgents, recipe: dict[str, Any] | None):
+def _default_factory_factory(
+    repo: Repository,
+    agents: CodexAgents,
+    recipe: dict[str, Any] | None,
+    *,
+    self_host: Any | None = None,
+):
     # Lazy import keeps help and argument validation independent of the workflow
     # implementation and also makes the factory dependency directly injectable.
     from .workflow import Factory
 
-    return Factory(repo, agents, recipe=recipe)
+    return Factory(repo, agents, recipe=recipe, self_host=self_host)
 
 
 def _preflight_issue(repo: Repository, reference: str, fixture: Path | None) -> None:
@@ -160,12 +194,14 @@ def _preflight_issue(repo: Repository, reference: str, fixture: Path | None) -> 
         raise sources.SourceError("Live issue lookup requires a GitHub origin")
 
 
-def _load_inputs(args: argparse.Namespace) -> tuple[Repository, dict[str, Any] | None]:
+def _load_inputs(
+    args: argparse.Namespace, *, preflight_issue: bool = True
+) -> tuple[Repository, dict[str, Any] | None]:
     repo = Repository(args.repo)
     recipe = load_recipe(args.recipe, repo.root) if getattr(args, "recipe", None) else None
-    if getattr(args, "issue", None):
+    if getattr(args, "issue", None) and preflight_issue:
         _preflight_issue(repo, args.issue, getattr(args, "issue_fixture", None))
-    elif getattr(args, "issue_fixture", None):
+    elif getattr(args, "issue_fixture", None) and not getattr(args, "issue", None):
         raise ValueError("--issue-fixture requires --issue")
     return repo, recipe
 
@@ -175,10 +211,55 @@ def _factory(
     repo: Repository,
     recipe: dict[str, Any] | None,
     factory_factory: Callable[..., Any] | None,
+    self_host: Any | None = None,
 ) -> Any:
     builder = factory_factory or _default_factory_factory
     agents = CodexAgents(bool(getattr(args, "allow_model_data", False)))
-    return builder(repo, agents, recipe)
+    if self_host is None:
+        # Keep the established injectable factory ABI for ordinary runs.
+        return builder(repo, agents, recipe)
+    return builder(repo, agents, recipe, self_host=self_host)
+
+
+def _load_scoped_inputs(args: argparse.Namespace) -> tuple[Repository, dict[str, Any], Any]:
+    """Load and validate scoped inputs before any run or issue mutation."""
+    grant_path = getattr(args, "self_host_grant", None)
+    if not isinstance(grant_path, Path) or not grant_path.is_absolute():
+        raise ValueError("--self-host-grant must be an absolute path")
+    if getattr(args, "recipe", None) is None:
+        raise ValueError("--recipe is required with --self-host-grant")
+    repo = Repository(args.repo)
+    from . import self_host
+    from .workflow import validate_self_host_recipe
+
+    grant = self_host.load_grant(grant_path, repo)
+    grant.check(repo, repo.revision)
+    recipe = load_recipe(args.recipe, repo.root)
+    validate_self_host_recipe(recipe, grant)
+    reference = getattr(args, "issue", None)
+    if reference:
+        if reference != grant.issue:
+            raise ValueError("Issue reference does not match the self-host grant")
+        issue = sources.read_issue(repo, reference, getattr(args, "issue_fixture", None))
+        if (
+            self_host.issue_reference(issue) != grant.issue
+            or self_host.issue_digest(issue, grant.base_revision) != grant.issue_sha256
+        ):
+            raise ValueError("Approved issue content does not match the self-host grant")
+    elif getattr(args, "issue_fixture", None):
+        raise ValueError("--issue-fixture requires --issue")
+    return repo, recipe, grant
+
+
+def _receipt_factory(repo: Repository, recipe: dict[str, Any], grant: Any) -> Any:
+    from .workflow import Factory
+
+    class _NoModelAgents:
+        @staticmethod
+        def respond(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("Self-host receipt verification must not invoke model agents")
+
+    return Factory(repo, _NoModelAgents(), recipe=recipe, self_host=grant)
 
 
 def _safe_issue(issue: Any) -> dict[str, Any] | None:
@@ -600,10 +681,74 @@ def _stage_summary(factory: Any, run_id: str, stage: str) -> dict[str, Any]:
     return result
 
 
+def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
+    """Whitelist evidence fields returned by read-only scoped receipt verification."""
+    if not isinstance(value, dict):
+        raise ValueError("Factory returned invalid self-host receipt evidence")
+    allowed = {
+        "schema_version",
+        "run_id",
+        "base_revision",
+        "commit",
+        "tree",
+        "delta_sha256",
+        "scope_sha256",
+        "issue_sha256",
+        "recipe_sha256",
+        "snapshot_sha256",
+        "runner_sha256",
+        "image_id",
+    }
+    result: dict[str, Any] = {}
+    for key in allowed:
+        item = value.get(key)
+        if key == "schema_version" and type(item) is int and item == 1:
+            result[key] = item
+        elif key == "run_id" and isinstance(item, str) and _RUN_ID_RE.fullmatch(item):
+            result[key] = item
+        elif key in {"base_revision", "commit", "tree"} and isinstance(item, str) and _OBJECT_ID_RE.fullmatch(item):
+            result[key] = item
+        elif key.endswith("_sha256") and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item):
+            result[key] = item
+        elif key == "image_id" and isinstance(item, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", item):
+            result[key] = item
+    if set(result) != allowed:
+        raise ValueError("Factory returned incomplete self-host receipt evidence")
+    checks = value.get("verify_checks")
+    if not isinstance(checks, list) or not checks or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("id"), str)
+        or not _STATUS_ID_RE.fullmatch(item["id"])
+        or item.get("passed") is not True
+        for item in checks
+    ):
+        raise ValueError("Factory returned invalid self-host verification checks")
+    result["verify_checks"] = [
+        {"id": item["id"], "passed": True} for item in checks
+    ]
+    return result
+
+
 def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
     run_id: str | None = getattr(args, "run", None)
     current_stage: str | None = args.phase if args.command == "stage" else None
     try:
+        if args.command == "self-host":
+            from . import self_host
+
+            if args.self_host_command == "identity":
+                runner_sha256 = self_host.runner_sha256()
+                if not isinstance(runner_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", runner_sha256):
+                    raise ValueError("Verified runner fingerprint is invalid")
+                _emit({"runner_sha256": runner_sha256})
+                return 0
+            if args.self_host_command == "receipt":
+                repo, recipe, grant = _load_scoped_inputs(args)
+                factory = _receipt_factory(repo, recipe, grant)
+                _emit({"receipt": _safe_self_host_receipt(factory.self_host_receipt(run_id))})
+                return 0
+            raise ValueError("Unsupported self-host command")
+
         if args.command == "stage" and args.phase != "analyze" and run_id is None:
             raise ValueError("--run is required unless stage is analyze")
         if args.command == "issue" and args.through is not None and not args.allow_model_data:
@@ -615,7 +760,11 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
         if args.command == "stage" and args.phase == "preview" and args.recipe is None:
             raise ValueError("--recipe is required for the preview stage")
 
-        repo, recipe = _load_inputs(args)
+        scoped_grant = None
+        if getattr(args, "self_host_grant", None) is not None:
+            repo, recipe, scoped_grant = _load_scoped_inputs(args)
+        else:
+            repo, recipe = _load_inputs(args)
         if (
             args.command == "start"
             and args.issue
@@ -630,7 +779,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             and recipe is None
         ):
             raise ValueError("--recipe is required when running through preview or later")
-        factory = _factory(args, repo, recipe, factory_factory)
+        factory = _factory(args, repo, recipe, factory_factory, self_host=scoped_grant)
 
         if args.command == "start":
             current_stage = "analyze"

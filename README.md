@@ -4,7 +4,7 @@ dark-factoryは、チケットを起点に、既存システムの調査、要�
 
 ## 現在の実装
 
-v0.1.1では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
+v0.2.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
 
 既存ソースの調査は開始時に固定したGitコミットから行い、Python import、Markdownリンク、対応するwiki linkから得た関係をsource graphに記録します。provenanceの許可済みmethod/classificationは `python-import`/`INFERRED`、`markdown-link`/`EXTRACTED`、`markdown-directory-index`/`INFERRED`、`markdown-wiki-path`/`EXTRACTED`、`markdown-wiki-resolution`/`INFERRED` です。拡張子付きの相対pathがlink元からのpathとして一致した場合は `EXTRACTED`、拡張子なしpathまたは直接一致しないbare filenameが一意に解決した場合は `INFERRED` とします。解決できない名前や複数候補に当たる名前からはedgeを作りません。対応するsyntaxは `[[path]]`、`[[path|alias]]`、`[[path#fragment]]` に限り、aliasとfragmentはファイル全体に対応付け、見出し単位のnodeは作りません。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
 
@@ -34,7 +34,7 @@ codex plugin add factory@dark-factory
 python3 scripts/package_factory.py
 ```
 
-出力先は `dist/factory-0.1.1.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
+出力先は `dist/factory-0.2.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
 
 pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
 
@@ -84,6 +84,44 @@ python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_
 ```
 
 graph queryの新規graph結果には `graph_schema_version: 2` と、edgeごとの許可済み `evidence.provenance` が含まれます。`graph export` 自体の `schema_version` は1です。旧形式の承認済みgraphではqueryは元の結果形を保って `graph_schema_version` を省き、exportは `graph_schema_version: 1` を示します。どちらも保存時に存在しなかったprovenanceは補いません。
+
+## Self-hostの操作
+
+対象repositoryの外にある信頼済みworking directoryから、導入済みのrunnerを実行してください。`factory self-host identity` はactive runnerの `runner_sha256` だけを表示します。`factory self-host receipt --repo PATH --run RUN --self-host-grant ABS --recipe PATH` は完了済みrunを読み取り専用で検証し、結果を表示します。receiptはインストールを行いません。
+
+Scoped operationには、次の10キーだけを持つJSON grantを作成します。`paths`には1〜12件のcase-sensitiveなrepository相対pathを指定します。hard-deny対象はpathをgrantに記載しても拒否されます。
+
+```json
+{
+  "schema_version": 1,
+  "repo_root": "/absolute/canonical/worktree/path",
+  "git_common_dir": "/absolute/canonical/git/common/path",
+  "base_revision": "<full Git object ID>",
+  "issue": "owner/repository#123",
+  "issue_sha256": "<64 lowercase hex>",
+  "paths": ["README.md"],
+  "runner_sha256": "<64 lowercase hex>",
+  "recipe_sha256": "<64 lowercase hex>",
+  "image_id": "sha256:<64 lowercase hex>"
+}
+```
+
+`base_revision`はfull object IDです。`issue_sha256`はそのbase、canonical repository/issue number、title、bodyを結びます。`issue`とそのdigestは導入済みtrusted runnerの `factory.self_host.issue_reference(issue)` と `factory.self_host.issue_digest(issue, base_revision)`、`runner_sha256`は `factory self-host identity` の出力または同じrunnerの `factory.self_host.runner_sha256()` を使います。recipe digestは導入済みrunnerの `factory.preview.normalize_recipe(recipe)` の戻り値を次のcanonical JSON形式でUTF-8化してSHA-256を計算します。
+
+```python
+from factory import preview
+import hashlib, json
+
+normalized = preview.normalize_recipe(recipe)
+recipe_sha256 = hashlib.sha256(
+    json.dumps(normalized, ensure_ascii=False, allow_nan=False,
+               sort_keys=True, separators=(",", ":")).encode("utf-8")
+).hexdigest()
+```
+
+`image_id`はnormalized recipeに指定するimmutableな `sha256:<64 lowercase hex>` と一致させます。
+
+grantはtarget checkoutとGit common directoryの外に置くcaller-owned regular fileとし、symlinkでなく、group/world writableにせず、16 KiB以下にします。Scoped operationでは `start`、`stage`、`issue`、`serve` に絶対pathの `--self-host-grant ABS` とoperator作成の `--recipe PATH` を渡します。既存CLIで必要な `--allow-model-data` の許可も引き続き必要です。
 
 ## Preview recipeの例
 
