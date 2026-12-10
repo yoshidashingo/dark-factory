@@ -1,12 +1,12 @@
 # dark-factory
 
-dark-factoryは、チケットを起点に、既存システムの調査、要求と仕様の整理、実装、独立レビュー、ローカル検証までを進めるAIソフトウェアファクトリーの実装プロジェクトです。現在は固定したGitコミットに含まれるファイルをnodeとし、Python importとMarkdown相対linkから根拠付きedgeを作るsource graphを実装しています。業務ルールやサービス全体の知識を長期保存するナレッジグラフ、各種開発サービスとの連携は今後の目標です。
+dark-factoryは、チケットを起点に、既存システムの調査、要求と仕様の整理、実装、独立レビュー、ローカル検証までを進めるAIソフトウェアファクトリーの実装プロジェクトです。現在は固定したGitコミットに含まれるファイルをnodeとし、Python import、Markdownリンク、限定した`[[path]]`形式のwiki linkから根拠付きedgeを作るsource graphを実装しています。業務ルールやサービス全体の知識を長期保存するナレッジグラフ、各種開発サービスとの連携は今後の目標です。
 
 ## 現在の実装
 
-v0.1.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
+v0.1.1では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
 
-既存ソースの調査は開始時に固定したGitコミットから行い、コミット済みファイルと、Python importまたはMarkdown相対linkから推定した関係をsource graphに記録します。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
+既存ソースの調査は開始時に固定したGitコミットから行い、Python import、Markdownリンク、対応するwiki linkから得た関係をsource graphに記録します。provenanceの許可済みmethod/classificationは `python-import`/`INFERRED`、`markdown-link`/`EXTRACTED`、`markdown-directory-index`/`INFERRED`、`markdown-wiki-path`/`EXTRACTED`、`markdown-wiki-resolution`/`INFERRED` です。拡張子付きの相対pathがlink元からのpathとして一致した場合は `EXTRACTED`、拡張子なしpathまたは直接一致しないbare filenameが一意に解決した場合は `INFERRED` とします。解決できない名前や複数候補に当たる名前からはedgeを作りません。対応するsyntaxは `[[path]]`、`[[path|alias]]`、`[[path#fragment]]` に限り、aliasとfragmentはファイル全体に対応付け、見出し単位のnodeは作りません。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
 
 モデルへ段階データを送る `start`、`stage`、再開用の `issue --through` では、`--allow-model-data` による明示的な許可が必要です。issueをbindするだけの`issue`はこの許可を必要とせず、model requestも行いません。送信するのは各段階に必要な範囲のデータです。プレビューには対象リポジトリの外に置いたoperator recipeを使います。trusted local Docker上でrecipeのイメージを検査して実際のimage IDを固定し、レビュー済みsnapshotだけをread-onlyでマウントしたネットワークなしのcontainerを起動します。
 
@@ -34,7 +34,7 @@ codex plugin add factory@dark-factory
 python3 scripts/package_factory.py
 ```
 
-出力先は `dist/factory-0.1.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
+出力先は `dist/factory-0.1.1.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
 
 pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
 
@@ -73,14 +73,17 @@ python3 plugins/factory/bin/factory start \
   --allow-model-data
 ```
 
-`stage` は1段階を直接実行し、`status` は安全に絞ったrun状態を表示します。`graph query` は固定コミットに基づくsource graphを検索します。`serve` は検証済みの同じsnapshotをloopbackで提供し、終了時にcontainerを停止・削除します。
+`stage` は1段階を直接実行し、`status` は安全に絞ったrun状態を表示します。`graph query` は固定コミットに基づくsource graphを検索します。`graph export` はレビュー済みgraphを決定的なJSONとして出力します。出力にはrun ID、pinned revision、graph schema、件数、node/edgeのID・kind・相対path・blob/size、edgeのpinned locationと許可済みprovenanceだけを含みます。ソースexcerpt、evidence本文、issue、user、model情報、その他のartifact fieldsは含めません。`serve` は検証済みの同じsnapshotをloopbackで提供し、終了時にcontainerを停止・削除します。
 
 ```sh
 python3 plugins/factory/bin/factory stage verify --repo /path/to/application --run RUN_ID --allow-model-data
 python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
 python3 plugins/factory/bin/factory graph query "payment" --repo /path/to/application --run RUN_ID
+python3 plugins/factory/bin/factory graph export --repo /path/to/application --run RUN_ID
 python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_ID
 ```
+
+graph queryの新規graph結果には `graph_schema_version: 2` と、edgeごとの許可済み `evidence.provenance` が含まれます。`graph export` 自体の `schema_version` は1です。旧形式の承認済みgraphではqueryは元の結果形を保って `graph_schema_version` を省き、exportは `graph_schema_version: 1` を示します。どちらも保存時に存在しなかったprovenanceは補いません。
 
 ## Preview recipeの例
 

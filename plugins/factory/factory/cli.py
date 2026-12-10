@@ -18,6 +18,7 @@ from .state import STAGES
 
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
 _STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 _MAX_QUERY_EDGES_PER_HIT = 50
@@ -119,12 +120,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(status)
     _add_run(status)
 
-    graph = commands.add_parser("graph", help="query a run's pinned source graph")
+    graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
     query = graph_commands.add_parser("query", help="find files and evidence edges")
     query.add_argument("term")
     _add_repo(query)
     _add_run(query)
+    export = graph_commands.add_parser("export", help="export reviewed graph metadata as JSON")
+    _add_repo(export)
+    _add_run(export)
 
     serve = commands.add_parser("serve", help="serve a verified local review preview")
     _add_repo(serve)
@@ -354,6 +358,9 @@ def _safe_query(value: Any) -> dict[str, Any]:
         item = value.get(key)
         if isinstance(item, (str, int)) and not isinstance(item, bool):
             result[key] = item
+    graph_schema_version = value.get("graph_schema_version")
+    if type(graph_schema_version) is int and graph_schema_version in {1, sources.GRAPH_SCHEMA_VERSION}:
+        result["graph_schema_version"] = graph_schema_version
     hits = value.get("hits")
     safe_hits: list[dict[str, Any]] = []
     if isinstance(hits, list):
@@ -381,6 +388,10 @@ def _safe_query(value: Any) -> dict[str, Any]:
                             item = evidence.get(key)
                             if isinstance(item, (str, int)) and not isinstance(item, bool):
                                 safe_evidence[key] = item
+                        raw_provenance = evidence.get("provenance")
+                        provenance = sources.graph_provenance(raw_provenance)
+                        if provenance is not None and set(raw_provenance) == {"classification", "method"}:
+                            safe_evidence["provenance"] = provenance
                     safe_edges.append(
                         {
                             key: edge[key]
@@ -399,6 +410,162 @@ def _safe_query(value: Any) -> dict[str, Any]:
     result["hits"] = safe_hits
     result["hit_count"] = len(safe_hits)
     return result
+
+
+def _valid_graph_export_path(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or len(value) > 4_096
+        or not sources._safe_relative_path(value)
+        or any(ord(char) < 32 for char in value)
+    ):
+        return False
+    return all(not sources._windows_component_violations(part) for part in value.split("/"))
+
+
+def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
+    """Validate and project a reviewed graph to stable metadata-only JSON."""
+    if not isinstance(value, dict) or not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError("Factory returned invalid graph export data")
+
+    graph_schema_version = value.get("schema_version")
+    if graph_schema_version is None and "schema_version" not in value:
+        graph_schema_version = 1
+        expected_keys = {"revision", "nodes", "edges", "summary", "producer"}
+    elif type(graph_schema_version) is int and graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
+    else:
+        raise ValueError("Factory returned an unsupported graph schema")
+    if (
+        set(value) != expected_keys
+        or value.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
+    ):
+        raise ValueError("Factory returned an invalid reviewed graph artifact")
+
+    revision = value.get("revision")
+    summary = value.get("summary")
+    nodes = value.get("nodes")
+    edges = value.get("edges")
+    if not isinstance(revision, str) or not _OBJECT_ID_RE.fullmatch(revision):
+        raise ValueError("Factory returned an invalid graph revision")
+    if (
+        not isinstance(summary, dict)
+        or set(summary) != {"node_count", "edge_count", "omitted_edges"}
+        or not isinstance(nodes, list)
+        or not isinstance(edges, list)
+        or len(nodes) > sources.MAX_SOURCE_FILES
+        or len(edges) > sources.MAX_GRAPH_EDGES
+    ):
+        raise ValueError("Factory returned invalid graph counts or collections")
+    safe_summary: dict[str, int] = {}
+    for key in ("node_count", "edge_count", "omitted_edges"):
+        count = summary.get(key)
+        if type(count) is not int or not 0 <= count <= 2_147_483_647:
+            raise ValueError("Factory returned invalid graph counts")
+        safe_summary[key] = count
+    if safe_summary["node_count"] != len(nodes) or safe_summary["edge_count"] != len(edges):
+        raise ValueError("Factory graph counts do not match the graph collections")
+
+    node_ids: set[str] = set()
+    node_paths: set[str] = set()
+    safe_nodes: list[dict[str, Any]] = []
+    required_node_keys = {"id", "kind", "path", "revision", "blob", "size", "excerpt"}
+    for node in nodes:
+        if not isinstance(node, dict) or set(node) != required_node_keys:
+            raise ValueError("Factory returned an invalid graph node")
+        path = node.get("path")
+        node_id = node.get("id")
+        blob = node.get("blob")
+        size = node.get("size")
+        excerpt = node.get("excerpt")
+        if (
+            not _valid_graph_export_path(path)
+            or not isinstance(node_id, str)
+            or node_id != "file:" + path
+            or node.get("kind") != "file"
+            or node.get("revision") != revision
+            or not isinstance(blob, str)
+            or not _OBJECT_ID_RE.fullmatch(blob)
+            or type(size) is not int
+            or not 0 <= size <= sources.MAX_BLOB_BYTES
+            or not isinstance(excerpt, str)
+            or len(excerpt) > sources.MAX_EXCERPT_CHARS
+            or node_id in node_ids
+            or path in node_paths
+        ):
+            raise ValueError("Factory returned an invalid graph node")
+        node_ids.add(node_id)
+        node_paths.add(path)
+        safe_nodes.append(
+            {"id": node_id, "kind": "file", "path": path, "blob": blob, "size": size}
+        )
+
+    safe_edges: list[dict[str, Any]] = []
+    edge_ids: set[str] = set()
+    expected_edge_keys = {"id", "kind", "source", "target", "revision", "evidence"}
+    expected_evidence_keys = {"revision", "path", "line", "text"}
+    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        expected_evidence_keys.add("provenance")
+    for edge in edges:
+        if not isinstance(edge, dict) or set(edge) != expected_edge_keys:
+            raise ValueError("Factory returned an invalid graph edge")
+        evidence = edge.get("evidence")
+        if not isinstance(evidence, dict) or set(evidence) != expected_evidence_keys:
+            raise ValueError("Factory returned invalid graph evidence")
+        source_id = edge.get("source")
+        target_id = edge.get("target")
+        kind = edge.get("kind")
+        evidence_path = evidence.get("path")
+        line = evidence.get("line")
+        text_value = evidence.get("text")
+        if (
+            not isinstance(edge.get("id"), str)
+            or not _EDGE_ID_RE.fullmatch(edge["id"])
+            or edge["id"] in edge_ids
+            or not isinstance(kind, str)
+            or kind not in {"imports", "tests", "documents"}
+            or not isinstance(source_id, str)
+            or not isinstance(target_id, str)
+            or source_id not in node_ids
+            or target_id not in node_ids
+            or edge.get("revision") != revision
+            or evidence.get("revision") != revision
+            or not _valid_graph_export_path(evidence_path)
+            or evidence_path != source_id.removeprefix("file:")
+            or type(line) is not int
+            or line < 1
+            or not isinstance(text_value, str)
+            or len(text_value) > 500
+        ):
+            raise ValueError("Factory returned an invalid graph edge")
+        safe_evidence: dict[str, Any] = {"revision": revision, "path": evidence_path, "line": line}
+        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+            raw_provenance = evidence.get("provenance")
+            provenance = sources.graph_provenance(raw_provenance)
+            if provenance is None or set(raw_provenance) != {"classification", "method"}:
+                raise ValueError("Factory returned invalid graph provenance")
+            safe_evidence["provenance"] = provenance
+        edge_ids.add(edge["id"])
+        safe_edges.append(
+            {
+                "id": edge["id"],
+                "kind": kind,
+                "source": source_id,
+                "target": target_id,
+                "revision": revision,
+                "evidence": safe_evidence,
+            }
+        )
+
+    return {
+        "schema_version": 1,
+        "graph_schema_version": graph_schema_version,
+        "run_id": run_id,
+        "revision": revision,
+        "summary": safe_summary,
+        "nodes": safe_nodes,
+        "edges": safe_edges,
+    }
 
 
 def _emit(value: Any, stream: Any = None) -> None:
@@ -563,6 +730,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
 
         if args.command == "graph" and args.graph_command == "query":
             _emit({"run_id": run_id, "query": _safe_query(factory.query(run_id, args.term))})
+            return 0
+
+        if args.command == "graph" and args.graph_command == "export":
+            _emit(_safe_graph_export(factory.export_graph(run_id), run_id))
             return 0
 
         if args.command == "serve":

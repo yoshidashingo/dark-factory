@@ -26,6 +26,8 @@ MAX_ISSUE_CHARS = 4_000
 MAX_CONTEXT_FILES = 8
 MAX_CONTEXT_EXCERPT_CHARS = 2_000
 MAX_REVIEW_FILES = 12
+MAX_REVIEW_EDGES = 24
+MAX_REVIEW_INVENTORY_FILES = 64
 MAX_REVIEW_EDIT_BYTES = 256_000
 MAX_REPORT_BYTES = 128_000
 _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -299,50 +301,252 @@ def _source_context(
     return selected
 
 
+def _bounded_review_collection(
+    items: list[dict[str, Any]],
+    limit: int,
+    *,
+    total: int | None = None,
+    max_bytes: int = MAX_REVIEW_EDIT_BYTES,
+) -> dict[str, Any]:
+    selected: list[dict[str, Any]] = []
+    for item in items:
+        if len(selected) >= limit:
+            break
+        candidate = [*selected, item]
+        if len(_json_text(candidate).encode("utf-8")) > max_bytes:
+            break
+        selected.append(item)
+    total = len(items) if total is None else total
+    omitted = total - len(selected)
+    return {
+        "total": total,
+        "shown": len(selected),
+        "omitted": omitted,
+        "truncated": omitted > 0,
+        "items": selected,
+    }
+
+
+def _review_count(value: Any, label: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise WorkflowError(f"{label} is not a valid nonnegative count")
+    return value
+
+
+def _validate_analysis_review_artifact(
+    artifact: dict[str, Any], pinned_revision: str
+) -> None:
+    if (
+        not isinstance(artifact, dict)
+        or artifact.get("revision") != pinned_revision
+        or not _OID_RE.fullmatch(pinned_revision)
+        or artifact.get("producer") != {"kind": "deterministic_source", "operation": "analyze"}
+        or set(artifact) != {"revision", "files", "summary", "path_validation", "producer"}
+    ):
+        raise WorkflowError("Analysis artifact does not match the pinned revision")
+    summary = artifact.get("summary")
+    files = artifact.get("files")
+    if not isinstance(summary, dict) or not isinstance(files, list) or len(files) > sources.MAX_SOURCE_FILES:
+        raise WorkflowError("Analysis artifact summary or file list is invalid")
+    included = _review_count(summary.get("included_files"), "Analysis included file count")
+    omitted = _review_count(summary.get("omitted_files"), "Analysis omitted file count")
+    tracked = _review_count(summary.get("tracked_entries"), "Analysis tracked entry count")
+    omissions = summary.get("omissions")
+    if included != len(files) or tracked != included + omitted or not isinstance(omissions, dict):
+        raise WorkflowError("Analysis file counts do not match the full artifact")
+    if sum(_review_count(count, "Analysis omission reason count") for count in omissions.values()) != omitted:
+        raise WorkflowError("Analysis omission counts do not match the full artifact")
+    audit = artifact.get("path_validation")
+    if not isinstance(audit, dict) or audit.get("revision") != pinned_revision:
+        raise WorkflowError("Path audit does not match the pinned revision")
+    if _review_count(audit.get("path_count"), "Path audit path count") != tracked:
+        raise WorkflowError("Path audit count does not match the pinned analysis")
+    violations, collisions = audit.get("violations"), audit.get("collisions")
+    if (
+        not isinstance(audit.get("valid"), bool)
+        or not isinstance(violations, list)
+        or not isinstance(collisions, list)
+        or any(not isinstance(item, dict) for item in [*violations, *collisions])
+        or audit["valid"] != (not violations and not collisions)
+    ):
+        raise WorkflowError("Path audit findings are inconsistent")
+
+
+def _validate_graph_review_artifact(
+    artifact: dict[str, Any], analysis: dict[str, Any], pinned_revision: str
+) -> None:
+    _validate_analysis_review_artifact(analysis, pinned_revision)
+    if (
+        not isinstance(artifact, dict)
+        or type(artifact.get("schema_version")) is not int
+        or artifact.get("schema_version") != sources.GRAPH_SCHEMA_VERSION
+        or artifact.get("revision") != pinned_revision
+        or artifact.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
+        or set(artifact)
+        != {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
+    ):
+        raise WorkflowError("Graph artifact does not match the pinned revision")
+    expected = sources.build_graph(analysis)
+    if artifact.get("summary") != expected["summary"]:
+        raise WorkflowError("Graph counts do not match deterministic graph construction")
+    if artifact.get("nodes") != expected["nodes"]:
+        raise WorkflowError("Graph nodes do not match the full pinned analysis")
+    if artifact.get("edges") != expected["edges"]:
+        raise WorkflowError("Graph endpoints or evidence do not match deterministic construction")
+
+
 def _review_summary(stage: str, artifact: dict[str, Any]) -> dict[str, Any]:
     if stage == "analyze":
         audit = artifact.get("path_validation", {})
+        source_summary = artifact.get("summary", {})
+        files = artifact.get("files", [])
+        inventory = [
+            {
+                "path": item.get("path"),
+                "blob": item.get("blob"),
+                "size": item.get("size"),
+                "excerpt_lines": item.get("excerpt_lines"),
+                "excerpt_truncated": item.get("excerpt_truncated", False),
+            }
+            for item in files
+            if isinstance(item, dict)
+        ]
+        file_details = [
+            {
+                "path": item.get("path"),
+                "blob": item.get("blob"),
+                "excerpt": item.get("excerpt", "")[:1_000],
+                "excerpt_truncated": item.get("excerpt_truncated", False)
+                or len(item.get("excerpt", "")) > 1_000,
+            }
+            for item in files
+            if isinstance(item, dict)
+        ]
+        violations = audit.get("violations", [])
+        collisions = audit.get("collisions", [])
+        review_source_summary = dict(source_summary)
+        omission_details = source_summary.get("omission_details", [])
+        review_source_summary["omission_details"] = _bounded_review_collection(
+            omission_details, 20
+        )
         return {
             "revision": artifact.get("revision"),
-            "summary": artifact.get("summary"),
+            "summary": review_source_summary,
+            "file_inventory": _bounded_review_collection(
+                inventory, MAX_REVIEW_INVENTORY_FILES
+            ),
+            "file_details": _bounded_review_collection(file_details, MAX_REVIEW_FILES),
             "path_validation": {
                 "valid": audit.get("valid"),
                 "path_count": audit.get("path_count"),
-                "violation_count": len(audit.get("violations", [])),
-                "violations": audit.get("violations", [])[:20],
-                "collision_count": len(audit.get("collisions", [])),
-                "collisions": audit.get("collisions", [])[:20],
+                "violations": _bounded_review_collection(violations, 20),
+                "collisions": _bounded_review_collection(collisions, 20),
             },
-            "files": [
-                {
-                    "path": item.get("path"),
-                    "blob": item.get("blob"),
-                    "excerpt": item.get("excerpt", "")[:1_000],
-                    "excerpt_truncated": item.get("excerpt_truncated", False),
-                }
-                for item in artifact.get("files", [])[:MAX_REVIEW_FILES]
-                if isinstance(item, dict)
-            ],
         }
     if stage == "graph":
+        nodes = artifact.get("nodes", [])
+        edges = artifact.get("edges", [])
+        node_by_id = {
+            item.get("id"): {
+                key: item[key]
+                for key in ("id", "kind", "path", "blob", "size")
+                if key in item
+            }
+            for item in nodes
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+        edge_sample: list[dict[str, Any]] = []
+        endpoint_ids: set[str] = set()
+        for item in edges:
+            if not isinstance(item, dict):
+                continue
+            source_id, target_id = item.get("source"), item.get("target")
+            if (
+                len(edge_sample) >= MAX_REVIEW_EDGES
+                or not isinstance(source_id, str)
+                or not isinstance(target_id, str)
+                or source_id not in node_by_id
+                or target_id not in node_by_id
+            ):
+                continue
+            candidate_ids = endpoint_ids | {source_id, target_id}
+            if len(candidate_ids) > MAX_REVIEW_FILES:
+                continue
+            candidate_endpoints = [
+                node_by_id[node_id]
+                for node_id in node_by_id
+                if node_id in candidate_ids
+            ]
+            evidence = item.get("evidence")
+            safe_evidence: dict[str, Any] = {}
+            if isinstance(evidence, dict):
+                for key in ("revision", "path", "line"):
+                    value = evidence.get(key)
+                    if isinstance(value, str) and len(value) <= 1_024:
+                        safe_evidence[key] = value
+                    elif isinstance(value, int) and not isinstance(value, bool):
+                        safe_evidence[key] = value
+                provenance = sources.graph_provenance(evidence.get("provenance"))
+                if provenance is not None:
+                    safe_evidence["provenance"] = provenance
+            candidate_edge = {
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "source": source_id,
+                "target": target_id,
+                "evidence": safe_evidence,
+            }
+            if len(_json_text(candidate_endpoints).encode("utf-8")) > MAX_REVIEW_EDIT_BYTES:
+                continue
+            if len(_json_text([*edge_sample, candidate_edge]).encode("utf-8")) > MAX_REVIEW_EDIT_BYTES:
+                continue
+            edge_sample.append(candidate_edge)
+            endpoint_ids = candidate_ids
+        node_sample = [item for node_id, item in node_by_id.items() if node_id in endpoint_ids]
+        if not node_sample:
+            for node_id, item in node_by_id.items():
+                candidate = [*node_sample, item]
+                if len(candidate) > MAX_REVIEW_FILES or len(
+                    _json_text(candidate).encode("utf-8")
+                ) > MAX_REVIEW_EDIT_BYTES:
+                    break
+                node_sample.append(item)
+        node_inventory = [
+            {
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "path": item.get("path"),
+                "blob": item.get("blob"),
+                "size": item.get("size"),
+            }
+            for item in nodes
+            if isinstance(item, dict)
+        ]
+        source_summary = artifact.get("summary", {})
+        summary = {
+            key: value
+            for key in ("node_count", "edge_count", "omitted_edges")
+            if isinstance(source_summary, dict)
+            and type(value := source_summary.get(key)) is int
+            and value >= 0
+        }
+        graph_schema_version = artifact.get("schema_version", 1)
+        if type(graph_schema_version) is not int or graph_schema_version not in {1, sources.GRAPH_SCHEMA_VERSION}:
+            graph_schema_version = None
         return {
             "revision": artifact.get("revision"),
-            "summary": artifact.get("summary"),
-            "nodes": [
-                {"id": item.get("id"), "path": item.get("path"), "blob": item.get("blob")}
-                for item in artifact.get("nodes", [])[:MAX_REVIEW_FILES]
-                if isinstance(item, dict)
-            ],
-            "edges": [
-                {
-                    "kind": item.get("kind"),
-                    "source": item.get("source"),
-                    "target": item.get("target"),
-                    "evidence": item.get("evidence"),
-                }
-                for item in artifact.get("edges", [])[:24]
-                if isinstance(item, dict)
-            ],
+            "graph_schema_version": graph_schema_version,
+            "summary": summary,
+            "node_inventory": _bounded_review_collection(
+                node_inventory, MAX_REVIEW_INVENTORY_FILES, total=len(nodes)
+            ),
+            "nodes": _bounded_review_collection(
+                node_sample, MAX_REVIEW_FILES, total=len(nodes)
+            ),
+            "edges": _bounded_review_collection(
+                edge_sample, MAX_REVIEW_EDGES, total=len(edges)
+            ),
+            "source_omitted_edges": summary.get("omitted_edges"),
         }
     if stage == "requirements":
         return {
@@ -600,12 +804,27 @@ class Factory:
             "report_path": str(report_path) if report_path.is_file() else None,
         }
 
-    def query(self, run_id: str, term: str) -> dict[str, Any]:
+    def _approved_graph(self, run_id: str) -> dict[str, Any]:
         graph = self.store.get_artifact(run_id, "graph")
+        pinned_revision = self.store.load(run_id).get("revision")
+        if (
+            not isinstance(pinned_revision, str)
+            or not _OID_RE.fullmatch(pinned_revision)
+            or graph.get("revision") != pinned_revision
+        ):
+            raise WorkflowError("Graph query does not match the pinned source revision")
+        return graph
+
+    def query(self, run_id: str, term: str) -> dict[str, Any]:
+        graph = self._approved_graph(run_id)
         result = sources.query_graph(graph, term)
-        if result.get("revision") != self.store.load(run_id)["revision"]:
+        if result.get("revision") != graph["revision"]:
             raise WorkflowError("Graph query does not match the pinned source revision")
         return result
+
+    def export_graph(self, run_id: str) -> dict[str, Any]:
+        """Return a reviewed graph only after its digest chain and pinned revision validate."""
+        return self._approved_graph(run_id)
 
     def serve(self, run_id: str, port: int = 0) -> dict[str, Any]:
         """Replay the exact verified snapshot in a foreground loopback session."""
@@ -1163,6 +1382,12 @@ class Factory:
     def _review(
         self, stage: str, artifact: dict[str, Any], state: dict[str, Any]
     ) -> dict[str, Any]:
+        if stage == "analyze":
+            _validate_analysis_review_artifact(artifact, state["revision"])
+        elif stage == "graph":
+            _validate_graph_review_artifact(
+                artifact, state["stages"]["analyze"]["artifact"], state["revision"]
+            )
         data = {
             "pinned_revision": state["revision"],
             "issue_identity": _safe_issue_identity(state.get("issue")),
@@ -1175,13 +1400,32 @@ class Factory:
                 "and do not quote source code or issue text."
             ),
         }
+        review_scope = {
+            "analyze": (
+                "Review scope: file_inventory is a bounded path/blob/size inventory; its total, shown, "
+                "omitted, and truncated fields describe coverage. file_details contains at most 12 "
+                "excerpt samples. Path audit findings are separately counted and sampled. Do not infer "
+                "the contents of omitted excerpts."
+            ),
+            "graph": (
+                "Review scope: node_inventory is a bounded metadata inventory. nodes and edges are a "
+                "bounded sample closed over every shown edge endpoint. Their total, shown, omitted, and "
+                "truncated fields describe the sample; source_omitted_edges reports graph-builder omissions. "
+                "The graph_schema_version identifies the graph format. Edge evidence contains only pinned "
+                "location metadata and allowlisted provenance; source excerpts and evidence text are omitted. "
+                "The full node/edge artifact, pinned bindings, counts, endpoints, and provenance were checked "
+                "against deterministic construction before this review. Independently assess the visible "
+                "evidence; do not claim to have inspected omitted edges."
+            ),
+        }.get(stage, "")
         response, reviewer = self._respond(
             stage,
             "reviewer",
             (
                 f"Independently review the {stage} artifact against its prerequisites and policy. "
                 "Return PASS only when the evidence supports the stage. Use concise evidence that "
-                "refers to IDs, digests, or checks rather than quoting input text."
+                "refers to IDs, digests, or checks rather than quoting input text. "
+                f"{review_scope}"
             ),
             data,
             _REVIEW_SCHEMA,

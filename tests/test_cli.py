@@ -3,13 +3,16 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from factory import cli
+from factory.sources import Repository
 from factory.state import STAGES
+from factory.workflow import Factory
 
 
 RUN_ID = "0123456789abcdef0123456789abcdef"
@@ -104,6 +107,7 @@ class FixtureFactory:
             "revision": "a" * 40,
             "term": term,
             "omitted_hits": 0,
+            "graph_schema_version": 2,
             "hits": [
                 {
                     "node": {
@@ -125,6 +129,10 @@ class FixtureFactory:
                                 "path": "src/app.py",
                                 "line": 4,
                                 "text": "private source line",
+                                "provenance": {
+                                    "classification": "INFERRED",
+                                    "method": "python-import",
+                                },
                             },
                         }
                     ],
@@ -132,9 +140,81 @@ class FixtureFactory:
             ],
         }
 
+    def export_graph(self, run_id):
+        self.calls.append(("export_graph", run_id))
+        return {
+            "schema_version": 2,
+            "revision": "a" * 40,
+            "producer": {"kind": "deterministic_source", "operation": "build_graph"},
+            "summary": {"node_count": 2, "edge_count": 1, "omitted_edges": 0},
+            "nodes": [
+                {
+                    "id": "file:src/app.py",
+                    "kind": "file",
+                    "path": "src/app.py",
+                    "revision": "a" * 40,
+                    "blob": "c" * 40,
+                    "size": 12,
+                    "excerpt": "private source excerpt",
+                },
+                {
+                    "id": "file:src/lib.py",
+                    "kind": "file",
+                    "path": "src/lib.py",
+                    "revision": "a" * 40,
+                    "blob": "d" * 40,
+                    "size": 8,
+                    "excerpt": "private target excerpt",
+                },
+            ],
+            "edges": [
+                {
+                    "id": "edge:" + "1" * 24,
+                    "kind": "imports",
+                    "source": "file:src/app.py",
+                    "target": "file:src/lib.py",
+                    "revision": "a" * 40,
+                    "evidence": {
+                        "revision": "a" * 40,
+                        "path": "src/app.py",
+                        "line": 4,
+                        "text": "private source line",
+                        "provenance": {
+                            "classification": "INFERRED",
+                            "method": "python-import",
+                        },
+                    },
+                }
+            ],
+        }
+
     def serve(self, run_id, port=0):
         self.calls.append(("serve", run_id, port))
         return {"status": "stopped", "url": "http://127.0.0.1:45678", "active_while_command_ran": True}
+
+
+class FixtureReviewAgents:
+    def __init__(self):
+        self.sequence = 0
+
+    def respond(self, stage, role, _instructions, _data, _schema):
+        if role != "reviewer":
+            raise AssertionError(f"Unexpected agent role: {role}")
+        self.sequence += 1
+        session_id = f"fixture-review-{stage}-{self.sequence}"
+        return (
+            {
+                "verdict": "PASS",
+                "evidence": ["Checked the pinned graph metadata against deterministic construction."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            },
+            {
+                "session_id": session_id,
+                "requested_model": "fixture-model",
+                "requested_effort": "max",
+            },
+        )
 
 
 class CliTests(unittest.TestCase):
@@ -328,8 +408,220 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         query = json.loads(stdout)["query"]
         self.assertEqual(query["hits"][0]["edges"][0]["evidence"]["line"], 4)
+        self.assertEqual(query["graph_schema_version"], 2)
+        self.assertEqual(
+            query["hits"][0]["edges"][0]["evidence"]["provenance"],
+            {"classification": "INFERRED", "method": "python-import"},
+        )
         self.assertNotIn("private source excerpt", stdout)
         self.assertNotIn("private source line", stdout)
+
+    def test_graph_export_emits_stable_metadata_without_excerpts_or_evidence_text(self):
+        cwd = Path.cwd()
+        code, stdout, stderr = self.run_cli(
+            ["graph", "export", "--repo", ".", "--run", RUN_ID]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        self.assertEqual(Path.cwd(), cwd)
+        exported = json.loads(stdout)
+        self.assertEqual(
+            set(exported),
+            {"schema_version", "graph_schema_version", "run_id", "revision", "summary", "nodes", "edges"},
+        )
+        self.assertEqual(exported["schema_version"], 1)
+        self.assertEqual(exported["graph_schema_version"], 2)
+        self.assertEqual(exported["run_id"], RUN_ID)
+        self.assertEqual(exported["summary"], {"node_count": 2, "edge_count": 1, "omitted_edges": 0})
+        self.assertEqual(exported["nodes"][0]["path"], "src/app.py")
+        self.assertEqual(
+            exported["edges"][0]["evidence"],
+            {
+                "revision": "a" * 40,
+                "path": "src/app.py",
+                "line": 4,
+                "provenance": {"classification": "INFERRED", "method": "python-import"},
+            },
+        )
+        self.assertNotIn("excerpt", stdout)
+        self.assertNotIn("private source excerpt", stdout)
+        self.assertNotIn("private source line", stdout)
+        self.assertIn(("export_graph", RUN_ID), self.factory.calls)
+
+    def test_graph_export_rejects_malformed_endpoints_before_emitting_output(self):
+        malformed = self.factory.export_graph(RUN_ID)
+        malformed["edges"][0]["source"] = ["file:src/app.py"]
+        with patch.object(self.factory, "export_graph", return_value=malformed):
+            code, stdout, stderr = self.run_cli(
+                ["graph", "export", "--repo", ".", "--run", RUN_ID]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(json.loads(stderr)["error"], "operation_failed")
+
+    def test_graph_export_rejects_duplicate_edges_and_unsupported_schema(self):
+        duplicate = self.factory.export_graph(RUN_ID)
+        duplicate["edges"].append(dict(duplicate["edges"][0]))
+        duplicate["summary"]["edge_count"] = 2
+        with self.assertRaisesRegex(ValueError, "invalid graph edge"):
+            cli._safe_graph_export(duplicate, RUN_ID)
+
+        unsupported = self.factory.export_graph(RUN_ID)
+        unsupported["schema_version"] = 3
+        with self.assertRaisesRegex(ValueError, "unsupported graph schema"):
+            cli._safe_graph_export(unsupported, RUN_ID)
+
+    def test_graph_export_preserves_legacy_version_without_inventing_provenance(self):
+        legacy = self.factory.export_graph(RUN_ID)
+        legacy.pop("schema_version")
+        for edge in legacy["edges"]:
+            edge["evidence"].pop("provenance")
+        with patch.object(self.factory, "export_graph", return_value=legacy):
+            code, stdout, stderr = self.run_cli(
+                ["graph", "export", "--repo", ".", "--run", RUN_ID]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        value = json.loads(stdout)
+        self.assertEqual(value["graph_schema_version"], 1)
+        self.assertNotIn("provenance", value["edges"][0]["evidence"])
+
+    def test_graph_export_cli_uses_real_approved_fake_model_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo_root = Path(temporary) / "repo"
+            repo_root.mkdir()
+            (repo_root / "app.py").write_text("import lib\n", encoding="utf-8")
+            (repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (repo_root / "README.md").write_text(
+                "[Guide](docs/guide.md)\n\n[[docs/guide.md]]\n[[guide]]\n", encoding="utf-8"
+            )
+            (repo_root / "docs").mkdir()
+            (repo_root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+            def git(*args):
+                result = subprocess.run(
+                    ["git", "-C", str(repo_root), *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+                return result.stdout.decode("utf-8", "strict").strip()
+
+            git("init", "--initial-branch=main")
+            git("config", "user.email", "factory-tests@example.invalid")
+            git("config", "user.name", "Factory Tests")
+            git("add", "app.py", "lib.py", "README.md", "docs/guide.md")
+            git("commit", "-m", "approved graph fixture")
+
+            repo = Repository(repo_root)
+            factory = Factory(repo, FixtureReviewAgents(), recipe=None)
+            run_id = factory.new_run()
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            cwd = Path.cwd()
+
+            def run_command(arguments):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = cli.main(
+                        arguments,
+                        factory_factory=lambda _repo, _agents, _recipe: factory,
+                    )
+                return code, stdout.getvalue(), stderr.getvalue()
+
+            export_code, export_stdout, export_stderr = run_command(
+                ["graph", "export", "--repo", str(repo_root), "--run", run_id]
+            )
+            self.assertEqual(export_code, 0, export_stderr)
+            exported = json.loads(export_stdout)
+            self.assertEqual(exported["graph_schema_version"], 2)
+            self.assertEqual(exported["revision"], repo.revision)
+            self.assertTrue(exported["edges"])
+            self.assertTrue(
+                any(
+                    edge["evidence"]["provenance"]["method"] == "markdown-link"
+                    for edge in exported["edges"]
+                )
+            )
+            self.assertTrue(
+                any(
+                    edge["evidence"]["provenance"]["method"] == "markdown-wiki-path"
+                    for edge in exported["edges"]
+                )
+            )
+            self.assertTrue(
+                any(
+                    edge["evidence"]["provenance"]["method"] == "markdown-wiki-resolution"
+                    for edge in exported["edges"]
+                )
+            )
+            self.assertNotIn("Guide](docs/guide.md)", export_stdout)
+            self.assertNotIn("import lib", export_stdout)
+            repeated_code, repeated_stdout, repeated_stderr = run_command(
+                ["graph", "export", "--repo", str(repo_root), "--run", run_id]
+            )
+            self.assertEqual(repeated_code, 0, repeated_stderr)
+            self.assertEqual(repeated_stdout, export_stdout)
+
+            query_code, query_stdout, query_stderr = run_command(
+                ["graph", "query", "app.py", "--repo", str(repo_root), "--run", run_id]
+            )
+            self.assertEqual(query_code, 0, query_stderr)
+            query = json.loads(query_stdout)["query"]
+            self.assertEqual(query["graph_schema_version"], 2)
+            self.assertEqual(
+                query["hits"][0]["edges"][0]["evidence"]["provenance"]["method"],
+                "python-import",
+            )
+            self.assertNotIn("import lib", query_stdout)
+            self.assertEqual(Path.cwd(), cwd)
+
+    def test_missing_graph_export_does_not_create_state_in_fresh_repository(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo_root = Path(temporary) / "repo"
+            repo_root.mkdir()
+            (repo_root / "README.md").write_text("Fresh repository.\n", encoding="utf-8")
+
+            def git(*args):
+                result = subprocess.run(
+                    ["git", "-C", str(repo_root), *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+                return result.stdout.decode("utf-8", "strict").strip()
+
+            git("init", "--initial-branch=main")
+            git("config", "user.email", "factory-tests@example.invalid")
+            git("config", "user.name", "Factory Tests")
+            git("add", "README.md")
+            git("commit", "-m", "fresh repository")
+
+            repo = Repository(repo_root)
+            self.assertFalse(repo.state_dir.exists())
+            factories = []
+
+            def factory_builder(target_repo, _agents, _recipe):
+                factory = Factory(target_repo, FixtureReviewAgents(), recipe=None)
+                factories.append(factory)
+                return factory
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(
+                    ["graph", "export", "--repo", str(repo_root), "--run", RUN_ID],
+                    factory_factory=factory_builder,
+                )
+
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(json.loads(stderr.getvalue())["error"], "operation_failed")
+            self.assertEqual(len(factories), 1)
+            self.assertFalse(repo.state_dir.exists())
 
     def test_stage_result_includes_safe_review_and_exact_check_result(self):
         code, stdout, _stderr = self.run_cli(

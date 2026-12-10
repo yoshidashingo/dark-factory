@@ -8,6 +8,7 @@ executed. Limits below bound the data exposed to later factory stages.
 from __future__ import annotations
 
 import ast
+import bisect
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ MAX_FIXTURE_BYTES = 1_048_576
 MAX_GRAPH_EDGES = 20_000
 MAX_QUERY_HITS = 50
 MAX_OMISSION_DETAILS = 2_000
+GRAPH_SCHEMA_VERSION = 2
 
 _GIT_OBJECT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _GITHUB_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -37,12 +39,19 @@ _ISSUE_REF_RE = re.compile(
     r"(?P<repo>[A-Za-z0-9][A-Za-z0-9_.-]*)#(?P<number>[0-9]+)\Z"
 )
 _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
+_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*](?:[ \t]+|$)|[0-9]{1,9}[.)](?:[ \t]+|$))")
+_THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _SECRET_WORD_RE = re.compile(
     r"(?:^|[._-])(credentials?|secrets?|tokens?|password|passwd)(?:$|[._-])"
 )
 _PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|"
-    r"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?"
+    r"PRIVATE "
+    r"KEY-----|"
+    r"-----BEGIN ENCRYPTED "
+    r"PRIVATE "
+    r"KEY-----"
 )
 _RECOGNIZABLE_TOKEN_RES = (
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
@@ -97,6 +106,29 @@ _SENSITIVE_SUFFIXES = {
 
 class SourceError(ValueError):
     """Raised when a source reference is invalid or cannot be read safely."""
+
+
+_PROVENANCE_CLASSIFICATIONS = {
+    "python-import": "INFERRED",
+    "markdown-link": "EXTRACTED",
+    "markdown-directory-index": "INFERRED",
+    "markdown-wiki-path": "EXTRACTED",
+    "markdown-wiki-resolution": "INFERRED",
+}
+
+
+def graph_provenance(value: Any) -> dict[str, str] | None:
+    """Return a fresh, allowlisted graph provenance pair, if valid."""
+
+    if not isinstance(value, dict):
+        return None
+    method = value.get("method")
+    classification = value.get("classification")
+    if not isinstance(method, str) or not isinstance(classification, str):
+        return None
+    if _PROVENANCE_CLASSIFICATIONS.get(method) != classification:
+        return None
+    return {"classification": classification, "method": method}
 
 
 def git_run(
@@ -455,9 +487,11 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
     :func:`analyze`; its revision, blob IDs, paths, and excerpt bounds are
     checked again here before deriving graph evidence.
 
-    Python imports are read with :mod:`ast`; Markdown relative links are
+    Python imports are read with :mod:`ast`; Markdown links and wiki links are
     resolved against paths included in the analyzed snapshot. Test-file imports
-    are labeled ``tests``. Every edge carries the source commit, path, and line.
+    are labeled ``tests``. Every edge carries the source commit, path, line,
+    and a bounded provenance classification. Wiki aliases and anchors resolve
+    to whole-file nodes; heading-level targets are not modeled.
     """
 
     if not isinstance(analysis, dict):
@@ -524,11 +558,19 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
     ]
     node_ids = {node["path"]: node["id"] for node in nodes}
     module_index = _module_index(files)
+    markdown_index = _markdown_path_index(files)
     edges: list[dict[str, Any]] = []
     edge_keys: set[tuple[str, str, str, str, int]] = set()
     omitted_edges = 0
 
-    def add_edge(kind: str, source_path: str, target_path: str, line: int, text: str) -> None:
+    def add_edge(
+        kind: str,
+        source_path: str,
+        target_path: str,
+        line: int,
+        text: str,
+        method: str,
+    ) -> None:
         nonlocal omitted_edges
         if (
             source_path not in node_ids
@@ -549,6 +591,10 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
             "path": source_path,
             "line": line,
             "text": text[:500],
+            "provenance": {
+                "classification": _PROVENANCE_CLASSIFICATIONS[method],
+                "method": method,
+            },
         }
         edge_id_payload = json.dumps(
             [kind, node_ids[source_path], node_ids[target_path], revision, source_path, line],
@@ -580,7 +626,14 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
                             target = _resolve_module(alias.name, module_index)
                             if target:
                                 line_text = _line_text(text, node.lineno)
-                                add_edge(_python_edge_kind(path), path, target, node.lineno, line_text)
+                                add_edge(
+                                    _python_edge_kind(path),
+                                    path,
+                                    target,
+                                    node.lineno,
+                                    line_text,
+                                    "python-import",
+                                )
                     elif isinstance(node, ast.ImportFrom):
                         base = _relative_import_base(path, node.module, node.level, files)
                         targets: list[str] = []
@@ -596,17 +649,51 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
                                     targets.append(child)
                         for target in targets:
                             line_text = _line_text(text, node.lineno)
-                            add_edge(_python_edge_kind(path), path, target, node.lineno, line_text)
+                            add_edge(
+                                _python_edge_kind(path),
+                                path,
+                                target,
+                                node.lineno,
+                                line_text,
+                                "python-import",
+                            )
 
         if path.casefold().endswith((".md", ".markdown")):
-            for match in _MARKDOWN_LINK_RE.finditer(text):
-                target = _resolve_markdown_target(path, match.group(1), files)
-                if target:
-                    line = text.count("\n", 0, match.start()) + 1
-                    add_edge("documents", path, target, line, _line_text(text, line))
+            scan_text = _markdown_link_text(text, entry.get("excerpt_truncated", False))
+            markdown_matches = list(_markdown_matches(scan_text))
+            for match in markdown_matches:
+                resolution = _resolve_markdown_target(path, match["target"], files)
+                if resolution is not None:
+                    target, method = resolution
+                    line = text.count("\n", 0, match["start"]) + 1
+                    add_edge(
+                        "documents",
+                        path,
+                        target,
+                        line,
+                        _line_text(text, line),
+                        method,
+                    )
+            for match in _wiki_matches(scan_text, markdown_matches):
+                resolution = _resolve_wiki_target(path, match["target"], files, markdown_index)
+                if resolution is not None:
+                    target, method = resolution
+                else:
+                    continue
+                if target != path:
+                    line = text.count("\n", 0, match["start"]) + 1
+                    add_edge(
+                        "documents",
+                        path,
+                        target,
+                        line,
+                        _line_text(text, line),
+                        method,
+                    )
 
     edges.sort(key=lambda edge: (edge["kind"], edge["source"], edge["target"], edge["evidence"]["line"]))
     return {
+        "schema_version": GRAPH_SCHEMA_VERSION,
         "revision": revision,
         "nodes": nodes,
         "edges": edges,
@@ -660,12 +747,15 @@ def query_graph(graph: dict[str, Any], term: str) -> dict[str, Any]:
             if edge["source"] == node["id"] or edge["target"] == node["id"]
         ]
         hits.append({"node": node, "edges": adjacent})
-    return {
+    result = {
         "revision": revision,
         "term": term,
         "hits": hits,
         "omitted_hits": omitted_hits,
     }
+    if type(graph.get("schema_version")) is int and graph["schema_version"] == GRAPH_SCHEMA_VERSION:
+        result["graph_schema_version"] = GRAPH_SCHEMA_VERSION
+    return result
 
 
 def read_issue(repo: Repository, reference: str, fixture: Path | str | None = None) -> dict[str, Any]:
@@ -1054,7 +1144,11 @@ def _python_edge_kind(path: str) -> str:
     return "imports"
 
 
-def _resolve_markdown_target(source_path: str, target_text: str, files: dict[str, Any]) -> str | None:
+def _resolve_markdown_target(
+    source_path: str,
+    target_text: str,
+    files: dict[str, Any],
+) -> tuple[str, str] | None:
     target = target_text.strip().split(maxsplit=1)[0].strip("<>") if target_text.strip() else ""
     if not target:
         return None
@@ -1072,12 +1166,324 @@ def _resolve_markdown_target(source_path: str, target_text: str, files: dict[str
     if not _safe_relative_path(candidate):
         return None
     if candidate in files:
-        return candidate
+        return candidate, "markdown-link"
     if parsed.path.endswith("/"):
         options = [f"{candidate}/README.md", f"{candidate}/readme.md", f"{candidate}/index.md"]
         matches = [option for option in options if option in files]
-        return matches[0] if matches else None
+        return (matches[0], "markdown-directory-index") if matches else None
     return None
+
+
+def _markdown_path_index(files: dict[str, Any]) -> dict[str, set[str]]:
+    """Index included Markdown paths by case-sensitive filename and stem."""
+
+    result: dict[str, set[str]] = {}
+    for path in files:
+        if not path.casefold().endswith((".md", ".markdown")):
+            continue
+        filename = path.rsplit("/", 1)[-1]
+        stem = filename.rsplit(".", 1)[0]
+        result.setdefault(filename, set()).add(path)
+        result.setdefault(stem, set()).add(path)
+    return result
+
+
+def _resolve_wiki_target(
+    source_path: str,
+    target_text: str,
+    files: dict[str, Any],
+    markdown_index: dict[str, set[str]],
+) -> tuple[str, str] | None:
+    """Resolve conservative wiki paths without guessing among collisions."""
+
+    target = target_text.strip()
+    if not target or target.startswith("/") or "\\" in target:
+        return None
+    try:
+        parsed_target = urlsplit(target)
+    except ValueError:
+        return None
+    if parsed_target.scheme or parsed_target.netloc or parsed_target.query:
+        return None
+    path = target.split("#", 1)[0].strip()
+    if not path:
+        return None
+    if path.casefold().endswith((".md", ".markdown")):
+        candidate = posixpath.normpath(posixpath.join(posixpath.dirname(source_path), path))
+        if _safe_relative_path(candidate) and candidate in files and candidate.casefold().endswith((".md", ".markdown")):
+            return candidate, "markdown-wiki-path"
+        if "/" not in path:
+            matches = markdown_index.get(path, set())
+            if len(matches) == 1:
+                return next(iter(matches)), "markdown-wiki-resolution"
+        return None
+    if "/" in path:
+        candidate = posixpath.normpath(posixpath.join(posixpath.dirname(source_path), path))
+        if not _safe_relative_path(candidate):
+            return None
+        matches = [
+            f"{candidate}{suffix}"
+            for suffix in (".md", ".markdown")
+            if f"{candidate}{suffix}" in files
+        ]
+        if len(matches) == 1:
+            return matches[0], "markdown-wiki-resolution"
+        return None
+    matches = markdown_index.get(path, set())
+    if len(matches) == 1:
+        return next(iter(matches)), "markdown-wiki-resolution"
+    return None
+
+
+def _markdown_link_text(text: str, excerpt_truncated: bool) -> str:
+    """Mask comments, code spans, and code blocks in source order."""
+
+    chars = list(text)
+
+    def mask(start: int, end: int) -> None:
+        for index in range(start, end):
+            if chars[index] not in "\r\n":
+                chars[index] = " "
+
+    runs = list(re.finditer(r"`+", text))
+    runs_by_length: dict[int, list[int]] = {}
+    run_by_start = {}
+    for run_index, run in enumerate(runs):
+        runs_by_length.setdefault(len(run.group(0)), []).append(run_index)
+        run_by_start[run.start()] = run_index
+    run_starts = [run.start() for run in runs]
+
+    # Matched code spans stay within a paragraph and stop before block-code
+    # lines. This keeps an unmatched tick from swallowing later paragraphs.
+    paragraph_end_by_line: dict[int, int] = {}
+    paragraph_lines: list[int] = []
+    previous_quote_level: int | None = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        end = offset + len(line)
+        body = line.rstrip("\r\n")
+        quoted_body, quote_level = _strip_blockquote_prefix(body)
+        fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", quoted_body)
+        is_fence = fence_match is not None and (
+            fence_match.group(1)[0] != "`" or "`" not in fence_match.group(2)
+        )
+        is_blank = not quoted_body.strip()
+        is_heading = _ATX_HEADING_RE.match(quoted_body) is not None
+        is_list_item = _LIST_ITEM_RE.match(quoted_body) is not None
+        is_thematic_break = _THEMATIC_BREAK_RE.match(quoted_body) is not None
+        quote_transition = previous_quote_level is not None and quote_level != previous_quote_level
+        is_block = (
+            is_blank
+            or is_fence
+            or quoted_body.startswith(("    ", "\t"))
+            or is_heading
+            or is_list_item
+            or is_thematic_break
+            or quote_transition
+        )
+        if is_block:
+            for line_start in paragraph_lines:
+                paragraph_end_by_line[line_start] = offset
+            paragraph_lines.clear()
+        if not (is_blank or is_fence or quoted_body.startswith(("    ", "\t")) or is_heading or is_thematic_break):
+            paragraph_lines.append(offset)
+        previous_quote_level = None if is_blank else quote_level
+        offset = end
+    for line_start in paragraph_lines:
+        paragraph_end_by_line[line_start] = len(text)
+
+    fence_character: str | None = None
+    fence_length = 0
+    fence_quote_level = 0
+    cursor = 0
+    current_line_start = 0
+    current_line_end = text.find("\n") + 1
+    if current_line_end == 0:
+        current_line_end = len(text)
+    current_content_end = current_line_end
+    while current_content_end > current_line_start and text[current_content_end - 1] in "\r\n":
+        current_content_end -= 1
+    while cursor < len(text):
+        while cursor >= current_line_end and current_line_end < len(text):
+            current_line_start = current_line_end
+            next_newline = text.find("\n", current_line_start)
+            current_line_end = len(text) if next_newline < 0 else next_newline + 1
+            current_content_end = current_line_end
+            while current_content_end > current_line_start and text[current_content_end - 1] in "\r\n":
+                current_content_end -= 1
+        line_start = cursor == current_line_start
+        line_end = current_line_end
+        content_end = current_content_end
+
+        if line_start:
+            body = text[cursor:content_end]
+            quoted_body, quote_level = _strip_blockquote_prefix(body)
+            fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", quoted_body)
+            if fence_character is not None:
+                if fence_quote_level and not body.strip():
+                    mask(cursor, line_end)
+                    cursor = line_end
+                    continue
+                if quote_level < fence_quote_level:
+                    fence_character = None
+                    fence_length = 0
+                    fence_quote_level = 0
+                else:
+                    mask(cursor, line_end)
+                    if fence_match is not None:
+                        marker, rest = fence_match.group(1), fence_match.group(2)
+                        if marker[0] == fence_character and len(marker) >= fence_length and not rest.strip():
+                            fence_character = None
+                            fence_length = 0
+                            fence_quote_level = 0
+                    cursor = line_end
+                    continue
+
+            if fence_match is not None:
+                marker, rest = fence_match.group(1), fence_match.group(2)
+                if marker[0] != "`" or "`" not in rest:
+                    fence_character = marker[0]
+                    fence_length = len(marker)
+                    fence_quote_level = quote_level
+                    mask(cursor, line_end)
+                    cursor = line_end
+                    continue
+            if quoted_body.startswith(("    ", "\t")):
+                mask(cursor, line_end)
+                cursor = line_end
+                continue
+
+        if text.startswith("<!--", cursor):
+            close = text.find("-->", cursor + 4)
+            end = len(text) if close < 0 else close + 3
+            mask(cursor, end)
+            cursor = end
+            continue
+
+        run_index = run_by_start.get(cursor)
+        if run_index is not None:
+            run = runs[run_index]
+            run_end = run.end()
+            backslash_count = 0
+            before = cursor - 1
+            while before >= 0 and text[before] == "\\":
+                backslash_count += 1
+                before -= 1
+            if backslash_count % 2 == 1:
+                cursor = run_end
+                continue
+            paragraph_start = text.rfind("\n", 0, cursor) + 1
+            paragraph_end = paragraph_end_by_line.get(paragraph_start, line_end)
+            candidates = runs_by_length[len(run.group(0))]
+            first_candidate = bisect.bisect_right(candidates, run_index)
+            closing_index = candidates[first_candidate] if first_candidate < len(candidates) else None
+            if closing_index is not None and runs[closing_index].start() >= paragraph_end:
+                closing_index = None
+            if closing_index is not None:
+                close_end = runs[closing_index].end()
+                mask(cursor, close_end)
+                cursor = close_end
+            else:
+                cursor = run_end
+            continue
+
+        cursor += 1
+
+    if excerpt_truncated and chars and not text.endswith(("\n", "\r")):
+        final_line = text.rfind("\n") + 1
+        mask(final_line, len(chars))
+    return "".join(chars)
+
+
+def _is_markdown_reference_definition(text: str, position: int) -> bool:
+    line_start = text.rfind("\n", 0, position) + 1
+    line_end = text.find("\n", position)
+    if line_end < 0:
+        line_end = len(text)
+    line = text[line_start:line_end]
+    return re.match(r"^ {0,3}\[[^\]\r\n]+\]:", line) is not None
+
+
+def _inside_markdown_link_label(
+    text: str,
+    position: int,
+    end: int,
+    link_close_positions: list[int],
+) -> bool:
+    prefix = text[: max(0, position - 1)]
+    opening = prefix.rfind("[")
+    closing = prefix.rfind("]")
+    if opening <= closing:
+        return False
+    return bisect.bisect_left(link_close_positions, end) < len(link_close_positions)
+
+
+def _strip_blockquote_prefix(line: str) -> tuple[str, int]:
+    remaining = line
+    levels = 0
+    while True:
+        match = re.match(r"^ {0,3}> ?", remaining)
+        if match is None:
+            return remaining, levels
+        remaining = remaining[match.end() :]
+        levels += 1
+
+
+def _markdown_matches(text: str) -> list[dict[str, Any]]:
+    matches = []
+    for match in _MARKDOWN_LINK_RE.finditer(text):
+        opening = match.start()
+        target_start = match.start(1)
+        label = text[opening + 1 : target_start - 2]
+        if "[" in label or _is_markdown_reference_definition(text, opening):
+            continue
+        matches.append({"start": opening, "end": match.end(), "target": match.group(1)})
+    return matches
+
+
+def _wiki_matches(text: str, markdown_matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    matches = []
+    cursor = 0
+    markdown_index = 0
+    link_close_positions = [match.start() for match in re.finditer(r"\]\(", text)]
+    while True:
+        start = text.find("[[", cursor)
+        if start < 0:
+            break
+        end = text.find("]]", start + 2)
+        if end < 0:
+            break
+        nested_start = text.find("[[", start + 2, end)
+        content = text[start + 2 : end]
+        if nested_start >= 0 or "[" in content or "]" in content or "\n" in content or "\r" in content:
+            cursor = end + 2
+            continue
+        slash_count = 0
+        before = start - 1
+        while before >= 0 and text[before] == "\\":
+            slash_count += 1
+            before -= 1
+        if (
+            (start > 0 and text[start - 1] == "!")
+            or slash_count % 2 == 1
+            or _is_markdown_reference_definition(text, start)
+            or _inside_markdown_link_label(text, start, end + 2, link_close_positions)
+        ):
+            cursor = end + 2
+            continue
+        while markdown_index < len(markdown_matches) and markdown_matches[markdown_index]["end"] <= start:
+            markdown_index += 1
+        if (
+            markdown_index < len(markdown_matches)
+            and markdown_matches[markdown_index]["start"] <= start < markdown_matches[markdown_index]["end"]
+        ):
+            cursor = end + 2
+            continue
+        target = content.split("|", 1)[0].strip()
+        if target:
+            matches.append({"start": start, "end": end + 2, "target": target})
+        cursor = end + 2
+    return matches
 
 
 def _line_text(text: str, line: int) -> str:

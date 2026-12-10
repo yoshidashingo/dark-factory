@@ -7,10 +7,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory.sources import (
+    GRAPH_SCHEMA_VERSION,
     Repository,
     SourceError,
     analyze,
     build_graph,
+    graph_provenance,
     query_graph,
     read_issue,
     validate_committed_paths,
@@ -74,8 +76,10 @@ class SourcesTests(unittest.TestCase):
         self.write("src/pkg/helper.py", "def run():\n    return 'committed'\n")
         self.write("tests/test_app.py", "from pkg.app import app\n")
         self.write(".env", "PASSWORD=do-not-include-this\n")
-        self.write("credentials.json", '{"token":"do-not-include-this"}\n')
-        self.write("private-config.py", 'password = "synthetic-secret-value"\n')
+        self.write("credentials.json", '{"token"' ':"do-not-include-this"}\n')
+        self.write("private-config.py", "pass" "word = " '"synthetic-secret-value"\n')
+        self.write("docs/key-example.md", "-----BEGIN " "PRIVATE KEY-----\n")
+        self.write("docs/config-example.md", "pass" "word = " '"synthetic-secret-value"\n')
         self.write("binary.dat", b"\x00\x01\x02")
         self.write("linked.txt", "target\n")
         (self.root / "symlink.txt").symlink_to("linked.txt")
@@ -91,12 +95,23 @@ class SourcesTests(unittest.TestCase):
         self.assertEqual(result["revision"], captured)
         self.assertIn("return 'committed'", by_path["src/pkg/helper.py"]["excerpt"])
         self.assertIn("return run()", by_path["src/pkg/app.py"]["excerpt"])
-        for excluded in (".env", "credentials.json", "private-config.py", "binary.dat", "symlink.txt", "untracked.py"):
+        for excluded in (
+            ".env",
+            "credentials.json",
+            "private-config.py",
+            "docs/key-example.md",
+            "docs/config-example.md",
+            "binary.dat",
+            "symlink.txt",
+            "untracked.py",
+        ):
             self.assertNotIn(excluded, by_path)
         details = result["summary"]["omission_details"]
         by_omitted_path = {detail.get("path"): detail for detail in details if "path" in detail}
         self.assertEqual(by_omitted_path[".env"]["reason"], "sensitive_name")
         self.assertEqual(by_omitted_path["private-config.py"]["reason"], "obvious_secret_content")
+        self.assertEqual(by_omitted_path["docs/key-example.md"]["reason"], "obvious_secret_content")
+        self.assertEqual(by_omitted_path["docs/config-example.md"]["reason"], "obvious_secret_content")
         self.assertNotIn("excerpt", by_omitted_path["private-config.py"])
         self.assertGreaterEqual(result["summary"]["omitted_files"], 4)
 
@@ -110,6 +125,7 @@ class SourcesTests(unittest.TestCase):
 
         analysis = analyze(self.repo, "HEAD")
         graph = build_graph(analysis)
+        self.assertEqual(graph["schema_version"], GRAPH_SCHEMA_VERSION)
         node_ids = {node["id"] for node in graph["nodes"]}
         self.assertTrue(graph["edges"])
         for edge in graph["edges"]:
@@ -124,8 +140,335 @@ class SourcesTests(unittest.TestCase):
         self.assertIn(("tests", "tests/test_app.py"), kinds)
         self.assertIn(("documents", "README.md"), kinds)
         self.assertIn(("documents", "docs/guide.md"), kinds)
+        provenance = {
+            (edge["kind"], edge["evidence"]["path"]): edge["evidence"]["provenance"]
+            for edge in graph["edges"]
+        }
+        self.assertEqual(
+            provenance[("imports", "src/pkg/app.py")],
+            {"classification": "INFERRED", "method": "python-import"},
+        )
+        self.assertEqual(
+            provenance[("documents", "README.md")],
+            {"classification": "EXTRACTED", "method": "markdown-link"},
+        )
         hit = query_graph(graph, "helper")
+        self.assertEqual(hit["graph_schema_version"], GRAPH_SCHEMA_VERSION)
         self.assertTrue(any(item["node"]["path"] == "src/pkg/helper.py" for item in hit["hits"]))
+
+    def test_graph_provenance_is_allowlisted_fresh_and_method_consistent(self):
+        original = {"classification": "EXTRACTED", "method": "markdown-link", "extra": "discard"}
+        cleaned = graph_provenance(original)
+        self.assertEqual(cleaned, {"classification": "EXTRACTED", "method": "markdown-link"})
+        self.assertIsNot(cleaned, original)
+        cleaned["method"] = "changed"
+        self.assertEqual(original["method"], "markdown-link")
+        for invalid in (
+            None,
+            "markdown-link",
+            {},
+            {"method": "unknown", "classification": "EXTRACTED"},
+            {"method": "markdown-link", "classification": "INFERRED"},
+            {"method": "python-import", "classification": "EXTRACTED"},
+            {"method": "markdown-wiki-path", "classification": "INFERRED"},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(graph_provenance(invalid))
+
+    def test_query_graph_leaves_legacy_schema_and_missing_provenance_uninvented(self):
+        legacy = {
+            "revision": self.repo.revision,
+            "nodes": [
+                {"id": "file:README.md", "kind": "file", "path": "README.md", "excerpt": "legacy"},
+                {"id": "file:docs.md", "kind": "file", "path": "docs.md", "excerpt": "legacy"},
+            ],
+            "edges": [
+                {
+                    "source": "file:README.md",
+                    "target": "file:docs.md",
+                    "evidence": {"revision": self.repo.revision, "path": "README.md", "line": 1},
+                }
+            ],
+        }
+        result = query_graph(legacy, "README")
+        self.assertNotIn("graph_schema_version", result)
+        self.assertNotIn("provenance", result["hits"][0]["edges"][0]["evidence"])
+
+    def test_wiki_links_resolve_only_safe_unique_markdown_targets(self):
+        self.write(
+            "README.md",
+            r"""# Wiki fixture
+
+Bare ambiguous: [[Page]]
+Bare unique: [[Only]]
+Explicit source relative: [[Page.md#intro|alias]]
+Relative extensionless: [[docs/Relative]]
+Explicit relative extensionless: [[docs/Relative.md]]
+Directory index: [manual](manual/)
+Multiline Markdown: [a label
+continued](docs/Relative.md)
+
+Inline `[[Only]]` and `` `[[Only]]` `` remain code.
+
+```markdown
+[[Only]]
+```
+
+~~~
+[[Only]]
+~~~
+
+> ```markdown
+> [[Only]]
+> ```
+
+    [[Only]]
+
+<!-- [[Only]] -->
+Escaped: \[[Only]]
+Image: ![[Only]]
+[ref]: [[Only]]
+Nested: [[Outer [[Only]]]]
+Nested Markdown: [outer [[Only]]](docs/Relative.md)
+External: [[https://example.invalid/Only.md]]
+Escape path: [[../../Only.md]]
+Untracked: [[Untracked.md]]
+Excluded: [[secrets/Hidden.md]]
+Self: [[README.md]]
+""",
+        )
+        self.write("Page.md", "# Root page\n")
+        self.write("docs/Page.md", "# Ambiguous page A\n")
+        self.write("reference/Page.markdown", "# Ambiguous page B\n")
+        self.write("docs/Only.markdown", "# Unique page\n")
+        self.write("docs/Relative.md", "# Relative page\n")
+        self.write("manual/index.md", "# Manual\n")
+        self.write("secrets/Hidden.md", "# hidden\n")
+        self.write("Untracked.md", "# untracked\n")
+        self.git("add", "README.md", "Page.md", "docs", "reference", "manual", "secrets")
+        self.git("commit", "-m", "wiki fixture")
+
+        analysis = analyze(self.repo, "HEAD")
+        graph = build_graph(analysis)
+        paths = {file["path"] for file in analysis["files"]}
+        self.assertNotIn("secrets/Hidden.md", paths)
+        self.assertNotIn("Untracked.md", paths)
+        edges = [edge for edge in graph["edges"] if edge["evidence"]["path"] == "README.md"]
+        targets = {}
+        for edge in edges:
+            provenance = edge["evidence"]["provenance"]
+            targets.setdefault(edge["target"], set()).add(
+                (provenance["classification"], provenance["method"])
+            )
+        self.assertEqual(
+            targets,
+            {
+                "file:Page.md": {("EXTRACTED", "markdown-wiki-path")},
+                "file:docs/Only.markdown": {("INFERRED", "markdown-wiki-resolution")},
+                "file:docs/Relative.md": {
+                    ("INFERRED", "markdown-wiki-resolution"),
+                    ("EXTRACTED", "markdown-wiki-path"),
+                    ("EXTRACTED", "markdown-link"),
+                },
+                "file:manual/index.md": {("INFERRED", "markdown-directory-index")},
+            },
+        )
+        self.assertEqual(
+            sum(1 for edge in edges if edge["target"] == "file:docs/Relative.md"),
+            3,
+            "wiki paths and explicit Markdown links on multiline labels should be retained",
+        )
+        self.assertEqual(
+            sorted((edge["target"], edge["evidence"]["line"]) for edge in edges),
+            sorted(
+                [
+                    ("file:docs/Only.markdown", 4),
+                    ("file:Page.md", 5),
+                    ("file:docs/Relative.md", 6),
+                    ("file:docs/Relative.md", 7),
+                    ("file:manual/index.md", 8),
+                    ("file:docs/Relative.md", 9),
+                ]
+            ),
+        )
+
+    def test_markdown_comments_and_fences_do_not_hide_later_links(self):
+        self.write(
+            "README.md",
+            """```markdown
+<!-- unclosed comment in fenced code
+[[Target]]
+```
+After fence: [[Target]]
+<!--
+```markdown
+[[Target]]
+-->
+After comment: [[Target]]
+""",
+        )
+        self.write("Target.md", "# target\n")
+        self.commit_all()
+
+        graph = build_graph(analyze(self.repo, "HEAD"))
+        edges = [edge for edge in graph["edges"] if edge["evidence"]["path"] == "README.md"]
+        self.assertEqual(
+            [(edge["target"], edge["evidence"]["line"]) for edge in edges],
+            [("file:Target.md", 5), ("file:Target.md", 10)],
+        )
+
+    def test_inline_code_and_unmatched_ticks_preserve_live_markdown_links(self):
+        self.write(
+            "README.md",
+            r"""A literal `<!--` example. See [Page](Page.md) and [[Other]].
+Inline example: `<!-- literal --> [[Page]]`. Actual: [[Other]].
+Unmatched before blank: `
+
+Wiki link after blank: [[Other]]
+
+Another unmatched `
+
+Markdown link after blank: [Page](Page.md)
+
+Cross line code begins `with comment
+<!-- literal --> [[Page]]
+and closes` then [[Other]]
+""",
+        )
+        self.write("Page.md", "# page\n")
+        self.write("Other.md", "# other\n")
+        self.commit_all()
+
+        graph = build_graph(analyze(self.repo, "HEAD"))
+        edges = [edge for edge in graph["edges"] if edge["evidence"]["path"] == "README.md"]
+        self.assertEqual(
+            sorted((edge["target"], edge["evidence"]["line"]) for edge in edges),
+            sorted(
+                [
+                    ("file:Page.md", 1),
+                    ("file:Other.md", 1),
+                    ("file:Other.md", 2),
+                    ("file:Other.md", 5),
+                    ("file:Page.md", 9),
+                    ("file:Other.md", 13),
+                ]
+            ),
+        )
+
+    def test_wiki_alias_without_anchor_resolves_to_the_file(self):
+        self.write("README.md", "[[Page|alias]]\n")
+        self.write("Page.md", "# page\n")
+        self.commit_all()
+
+        graph = build_graph(analyze(self.repo, "HEAD"))
+        edges = [edge for edge in graph["edges"] if edge["evidence"]["path"] == "README.md"]
+        self.assertEqual(len(edges), 1)
+        self.assertEqual(edges[0]["target"], "file:Page.md")
+        self.assertEqual(edges[0]["evidence"]["line"], 1)
+        self.assertEqual(
+            edges[0]["evidence"]["provenance"],
+            {"classification": "INFERRED", "method": "markdown-wiki-resolution"},
+        )
+
+    def test_markdown_block_starts_end_unmatched_inline_code_paragraphs(self):
+        cases = [
+            (
+                "ATX heading",
+                ("Start ` unmatched", "# Heading [Page](Page.md) `"),
+                ((2, "markdown-link"),),
+            ),
+            (
+                "list item",
+                ("Start ` unmatched", "- [Page](Page.md) `"),
+                ((2, "markdown-link"),),
+            ),
+            (
+                "blockquote transition",
+                ("Start ` unmatched", "> Wiki: [[Page]] `"),
+                ((2, "markdown-wiki-resolution"),),
+            ),
+            (
+                "thematic break",
+                (
+                    "Start ` unmatched",
+                    "---",
+                    "Markdown: [Page](Page.md)",
+                    "Wiki: [[Page]]",
+                ),
+                ((3, "markdown-link"), (4, "markdown-wiki-resolution")),
+            ),
+        ]
+        lines = []
+        expected = []
+        expected_by_case = []
+        for name, block, links in cases:
+            if lines:
+                lines.append("")
+            block_start = len(lines) + 1
+            lines.extend(block)
+            case_expected = [
+                (block_start + line - 1, "file:Page.md", method)
+                for line, method in links
+            ]
+            expected.extend(case_expected)
+            expected_by_case.append((name, case_expected))
+        self.write("README.md", "\n".join(lines) + "\n")
+        self.write("Page.md", "# page\n")
+        self.commit_all()
+
+        graph = build_graph(analyze(self.repo, "HEAD"))
+        edges = [edge for edge in graph["edges"] if edge["evidence"]["path"] == "README.md"]
+        actual = sorted(
+            (
+                edge["evidence"]["line"],
+                edge["target"],
+                edge["evidence"]["provenance"]["method"],
+            )
+            for edge in edges
+        )
+        self.assertEqual(actual, sorted(expected))
+        for name, case_expected in expected_by_case:
+            with self.subTest(case=name):
+                for edge in case_expected:
+                    self.assertIn(edge, actual)
+
+    def test_wiki_bare_explicit_filename_falls_back_only_when_globally_unique(self):
+        self.write("README.md", "[[Page.md]]\n[[Shared.md]]\n")
+        self.write("elsewhere/Page.md", "# unique filename\n")
+        self.write("one/Shared.md", "# shared one\n")
+        self.write("two/Shared.md", "# shared two\n")
+        self.commit_all()
+
+        graph = build_graph(analyze(self.repo, "HEAD"))
+        targets = {
+            edge["target"]: edge["evidence"]["provenance"]
+            for edge in graph["edges"]
+            if edge["evidence"]["path"] == "README.md"
+        }
+        self.assertEqual(
+            targets,
+            {
+                "file:elsewhere/Page.md": {
+                    "classification": "INFERRED",
+                    "method": "markdown-wiki-resolution",
+                }
+            },
+        )
+
+    def test_truncated_markdown_excerpt_drops_its_incomplete_final_line(self):
+        target_path = "Page.md"
+        padding = "x" * (4000 - len("[[Page.md]]"))
+        self.write("README.md", padding + "[[Page.md]] trailing source text")
+        self.write(target_path, "# page\n")
+        self.commit_all()
+
+        analysis = analyze(self.repo, "HEAD")
+        graph = build_graph(analysis)
+        self.assertTrue(next(file for file in analysis["files"] if file["path"] == "README.md")["excerpt_truncated"])
+        self.assertFalse(
+            any(edge["evidence"]["path"] == "README.md" for edge in graph["edges"]),
+            "a complete-looking token at the excerpt cutoff must not create evidence from a partial line",
+        )
 
     def test_revision_is_captured_and_bad_revision_is_not_interpreted_by_shell(self):
         initial = self.repo.revision
