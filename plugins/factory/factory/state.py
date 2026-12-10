@@ -116,11 +116,11 @@ class Store:
             raise StateError("state_dir must be an absolute pathlib.Path")
         self.state_dir = state_dir
         self.runs_dir = state_dir / "runs"
-        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
     def create(self, revision: str) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(8):
             run_id = uuid.uuid4().hex
             run_dir = self._path_for(run_id)

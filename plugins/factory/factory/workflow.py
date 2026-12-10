@@ -378,9 +378,12 @@ def _validate_graph_review_artifact(
     _validate_analysis_review_artifact(analysis, pinned_revision)
     if (
         not isinstance(artifact, dict)
+        or type(artifact.get("schema_version")) is not int
+        or artifact.get("schema_version") != sources.GRAPH_SCHEMA_VERSION
         or artifact.get("revision") != pinned_revision
         or artifact.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
-        or set(artifact) != {"revision", "nodes", "edges", "summary", "producer"}
+        or set(artifact)
+        != {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
     ):
         raise WorkflowError("Graph artifact does not match the pinned revision")
     expected = sources.build_graph(analysis)
@@ -445,9 +448,9 @@ def _review_summary(stage: str, artifact: dict[str, Any]) -> dict[str, Any]:
         edges = artifact.get("edges", [])
         node_by_id = {
             item.get("id"): {
-                "id": item.get("id"),
-                "path": item.get("path"),
-                "blob": item.get("blob"),
+                key: item[key]
+                for key in ("id", "kind", "path", "blob", "size")
+                if key in item
             }
             for item in nodes
             if isinstance(item, dict) and isinstance(item.get("id"), str)
@@ -474,12 +477,24 @@ def _review_summary(stage: str, artifact: dict[str, Any]) -> dict[str, Any]:
                 for node_id in node_by_id
                 if node_id in candidate_ids
             ]
+            evidence = item.get("evidence")
+            safe_evidence: dict[str, Any] = {}
+            if isinstance(evidence, dict):
+                for key in ("revision", "path", "line"):
+                    value = evidence.get(key)
+                    if isinstance(value, str) and len(value) <= 1_024:
+                        safe_evidence[key] = value
+                    elif isinstance(value, int) and not isinstance(value, bool):
+                        safe_evidence[key] = value
+                provenance = sources.graph_provenance(evidence.get("provenance"))
+                if provenance is not None:
+                    safe_evidence["provenance"] = provenance
             candidate_edge = {
                 "id": item.get("id"),
                 "kind": item.get("kind"),
                 "source": source_id,
                 "target": target_id,
-                "evidence": item.get("evidence"),
+                "evidence": safe_evidence,
             }
             if len(_json_text(candidate_endpoints).encode("utf-8")) > MAX_REVIEW_EDIT_BYTES:
                 continue
@@ -499,6 +514,7 @@ def _review_summary(stage: str, artifact: dict[str, Any]) -> dict[str, Any]:
         node_inventory = [
             {
                 "id": item.get("id"),
+                "kind": item.get("kind"),
                 "path": item.get("path"),
                 "blob": item.get("blob"),
                 "size": item.get("size"),
@@ -506,9 +522,20 @@ def _review_summary(stage: str, artifact: dict[str, Any]) -> dict[str, Any]:
             for item in nodes
             if isinstance(item, dict)
         ]
-        summary = artifact.get("summary", {})
+        source_summary = artifact.get("summary", {})
+        summary = {
+            key: value
+            for key in ("node_count", "edge_count", "omitted_edges")
+            if isinstance(source_summary, dict)
+            and type(value := source_summary.get(key)) is int
+            and value >= 0
+        }
+        graph_schema_version = artifact.get("schema_version", 1)
+        if type(graph_schema_version) is not int or graph_schema_version not in {1, sources.GRAPH_SCHEMA_VERSION}:
+            graph_schema_version = None
         return {
             "revision": artifact.get("revision"),
+            "graph_schema_version": graph_schema_version,
             "summary": summary,
             "node_inventory": _bounded_review_collection(
                 node_inventory, MAX_REVIEW_INVENTORY_FILES, total=len(nodes)
@@ -777,12 +804,27 @@ class Factory:
             "report_path": str(report_path) if report_path.is_file() else None,
         }
 
-    def query(self, run_id: str, term: str) -> dict[str, Any]:
+    def _approved_graph(self, run_id: str) -> dict[str, Any]:
         graph = self.store.get_artifact(run_id, "graph")
+        pinned_revision = self.store.load(run_id).get("revision")
+        if (
+            not isinstance(pinned_revision, str)
+            or not _OID_RE.fullmatch(pinned_revision)
+            or graph.get("revision") != pinned_revision
+        ):
+            raise WorkflowError("Graph query does not match the pinned source revision")
+        return graph
+
+    def query(self, run_id: str, term: str) -> dict[str, Any]:
+        graph = self._approved_graph(run_id)
         result = sources.query_graph(graph, term)
-        if result.get("revision") != self.store.load(run_id)["revision"]:
+        if result.get("revision") != graph["revision"]:
             raise WorkflowError("Graph query does not match the pinned source revision")
         return result
+
+    def export_graph(self, run_id: str) -> dict[str, Any]:
+        """Return a reviewed graph only after its digest chain and pinned revision validate."""
+        return self._approved_graph(run_id)
 
     def serve(self, run_id: str, port: int = 0) -> dict[str, Any]:
         """Replay the exact verified snapshot in a foreground loopback session."""
@@ -1369,9 +1411,11 @@ class Factory:
                 "Review scope: node_inventory is a bounded metadata inventory. nodes and edges are a "
                 "bounded sample closed over every shown edge endpoint. Their total, shown, omitted, and "
                 "truncated fields describe the sample; source_omitted_edges reports graph-builder omissions. "
-                "The full node/edge artifact, pinned bindings, counts, endpoints, and evidence were checked "
-                "deterministically before this review. Independently assess the visible evidence; do not "
-                "claim to have inspected omitted edges."
+                "The graph_schema_version identifies the graph format. Edge evidence contains only pinned "
+                "location metadata and allowlisted provenance; source excerpts and evidence text are omitted. "
+                "The full node/edge artifact, pinned bindings, counts, endpoints, and provenance were checked "
+                "against deterministic construction before this review. Independently assess the visible "
+                "evidence; do not claim to have inspected omitted edges."
             ),
         }.get(stage, "")
         response, reviewer = self._respond(

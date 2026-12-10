@@ -1,12 +1,15 @@
 import json
 import io
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from factory import workflow
+from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
 from factory.workflow import Factory, WorkflowError
@@ -341,8 +344,10 @@ class WorkflowTests(unittest.TestCase):
         nodes = [
             {
                 "id": f"file:src/module_{index:02}.py",
+                "kind": "file",
                 "path": f"src/module_{index:02}.py",
                 "blob": f"{index + 1:040x}",
+                "size": 12,
             }
             for index in range(16)
         ]
@@ -355,7 +360,13 @@ class WorkflowTests(unittest.TestCase):
                     "kind": "imports",
                     "source": source,
                     "target": target,
-                    "evidence": {"path": source, "line": 1, "text": "import source"},
+                    "evidence": {
+                        "revision": "a" * 40,
+                        "path": source.removeprefix("file:"),
+                        "line": 1,
+                        "text": "private source text",
+                        "provenance": {"classification": "INFERRED", "method": "python-import"},
+                    },
                 }
             )
 
@@ -366,6 +377,7 @@ class WorkflowTests(unittest.TestCase):
             edge(f"skipped-{index}", nodes[11]["id"], nodes[12]["id"])
         edge("late", nodes[0]["id"], nodes[15]["id"])
         artifact = {
+            "schema_version": workflow.sources.GRAPH_SCHEMA_VERSION,
             "revision": "a" * 40,
             "nodes": nodes,
             "edges": edges,
@@ -373,6 +385,7 @@ class WorkflowTests(unittest.TestCase):
         }
 
         summary = workflow._review_summary("graph", artifact)
+        self.assertEqual(summary["graph_schema_version"], workflow.sources.GRAPH_SCHEMA_VERSION)
         node_ids = {item["id"] for item in summary["nodes"]["items"]}
         self.assertIn("file:src/module_15.py", node_ids)
         self.assertIn("edge:late", {item["id"] for item in summary["edges"]["items"]})
@@ -387,6 +400,12 @@ class WorkflowTests(unittest.TestCase):
         for item in summary["edges"]["items"]:
             self.assertIn(item["source"], node_ids)
             self.assertIn(item["target"], node_ids)
+            self.assertEqual(
+                item["evidence"]["provenance"],
+                {"classification": "INFERRED", "method": "python-import"},
+            )
+            self.assertNotIn("text", item["evidence"])
+        self.assertNotIn("private source text", json.dumps(summary))
 
     def test_graph_review_validation_rejects_bad_counts_endpoints_and_evidence(self):
         analysis = analysis_artifact(
@@ -421,6 +440,63 @@ class WorkflowTests(unittest.TestCase):
         bad_evidence["edges"][0]["evidence"]["text"] = "changed evidence"
         with self.assertRaisesRegex(WorkflowError, "endpoints or evidence"):
             workflow._validate_graph_review_artifact(bad_evidence, analysis, self.repo.revision)
+
+        bad_schema = json.loads(json.dumps(graph))
+        bad_schema["schema_version"] = 1
+        with self.assertRaisesRegex(WorkflowError, "pinned revision"):
+            workflow._validate_graph_review_artifact(bad_schema, analysis, self.repo.revision)
+
+        bad_provenance = json.loads(json.dumps(graph))
+        bad_provenance["edges"][0]["evidence"]["provenance"]["classification"] = "EXTRACTED"
+        with self.assertRaisesRegex(WorkflowError, "endpoints or evidence"):
+            workflow._validate_graph_review_artifact(bad_provenance, analysis, self.repo.revision)
+
+    def test_graph_export_requires_approved_chain_and_preserves_digest_approved_legacy_shape(self):
+        (self.repo_root / "app.py").write_text("import lib\n", encoding="utf-8")
+        (self.repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
+        self.git("add", "app.py", "lib.py")
+        self.git("commit", "-m", "add graph fixture")
+        factory = Factory(Repository(self.repo_root), FixtureAgents(), recipe())
+
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        graph = factory.export_graph(run_id)
+        self.assertEqual(graph["schema_version"], workflow.sources.GRAPH_SCHEMA_VERSION)
+        self.assertEqual(graph["revision"], factory.repo.revision)
+        self.assertTrue(graph["edges"])
+
+        legacy_state = factory.store.load(run_id)
+        legacy_graph = legacy_state["stages"]["graph"]["artifact"]
+        legacy_graph.pop("schema_version")
+        for edge in legacy_graph["edges"]:
+            edge["evidence"].pop("provenance")
+        legacy_digest = state_module._digest(legacy_graph)
+        graph_record = legacy_state["stages"]["graph"]
+        graph_record["artifact_sha256"] = legacy_digest
+        graph_record["history"][-1]["artifact_sha256"] = legacy_digest
+        with closing(sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")) as db:
+            with db:
+                factory.store._write_state(db, legacy_state)
+
+        legacy_graph = factory.export_graph(run_id)
+        self.assertNotIn("schema_version", legacy_graph)
+        self.assertTrue(
+            all("provenance" not in edge["evidence"] for edge in legacy_graph["edges"])
+        )
+
+        bad_revision = dict(legacy_graph, revision="b" * 40)
+        with patch.object(factory.store, "get_artifact", return_value=bad_revision):
+            with self.assertRaisesRegex(WorkflowError, "pinned source revision"):
+                factory.export_graph(run_id)
+
+        tampered_state = factory.store.load(run_id)
+        tampered_state["stages"]["graph"]["artifact"]["nodes"][0]["path"] = "../outside.py"
+        with closing(sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")) as db:
+            with db:
+                factory.store._write_state(db, tampered_state)
+        with self.assertRaisesRegex(StateError, "Artifact digest"):
+            factory.export_graph(run_id)
 
     def test_malformed_analysis_counts_fail_closed_before_reviewer_call(self):
         malformed = analysis_artifact(self.repo.revision, paths=["index.html", "README.md"])

@@ -55,6 +55,20 @@ class StoreTests(unittest.TestCase):
             lambda _artifact, _state: review_for(stage, verdict, f"reviewer-{stage}"),
         )
 
+    def test_store_construction_and_invalid_run_creation_do_not_create_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state_dir = Path(temporary) / "state"
+            store = Store(state_dir)
+            self.assertFalse(state_dir.exists())
+
+            with self.assertRaisesRegex(StateError, "revision"):
+                store.create("not-a-git-object")
+            self.assertFalse(state_dir.exists())
+
+            run_id = store.create("b" * 40)
+            self.assertTrue(store.runs_dir.is_dir())
+            self.assertEqual(store.load(run_id)["revision"], "b" * 40)
+
     def test_positive_walkthrough_and_success_is_idempotent(self):
         initial = self.store.load(self.run_id)
         self.assertEqual(initial["revision"], "a" * 40)
