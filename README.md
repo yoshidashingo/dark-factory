@@ -4,11 +4,11 @@ dark-factoryは、チケットを起点に、既存システムの調査、要�
 
 ## 現在の実装
 
-v0.2.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
+v0.3.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
 
 既存ソースの調査は開始時に固定したGitコミットから行い、Python import、Markdownリンク、対応するwiki linkから得た関係をsource graphに記録します。provenanceの許可済みmethod/classificationは `python-import`/`INFERRED`、`markdown-link`/`EXTRACTED`、`markdown-directory-index`/`INFERRED`、`markdown-wiki-path`/`EXTRACTED`、`markdown-wiki-resolution`/`INFERRED` です。拡張子付きの相対pathがlink元からのpathとして一致した場合は `EXTRACTED`、拡張子なしpathまたは直接一致しないbare filenameが一意に解決した場合は `INFERRED` とします。解決できない名前や複数候補に当たる名前からはedgeを作りません。対応するsyntaxは `[[path]]`、`[[path|alias]]`、`[[path#fragment]]` に限り、aliasとfragmentはファイル全体に対応付け、見出し単位のnodeは作りません。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
 
-モデルへ段階データを送る `start`、`stage`、再開用の `issue --through` では、`--allow-model-data` による明示的な許可が必要です。issueをbindするだけの`issue`はこの許可を必要とせず、model requestも行いません。送信するのは各段階に必要な範囲のデータです。プレビューには対象リポジトリの外に置いたoperator recipeを使います。trusted local Docker上でrecipeのイメージを検査して実際のimage IDを固定し、レビュー済みsnapshotだけをread-onlyでマウントしたネットワークなしのcontainerを起動します。
+モデルへ段階データを送る `start`、`stage`、再開用の `issue --through` では、`--allow-model-data` による明示的な許可が必要です。issueをbindするだけの`issue`はこの許可を必要とせず、model requestも行いません。送信するのは各段階に必要な範囲のデータです。通常の `requirements`／`implement` では、選択した固定コミットのソース本文全体を作業者と独立レビューに渡し、予算超過で省略するファイルには理由を付けます。プレビューには対象リポジトリの外に置いたoperator recipeを使います。trusted local Docker上でrecipeのイメージを検査して実際のimage IDを固定し、レビュー済みsnapshotだけをread-onlyでマウントしたネットワークなしのcontainerを起動します。
 
 preview stageはrecipeによる検査の間だけcontainerを起動し、検査後に停止・削除します。`serve`は同じ検証済みsnapshotを使うreview previewをforegroundで提供します。そのloopback URLは`serve`コマンドの実行中だけ利用できます。このリリースはローカルでの実装と検証を対象とし、外部のレビュー環境へのdeployやCI/CD接続は提供しません。受け入れ検証の記録は[docs/verification.md](docs/verification.md)、条件の一覧は[docs/acceptance.md](docs/acceptance.md)を参照してください。
 
@@ -34,7 +34,7 @@ codex plugin add factory@dark-factory
 python3 scripts/package_factory.py
 ```
 
-出力先は `dist/factory-0.2.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
+出力先は `dist/factory-0.3.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
 
 pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
 

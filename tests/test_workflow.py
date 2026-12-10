@@ -534,6 +534,139 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.agent.calls, [])
         self.assertEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "failed")
 
+    def test_ordinary_consumers_read_full_saved_revision_after_head_and_worktree_change(self):
+        original = (
+            "Pinned source beginning\n"
+            + "段落の本文と説明です。\n" * 900
+            + "PINNED_SOURCE_TAIL_726c1d\n"
+        )
+        self.assertGreater(len(original.encode("utf-8")), 4_000)
+        (self.repo_root / "README.md").write_text(original, encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "pin long source fixture")
+
+        pinned_repo = Repository(self.repo_root)
+        pinned_revision = pinned_repo.revision
+        initial_factory = Factory(pinned_repo, self.agent, recipe())
+        run_id = initial_factory.new_run()
+        initial_factory.run_stage(run_id, "analyze")
+        initial_factory.run_stage(run_id, "graph")
+        initial_factory.bind_issue(run_id, "example/project#7", self.fixture)
+        pinned_blob = self.git_text("rev-parse", f"{pinned_revision}:README.md")
+
+        (self.repo_root / "README.md").write_text(
+            "HEAD_ADVANCED_README_ONLY\n", encoding="utf-8"
+        )
+        self.git("add", "README.md")
+        self.git("commit", "-m", "advance head after approved analysis")
+        resumed_repo = Repository(self.repo_root)
+        self.assertNotEqual(resumed_repo.revision, pinned_revision)
+        (self.repo_root / "README.md").write_text(
+            "WORKTREE_DIRTY_README_ONLY\n", encoding="utf-8"
+        )
+        resumed_factory = Factory(resumed_repo, self.agent, recipe())
+        saved = resumed_factory.store.load(run_id)
+        self.assertEqual(saved["revision"], pinned_revision)
+
+        for stage in ("requirements", "spec", "implement"):
+            resumed_factory.run_stage(run_id, stage)
+
+        requirements_worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        requirements_reviewer = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        implementation_worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "implement" and call["role"] == "worker"
+        )
+        implementation_reviewer = next(
+            call for call in self.agent.calls
+            if call["stage"] == "implement" and call["role"] == "reviewer"
+        )
+        contexts = [
+            requirements_worker["data"]["source_files"],
+            requirements_reviewer["data"]["prerequisites"]["pinned_source_files"],
+            implementation_worker["data"]["source_files"],
+            implementation_reviewer["data"]["prerequisites"]["pinned_source_files"],
+        ]
+        self.assertTrue(all(context == contexts[0] for context in contexts[1:]))
+        readme = next(item for item in contexts[0] if item["path"] == "README.md")
+        self.assertEqual(readme["blob"], pinned_blob)
+        self.assertEqual(readme["content"], original)
+        self.assertEqual(readme["size"], len(original.encode("utf-8")))
+        self.assertNotIn("excerpt", readme)
+        for context in contexts:
+            serialized = json.dumps(context, ensure_ascii=False)
+            self.assertNotIn("HEAD_ADVANCED_README_ONLY", serialized)
+            self.assertNotIn("WORKTREE_DIRTY_README_ONLY", serialized)
+        for call in (
+            requirements_worker,
+            requirements_reviewer,
+            implementation_worker,
+            implementation_reviewer,
+        ):
+            self.assertIn("omission_reason", call["instructions"])
+            self.assertIn("unseen", call["instructions"].casefold())
+
+    def test_ordinary_context_byte_budget_omits_whole_files_and_fits_later_files(self):
+        synthetic_root = self.root / "budget-repo"
+        synthetic_root.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(synthetic_root), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+
+        git("init", "--initial-branch=main")
+        git("config", "user.email", "factory-tests@example.invalid")
+        git("config", "user.name", "Factory Tests")
+        original_files = {
+            "00-budget-large-a.md": "界" * 75_000 + "\nLARGE_A_TAIL\n",
+            "01-budget-large-b.md": "界" * 75_000 + "\nLARGE_B_TAIL\n",
+        }
+        original_files.update(
+            {
+                f"{index:02}-budget-small-{index}.md": "小さな資料の本文です。\n" * 80
+                for index in range(2, 8)
+            }
+        )
+        for path, content in original_files.items():
+            (synthetic_root / path).write_text(content, encoding="utf-8")
+        git("add", "--", *original_files)
+        git("commit", "-m", "add context budget fixtures")
+
+        repo = Repository(synthetic_root)
+        analysis = workflow.sources.analyze(repo, repo.revision)
+        context = workflow._source_context(
+            repo,
+            repo.revision,
+            analysis,
+            {"title": "Review budget documents"},
+        )
+        self.assertEqual([item["path"] for item in context], sorted(original_files))
+        self.assertLessEqual(
+            len(workflow._json_text(context).encode("utf-8")),
+            workflow.MAX_SOURCE_CONTEXT_JSON_BYTES,
+        )
+        self.assertEqual(context[0]["content"], original_files[context[0]["path"]])
+        omitted = context[1]
+        self.assertIsNone(omitted["content"])
+        self.assertEqual(
+            omitted["omission_reason"], "serialized_source_context_byte_limit"
+        )
+        self.assertNotIn("excerpt", omitted)
+        self.assertNotIn("界", json.dumps(omitted, ensure_ascii=False))
+        for item in context[2:]:
+            self.assertEqual(item["content"], original_files[item["path"]])
+            self.assertNotIn("omission_reason", item)
+
     def test_scoped_model_payloads_omit_out_of_scope_source_text(self):
         marker = "OUTSIDE_SCOPE_SENTINEL_7e42a91f"
         (self.repo_root / "README.md").write_text(
@@ -792,21 +925,26 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("Please change the heading", req_review["data"]["prerequisites"]["issue"]["body_excerpt"])
             self.assertTrue(req_review["data"]["prerequisites"]["pinned_source_files"])
             analysis_artifact = state["stages"]["analyze"]["artifact"]
-            graph_artifact = state["stages"]["graph"]["artifact"]
-            expected_source_context = workflow._source_context(
-                analysis_artifact, graph_artifact, state["issue"]
-            )
             requirements_worker = next(
                 call for call in self.agent.calls
                 if call["stage"] == "requirements" and call["role"] == "worker"
             )
-            self.assertEqual(
-                requirements_worker["data"]["source_files"], expected_source_context
-            )
+            expected_source_context = requirements_worker["data"]["source_files"]
             self.assertEqual(
                 req_review["data"]["prerequisites"]["pinned_source_files"],
                 expected_source_context,
             )
+            for item in expected_source_context:
+                source = self.git("cat-file", "blob", item["blob"]).stdout.decode(
+                    "utf-8", "strict"
+                )
+                self.assertEqual(item["content"], source)
+                self.assertEqual(item["size"], len(source.encode("utf-8")))
+                self.assertEqual(
+                    item["blob"],
+                    self.git_text("rev-parse", f"{state['revision']}:{item['path']}"),
+                )
+                self.assertNotIn("excerpt", item)
             analyze_review = next(
                 call for call in self.agent.calls
                 if call["stage"] == "analyze" and call["role"] == "reviewer"
