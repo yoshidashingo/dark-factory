@@ -17,7 +17,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULT_OUTPUT = ROOT / "dist" / f"factory-{VERSION}.zip"
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
 PY_MODULES = (
@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output",
-        help="ZIP output path (default: dist/factory-0.1.0.zip under the repository root; relative custom paths use the current directory)",
+        help=f"ZIP output path (default: dist/factory-{VERSION}.zip under the repository root; relative custom paths use the current directory)",
     )
     args = parser.parse_args(argv)
     try:
