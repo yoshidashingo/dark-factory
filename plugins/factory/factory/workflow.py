@@ -43,6 +43,15 @@ _REQ_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
 _AC_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
 _CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_RECOVERY_REASON_CODES = {
+    "candidate_revision_required": "candidate_regression",
+    "retry_environment": "temporary_environment_failure",
+    "unknown": "insufficient_verification_evidence",
+}
+_RECOVERY_CONDITION_DIAGNOSTIC_IDS = frozenset(
+    {"format_mismatch", "missing_expected_field"}
+)
 _BASELINE_MODES = frozenset({"compare", "not_applicable"})
 _BASELINE_STATUSES = frozenset(
     {
@@ -1322,14 +1331,191 @@ class Factory:
         if state is not None and state.get("self_host_scope") != record:
             raise WorkflowError("Run scope does not match the supplied self-host grant")
 
-    def new_run(self) -> str:
-        """Create a run pinned to the repository revision captured at construction."""
+    @staticmethod
+    def _verification_recovery_evidence(
+        state: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, str] | None]:
+        """Classify only persisted typed failures or fully correlated candidate evidence."""
+        unknown = {
+            "classification": "unknown",
+            "reason_code": _RECOVERY_REASON_CODES["unknown"],
+        }
+        verify = state.get("stages", {}).get("verify", {})
+        history = verify.get("history") if isinstance(verify, dict) else None
+        latest = history[-1] if isinstance(history, list) and history else None
+        if (
+            isinstance(latest, dict)
+            and verify.get("status") == "failed"
+            and latest.get("status") == "failed"
+            and latest.get("failure_class") in {"preview_start_failed", "model_timeout"}
+        ):
+            return (
+                {
+                    "classification": "retry_environment",
+                    "reason_code": _RECOVERY_REASON_CODES["retry_environment"],
+                    "failure_class": latest["failure_class"],
+                },
+                None,
+            )
+        if (
+            not isinstance(latest, dict)
+            or verify.get("status") != "blocked"
+            or latest.get("status") != "blocked"
+            or latest.get("checks_verdict") != "BLOCK"
+            or not isinstance(latest.get("failed_check_ids"), list)
+        ):
+            return unknown, None
+
+        review = state.get("reviews", {}).get("verify")
+        checks = state.get("checks", {}).get("verify")
+        pinned = state.get("stages", {}).get("preview", {}).get("artifact")
+        if (
+            not isinstance(review, dict)
+            or review.get("verdict") != "BLOCK"
+            or review.get("checks_verdict") != "BLOCK"
+            or not isinstance(checks, list)
+            or review.get("checks") != checks
+            or not isinstance(pinned, dict)
+            or state.get("stages", {}).get("preview", {}).get("status") != "passed"
+        ):
+            return unknown, None
+        try:
+            recipe = preview.normalize_recipe(pinned.get("recipe"))
+        except preview.PreviewError:
+            return unknown, None
+        recipe_digest = pinned.get("recipe_digest")
+        health = pinned.get("health")
+        image_id = health.get("image_id") if isinstance(health, dict) else None
+        candidate_commit = pinned.get("commit")
+        snapshot_digest = pinned.get("snapshot_digest")
+        if (
+            pinned.get("revision") != state.get("revision")
+            or not isinstance(recipe_digest, str)
+            or not _SHA256_RE.fullmatch(recipe_digest)
+            or _canonical_digest(recipe) != recipe_digest
+            or not isinstance(image_id, str)
+            or not _IMAGE_ID_RE.fullmatch(image_id)
+            or not isinstance(health, dict)
+            or health.get("status") != "healthy"
+            or not isinstance(candidate_commit, str)
+            or not _OID_RE.fullmatch(candidate_commit)
+            or not isinstance(snapshot_digest, str)
+            or not _SHA256_RE.fullmatch(snapshot_digest)
+        ):
+            return unknown, None
+
+        selected = [
+            item for item in recipe["checks"] if item.get("baseline_mode") == "compare"
+        ]
+        if not selected:
+            return unknown, None
+        runtime_recipe = preview.normalize_recipe(dict(recipe, image=image_id))
+        baseline_runtime_recipe = preview.normalize_recipe(
+            dict(runtime_recipe, checks=[dict(item) for item in selected])
+        )
+        expected_candidate_runtime = _canonical_digest(runtime_recipe)
+        expected_baseline_runtime = _canonical_digest(baseline_runtime_recipe)
+        check_by_id = {item["id"]: item for item in selected}
+        failed_ids = set(latest["failed_check_ids"])
+        for item in checks:
+            if not isinstance(item, dict):
+                continue
+            row_id = item.get("id")
+            if not isinstance(row_id, str) or not row_id.startswith("test:"):
+                continue
+            check_id = row_id.removeprefix("test:")
+            configured = check_by_id.get(check_id)
+            if (
+                configured is None
+                or row_id not in failed_ids
+                or item.get("passed") is not False
+                or item.get("category") != configured.get("category")
+                or item.get("comparison_status") != "baseline_only_pass"
+                or item.get("baseline_passed") is not True
+                or item.get("baseline_base_revision") != state.get("revision")
+                or item.get("baseline_candidate_commit") != candidate_commit
+                or item.get("candidate_snapshot_digest") != snapshot_digest
+                or item.get("baseline_recipe_digest") != recipe_digest
+                or item.get("comparison_image_id") != image_id
+                or item.get("candidate_runtime_recipe_sha256")
+                != expected_candidate_runtime
+                or item.get("baseline_runtime_recipe_sha256")
+                != expected_baseline_runtime
+                or not isinstance(item.get("baseline_snapshot_digest"), str)
+                or not _SHA256_RE.fullmatch(item["baseline_snapshot_digest"])
+            ):
+                continue
+            diagnostic = preview.safe_diagnostic_fields(item)
+            diagnostic_id = diagnostic.get("diagnostic_id")
+            if (
+                diagnostic.get("diagnostic_status") != "reported"
+                or diagnostic_id not in _RECOVERY_CONDITION_DIAGNOSTIC_IDS
+                or diagnostic_id not in configured.get("diagnostic_ids", [])
+            ):
+                continue
+            return (
+                {
+                    "classification": "candidate_revision_required",
+                    "reason_code": _RECOVERY_REASON_CODES[
+                        "candidate_revision_required"
+                    ],
+                    "candidate_commit": candidate_commit,
+                    "check_id": check_id,
+                },
+                {
+                    "candidate_commit": candidate_commit,
+                    "check_id": check_id,
+                    "snapshot_digest": snapshot_digest,
+                    "recipe_digest": recipe_digest,
+                    "image_id": image_id,
+                },
+            )
+        return unknown, None
+
+    def new_run(self, *, recovery_from: str | None = None) -> str:
+        """Create a fresh run, optionally recording verified candidate provenance."""
         revision = self.repo.revision
         self._check_self_host(revision)
         record = self._scope_record()
-        if record is None:
-            return self.store.create(revision)
-        return self.store.create(revision, self_host=record)
+        recovery = None
+        if recovery_from is not None:
+            source_state = self.store.load(recovery_from)
+            self._check_self_host(source_state["revision"], source_state)
+            classified, evidence = self._verification_recovery_evidence(source_state)
+            if (
+                classified.get("classification") != "candidate_revision_required"
+                or evidence is None
+            ):
+                raise WorkflowError(
+                    "Recovery requires correlated candidate regression verification evidence"
+                )
+            history = source_state["stages"]["verify"]["history"]
+            latest = history[-1]
+            if (
+                latest.get("status") != "blocked"
+                or not isinstance(latest.get("artifact_sha256"), str)
+                or not _SHA256_RE.fullmatch(latest["artifact_sha256"])
+                or not isinstance(latest.get("review_sha256"), str)
+                or not _SHA256_RE.fullmatch(latest["review_sha256"])
+            ):
+                raise WorkflowError("Recovery verification provenance is incomplete")
+            recovery = {
+                "from_run": recovery_from,
+                "classification": classified["classification"],
+                "reason_code": classified["reason_code"],
+                "candidate_commit": evidence["candidate_commit"],
+                "verify_artifact_sha256": latest["artifact_sha256"],
+                "verify_review_sha256": latest["review_sha256"],
+                "snapshot_digest": evidence["snapshot_digest"],
+                "recipe_digest": evidence["recipe_digest"],
+                "image_id": evidence["image_id"],
+            }
+        create_kwargs = {}
+        if record is not None:
+            create_kwargs["self_host"] = record
+        if recovery is not None:
+            create_kwargs["recovery"] = recovery
+        return self.store.create(revision, **create_kwargs)
 
     def bind_issue(
         self, run_id: str, reference: str, fixture: Path | str | None = None
@@ -1528,8 +1714,13 @@ class Factory:
             if state["stages"]["preview"]["status"] == "passed"
             else None
         )
+        preview_health = (
+            preview_artifact.get("health")
+            if isinstance(preview_artifact, dict)
+            else None
+        )
         report_path = self.store.run_dir(run_id) / "report.md"
-        return {
+        result = {
             "run_id": run_id,
             "revision": state["revision"],
             "issue": _safe_issue_identity(state["issue"]),
@@ -1543,7 +1734,11 @@ class Factory:
             ),
             "preview": (
                 {
-                    "health_status": preview_artifact.get("health", {}).get("status"),
+                    "health_status": (
+                        preview_health.get("status")
+                        if isinstance(preview_health, dict)
+                        else None
+                    ),
                     "recipe_digest": preview_artifact.get("recipe_digest"),
                     "snapshot_digest": preview_artifact.get("snapshot_digest"),
                     "url_state": "available only while serve command is running",
@@ -1553,6 +1748,12 @@ class Factory:
             ),
             "report_path": str(report_path) if report_path.is_file() else None,
         }
+        verify_status = state["stages"]["verify"]["status"]
+        if verify_status in {"failed", "blocked"}:
+            result["verification_recovery"] = self._verification_recovery_evidence(state)[0]
+        if "recovery" in state:
+            result["recovery"] = state["recovery"]
+        return result
 
     def _approved_graph(self, run_id: str) -> dict[str, Any]:
         graph = self.store.get_artifact(run_id, "graph")
@@ -2972,15 +3173,18 @@ class Factory:
         runtime_recipe = dict(recipe, image=image_id)
         snapshot = self._verified_snapshot(pinned)
         spec = state["stages"]["spec"]["artifact"]
-        with preview.deployment(snapshot, runtime_recipe) as deployment:
-            health = deployment.health
-            if (
-                not isinstance(health, dict)
-                or health.get("status") != "healthy"
-                or health.get("image_id") != pinned["health"].get("image_id")
-            ):
-                raise WorkflowError("Verification did not repeat the reviewed preview image and health")
-            raw_results = deployment.run_checks()
+        try:
+            with _PreviewStartupBoundary(snapshot, runtime_recipe) as deployment:
+                health = deployment.health
+                if (
+                    not isinstance(health, dict)
+                    or health.get("status") != "healthy"
+                    or health.get("image_id") != pinned["health"].get("image_id")
+                ):
+                    raise WorkflowError("Verification did not repeat the reviewed preview image and health")
+                raw_results = deployment.run_checks()
+        except preview.PreviewError as exc:
+            raise PreviewStartError("Verification preview checks could not complete") from exc
         results = []
         for item in raw_results:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str):

@@ -4,7 +4,7 @@ dark-factoryは、チケットを起点に、既存システムの調査、要�
 
 ## 現在の実装
 
-v0.9.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
+v0.10.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
 
 既存ソースの調査は開始時に固定したGitコミットから行い、Python import、Markdownリンク、対応するwiki linkから得た関係をsource graphに記録します。provenanceの許可済みmethod/classificationは `python-import`/`INFERRED`、`markdown-link`/`EXTRACTED`、`markdown-directory-index`/`INFERRED`、`markdown-wiki-path`/`EXTRACTED`、`markdown-wiki-resolution`/`INFERRED` です。拡張子付きの相対pathがlink元からのpathとして一致した場合は `EXTRACTED`、拡張子なしpathまたは直接一致しないbare filenameが一意に解決した場合は `INFERRED` とします。解決できない名前や複数候補に当たる名前からはedgeを作りません。対応するsyntaxは `[[path]]`、`[[path|alias]]`、`[[path#fragment]]` に限り、aliasとfragmentはファイル全体に対応付け、見出し単位のnodeは作りません。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
 
@@ -34,7 +34,7 @@ codex plugin add factory@dark-factory
 python3 scripts/package_factory.py
 ```
 
-出力先は `dist/factory-0.9.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
+出力先は `dist/factory-0.10.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
 
 pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
 
@@ -70,6 +70,20 @@ python3 plugins/factory/bin/factory start \
   --repo /path/to/application \
   --issue "owner/repository#123" \
   --recipe /absolute/path/to/preview-recipe.json \
+  --allow-model-data
+```
+
+verifyが停止したrunでは、`status` の `verification_recovery.classification` に失敗原因の分類が表示されます。`candidate_revision_required` は候補変更の検査失敗を示し、`retry_environment` は型付きの一時的な環境失敗を示します。`unknown` は根拠が不足しており、失敗原因を特定できない状態です。`candidate_revision_required` の場合は `start --recover-from RUN_ID` で新しいrunを開始します。`retry_environment` は元のrunに対してverifyを再実行します。
+
+`--recover-from` は元runの固定候補とprovenanceを記録した別のrunを作ります。元runは変更されず、新runではissueのbindと各段階のレビュー承認を改めて行います。Scoped runから復旧する場合も、通常のScoped operationと同様に現在の `--self-host-grant` と `--recipe` を指定してください。grantとrecipeは元runのscopeに一致する必要があります。
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --recover-from OLD_RUN_ID \
+  --issue "owner/repository#123" \
+  --recipe /absolute/path/to/preview-recipe.json \
+  --self-host-grant /absolute/path/to/self-host-grant.json \
   --allow-model-data
 ```
 

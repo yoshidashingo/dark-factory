@@ -42,6 +42,13 @@ _FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_RECOVERY_REASONS = {
+    "candidate_revision_required": "candidate_regression",
+    "retry_environment": "temporary_environment_failure",
+    "unknown": "insufficient_verification_evidence",
+}
 _GITHUB_ISSUE_URL_RE = re.compile(
     r"https://github\.com/"
     r"(?P<owner>[A-Za-z0-9][A-Za-z0-9_.-]*)/"
@@ -352,6 +359,50 @@ def _issue_record(value: Any) -> dict[str, Any]:
     return issue
 
 
+def _recovery_record(value: Any) -> dict[str, Any]:
+    """Validate the immutable, bounded provenance saved on a derived run."""
+    fields = {
+        "from_run",
+        "classification",
+        "reason_code",
+        "candidate_commit",
+        "verify_artifact_sha256",
+        "verify_review_sha256",
+        "snapshot_digest",
+        "recipe_digest",
+        "image_id",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        raise StateError("Recovery provenance schema is invalid")
+    result = _copy_json(value)
+    if not isinstance(result["from_run"], str) or not _RUN_ID_RE.fullmatch(result["from_run"]):
+        raise StateError("Recovery source run ID is invalid")
+    classification = result["classification"]
+    if (
+        not isinstance(classification, str)
+        or classification not in _RECOVERY_REASONS
+        or result["reason_code"] != _RECOVERY_REASONS[classification]
+    ):
+        raise StateError("Recovery classification or reason code is invalid")
+    if not isinstance(result["candidate_commit"], str) or not _REVISION_RE.fullmatch(
+        result["candidate_commit"]
+    ):
+        raise StateError("Recovery candidate commit is invalid")
+    for key in (
+        "verify_artifact_sha256",
+        "verify_review_sha256",
+        "snapshot_digest",
+        "recipe_digest",
+    ):
+        if not isinstance(result[key], str) or not _SHA256_RE.fullmatch(result[key]):
+            raise StateError(f"Recovery {key} is invalid")
+    if not isinstance(result["image_id"], str) or not _IMAGE_ID_RE.fullmatch(
+        result["image_id"]
+    ):
+        raise StateError("Recovery image identity is invalid")
+    return result
+
+
 class Store:
     """Persist per-run state in SQLite with process-safe stage locking."""
 
@@ -361,9 +412,16 @@ class Store:
         self.state_dir = state_dir
         self.runs_dir = state_dir / "runs"
 
-    def create(self, revision: str, *, self_host: dict[str, Any] | None = None) -> str:
+    def create(
+        self,
+        revision: str,
+        *,
+        self_host: dict[str, Any] | None = None,
+        recovery: dict[str, Any] | None = None,
+    ) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
+        provenance = None if recovery is None else _recovery_record(recovery)
         scope = None
         if self_host is not None:
             try:
@@ -396,6 +454,8 @@ class Store:
             }
             if scope is not None:
                 state["self_host_scope"] = scope
+            if provenance is not None:
+                state["recovery"] = provenance
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -727,8 +787,14 @@ class Store:
             raise StateError("Unsupported run state schema version")
         if version == _SELF_HOST_SCHEMA_VERSION:
             required.add("self_host_scope")
+        if "recovery" in state:
+            required.add("recovery")
         if set(state) != required:
             raise StateError("Run state schema is invalid")
+        if "recovery" in state:
+            recovery = _recovery_record(state["recovery"])
+            if recovery != state["recovery"] or recovery["from_run"] == expected_run_id:
+                raise StateError("Recovery provenance is not normalized or is self-referential")
         if state["run_id"] != expected_run_id:
             raise StateError("Run state ID does not match its directory")
         _revision(state["revision"])

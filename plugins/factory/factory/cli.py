@@ -30,6 +30,22 @@ _STOP_REASONS = {
     "operator-authored preview recipe is required": "recipe_required",
     "waiting for this stage and its independent review": "stage_pending",
 }
+_VERIFICATION_RECOVERY_REASONS = {
+    "candidate_revision_required": "candidate_regression",
+    "retry_environment": "temporary_environment_failure",
+    "unknown": "insufficient_verification_evidence",
+}
+_VERIFICATION_RECOVERY_ACTIONS = {
+    "candidate_revision_required": (
+        "Start a fresh run with --recover-from <RUN_ID> and --allow-model-data; "
+        "the new run starts with fresh approvals."
+    ),
+    "retry_environment": (
+        "Run factory stage verify --repo <PATH> --run <RUN_ID> --allow-model-data; "
+        "the approved candidate, snapshot, recipe, and image remain pinned."
+    ),
+    "unknown": "Review the saved verification evidence before choosing a retry or a fresh run.",
+}
 
 
 def _run_id(value: str) -> str:
@@ -65,6 +81,17 @@ def _add_run(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
     parser.add_argument("--run", type=_run_id, required=required, help="32-character run ID")
 
 
+def _add_start_run(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--run", type=_run_id, help="32-character run ID to resume")
+    group.add_argument(
+        "--recover-from",
+        type=_run_id,
+        metavar="RUN_ID",
+        help="create a fresh run linked to a run whose verification requires recovery",
+    )
+
+
 def _add_recipe(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--recipe",
@@ -89,7 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     start = commands.add_parser("start", help="create or resume a run")
     _add_repo(start)
-    _add_run(start, required=False)
+    _add_start_run(start)
     start.add_argument("--issue", help="exact issue reference to bind after analysis")
     start.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
     _add_recipe(start)
@@ -260,6 +287,72 @@ def _safe_issue(issue: Any) -> dict[str, Any] | None:
         value = issue.get(key)
         if isinstance(value, (str, int)) and not isinstance(value, bool):
             result[key] = value
+    return result
+
+
+def _safe_verification_recovery(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    classification = value.get("classification")
+    if (
+        not isinstance(classification, str)
+        or classification not in _VERIFICATION_RECOVERY_REASONS
+        or value.get("reason_code") != _VERIFICATION_RECOVERY_REASONS[classification]
+    ):
+        return None
+    result: dict[str, str] = {
+        "classification": classification,
+        "reason_code": _VERIFICATION_RECOVERY_REASONS[classification],
+        "action": _VERIFICATION_RECOVERY_ACTIONS[classification],
+    }
+    candidate_commit = value.get("candidate_commit")
+    if isinstance(candidate_commit, str) and _OBJECT_ID_RE.fullmatch(candidate_commit):
+        result["candidate_commit"] = candidate_commit
+    check_id = value.get("check_id")
+    if isinstance(check_id, str) and _STATUS_CHECK_ID_RE.fullmatch(check_id):
+        result["check_id"] = check_id
+    return result
+
+
+def _safe_recovery(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    from_run = value.get("from_run")
+    classification = value.get("classification")
+    if (
+        not isinstance(from_run, str)
+        or not _RUN_ID_RE.fullmatch(from_run)
+        or not isinstance(classification, str)
+        or classification not in _VERIFICATION_RECOVERY_REASONS
+        or value.get("reason_code") != _VERIFICATION_RECOVERY_REASONS[classification]
+    ):
+        return None
+    result = {
+        "from_run": from_run,
+        "classification": classification,
+        "reason_code": _VERIFICATION_RECOVERY_REASONS[classification],
+    }
+    candidate_commit = value.get("candidate_commit")
+    if isinstance(candidate_commit, str) and _OBJECT_ID_RE.fullmatch(candidate_commit):
+        result["candidate_commit"] = candidate_commit
+    else:
+        return None
+    for key in (
+        "verify_artifact_sha256",
+        "verify_review_sha256",
+        "snapshot_digest",
+        "recipe_digest",
+    ):
+        digest = value.get(key)
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+            result[key] = digest
+        else:
+            return None
+    image_id = value.get("image_id")
+    if isinstance(image_id, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        result["image_id"] = image_id
+    else:
+        return None
     return result
 
 
@@ -625,6 +718,14 @@ def _safe_status(value: Any) -> dict[str, Any]:
             ][:10]
             if failed_check_ids:
                 review["failed_check_ids"] = failed_check_ids
+    if "verification_recovery" in value:
+        verification_recovery = _safe_verification_recovery(value.get("verification_recovery"))
+        if verification_recovery is not None:
+            summary["verification_recovery"] = verification_recovery
+    if "recovery" in value:
+        recovery = _safe_recovery(value.get("recovery"))
+        if recovery is not None:
+            summary["recovery"] = recovery
     return summary
 
 
@@ -981,7 +1082,11 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
         if args.command == "start":
             current_stage = "analyze"
             if run_id is None:
-                run_id = factory.new_run()
+                recovery_from = getattr(args, "recover_from", None)
+                if recovery_from is None:
+                    run_id = factory.new_run()
+                else:
+                    run_id = factory.new_run(recovery_from=recovery_from)
                 bound_before = False
             else:
                 existing_status = factory.status(run_id)
