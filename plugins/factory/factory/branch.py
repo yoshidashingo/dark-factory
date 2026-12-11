@@ -855,6 +855,29 @@ def export_snapshot(
     parent, actual_tree = _commit_parent_and_tree(repo, commit)
     if parent != revision or actual_tree != expected_tree:
         raise BranchError("Review branch commit does not match its pinned parent and tree")
+    return _export_commit_snapshot(repo, commit, destination)
+
+
+def export_revision_snapshot(
+    repo: Repository,
+    revision: str,
+    destination: Path,
+) -> Path:
+    """Export one exact pinned commit through the validated Git snapshot writer."""
+    if not isinstance(repo, Repository):
+        raise BranchError("repo must be a Repository")
+    if not isinstance(revision, str) or not _OID_RE.fullmatch(revision):
+        raise BranchError("revision must be a full Git object identifier")
+    if not isinstance(destination, Path) or not destination.is_absolute():
+        raise BranchError("destination must be an absolute pathlib.Path")
+    commit = _resolve_revision(repo, revision)
+    if commit != revision:
+        raise BranchError("revision did not resolve to the exact pinned commit")
+    return _export_commit_snapshot(repo, commit, destination)
+
+
+def _export_commit_snapshot(repo: Repository, commit: str, destination: Path) -> Path:
+    """Write validated Git blobs with the common snapshot policy and permissions."""
     entries = _tree_entries(repo, commit)
     _total_bytes, metadata = _validate_export_tree(repo, entries)
 

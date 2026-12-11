@@ -35,6 +35,31 @@ _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _REQ_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
 _AC_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_BASELINE_MODES = frozenset({"compare", "not_applicable"})
+_BASELINE_STATUSES = frozenset(
+    {
+        "comparison_absent",
+        "not_applicable",
+        "comparison_unknown",
+        "both_passed",
+        "both_failed",
+        "baseline_only_pass",
+        "candidate_only_pass",
+    }
+)
+_BASELINE_UNAVAILABLE_REASONS = frozenset(
+    {"snapshot_unavailable", "startup_unavailable", "image_unavailable", "result_unavailable"}
+)
+
+
+def _baseline_result_status(baseline_passed: bool, candidate_passed: bool) -> str:
+    if type(baseline_passed) is not bool or type(candidate_passed) is not bool:
+        raise WorkflowError("Baseline and candidate results must be booleans")
+    if baseline_passed and candidate_passed:
+        return "both_passed"
+    if not baseline_passed and not candidate_passed:
+        return "both_failed"
+    return "baseline_only_pass" if baseline_passed else "candidate_only_pass"
 
 REVIEW_REASON_CODES = (
     "none",
@@ -711,6 +736,8 @@ _MODEL_CHECK_FIELDS = (
     "stderr_bytes",
     "stdout_truncated",
     "stderr_truncated",
+    "comparison_status",
+    "baseline_passed",
 )
 
 
@@ -723,6 +750,92 @@ def _model_safe_check_results(value: Any) -> list[dict[str, Any]]:
         if isinstance(item, dict):
             results.append({key: item[key] for key in _MODEL_CHECK_FIELDS if key in item})
     return results
+
+
+def _model_safe_baseline_comparison(value: Any) -> dict[str, Any] | None:
+    """Expose only fixed baseline classifications and validated content identities."""
+    if (
+        not isinstance(value, dict)
+        or type(value.get("schema_version")) is not int
+        or value["schema_version"] != 1
+    ):
+        return None
+    status = value.get("status")
+    if not isinstance(status, str) or status not in {"not_requested", "compared", "unavailable"}:
+        return None
+    raw_checks = value.get("checks")
+    if not isinstance(raw_checks, list) or len(raw_checks) > preview.MAX_CHECKS:
+        return None
+    checks = []
+    for item in raw_checks:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"id", "mode", "status", "candidate_passed", "baseline_passed"}
+            or not isinstance(item.get("id"), str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", item["id"])
+            or not isinstance(item.get("mode"), str)
+            or item["mode"] not in {"absent", "compare", "not_applicable"}
+            or not isinstance(item.get("status"), str)
+            or item["status"] not in _BASELINE_STATUSES
+            or type(item.get("candidate_passed")) is not bool
+            or (item.get("baseline_passed") is not None and type(item.get("baseline_passed")) is not bool)
+        ):
+            return None
+        checks.append(
+            {
+                "id": item["id"],
+                "mode": item["mode"],
+                "status": item["status"],
+                "candidate_passed": item["candidate_passed"],
+                "baseline_passed": item["baseline_passed"],
+            }
+        )
+    if status == "not_requested":
+        if set(value) != {"schema_version", "status", "checks"}:
+            return None
+        return {"schema_version": 1, "status": status, "checks": checks}
+    base_revision = value.get("base_revision")
+    candidate_commit = value.get("candidate_commit")
+    candidate_snapshot_digest = value.get("candidate_snapshot_digest")
+    recipe_digest = value.get("recipe_digest")
+    candidate_runtime_digest = value.get("candidate_runtime_recipe_sha256")
+    image_id = value.get("image_id")
+    if (
+        not isinstance(base_revision, str)
+        or not _OID_RE.fullmatch(base_revision)
+        or not isinstance(candidate_commit, str)
+        or not _OID_RE.fullmatch(candidate_commit)
+        or not isinstance(candidate_snapshot_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", candidate_snapshot_digest)
+        or not isinstance(recipe_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", recipe_digest)
+        or not isinstance(candidate_runtime_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", candidate_runtime_digest)
+        or not isinstance(image_id, str)
+        or not _IMAGE_ID_RE.fullmatch(image_id)
+    ):
+        return None
+    summary: dict[str, Any] = {
+        "schema_version": 1,
+        "status": status,
+        "base_revision": base_revision,
+        "candidate_commit": candidate_commit,
+        "candidate_snapshot_digest": candidate_snapshot_digest,
+        "recipe_digest": recipe_digest,
+        "candidate_runtime_recipe_sha256": candidate_runtime_digest,
+        "image_id": image_id,
+        "checks": checks,
+    }
+    baseline_snapshot_digest = value.get("snapshot_digest")
+    if isinstance(baseline_snapshot_digest, str) and re.fullmatch(r"[0-9a-f]{64}", baseline_snapshot_digest):
+        summary["snapshot_digest"] = baseline_snapshot_digest
+    baseline_runtime_digest = value.get("baseline_runtime_recipe_sha256")
+    if isinstance(baseline_runtime_digest, str) and re.fullmatch(r"[0-9a-f]{64}", baseline_runtime_digest):
+        summary["baseline_runtime_recipe_sha256"] = baseline_runtime_digest
+    reason = value.get("unavailable_reason")
+    if isinstance(reason, str) and reason in _BASELINE_UNAVAILABLE_REASONS:
+        summary["unavailable_reason"] = reason
+    return summary
 
 
 def _validate_analysis_review_artifact(
@@ -1014,6 +1127,11 @@ def _review_summary(
             "checks": _model_safe_check_results(artifact.get("checks")),
             "coverage": artifact.get("coverage"),
         }
+        baseline_comparison = _model_safe_baseline_comparison(
+            artifact.get("baseline_comparison")
+        )
+        if baseline_comparison is not None:
+            summary["baseline_comparison"] = baseline_comparison
         for key in (
             "scoped_delta_sha256",
             "scope_sha256",
@@ -2218,9 +2336,394 @@ class Factory:
             raise WorkflowError("Live scoped branch identity differs from the approved preview")
         return identity
 
+    def _baseline_comparison(
+        self,
+        state: dict[str, Any],
+        pinned: dict[str, Any],
+        recipe: dict[str, Any],
+        recipe_digest: str,
+        image_id: str,
+        candidate_results: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run only explicitly selected checks against the exact pinned base commit."""
+        selected = [item for item in recipe["checks"] if item.get("baseline_mode") == "compare"]
+        if not selected:
+            candidate_by_id = {
+                item["id"]: item["passed"]
+                for item in candidate_results
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and type(item.get("passed")) is bool
+            }
+            checks = []
+            for configured in recipe["checks"]:
+                mode = configured.get("baseline_mode", "absent")
+                if mode not in {"absent", *_BASELINE_MODES}:
+                    raise WorkflowError("Configured baseline mode is invalid")
+                candidate_passed = candidate_by_id.get(configured["id"])
+                if type(candidate_passed) is not bool:
+                    raise WorkflowError("Candidate verification results are incomplete")
+                checks.append(
+                    {
+                        "id": configured["id"],
+                        "mode": mode,
+                        "status": "not_applicable" if mode == "not_applicable" else "comparison_absent",
+                        "candidate_passed": candidate_passed,
+                        "baseline_passed": None,
+                    }
+                )
+            return {"schema_version": 1, "status": "not_requested", "checks": checks}
+        base_revision = state.get("revision")
+        candidate_commit = pinned.get("commit")
+        candidate_snapshot_digest = pinned.get("snapshot_digest")
+        if (
+            not isinstance(base_revision, str)
+            or not _OID_RE.fullmatch(base_revision)
+            or pinned.get("revision") != base_revision
+            or not isinstance(candidate_commit, str)
+            or not _OID_RE.fullmatch(candidate_commit)
+            or not isinstance(candidate_snapshot_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", candidate_snapshot_digest)
+            or not isinstance(recipe_digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", recipe_digest)
+            or not isinstance(image_id, str)
+            or not _IMAGE_ID_RE.fullmatch(image_id)
+        ):
+            raise WorkflowError("Pinned baseline comparison identity is invalid")
+        candidate_by_id = {
+            item["id"]: item["passed"]
+            for item in candidate_results
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and type(item.get("passed")) is bool
+        }
+        runtime_recipe = preview.normalize_recipe(dict(recipe, image=image_id))
+        candidate_runtime_digest = _canonical_digest(runtime_recipe)
+        checks = []
+        for configured in recipe["checks"]:
+            mode = configured.get("baseline_mode", "absent")
+            if mode not in {"absent", *_BASELINE_MODES}:
+                raise WorkflowError("Configured baseline mode is invalid")
+            candidate_passed = candidate_by_id.get(configured["id"])
+            if type(candidate_passed) is not bool:
+                raise WorkflowError("Candidate verification results are incomplete")
+            checks.append(
+                {
+                    "id": configured["id"],
+                    "mode": mode,
+                    "status": (
+                        "comparison_absent"
+                        if mode == "absent"
+                        else "not_applicable"
+                        if mode == "not_applicable"
+                        else "comparison_unknown"
+                    ),
+                    "candidate_passed": candidate_passed,
+                    "baseline_passed": None,
+                }
+            )
+        selected = [item for item in recipe["checks"] if item.get("baseline_mode") == "compare"]
+        evidence: dict[str, Any] = {
+            "schema_version": 1,
+            "status": "not_requested" if not selected else "unavailable",
+            "base_revision": base_revision,
+            "candidate_commit": candidate_commit,
+            "candidate_snapshot_digest": candidate_snapshot_digest,
+            "recipe_digest": recipe_digest,
+            "candidate_runtime_recipe_sha256": candidate_runtime_digest,
+            "image_id": image_id,
+            "checks": checks,
+        }
+        if not selected:
+            return evidence
+
+        baseline_recipe = dict(
+            runtime_recipe,
+            checks=[dict(item) for item in selected],
+        )
+        normalized_baseline_recipe = preview.normalize_recipe(baseline_recipe)
+        if (
+            any(
+                runtime_recipe[key] != normalized_baseline_recipe[key]
+                for key in runtime_recipe
+                if key != "checks"
+            )
+            or normalized_baseline_recipe["checks"]
+            != [item for item in runtime_recipe["checks"] if item.get("baseline_mode") == "compare"]
+        ):
+            raise WorkflowError("Baseline runtime recipe changed configured check definitions")
+        evidence["baseline_runtime_recipe_sha256"] = _canonical_digest(
+            normalized_baseline_recipe
+        )
+
+        try:
+            temporary_directory = tempfile.TemporaryDirectory(
+                prefix="dark-factory-baseline-"
+            )
+        except OSError:
+            evidence["unavailable_reason"] = "snapshot_unavailable"
+            return evidence
+        with temporary_directory as temporary:
+            destination = Path(temporary) / "snapshot"
+            try:
+                snapshot = branch.export_revision_snapshot(
+                    self.repo, base_revision, destination
+                )
+            except (branch.BranchError, OSError):
+                evidence["unavailable_reason"] = "snapshot_unavailable"
+                return evidence
+            baseline_manifest = _snapshot_manifest(snapshot)
+            baseline_snapshot_digest = _canonical_digest(baseline_manifest)
+            evidence["snapshot_digest"] = baseline_snapshot_digest
+            raw_baseline_results, unavailable_reason = self._run_baseline_checks(
+                snapshot,
+                normalized_baseline_recipe,
+                image_id,
+            )
+            if unavailable_reason is not None:
+                evidence["unavailable_reason"] = unavailable_reason
+                return evidence
+            baseline_by_id = self._baseline_result_map(
+                normalized_baseline_recipe["checks"], raw_baseline_results
+            )
+            if baseline_by_id is None:
+                evidence["unavailable_reason"] = "result_unavailable"
+                return evidence
+            evidence["status"] = "compared"
+            for item in evidence["checks"]:
+                if item["mode"] != "compare":
+                    continue
+                baseline_passed = baseline_by_id[item["id"]]
+                item["baseline_passed"] = baseline_passed
+                item["status"] = _baseline_result_status(
+                    baseline_passed, item["candidate_passed"]
+                )
+            return evidence
+
+    @staticmethod
+    def _run_baseline_checks(
+        snapshot: Path,
+        runtime_recipe: dict[str, Any],
+        expected_image_id: str,
+    ) -> tuple[Any, str | None]:
+        try:
+            deployment = preview.deployment(snapshot, runtime_recipe)
+        except preview.PreviewError:
+            return None, "startup_unavailable"
+        try:
+            opened = deployment.__enter__()
+        except preview.PreviewError as exc:
+            cleanup = getattr(deployment, "cleanup_status", None)
+            if isinstance(cleanup, dict) and cleanup.get("status") not in {"removed", "not_started"}:
+                raise WorkflowError("Baseline startup failed and container cleanup could not be confirmed") from exc
+            return None, "startup_unavailable"
+
+        unavailable_reason = None
+        results = None
+        try:
+            health = getattr(opened, "health", None)
+            if (
+                not isinstance(health, dict)
+                or health.get("status") != "healthy"
+                or health.get("image_id") != expected_image_id
+            ):
+                unavailable_reason = "image_unavailable"
+            else:
+                try:
+                    results = opened.run_checks()
+                except preview.PreviewError:
+                    unavailable_reason = "result_unavailable"
+        finally:
+            try:
+                deployment.__exit__(None, None, None)
+            except preview.PreviewError as exc:
+                raise WorkflowError("Baseline container cleanup could not be confirmed") from exc
+        return results, unavailable_reason
+
+    @staticmethod
+    def _baseline_result_map(
+        expected_checks: list[dict[str, Any]], raw_results: Any
+    ) -> dict[str, bool] | None:
+        if not isinstance(raw_results, list) or len(raw_results) != len(expected_checks):
+            return None
+        result: dict[str, bool] = {}
+        for expected, observed in zip(expected_checks, raw_results):
+            if (
+                not isinstance(observed, dict)
+                or observed.get("id") != expected["id"]
+                or observed.get("category") != expected["category"]
+                or type(observed.get("passed")) is not bool
+            ):
+                return None
+            result[expected["id"]] = observed["passed"]
+        return result
+
+    @staticmethod
+    def _valid_baseline_comparison(
+        value: Any,
+        revision: str,
+        pinned: dict[str, Any],
+        recipe: dict[str, Any],
+        recipe_digest: str,
+        image_id: str,
+        candidate_results: list[dict[str, Any]],
+    ) -> bool:
+        if not isinstance(value, dict):
+            return False
+        selected = [item for item in recipe.get("checks", []) if item.get("baseline_mode") == "compare"]
+        if not selected:
+            if set(value) != {"schema_version", "status", "checks"}:
+                return False
+            safe = _model_safe_baseline_comparison(value)
+            if (
+                safe is None
+                or safe.get("status") != "not_requested"
+                or len(safe.get("checks", [])) != len(recipe.get("checks", []))
+            ):
+                return False
+            candidate_by_id = {
+                item["id"]: item["passed"]
+                for item in candidate_results
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and type(item.get("passed")) is bool
+            }
+            for expected, observed in zip(recipe["checks"], safe["checks"]):
+                mode = expected.get("baseline_mode", "absent")
+                expected_status = "not_applicable" if mode == "not_applicable" else "comparison_absent"
+                if (
+                    observed["id"] != expected.get("id")
+                    or observed["mode"] != mode
+                    or observed["status"] != expected_status
+                    or observed["baseline_passed"] is not None
+                    or observed["candidate_passed"] is not candidate_by_id.get(expected.get("id"))
+                ):
+                    return False
+            return True
+        allowed_fields = {
+            "schema_version",
+            "status",
+            "base_revision",
+            "candidate_commit",
+            "candidate_snapshot_digest",
+            "recipe_digest",
+            "candidate_runtime_recipe_sha256",
+            "image_id",
+            "checks",
+            "snapshot_digest",
+            "baseline_runtime_recipe_sha256",
+            "unavailable_reason",
+        }
+        required_fields = {
+            "schema_version",
+            "status",
+            "base_revision",
+            "candidate_commit",
+            "candidate_snapshot_digest",
+            "recipe_digest",
+            "candidate_runtime_recipe_sha256",
+            "image_id",
+            "checks",
+        }
+        if (
+            not isinstance(value, dict)
+            or not required_fields.issubset(value)
+            or set(value) - allowed_fields
+        ):
+            return False
+        safe = _model_safe_baseline_comparison(value)
+        if safe is None:
+            return False
+        expected_candidate_recipe = preview.normalize_recipe(dict(recipe, image=image_id))
+        if (
+            safe["base_revision"] != revision
+            or safe["candidate_commit"] != pinned.get("commit")
+            or safe["candidate_snapshot_digest"] != pinned.get("snapshot_digest")
+            or safe["recipe_digest"] != recipe_digest
+            or safe["image_id"] != image_id
+            or safe["candidate_runtime_recipe_sha256"]
+            != _canonical_digest(expected_candidate_recipe)
+        ):
+            return False
+        expected_checks = recipe["checks"]
+        if len(safe["checks"]) != len(expected_checks):
+            return False
+        candidate_by_id = {
+            item["id"]: item["passed"]
+            for item in candidate_results
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and type(item.get("passed")) is bool
+        }
+        expected_baseline_recipe = preview.normalize_recipe(
+            dict(
+                expected_candidate_recipe,
+                checks=[dict(item) for item in selected],
+            )
+        )
+        if safe.get("baseline_runtime_recipe_sha256") != _canonical_digest(
+            expected_baseline_recipe
+        ):
+            return False
+        if safe["status"] == "not_requested":
+            return False
+        if safe["status"] == "compared":
+            if (
+                not isinstance(value.get("snapshot_digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", value["snapshot_digest"])
+                or value.get("unavailable_reason") is not None
+            ):
+                return False
+        elif safe["status"] == "unavailable":
+            reason = value.get("unavailable_reason")
+            if not isinstance(reason, str) or reason not in _BASELINE_UNAVAILABLE_REASONS:
+                return False
+            baseline_snapshot_digest = value.get("snapshot_digest")
+            if reason == "snapshot_unavailable":
+                if baseline_snapshot_digest is not None:
+                    return False
+            elif (
+                not isinstance(baseline_snapshot_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", baseline_snapshot_digest)
+            ):
+                return False
+        else:
+            return False
+        for expected, observed in zip(expected_checks, safe["checks"]):
+            mode = expected.get("baseline_mode", "absent")
+            candidate_passed = candidate_by_id.get(expected["id"])
+            if (
+                observed["id"] != expected["id"]
+                or observed["mode"] != mode
+                or type(candidate_passed) is not bool
+                or observed["candidate_passed"] is not candidate_passed
+            ):
+                return False
+            if mode == "absent":
+                if observed["status"] != "comparison_absent" or observed["baseline_passed"] is not None:
+                    return False
+            elif mode == "not_applicable":
+                if observed["status"] != "not_applicable" or observed["baseline_passed"] is not None:
+                    return False
+            elif safe["status"] == "unavailable":
+                if observed["status"] != "comparison_unknown" or observed["baseline_passed"] is not None:
+                    return False
+            else:
+                baseline_passed = observed["baseline_passed"]
+                if (
+                    type(baseline_passed) is not bool
+                    or observed["status"]
+                    != _baseline_result_status(baseline_passed, candidate_passed)
+                ):
+                    return False
+        return True
+
     @staticmethod
     def _check_coverage(
-        spec: dict[str, Any], recipe: dict[str, Any], results: list[dict[str, Any]]
+        spec: dict[str, Any],
+        recipe: dict[str, Any],
+        results: list[dict[str, Any]],
+        baseline_comparison: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         recipe_checks = {item["id"]: item for item in recipe["checks"]}
         result_by_id = {item["id"]: item for item in results if isinstance(item, dict)}
@@ -2251,6 +2754,11 @@ class Factory:
                     "At least one configured acceptance check was run for this criterion",
                 )
             )
+        baseline_by_id = {
+            item["id"]: item
+            for item in (baseline_comparison or {}).get("checks", [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
         for item in results:
             if not isinstance(item, dict):
                 checks.append(_check_record("invalid_check_result", False, "Check result is malformed"))
@@ -2263,6 +2771,33 @@ class Factory:
             category = item.get("category")
             if isinstance(category, str):
                 test_check["category"] = category
+            comparison = baseline_by_id.get(item.get("id"))
+            if isinstance(comparison, dict):
+                test_check.update(
+                    {
+                        "comparison_status": comparison.get("status"),
+                        "baseline_passed": comparison.get("baseline_passed"),
+                        "baseline_base_revision": (baseline_comparison or {}).get("base_revision"),
+                        "baseline_candidate_commit": (baseline_comparison or {}).get("candidate_commit"),
+                        "candidate_snapshot_digest": (baseline_comparison or {}).get("candidate_snapshot_digest"),
+                        "baseline_recipe_digest": (baseline_comparison or {}).get("recipe_digest"),
+                        "comparison_image_id": (baseline_comparison or {}).get("image_id"),
+                        "candidate_runtime_recipe_sha256": (baseline_comparison or {}).get(
+                            "candidate_runtime_recipe_sha256"
+                        ),
+                    }
+                )
+                for field in (
+                    "baseline_runtime_recipe_sha256",
+                    "unavailable_reason",
+                ):
+                    if field in (baseline_comparison or {}):
+                        target_field = "baseline_reason" if field == "unavailable_reason" else field
+                        test_check[target_field] = (baseline_comparison or {})[field]
+                if "snapshot_digest" in (baseline_comparison or {}):
+                    test_check["baseline_snapshot_digest"] = (baseline_comparison or {})[
+                        "snapshot_digest"
+                    ]
             test_check.update(preview.safe_check_metadata(item))
             if item.get("passed") is not True:
                 diagnostics = preview.safe_diagnostic_fields(item)
@@ -2335,7 +2870,27 @@ class Factory:
             for result, expected in zip(results, recipe["checks"])
         ):
             raise WorkflowError("Verification results do not match configured check categories")
-        checks, coverage = self._check_coverage(spec, recipe, results)
+        baseline_comparison = self._baseline_comparison(
+            state,
+            pinned,
+            recipe,
+            recipe_digest,
+            image_id,
+            results,
+        )
+        if not self._valid_baseline_comparison(
+            baseline_comparison,
+            state["revision"],
+            pinned,
+            recipe,
+            recipe_digest,
+            image_id,
+            results,
+        ):
+            raise WorkflowError("Baseline comparison evidence failed its pinned identity checks")
+        checks, coverage = self._check_coverage(
+            spec, recipe, results, baseline_comparison=baseline_comparison
+        )
         artifact = {
             "branch": pinned["branch"],
             "commit": pinned["commit"],
@@ -2344,6 +2899,7 @@ class Factory:
             "checks": results,
             "coverage": coverage,
             "deterministic_checks": checks,
+            "baseline_comparison": baseline_comparison,
         }
         if scoped_identity is not None:
             if health.get("image_id") != self._self_host_grant.image_id:
@@ -2887,6 +3443,7 @@ class Factory:
             return checks
         if stage == "verify":
             checks = list(artifact.get("deterministic_checks", []))
+            pinned_preview = state["stages"]["preview"]["artifact"]
             checks.extend(
                 [
                     _check_record(
@@ -2904,7 +3461,7 @@ class Factory:
                 ]
             )
             if self._self_host_grant is not None:
-                preview_artifact = state["stages"]["preview"]["artifact"]
+                preview_artifact = pinned_preview
                 for key in (
                     "scoped_delta",
                     "scoped_delta_sha256",

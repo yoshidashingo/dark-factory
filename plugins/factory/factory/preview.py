@@ -64,6 +64,21 @@ _CONTEXT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _CONTRACT_PROPERTY_ID_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _CATEGORIES = {"static", "acceptance", "red_team"}
+_BASELINE_MODES = frozenset({"compare", "not_applicable"})
+_BASELINE_COMPARISON_STATUSES = frozenset(
+    {
+        "comparison_absent",
+        "not_applicable",
+        "comparison_unknown",
+        "both_passed",
+        "both_failed",
+        "baseline_only_pass",
+        "candidate_only_pass",
+    }
+)
+_BASELINE_UNAVAILABLE_REASONS = frozenset(
+    {"snapshot_unavailable", "startup_unavailable", "image_unavailable", "result_unavailable"}
+)
 _CONDITION_DIAGNOSTIC_IDS = frozenset({"format_mismatch", "missing_expected_field"})
 _DIAGNOSTIC_PAIRS = frozenset(
     {
@@ -84,6 +99,7 @@ _CHECK_KEYS = {
     "timeout_seconds",
     "acceptance_contract",
     "diagnostic_ids",
+    "baseline_mode",
 }
 _CONTRACT_SHELL_META = frozenset(";&|`$(){}[]!#'\"~%")
 _PRIVATE_KEY_RE = re.compile(
@@ -142,7 +158,7 @@ def safe_diagnostic_fields(value: Any) -> dict[str, str]:
 
 
 def safe_check_metadata(value: Any) -> dict[str, Any]:
-    """Project bounded exit, timeout, duration, and output-size metadata."""
+    """Project fixed diagnostic, baseline, and bounded process metadata."""
     if not isinstance(value, dict):
         return {}
     result: dict[str, Any] = {}
@@ -167,6 +183,32 @@ def safe_check_metadata(value: Any) -> dict[str, Any]:
         truncated = value.get(f"{stream}_truncated")
         if type(truncated) is bool:
             result[f"{stream}_truncated"] = truncated
+    comparison_status = value.get("comparison_status")
+    if isinstance(comparison_status, str) and comparison_status in _BASELINE_COMPARISON_STATUSES:
+        result["comparison_status"] = comparison_status
+    baseline_passed = value.get("baseline_passed")
+    if type(baseline_passed) is bool:
+        result["baseline_passed"] = baseline_passed
+    baseline_reason = value.get("baseline_reason")
+    if isinstance(baseline_reason, str) and baseline_reason in _BASELINE_UNAVAILABLE_REASONS:
+        result["baseline_reason"] = baseline_reason
+    for key in ("baseline_base_revision", "baseline_candidate_commit"):
+        digest = value.get(key)
+        if isinstance(digest, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", digest):
+            result[key] = digest
+    for key in (
+        "baseline_snapshot_digest",
+        "candidate_snapshot_digest",
+        "baseline_recipe_digest",
+        "baseline_runtime_recipe_sha256",
+        "candidate_runtime_recipe_sha256",
+    ):
+        digest = value.get(key)
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+            result[key] = digest
+    image_id = value.get("comparison_image_id")
+    if isinstance(image_id, str) and _IMAGE_ID_RE.fullmatch(image_id):
+        result["comparison_image_id"] = image_id
     return result
 
 
@@ -508,6 +550,13 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
                     f"checks[{index}].diagnostic_ids must list unique supported condition IDs"
                 )
             diagnostic_ids = sorted(raw_diagnostic_ids)
+        baseline_mode = check.get("baseline_mode")
+        if "baseline_mode" in check and (
+            not isinstance(baseline_mode, str) or baseline_mode not in _BASELINE_MODES
+        ):
+            raise PreviewError(
+                f"checks[{index}].baseline_mode must be compare or not_applicable"
+            )
         contract_value = check.get("acceptance_contract")
         contract = None
         if contract_value is not None:
@@ -538,6 +587,8 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
             normalized_check["acceptance_contract"] = contract
         if diagnostic_ids is not None:
             normalized_check["diagnostic_ids"] = diagnostic_ids
+        if baseline_mode is not None:
+            normalized_check["baseline_mode"] = baseline_mode
         checks.append(normalized_check)
     return {
         "version": 1,
