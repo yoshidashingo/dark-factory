@@ -22,17 +22,6 @@ _EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
 _STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 _MAX_QUERY_EDGES_PER_HIT = 50
-_REVIEW_REASON_CODES = {
-    "none",
-    "insufficient_context",
-    "requirement_mismatch",
-    "missing_acceptance_mapping",
-    "unsafe_edit",
-    "branch_mismatch",
-    "failed_check",
-    "report_mismatch",
-    "other",
-}
 _STOP_REASONS = {
     "independent_review_or_deterministic_gate_blocked": "review_blocked",
     "stage_failed; inspect bounded checks and persisted attempt history": "stage_failed",
@@ -275,6 +264,8 @@ def _safe_issue(issue: Any) -> dict[str, Any] | None:
 
 def _safe_status(value: Any) -> dict[str, Any]:
     """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
+    from .workflow import PUBLIC_REVIEW_REASON_CODES
+
     if not isinstance(value, dict):
         raise ValueError("Factory returned invalid status data")
     summary: dict[str, Any] = {}
@@ -349,7 +340,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 ):
                     safe_review["session_id"] = session_id
                 reason_code = review.get("reason_code")
-                if isinstance(reason_code, str) and reason_code in _REVIEW_REASON_CODES:
+                if isinstance(reason_code, str) and reason_code in PUBLIC_REVIEW_REASON_CODES:
                     safe_review["reason_code"] = reason_code
                 for key in ("feedback_ids", "failed_check_ids"):
                     identifiers = review.get(key)

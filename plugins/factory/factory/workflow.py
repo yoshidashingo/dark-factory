@@ -35,6 +35,112 @@ _REQ_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
 _AC_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
+REVIEW_REASON_CODES = (
+    "none",
+    "insufficient_context",
+    "requirement_mismatch",
+    "missing_acceptance_mapping",
+    "unsafe_edit",
+    "branch_mismatch",
+    "snapshot_mismatch",
+    "failed_check",
+    "report_mismatch",
+    "other",
+)
+OUT_OF_STAGE_REVIEW_REASON = "stage_inapplicable"
+STAGE_REVIEW_REASON_CODES = {
+    "analyze": frozenset({"insufficient_context", "other"}),
+    "graph": frozenset({"insufficient_context", "other"}),
+    "requirements": frozenset({"insufficient_context", "requirement_mismatch", "other"}),
+    "spec": frozenset(
+        {"insufficient_context", "requirement_mismatch", "missing_acceptance_mapping", "other"}
+    ),
+    "implement": frozenset(
+        {"insufficient_context", "requirement_mismatch", "unsafe_edit", "other"}
+    ),
+    "preview": frozenset(
+        {"insufficient_context", "branch_mismatch", "snapshot_mismatch", "other"}
+    ),
+    "verify": frozenset(
+        {
+            "insufficient_context",
+            "missing_acceptance_mapping",
+            "snapshot_mismatch",
+            "failed_check",
+            "other",
+        }
+    ),
+    "report": frozenset({"insufficient_context", "report_mismatch", "other"}),
+}
+PUBLIC_REVIEW_REASON_CODES = frozenset((*REVIEW_REASON_CODES, OUT_OF_STAGE_REVIEW_REASON))
+_REVIEW_REASON_CODE_SET = frozenset(REVIEW_REASON_CODES)
+
+
+def _canonical_review_reason_code(stage: str, reason_code: Any) -> str | None:
+    """Return a known stage reason, a fixed mismatch code, or None for malformed data."""
+    if reason_code == OUT_OF_STAGE_REVIEW_REASON:
+        return OUT_OF_STAGE_REVIEW_REASON
+    if reason_code == "none":
+        reason_code = "other"
+    allowed = STAGE_REVIEW_REASON_CODES.get(stage)
+    if not isinstance(reason_code, str) or reason_code not in _REVIEW_REASON_CODE_SET:
+        return None
+    if allowed is None:
+        return None
+    if reason_code not in allowed:
+        return OUT_OF_STAGE_REVIEW_REASON
+    return reason_code
+
+
+def _status_review_reason(stage: str, review: dict[str, Any]) -> str | None:
+    if review.get("verdict") != "BLOCK":
+        return "none"
+    raw = review.get("reason_code", "other")
+    if raw is None:
+        raw = "other"
+    return _canonical_review_reason_code(stage, raw)
+
+
+def _status_review(stage: str, review: dict[str, Any]) -> dict[str, Any]:
+    result = {
+        "verdict": review["verdict"],
+        "session_id": review["session_id"],
+        "feedback_ids": review.get("feedback_ids", []),
+    }
+    reason_code = _status_review_reason(stage, review)
+    if reason_code is not None:
+        result["reason_code"] = reason_code
+    return result
+
+
+_REVIEW_REASON_MEANINGS = {
+    "insufficient_context": "the visible pinned evidence is insufficient for this stage's review",
+    "requirement_mismatch": "the artifact does not satisfy or represent an approved requirement",
+    "missing_acceptance_mapping": "an acceptance criterion lacks its configured acceptance-check mapping",
+    "unsafe_edit": "proposed edits violate the approved paths or pinned-base constraints",
+    "branch_mismatch": "the preview branch does not match this run's pinned source identity",
+    "snapshot_mismatch": "the snapshot manifest or verified bytes differ from the reviewed snapshot",
+    "failed_check": "a configured verification check failed",
+    "report_mismatch": "the report conflicts with verified run evidence or required report bounds",
+    "other": "a supported blocking reason without a more specific code",
+}
+
+
+def _review_reason_guidance(stage: str) -> str:
+    allowed = STAGE_REVIEW_REASON_CODES[stage]
+    meanings = "; ".join(
+        f"{code}: {_REVIEW_REASON_MEANINGS[code]}"
+        for code in REVIEW_REASON_CODES
+        if code in allowed
+    )
+    return (
+        f"Stage reason contract for {stage}: applicable BLOCK codes are {meanings}. "
+        "Use reason_code `none` only for PASS. Use `other` for a supported blocker with no more "
+        "specific applicable code. The response schema intentionally accepts all known global "
+        "reason codes; a BLOCK using a known code outside this stage's allowed set remains BLOCK "
+        f"and is recorded as `{OUT_OF_STAGE_REVIEW_REASON}`. Do not return that workflow-only code."
+    )
+
 
 class WorkflowError(ValueError):
     """Raised when a workflow input or stage result cannot be trusted."""
@@ -154,17 +260,7 @@ _REVIEW_SCHEMA = _object(
         "evidence": _array(_string(500), 12, min_items=1),
         "reason_code": {
             "type": "string",
-            "enum": [
-                "none",
-                "insufficient_context",
-                "requirement_mismatch",
-                "missing_acceptance_mapping",
-                "unsafe_edit",
-                "branch_mismatch",
-                "failed_check",
-                "report_mismatch",
-                "other",
-            ],
+            "enum": list(REVIEW_REASON_CODES),
         },
         "feedback_ids": _array(_string(64), 10),
     }
@@ -985,9 +1081,12 @@ class Factory:
         if not isinstance(previous, dict) or previous.get("verdict") != "BLOCK":
             return None
         checks = previous.get("checks", [])
+        reason_code = _canonical_review_reason_code(
+            stage, previous.get("reason_code", "other")
+        )
         return {
             "attempt": state["stages"][stage]["attempts"],
-            "reason_code": previous.get("reason_code", "other"),
+            "reason_code": reason_code if reason_code is not None else "other",
             "feedback_ids": list(previous.get("feedback_ids", [])),
             "failed_check_ids": [
                 item.get("id")
@@ -1003,12 +1102,7 @@ class Factory:
                 "status": state["stages"][stage]["status"],
                 "attempts": state["stages"][stage]["attempts"],
                 "review": (
-                    {
-                        "verdict": state["reviews"][stage]["verdict"],
-                        "session_id": state["reviews"][stage]["session_id"],
-                        "reason_code": state["reviews"][stage].get("reason_code", "none"),
-                        "feedback_ids": state["reviews"][stage].get("feedback_ids", []),
-                    }
+                    _status_review(stage, state["reviews"][stage])
                     if stage in state["reviews"]
                     else None
                 ),
@@ -2096,7 +2190,7 @@ class Factory:
                 f"Independently review the {stage} artifact against its prerequisites and policy. "
                 "Return PASS only when the evidence supports the stage. Use concise evidence that "
                 "refers to IDs, digests, or checks rather than quoting input text. "
-                f"{review_scope}"
+                f"{review_scope} {_review_reason_guidance(stage)}"
             ),
             data,
             _REVIEW_SCHEMA,
@@ -2139,6 +2233,10 @@ class Factory:
         else:
             reason_code = response["reason_code"] if response["reason_code"] != "none" else "other"
             feedback_ids = response["feedback_ids"]
+        if verdict == "BLOCK":
+            reason_code = _canonical_review_reason_code(stage, reason_code)
+            if reason_code is None:
+                raise AgentError("Blocked review reason code is not structurally known")
         review = {
             "verdict": verdict,
             "session_id": reviewer["session_id"],
@@ -2160,16 +2258,32 @@ class Factory:
     @staticmethod
     def _reason_code_for_checks(stage: str, failed: list[dict[str, Any]]) -> str:
         identifiers = {item["id"] for item in failed}
-        if "acceptance_test_mapping" in identifiers or any(
-            item.startswith("coverage:") for item in identifiers
+        if stage == "spec" and "acceptance_test_mapping" in identifiers:
+            return "missing_acceptance_mapping"
+        if stage == "verify" and any(
+            item.startswith("coverage:")
+            and _AC_ID_RE.fullmatch(item.removeprefix("coverage:"))
+            for item in identifiers
         ):
             return "missing_acceptance_mapping"
+        if stage == "spec" and any(
+            item.startswith("coverage:")
+            and _REQ_ID_RE.fullmatch(item.removeprefix("coverage:"))
+            for item in identifiers
+        ):
+            return "requirement_mismatch"
         if any(item.startswith("test:") or item.startswith("category:") for item in identifiers):
             return "failed_check"
         if stage == "implement":
             return "unsafe_edit"
         if stage == "preview":
-            return "branch_mismatch" if "branch_parent" in identifiers else "snapshot_mismatch"
+            if "branch_parent" in identifiers:
+                return "branch_mismatch"
+            if "snapshot_manifest" in identifiers:
+                return "snapshot_mismatch"
+            return "other"
+        if stage == "verify" and "same_snapshot" in identifiers:
+            return "snapshot_mismatch"
         if stage == "report":
             return "report_mismatch"
         return "other"
