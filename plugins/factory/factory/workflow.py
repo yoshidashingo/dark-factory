@@ -605,6 +605,32 @@ def _review_count(value: Any, label: str) -> int:
     return value
 
 
+_MODEL_CHECK_FIELDS = (
+    "id",
+    "category",
+    "description",
+    "passed",
+    "exit_code",
+    "timed_out",
+    "duration_seconds",
+    "stdout_bytes",
+    "stderr_bytes",
+    "stdout_truncated",
+    "stderr_truncated",
+)
+
+
+def _model_safe_check_results(value: Any) -> list[dict[str, Any]]:
+    """Expose bounded check metadata to reviewers without operator diagnostics."""
+    if not isinstance(value, list):
+        return []
+    results = []
+    for item in value:
+        if isinstance(item, dict):
+            results.append({key: item[key] for key in _MODEL_CHECK_FIELDS if key in item})
+    return results
+
+
 def _validate_analysis_review_artifact(
     artifact: dict[str, Any], pinned_revision: str
 ) -> None:
@@ -889,7 +915,7 @@ def _review_summary(
             "commit": artifact.get("commit"),
             "recipe_digest": artifact.get("recipe_digest"),
             "snapshot_digest": artifact.get("snapshot_digest"),
-            "checks": artifact.get("checks"),
+            "checks": _model_safe_check_results(artifact.get("checks")),
             "coverage": artifact.get("coverage"),
         }
         for key in (
@@ -1115,6 +1141,8 @@ class Factory:
                     "id": item.get("id"),
                     "category": item.get("category"),
                     "passed": item.get("passed"),
+                    **preview.safe_check_metadata(item),
+                    **preview.safe_diagnostic_fields(item),
                 }
                 for item in records
                 if isinstance(item, dict)
@@ -2000,13 +2028,24 @@ class Factory:
             if not isinstance(item, dict):
                 checks.append(_check_record("invalid_check_result", False, "Check result is malformed"))
                 continue
-            checks.append(
-                _check_record(
-                    f"test:{item.get('id', 'unknown')}",
-                    item.get("passed") is True,
-                    f"{item.get('category', 'unknown')} check {'passed' if item.get('passed') is True else 'failed'}",
-                )
+            test_check = _check_record(
+                f"test:{item.get('id', 'unknown')}",
+                item.get("passed") is True,
+                f"{item.get('category', 'unknown')} check {'passed' if item.get('passed') is True else 'failed'}",
             )
+            category = item.get("category")
+            if isinstance(category, str):
+                test_check["category"] = category
+            test_check.update(preview.safe_check_metadata(item))
+            if item.get("passed") is not True:
+                diagnostics = preview.safe_diagnostic_fields(item)
+                if not diagnostics:
+                    diagnostics = {
+                        "diagnostic_status": "absent",
+                        "diagnostic_id": "no_diagnostic",
+                    }
+                test_check.update(diagnostics)
+            checks.append(test_check)
         coverage = {
             "required_categories": ["static", "acceptance", "red_team"],
             "acceptance_criteria": criteria_coverage,
@@ -2050,15 +2089,17 @@ class Factory:
                     "category": item.get("category"),
                     "description": str(item.get("description", ""))[:500],
                     "passed": item.get("passed") is True,
-                    "exit_code": item.get("exit_code"),
-                    "timed_out": item.get("timed_out") is True,
-                    "duration_seconds": item.get("duration_seconds"),
-                    "stdout_bytes": item.get("stdout_bytes"),
-                    "stderr_bytes": item.get("stderr_bytes"),
-                    "stdout_truncated": item.get("stdout_truncated") is True,
-                    "stderr_truncated": item.get("stderr_truncated") is True,
                 }
             )
+            results[-1].update(preview.safe_check_metadata(item))
+            if results[-1]["passed"] is False:
+                diagnostics = preview.safe_diagnostic_fields(item)
+                if not diagnostics:
+                    diagnostics = {
+                        "diagnostic_status": "absent",
+                        "diagnostic_id": "no_diagnostic",
+                    }
+                results[-1].update(diagnostics)
         if [item["id"] for item in results] != [item["id"] for item in recipe["checks"]]:
             raise WorkflowError("Verification results do not match the configured check list")
         if any(
@@ -2379,7 +2420,9 @@ class Factory:
                 "approved_preview": _review_summary(
                     "preview", state["stages"]["preview"]["artifact"]
                 ),
-                "verified_checks": state["stages"]["verify"]["artifact"]["checks"],
+                "verified_checks": _model_safe_check_results(
+                    state["stages"]["verify"]["artifact"]["checks"]
+                ),
             }
         if stage == "graph":
             return {

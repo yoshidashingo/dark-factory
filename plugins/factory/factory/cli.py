@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from .agents import CodexAgents
 from . import sources
-from .preview import load_recipe
+from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .sources import Repository
 from .state import STAGES
 
@@ -402,6 +402,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 }
                 if type(item.get("passed")) is bool:
                     safe_item["passed"] = item["passed"]
+                safe_item.update(safe_check_metadata(item))
+                safe_item.update(safe_diagnostic_fields(item))
                 if safe_item:
                     safe_items.append(safe_item)
             safe_checks[stage] = safe_items

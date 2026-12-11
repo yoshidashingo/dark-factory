@@ -43,6 +43,8 @@ MAX_ACCEPTANCE_PROPERTY_ID_LENGTH = 64
 MAX_HEALTH_PATH_LENGTH = 2_048
 MAX_REQUEST_PATH_LENGTH = 4_096
 MAX_EVIDENCE_BYTES = 4_096
+MAX_REPORTED_CHECK_BYTES = 2_147_483_647
+MAX_REPORTED_CHECK_SECONDS = 3_600.0
 MAX_PROXY_BODY_BYTES = 1_048_576
 MAX_PROXY_OUTPUT_BYTES = 1_500_000
 DEFAULT_CHECK_TIMEOUT = 30.0
@@ -62,6 +64,17 @@ _CONTEXT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _CONTRACT_PROPERTY_ID_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _CATEGORIES = {"static", "acceptance", "red_team"}
+_CONDITION_DIAGNOSTIC_IDS = frozenset({"format_mismatch", "missing_expected_field"})
+_DIAGNOSTIC_PAIRS = frozenset(
+    {
+        ("reported", "exit_nonzero"),
+        ("reported", "timeout"),
+        ("suppressed", "diagnostic_suppressed"),
+        ("absent", "no_diagnostic"),
+    }
+    | {("reported", identifier) for identifier in _CONDITION_DIAGNOSTIC_IDS}
+)
+_DIAGNOSTIC_MARKER_PREFIX = "factory-diagnostic:"
 _RECIPE_KEYS = {"version", "image", "argv", "port", "health_path", "checks"}
 _CHECK_KEYS = {
     "id",
@@ -70,6 +83,7 @@ _CHECK_KEYS = {
     "argv",
     "timeout_seconds",
     "acceptance_contract",
+    "diagnostic_ids",
 }
 _CONTRACT_SHELL_META = frozenset(";&|`$(){}[]!#'\"~%")
 _PRIVATE_KEY_RE = re.compile(
@@ -112,6 +126,137 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/@\s]*@")
 
 class PreviewError(ValueError):
     """Raised when a recipe, snapshot, or local preview cannot be handled safely."""
+
+
+def safe_diagnostic_fields(value: Any) -> dict[str, str]:
+    """Return only a recognized fixed diagnostic status and identifier pair."""
+    if not isinstance(value, dict):
+        return {}
+    status = value.get("diagnostic_status")
+    identifier = value.get("diagnostic_id")
+    if not isinstance(status, str) or not isinstance(identifier, str):
+        return {}
+    if (status, identifier) not in _DIAGNOSTIC_PAIRS:
+        return {}
+    return {"diagnostic_status": status, "diagnostic_id": identifier}
+
+
+def safe_check_metadata(value: Any) -> dict[str, Any]:
+    """Project bounded exit, timeout, duration, and output-size metadata."""
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, Any] = {}
+    if "exit_code" in value:
+        exit_code = value["exit_code"]
+        if exit_code is None or (
+            type(exit_code) is int and -(2**31) <= exit_code < 2**31
+        ):
+            result["exit_code"] = exit_code
+    timed_out = value.get("timed_out")
+    if type(timed_out) is bool:
+        result["timed_out"] = timed_out
+    duration = value.get("duration_seconds")
+    if type(duration) is int and duration >= 0:
+        result["duration_seconds"] = float(min(duration, int(MAX_REPORTED_CHECK_SECONDS)))
+    elif type(duration) is float and math.isfinite(duration) and duration >= 0:
+        result["duration_seconds"] = min(float(duration), MAX_REPORTED_CHECK_SECONDS)
+    for stream in ("stdout", "stderr"):
+        byte_count = value.get(f"{stream}_bytes")
+        if type(byte_count) is int and byte_count >= 0:
+            result[f"{stream}_bytes"] = min(byte_count, MAX_REPORTED_CHECK_BYTES)
+        truncated = value.get(f"{stream}_truncated")
+        if type(truncated) is bool:
+            result[f"{stream}_truncated"] = truncated
+    return result
+
+
+def _has_empty_check_output(result: dict[str, Any]) -> bool:
+    for stream in ("stdout", "stderr"):
+        if (
+            not isinstance(result.get(stream), str)
+            or result[stream] != ""
+            or type(result.get(f"{stream}_bytes")) is not int
+            or result[f"{stream}_bytes"] != 0
+            or type(result.get(f"{stream}_truncated")) is not bool
+            or result[f"{stream}_truncated"]
+        ):
+            return False
+    return True
+
+
+def _validated_check_output(result: dict[str, Any]) -> tuple[str, str] | None:
+    output: dict[str, str] = {}
+    for stream in ("stdout", "stderr"):
+        text = result.get(stream)
+        byte_count = result.get(f"{stream}_bytes")
+        truncated = result.get(f"{stream}_truncated")
+        if (
+            type(text) is not str
+            or type(byte_count) is not int
+            or type(truncated) is not bool
+            or truncated
+        ):
+            return None
+        try:
+            encoded = text.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return None
+        if byte_count != len(encoded) or byte_count > MAX_EVIDENCE_BYTES:
+            return None
+        output[stream] = text
+    return output["stdout"], output["stderr"]
+
+
+def _approved_check_diagnostic(result: dict[str, Any], allowed_ids: Any) -> str | None:
+    if (
+        type(result.get("returncode")) is not int
+        or result["returncode"] == 0
+        or result.get("timed_out") is not False
+        or not isinstance(allowed_ids, list)
+        or not allowed_ids
+        or any(
+            type(identifier) is not str or identifier not in _CONDITION_DIAGNOSTIC_IDS
+            for identifier in allowed_ids
+        )
+        or len(set(allowed_ids)) != len(allowed_ids)
+    ):
+        return None
+    output = _validated_check_output(result)
+    if output is None:
+        return None
+    stdout, stderr = output
+    if bool(stdout) == bool(stderr):
+        return None
+    marker = stdout if stdout else stderr
+    for identifier in _CONDITION_DIAGNOSTIC_IDS:
+        if identifier in allowed_ids and marker == f"{_DIAGNOSTIC_MARKER_PREFIX}{identifier}\n":
+            return identifier
+    return None
+
+
+def _failed_check_diagnostic(
+    result: dict[str, Any], allowed_ids: Any = None
+) -> dict[str, str]:
+    empty_output = _has_empty_check_output(result)
+    if type(result.get("timed_out")) is bool and result["timed_out"]:
+        if empty_output:
+            return {"diagnostic_status": "reported", "diagnostic_id": "timeout"}
+        return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+    if type(result.get("timed_out")) is not bool:
+        if empty_output:
+            return {"diagnostic_status": "absent", "diagnostic_id": "no_diagnostic"}
+        return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+    return_code = result.get("returncode")
+    if type(return_code) is int and return_code != 0:
+        identifier = _approved_check_diagnostic(result, allowed_ids)
+        if identifier is not None:
+            return {"diagnostic_status": "reported", "diagnostic_id": identifier}
+        if not empty_output:
+            return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+        return {"diagnostic_status": "reported", "diagnostic_id": "exit_nonzero"}
+    if not empty_output:
+        return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+    return {"diagnostic_status": "absent", "diagnostic_id": "no_diagnostic"}
 
 
 class _DuplicateRecipeKey(ValueError):
@@ -346,6 +491,23 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         ):
             raise PreviewError(f"checks[{index}].description must not contain credential-like data")
         check_argv = _argv(check["argv"], f"checks[{index}].argv")
+        diagnostic_ids = None
+        if "diagnostic_ids" in check:
+            raw_diagnostic_ids = check["diagnostic_ids"]
+            if (
+                not isinstance(raw_diagnostic_ids, list)
+                or not 1 <= len(raw_diagnostic_ids) <= len(_CONDITION_DIAGNOSTIC_IDS)
+                or any(
+                    type(identifier) is not str
+                    or identifier not in _CONDITION_DIAGNOSTIC_IDS
+                    for identifier in raw_diagnostic_ids
+                )
+                or len(set(raw_diagnostic_ids)) != len(raw_diagnostic_ids)
+            ):
+                raise PreviewError(
+                    f"checks[{index}].diagnostic_ids must list unique supported condition IDs"
+                )
+            diagnostic_ids = sorted(raw_diagnostic_ids)
         contract_value = check.get("acceptance_contract")
         contract = None
         if contract_value is not None:
@@ -374,6 +536,8 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         }
         if contract is not None:
             normalized_check["acceptance_contract"] = contract
+        if diagnostic_ids is not None:
+            normalized_check["diagnostic_ids"] = diagnostic_ids
         checks.append(normalized_check)
     return {
         "version": 1,
@@ -1024,30 +1188,41 @@ class PreviewDeployment:
                     "returncode": None,
                     "timed_out": False,
                     "stdout": "",
-                    "stderr": "local preview command could not be completed",
+                    "stderr": "",
                     "stdout_bytes": 0,
                     "stderr_bytes": 0,
                     "stdout_truncated": False,
                     "stderr_truncated": False,
                     "duration_seconds": round(time.monotonic() - started, 3),
                 }
-            passed = result["returncode"] == 0 and not result["timed_out"]
-            evidence.append(
-                {
-                    "id": check["id"],
-                    "category": check["category"],
-                    "description": check["description"],
-                    "argv": list(check["argv"]),
-                    "exit_code": result["returncode"],
-                    "timed_out": result["timed_out"],
-                    "duration_seconds": result["duration_seconds"],
-                    "passed": passed,
-                    "stdout_bytes": result["stdout_bytes"],
-                    "stderr_bytes": result["stderr_bytes"],
-                    "stdout_truncated": result["stdout_truncated"],
-                    "stderr_truncated": result["stderr_truncated"],
-                }
+            return_code = result.get("returncode")
+            timed_out = result.get("timed_out")
+            passed = type(return_code) is int and return_code == 0 and timed_out is False
+            check_result = {
+                "id": check["id"],
+                "category": check["category"],
+                "description": check["description"],
+                "argv": list(check["argv"]),
+                "passed": passed,
+            }
+            check_result.update(
+                safe_check_metadata(
+                    {
+                        "exit_code": return_code,
+                        "timed_out": timed_out,
+                        "duration_seconds": result.get("duration_seconds"),
+                        "stdout_bytes": result.get("stdout_bytes"),
+                        "stderr_bytes": result.get("stderr_bytes"),
+                        "stdout_truncated": result.get("stdout_truncated"),
+                        "stderr_truncated": result.get("stderr_truncated"),
+                    }
+                )
             )
+            if not passed:
+                check_result.update(
+                    _failed_check_diagnostic(result, check.get("diagnostic_ids"))
+                )
+            evidence.append(check_result)
         return evidence
 
     def start_proxy(self, port: int = 0) -> str:

@@ -129,6 +129,8 @@ recipeはUTF-8 JSONで作成し、対象リポジトリの外に保存してく�
 
 `acceptance` checkには任意で `acceptance_contract` を付けられます。これは実行しない公開仕様で、`path` はrepository相対path、`expected_format` は期待する形式、`properties` は重複しない検証property IDの配列です。仕様・実装・独立レビューに渡す項目はcheck ID、説明、公開契約に限定されます。
 
+同じ終了コードで異なる失敗条件を区別したいcheckには、任意の `diagnostic_ids` で許可するIDをcheckごとに列挙します。現在の固定IDは `format_mismatch`（期待形式との不一致）と `missing_expected_field`（期待するfieldの欠落）です。失敗時に診断IDを返す場合、出力は `factory-diagnostic:<ID>\n` の1行だけにし、stdoutまたはstderrの片方だけに出してください。もう片方は空である必要があります。checkに列挙されていないID、追加の出力、byte数不一致、切り詰め、timeout時のmarkerは公開せず、診断を `diagnostic_suppressed` とします。`diagnostic_ids` を指定しない既存recipeの終了コード・timeout判定は従来どおりです。
+
 ```json
 {
   "version": 1,
