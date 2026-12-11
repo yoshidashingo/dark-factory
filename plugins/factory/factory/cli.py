@@ -13,7 +13,7 @@ from .agents import CodexAgents
 from . import sources
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .sources import Repository
-from .state import STAGES
+from .state import FAILURE_CLASS_CODES, STAGES
 
 
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
@@ -326,6 +326,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     stop_gate = name
             if isinstance(attempts, int) and not isinstance(attempts, bool):
                 safe_stage["attempts"] = attempts
+            if status == "failed":
+                failure_class = stage.get("failure_class")
+                safe_stage["failure_class"] = (
+                    failure_class
+                    if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
+                    else "unknown"
+                )
             review = stage.get("review")
             if isinstance(review, dict):
                 safe_review: dict[str, Any] = {}
@@ -896,7 +903,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
         diagnostic: dict[str, Any] = {
             "error": "operation_failed",
             "error_type": type(exc).__name__,
-            "message": "Inspect the run status for the recorded gate diagnostic.",
+            "message": "Inspect run status for the gate result and bounded failure_class.",
         }
         if run_id is not None:
             diagnostic["run_id"] = run_id

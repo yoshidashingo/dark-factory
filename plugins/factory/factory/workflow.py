@@ -17,9 +17,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import branch, preview, self_host, sources
-from .agents import AgentError
+from .agents import AgentError, AgentResponseContractError
 from .sources import Repository
-from .state import STAGES, StateError, Store
+from .state import FAILURE_CLASS_CODES, STAGES, StateError, Store
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -144,6 +144,37 @@ def _review_reason_guidance(stage: str) -> str:
 
 class WorkflowError(ValueError):
     """Raised when a workflow input or stage result cannot be trusted."""
+
+
+class EditRejectedError(WorkflowError):
+    """Raised when the implementation edit validator rejects a worker proposal."""
+
+    factory_failure_class = "edit_rejected"
+
+
+class PreviewStartError(WorkflowError):
+    """Raised when the local preview deployment cannot enter its running state."""
+
+    factory_failure_class = "preview_start_failed"
+
+
+class _PreviewStartupBoundary:
+    """Classify PreviewError only while constructing or entering a deployment."""
+
+    def __init__(self, snapshot: Path, recipe: dict[str, Any]):
+        try:
+            self._deployment = preview.deployment(snapshot, recipe)
+        except preview.PreviewError as exc:
+            raise PreviewStartError("Preview deployment could not be prepared") from exc
+
+    def __enter__(self) -> Any:
+        try:
+            return self._deployment.__enter__()
+        except preview.PreviewError as exc:
+            raise PreviewStartError("Preview deployment failed to start") from exc
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> Any:
+        return self._deployment.__exit__(exc_type, exc, traceback)
 
 
 def _configured_acceptance_checks(recipe: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -1123,8 +1154,10 @@ class Factory:
 
     def status(self, run_id: str) -> dict[str, Any]:
         state = self.store.load(run_id)
-        stages = {
-            stage: {
+        stages = {}
+        for stage in STAGES:
+            record = state["stages"][stage]
+            stage_status = {
                 "status": state["stages"][stage]["status"],
                 "attempts": state["stages"][stage]["attempts"],
                 "review": (
@@ -1133,8 +1166,13 @@ class Factory:
                     else None
                 ),
             }
-            for stage in STAGES
-        }
+            if record["status"] == "failed":
+                latest = record["history"][-1]
+                failure_class = latest.get("failure_class")
+                stage_status["failure_class"] = (
+                    failure_class if failure_class in FAILURE_CLASS_CODES else "unknown"
+                )
+            stages[stage] = stage_status
         checks = {
             stage: [
                 {
@@ -1385,7 +1423,9 @@ class Factory:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
         response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         if not _matches_schema(response, schema):
-            raise AgentError(f"{stage} {role} response failed strict schema validation")
+            raise AgentResponseContractError(
+                f"{stage} {role} response failed strict schema validation"
+            )
         _assert_no_obvious_secret(response, f"{stage} {role} response")
         return response, _safe_session(metadata, stage, role)
 
@@ -1615,17 +1655,20 @@ class Factory:
         original_edits = [
             {"path": item["path"], "content": item["content"]} for item in response["edits"]
         ]
-        if self._self_host_grant is None:
-            validated = branch.validate_edits(self.repo, state["revision"], original_edits)
-        else:
-            validated = branch.validate_edits(
-                self.repo,
-                state["revision"],
-                original_edits,
-                self_host=self._self_host_grant,
-            )
+        try:
+            if self._self_host_grant is None:
+                validated = branch.validate_edits(self.repo, state["revision"], original_edits)
+            else:
+                validated = branch.validate_edits(
+                    self.repo,
+                    state["revision"],
+                    original_edits,
+                    self_host=self._self_host_grant,
+                )
+        except branch.BranchError as exc:
+            raise EditRejectedError("Implementation edits were rejected by validation") from exc
         if not validated:
-            raise branch.BranchError("No proposed edits remain after validation")
+            raise EditRejectedError("No proposed edits remain after validation")
         _assert_no_obvious_secret(validated, "Proposed edits")
         total_bytes = sum(len((item["content"] or "").encode("utf-8")) for item in validated)
         if len(validated) > MAX_REVIEW_FILES or total_bytes > MAX_REVIEW_EDIT_BYTES:
@@ -1818,7 +1861,7 @@ class Factory:
                 )
             manifest = _snapshot_manifest(snapshot)
             snapshot_digest = _canonical_digest(manifest)
-            with preview.deployment(snapshot, recipe) as deployment:
+            with _PreviewStartupBoundary(snapshot, recipe) as deployment:
                 health = deployment.health
                 if (
                     not isinstance(health, dict)

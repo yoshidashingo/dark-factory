@@ -25,6 +25,16 @@ STAGES = (
     "report",
 )
 
+FAILURE_CLASS_CODES = frozenset(
+    {
+        "model_timeout",
+        "response_contract",
+        "edit_rejected",
+        "preview_start_failed",
+        "unknown",
+    }
+)
+
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _GITHUB_ISSUE_URL_RE = re.compile(
@@ -81,6 +91,12 @@ def _cause(exc: BaseException) -> dict[str, str]:
         "type": type(exc).__name__,
         "message": message[:_MAX_CAUSE_LENGTH],
     }
+
+
+def _failure_class(exc: BaseException) -> str:
+    """Return only a trusted fixed classification carried by a typed error."""
+    value = getattr(type(exc), "factory_failure_class", None)
+    return value if isinstance(value, str) and value in FAILURE_CLASS_CODES else "unknown"
 
 
 def _revision(value: Any) -> str:
@@ -586,6 +602,14 @@ class Store:
                         "prerequisites",
                     },
                 }[entry["status"]]
+                if entry["status"] == "failed" and "failure_class" in entry:
+                    failure_class = entry["failure_class"]
+                    if (
+                        not isinstance(failure_class, str)
+                        or failure_class not in FAILURE_CLASS_CODES
+                    ):
+                        raise StateError(f"Invalid failure classification for stage {stage}")
+                    allowed_history_keys = allowed_history_keys | {"failure_class"}
                 if set(entry) != allowed_history_keys:
                     raise StateError(f"Invalid attempt history schema for stage {stage}")
             if status == "pending":
@@ -709,7 +733,13 @@ class Store:
     def _record_failure(
         self, state: dict[str, Any], stage: str, exc: BaseException
     ) -> None:
-        self._record_attempt(state, stage, "failed", cause=_cause(exc))
+        self._record_attempt(
+            state,
+            stage,
+            "failed",
+            cause=_cause(exc),
+            failure_class=_failure_class(exc),
+        )
 
     @staticmethod
     def _record_attempt(
@@ -722,13 +752,24 @@ class Store:
         artifact_sha256: str | None = None,
         review_sha256: str | None = None,
         prerequisites: dict[str, str] | None = None,
+        failure_class: str | None = None,
     ) -> None:
+        if status == "failed":
+            if (
+                not isinstance(failure_class, str)
+                or failure_class not in FAILURE_CLASS_CODES
+            ):
+                raise StateError("Failed attempt requires a known failure classification")
+        elif failure_class is not None:
+            raise StateError("Only failed attempts may carry a failure classification")
         record = state["stages"][stage]
         attempt = record["attempts"] + 1
         history = list(record["history"])
         entry: dict[str, Any] = {"attempt": attempt, "status": status}
         if cause is not None:
             entry["cause"] = cause
+        if failure_class is not None:
+            entry["failure_class"] = failure_class
         if artifact_sha256 is not None:
             entry["artifact_sha256"] = artifact_sha256
         if review_sha256 is not None:

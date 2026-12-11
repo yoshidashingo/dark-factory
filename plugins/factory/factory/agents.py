@@ -74,6 +74,18 @@ class AgentError(ValueError):
     """Raised when a Codex request or its response cannot be trusted."""
 
 
+class AgentTimeoutError(AgentError):
+    """Raised only when the bounded Codex adapter call times out."""
+
+    factory_failure_class = "model_timeout"
+
+
+class AgentResponseContractError(AgentError):
+    """Raised when a decoded agent response fails its declared schema."""
+
+    factory_failure_class = "response_contract"
+
+
 class _DuplicateKeyError(ValueError):
     pass
 
@@ -539,7 +551,7 @@ def _run_bounded(
         thread.join(timeout=1)
     threads_stuck = any(thread.is_alive() for thread in (*readers, writer))
     if timed_out:
-        raise AgentError("Codex request timed out")
+        raise AgentTimeoutError("Codex request timed out")
     if overflow.is_set():
         raise AgentError("Codex output exceeded the configured limit")
     if stream_failure.is_set() or threads_stuck:
@@ -681,7 +693,14 @@ class CodexAgents:
                 raise AgentError("Codex response could not be read safely") from exc
             if len(response_bytes) > MAX_RESPONSE_BYTES:
                 raise AgentError("Codex response exceeded the configured limit")
-            response = _decode_json(response_bytes)
+            try:
+                response = _decode_json(response_bytes)
+            except AgentError as exc:
+                raise AgentResponseContractError(
+                    "Codex response was not valid JSON"
+                ) from exc
             if not isinstance(response, dict) or not _matches_schema(response, schema):
-                raise AgentError("Codex response did not match the response schema")
+                raise AgentResponseContractError(
+                    "Codex response did not match the response schema"
+                )
         return response, metadata
