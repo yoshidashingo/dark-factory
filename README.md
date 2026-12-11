@@ -4,7 +4,7 @@ dark-factoryは、チケットを起点に、既存システムの調査、要�
 
 ## 現在の実装
 
-v0.3.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
+v0.4.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
 
 既存ソースの調査は開始時に固定したGitコミットから行い、Python import、Markdownリンク、対応するwiki linkから得た関係をsource graphに記録します。provenanceの許可済みmethod/classificationは `python-import`/`INFERRED`、`markdown-link`/`EXTRACTED`、`markdown-directory-index`/`INFERRED`、`markdown-wiki-path`/`EXTRACTED`、`markdown-wiki-resolution`/`INFERRED` です。拡張子付きの相対pathがlink元からのpathとして一致した場合は `EXTRACTED`、拡張子なしpathまたは直接一致しないbare filenameが一意に解決した場合は `INFERRED` とします。解決できない名前や複数候補に当たる名前からはedgeを作りません。対応するsyntaxは `[[path]]`、`[[path|alias]]`、`[[path#fragment]]` に限り、aliasとfragmentはファイル全体に対応付け、見出し単位のnodeは作りません。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
 
@@ -34,7 +34,7 @@ codex plugin add factory@dark-factory
 python3 scripts/package_factory.py
 ```
 
-出力先は `dist/factory-0.3.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
+出力先は `dist/factory-0.4.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
 
 pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
 
@@ -127,6 +127,8 @@ grantはtarget checkoutとGit common directoryの外に置くcaller-owned regula
 
 recipeはUTF-8 JSONで作成し、対象リポジトリの外に保存してください。次の例は `index.html` を返す静的preview用です。3種類の検査を明示し、ホストの環境変数や認証情報をrecipeに含めません。イメージは先にoperatorが検査してローカルに用意してください。実行時には実際のimage IDとsnapshot digestが固定され、別のイメージやsnapshotに置き換わるとgateが停止します。
 
+`acceptance` checkには任意で `acceptance_contract` を付けられます。これは実行しない公開仕様で、`path` はrepository相対path、`expected_format` は期待する形式、`properties` は重複しない検証property IDの配列です。仕様・実装・独立レビューに渡す項目はcheck ID、説明、公開契約に限定されます。
+
 ```json
 {
   "version": 1,
@@ -145,6 +147,11 @@ recipeはUTF-8 JSONで作成し、対象リポジトリの外に保存してく�
       "id": "acceptance-http",
       "category": "acceptance",
       "description": "Confirm the preview responds with HTTP success.",
+      "acceptance_contract": {
+        "path": "index.html",
+        "expected_format": "HTTP 200 response",
+        "properties": ["http_status"]
+      },
       "argv": ["python3", "-I", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2).status == 200"]
     },
     {

@@ -17,7 +17,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_OUTPUT = ROOT / "dist" / f"factory-{VERSION}.zip"
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
 PY_MODULES = (
