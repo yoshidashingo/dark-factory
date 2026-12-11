@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from . import sources
+
 
 MAX_RECIPE_BYTES = 64 * 1024
 MAX_SNAPSHOT_FILES = 20_000
@@ -34,6 +36,10 @@ MAX_ARGUMENT_LENGTH = 4_096
 MAX_ARGUMENT_BYTES = 16 * 1024
 MAX_CHECKS = 100
 MAX_DESCRIPTION_LENGTH = 500
+MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH = 1_024
+MAX_ACCEPTANCE_FORMAT_LENGTH = 128
+MAX_ACCEPTANCE_PROPERTIES = 32
+MAX_ACCEPTANCE_PROPERTY_ID_LENGTH = 64
 MAX_HEALTH_PATH_LENGTH = 2_048
 MAX_REQUEST_PATH_LENGTH = 4_096
 MAX_EVIDENCE_BYTES = 4_096
@@ -54,9 +60,18 @@ _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _CONTEXT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_CONTRACT_PROPERTY_ID_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _CATEGORIES = {"static", "acceptance", "red_team"}
 _RECIPE_KEYS = {"version", "image", "argv", "port", "health_path", "checks"}
-_CHECK_KEYS = {"id", "category", "description", "argv", "timeout_seconds"}
+_CHECK_KEYS = {
+    "id",
+    "category",
+    "description",
+    "argv",
+    "timeout_seconds",
+    "acceptance_contract",
+}
+_CONTRACT_SHELL_META = frozenset(";&|`$(){}[]!#'\"~%")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----.*?"
     r"-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
@@ -212,6 +227,85 @@ def _health_path(value: Any) -> str:
     return path
 
 
+def _contract_text(value: Any, label: str, *, max_length: int) -> str:
+    text = _safe_text(value, label, max_length=max_length)
+    if text != text.strip() or any(char.isspace() and char != " " for char in text):
+        raise PreviewError(f"{label} must not have surrounding or non-space whitespace")
+    if any(unicodedata.category(char).startswith("C") for char in text):
+        raise PreviewError(f"{label} must not contain control or non-text characters")
+    if (
+        _SECRET_ASSIGNMENT_RE.search(text)
+        or _AUTH_CREDENTIAL_RE.search(text)
+        or _PRIVATE_KEY_RE.search(text)
+        or _URL_CREDENTIAL_RE.search(text)
+        or any(token_re.search(text) for token_re in _TOKEN_RES)
+        or sources._contains_obvious_secret(text)
+    ):
+        raise PreviewError(f"{label} must not contain credential-like data")
+    return text
+
+
+def _acceptance_contract(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"path", "expected_format", "properties"}:
+        raise PreviewError(
+            f"{label} must contain exactly path, expected_format, and properties"
+        )
+
+    path = _contract_text(
+        value["path"],
+        f"{label}.path",
+        max_length=MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH,
+    )
+    if not sources._safe_relative_path(path) or sources._is_sensitive_path(path):
+        raise PreviewError(f"{label}.path must be a non-sensitive repository-relative path")
+    components = path.split("/")
+    if (
+        len(components) > 32
+        or any(len(component) > 255 for component in components)
+        or any(sources._windows_component_violations(component) for component in components)
+        or any(char in _CONTRACT_SHELL_META for char in path)
+        or any(component.startswith("-") for component in components)
+    ):
+        raise PreviewError(f"{label}.path contains an unsafe repository path component")
+
+    expected_format = _contract_text(
+        value["expected_format"],
+        f"{label}.expected_format",
+        max_length=MAX_ACCEPTANCE_FORMAT_LENGTH,
+    )
+    if not all(char.isalnum() or char in " ._:/,+()-" for char in expected_format):
+        raise PreviewError(f"{label}.expected_format must be bounded plain format text")
+
+    properties = value["properties"]
+    if (
+        not isinstance(properties, list)
+        or not properties
+        or len(properties) > MAX_ACCEPTANCE_PROPERTIES
+    ):
+        raise PreviewError(
+            f"{label}.properties must contain 1 to {MAX_ACCEPTANCE_PROPERTIES} property IDs"
+        )
+    normalized_properties = []
+    seen_properties: set[str] = set()
+    for index, item in enumerate(properties):
+        property_id = _contract_text(
+            item,
+            f"{label}.properties[{index}]",
+            max_length=MAX_ACCEPTANCE_PROPERTY_ID_LENGTH,
+        )
+        if not _CONTRACT_PROPERTY_ID_RE.fullmatch(property_id) or property_id in seen_properties:
+            raise PreviewError(
+                f"{label}.properties[{index}] must be a unique stable property ID"
+            )
+        seen_properties.add(property_id)
+        normalized_properties.append(property_id)
+    return {
+        "path": path,
+        "expected_format": expected_format,
+        "properties": normalized_properties,
+    }
+
+
 def normalize_recipe(recipe: Any) -> dict[str, Any]:
     """Validate a recipe and return a stable JSON-ready normalized copy."""
     if not isinstance(recipe, dict) or set(recipe) != _RECIPE_KEYS:
@@ -252,6 +346,16 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         ):
             raise PreviewError(f"checks[{index}].description must not contain credential-like data")
         check_argv = _argv(check["argv"], f"checks[{index}].argv")
+        contract_value = check.get("acceptance_contract")
+        contract = None
+        if contract_value is not None:
+            if category != "acceptance":
+                raise PreviewError(
+                    f"checks[{index}].acceptance_contract is only valid for acceptance checks"
+                )
+            contract = _acceptance_contract(
+                contract_value, f"checks[{index}].acceptance_contract"
+            )
         timeout = check.get("timeout_seconds", DEFAULT_CHECK_TIMEOUT)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise PreviewError(f"checks[{index}].timeout_seconds must be a finite number")
@@ -261,15 +365,16 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
             raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}") from exc
         if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_CHECK_TIMEOUT:
             raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}")
-        checks.append(
-            {
-                "id": check_id,
-                "category": category,
-                "description": description,
-                "argv": check_argv,
-                "timeout_seconds": numeric_timeout,
-            }
-        )
+        normalized_check = {
+            "id": check_id,
+            "category": category,
+            "description": description,
+            "argv": check_argv,
+            "timeout_seconds": numeric_timeout,
+        }
+        if contract is not None:
+            normalized_check["acceptance_contract"] = contract
+        checks.append(normalized_check)
     return {
         "version": 1,
         "image": image,
