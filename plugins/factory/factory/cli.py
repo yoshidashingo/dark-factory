@@ -264,7 +264,11 @@ def _safe_issue(issue: Any) -> dict[str, Any] | None:
 
 def _safe_status(value: Any) -> dict[str, Any]:
     """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
-    from .workflow import PUBLIC_REVIEW_REASON_CODES
+    from .workflow import (
+        PUBLIC_REVIEW_REASON_CODES,
+        SPEC_RECIPE_APPROVAL_RECOVERY,
+        SPEC_RECIPE_APPROVAL_STOP_REASON,
+    )
 
     if not isinstance(value, dict):
         raise ValueError("Factory returned invalid status data")
@@ -377,7 +381,15 @@ def _safe_status(value: Any) -> dict[str, Any]:
             if isinstance(status, str) and status in {"pending", "running", "passed", "failed", "blocked"}:
                 safe_gate["status"] = status
             reason = stop_gate.get("reason")
-            safe_gate["reason"] = _STOP_REASONS.get(reason, "gate_blocked") if isinstance(reason, str) else "gate_blocked"
+            if reason == SPEC_RECIPE_APPROVAL_STOP_REASON:
+                safe_gate["reason"] = "fresh_spec_approval_required"
+                safe_gate["recovery"] = SPEC_RECIPE_APPROVAL_RECOVERY
+            else:
+                safe_gate["reason"] = (
+                    _STOP_REASONS.get(reason, "gate_blocked")
+                    if isinstance(reason, str)
+                    else "gate_blocked"
+                )
             summary["stop_gate"] = safe_gate
         else:
             summary["stop_gate"] = None

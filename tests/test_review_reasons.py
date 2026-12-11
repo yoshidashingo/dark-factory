@@ -144,6 +144,10 @@ def _spec(mapped: bool = True, requirement_id: str = "REQ-001") -> dict[str, Any
             "rationale": "Fixture only.",
         },
         "configured_acceptance_check_ids": ["acceptance-fixture"],
+        "recipe_digest": workflow._canonical_digest(
+            workflow.preview.normalize_recipe(_recipe())
+        ),
+        "acceptance_mapping_status": "evaluated",
     }
 
 
