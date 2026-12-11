@@ -19,7 +19,14 @@ from urllib.parse import urlsplit
 from . import branch, preview, self_host, sources
 from .agents import AgentError, AgentResponseContractError
 from .sources import Repository
-from .state import FAILURE_CLASS_CODES, STAGES, StateError, Store
+from .state import (
+    DETERMINISTIC_REFUSAL_CODES,
+    FAILURE_CLASS_CODES,
+    STAGES,
+    StateError,
+    Store,
+    _bounded_failure_reference_ids,
+)
 from .state import _expected_stop_source
 
 
@@ -34,6 +41,7 @@ MAX_REPORT_BYTES = 128_000
 _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _REQ_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
 _AC_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
+_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _BASELINE_MODES = frozenset({"compare", "not_applicable"})
 _BASELINE_STATUSES = frozenset(
@@ -234,6 +242,20 @@ class EditRejectedError(WorkflowError):
 
     factory_failure_class = "edit_rejected"
 
+    def __init__(self, message: str, *, reference_ids: list[str] | None = None):
+        super().__init__(message)
+        self.factory_reference_ids = _bounded_failure_reference_ids(reference_ids)
+
+
+class UnknownCheckIdError(WorkflowError):
+    """Raised when a specification refers to a check outside approved recipe input."""
+
+    factory_failure_class = "unknown_check_id"
+
+    def __init__(self, reference_ids: list[str]):
+        super().__init__("Specification refers to an unknown configured acceptance check ID")
+        self.factory_reference_ids = _bounded_failure_reference_ids(reference_ids)
+
 
 class PreviewStartError(WorkflowError):
     """Raised when the local preview deployment cannot enter its running state."""
@@ -288,6 +310,60 @@ def _configured_acceptance_checks(recipe: dict[str, Any] | None) -> list[dict[st
             }
         )
     return result
+
+
+def _approved_input_reference_id_candidates(
+    state: dict[str, Any],
+    source_files: list[dict[str, Any]],
+    acceptance_checks: list[dict[str, Any]],
+) -> list[str]:
+    """Return identifiers sourced only from passed requirements, recipe checks, or pinned files."""
+    references: list[str] = []
+    requirements = (
+        state.get("stages", {}).get("requirements", {}).get("artifact", {}).get("requirements", [])
+    )
+    if isinstance(requirements, list):
+        references.extend(
+            item["id"]
+            for item in requirements
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and _REQ_ID_RE.fullmatch(item["id"])
+        )
+    for item in source_files:
+        path = item.get("path") if isinstance(item, dict) else None
+        if (
+            isinstance(path, str)
+            and sources._safe_relative_path(path)
+            and not sources._is_sensitive_path(path)
+        ):
+            references.append(path)
+    references.extend(
+        item["id"]
+        for item in acceptance_checks
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and _CHECK_ID_RE.fullmatch(item["id"])
+    )
+    result: list[str] = []
+    seen: set[str] = set()
+    for reference in references:
+        if reference in seen or _bounded_failure_reference_ids([reference]) != [reference]:
+            continue
+        seen.add(reference)
+        result.append(reference)
+    return result
+
+
+def _approved_input_reference_ids(
+    state: dict[str, Any],
+    source_files: list[dict[str, Any]],
+    acceptance_checks: list[dict[str, Any]],
+) -> list[str]:
+    """Select at most ten bounded refs from approved worker inputs."""
+    return _bounded_failure_reference_ids(
+        _approved_input_reference_id_candidates(state, source_files, acceptance_checks)
+    )
 
 
 def _string(max_length: int, *, min_length: int = 1) -> dict[str, Any]:
@@ -1316,7 +1392,41 @@ class Factory:
             shutil.rmtree(path, ignore_errors=True)
 
     @staticmethod
-    def _retry_feedback(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
+    def _retry_feedback(
+        state: dict[str, Any],
+        stage: str,
+        *,
+        for_worker: bool = False,
+        approved_reference_ids: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        if for_worker:
+            record = state.get("stages", {}).get(stage)
+            history = record.get("history") if isinstance(record, dict) else None
+            latest = history[-1] if isinstance(history, list) and history else None
+            if (
+                isinstance(record, dict)
+                and record.get("status") == "failed"
+                and isinstance(latest, dict)
+                and latest.get("status") == "failed"
+                and latest.get("failure_class") in DETERMINISTIC_REFUSAL_CODES
+            ):
+                references = latest.get("reference_ids")
+                safe_references = _bounded_failure_reference_ids(references)
+                approved_references = {
+                    item
+                    for item in (approved_reference_ids or [])
+                    if isinstance(item, str)
+                    and _bounded_failure_reference_ids([item]) == [item]
+                }
+                if (
+                    references == safe_references
+                    and safe_references
+                    and set(safe_references).issubset(approved_references)
+                ):
+                    return {
+                        "failure_class": latest["failure_class"],
+                        "reference_ids": safe_references,
+                    }
         previous = state.get("reviews", {}).get(stage)
         if not isinstance(previous, dict) or previous.get("verdict") != "BLOCK":
             return None
@@ -1679,7 +1789,9 @@ class Factory:
                 "issue": _issue_context(issue),
                 "source_files": source_files,
                 "graph_summary": graph.get("summary"),
-                "prior_attempt_feedback": self._retry_feedback(state, "requirements"),
+                "prior_attempt_feedback": self._retry_feedback(
+                    state, "requirements", for_worker=True
+                ),
             },
             _REQUIREMENTS_SCHEMA,
         )
@@ -1709,6 +1821,9 @@ class Factory:
         self.recipe_digest = recipe_digest
         acceptance_checks = _configured_acceptance_checks(recipe_snapshot)
         acceptance_ids = {item["id"] for item in acceptance_checks}
+        approved_reference_ids = _approved_input_reference_id_candidates(
+            state, [], acceptance_checks
+        )
         response, worker = self._worker(
             "spec",
             (
@@ -1734,7 +1849,12 @@ class Factory:
                 ),
                 "configured_acceptance_checks": acceptance_checks,
                 "issue": _issue_context(state["issue"]),
-                "prior_attempt_feedback": self._retry_feedback(state, "spec"),
+                "prior_attempt_feedback": self._retry_feedback(
+                    state,
+                    "spec",
+                    for_worker=True,
+                    approved_reference_ids=approved_reference_ids,
+                ),
             },
             _SPEC_SCHEMA,
         )
@@ -1751,7 +1871,11 @@ class Factory:
             if len(set(criterion["check_ids"])) != len(criterion["check_ids"]):
                 raise AgentError("Acceptance criterion contains duplicate check IDs")
             if any(identifier not in acceptance_ids for identifier in criterion["check_ids"]):
-                raise AgentError("Acceptance criterion refers to an unknown acceptance check ID")
+                references = [
+                    criterion["requirement_id"],
+                    *(item["id"] for item in acceptance_checks),
+                ]
+                raise UnknownCheckIdError(_bounded_failure_reference_ids(references))
         artifact = {
             "summary": response["summary"],
             "criteria": criteria,
@@ -1858,6 +1982,11 @@ class Factory:
             " configured_acceptance_checks contains only operator-controlled public non-executable contracts; "
             "use them to satisfy the approved specification, and do not alter or replace the checks."
         )
+        acceptance_checks = _configured_acceptance_checks(recipe_snapshot)
+        approved_reference_ids = _approved_input_reference_id_candidates(
+            state, scoped_source_files, acceptance_checks
+        )
+        failure_references = _bounded_failure_reference_ids(approved_reference_ids)
         worker_data = {
             "revision": state["revision"],
             "issue": _issue_context(issue),
@@ -1866,9 +1995,14 @@ class Factory:
                 "items": requirements["requirements"],
             },
             "spec": {"summary": spec["summary"], "criteria": spec["criteria"]},
-            "configured_acceptance_checks": _configured_acceptance_checks(recipe_snapshot),
+            "configured_acceptance_checks": acceptance_checks,
             "source_files": scoped_source_files,
-            "prior_attempt_feedback": self._retry_feedback(state, "implement"),
+            "prior_attempt_feedback": self._retry_feedback(
+                state,
+                "implement",
+                for_worker=True,
+                approved_reference_ids=approved_reference_ids,
+            ),
         }
         if self._self_host_grant is not None:
             worker_data["scope_sha256"] = _canonical_digest(sorted(self._self_host_grant.paths))
@@ -1891,10 +2025,16 @@ class Factory:
                     original_edits,
                     self_host=self._self_host_grant,
                 )
-        except branch.BranchError as exc:
-            raise EditRejectedError("Implementation edits were rejected by validation") from exc
+        except branch.EditValidationError as exc:
+            raise EditRejectedError(
+                "Implementation edits were rejected by validation",
+                reference_ids=failure_references,
+            ) from exc
         if not validated:
-            raise EditRejectedError("No proposed edits remain after validation")
+            raise EditRejectedError(
+                "No proposed edits remain after validation",
+                reference_ids=failure_references,
+            )
         _assert_no_obvious_secret(validated, "Proposed edits")
         total_bytes = sum(len((item["content"] or "").encode("utf-8")) for item in validated)
         if len(validated) > MAX_REVIEW_FILES or total_bytes > MAX_REVIEW_EDIT_BYTES:

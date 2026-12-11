@@ -49,6 +49,7 @@ class FailureClassificationTests(unittest.TestCase):
             (agents.AgentTimeoutError, "model_timeout"),
             (agents.AgentResponseContractError, "response_contract"),
             (workflow.EditRejectedError, "edit_rejected"),
+            (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
             (agents.AgentError, "unknown"),
             (branch.BranchError, "unknown"),
@@ -62,7 +63,12 @@ class FailureClassificationTests(unittest.TestCase):
         for number, (error_type, expected) in enumerate(cases):
             with self.subTest(error=error_type.__name__):
                 run_id = self.store.create(f"{number + 1:040x}")
-                self.fail_attempt(run_id, error_type(RAW))
+                error = (
+                    error_type(["REQ-001"])
+                    if error_type is workflow.UnknownCheckIdError
+                    else error_type(RAW)
+                )
+                self.fail_attempt(run_id, error)
                 state = self.store.load(run_id)
                 attempt = state["stages"]["analyze"]["history"][-1]
                 self.assertEqual(attempt["failure_class"], expected)
@@ -194,7 +200,9 @@ class FailureClassificationTests(unittest.TestCase):
             "reviews": {},
         }
         with patch.object(workflow, "_source_context", return_value=[]), patch.object(
-            workflow.branch, "validate_edits", side_effect=branch.BranchError(RAW)
+            workflow.branch,
+            "validate_edits",
+            side_effect=branch.EditValidationError(RAW),
         ):
             with self.assertRaises(workflow.EditRejectedError) as caught:
                 factory._implement(state, "fixture-run")

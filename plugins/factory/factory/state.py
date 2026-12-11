@@ -31,9 +31,14 @@ FAILURE_CLASS_CODES = frozenset(
         "response_contract",
         "edit_rejected",
         "preview_start_failed",
+        "unknown_check_id",
         "unknown",
     }
 )
+DETERMINISTIC_REFUSAL_CODES = frozenset({"edit_rejected", "unknown_check_id"})
+MAX_FAILURE_REFERENCE_IDS = 10
+_MAX_FAILURE_REFERENCE_BYTES = 1_536
+_FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -133,6 +138,41 @@ def _failure_class(exc: BaseException) -> str:
     """Return only a trusted fixed classification carried by a typed error."""
     value = getattr(type(exc), "factory_failure_class", None)
     return value if isinstance(value, str) and value in FAILURE_CLASS_CODES else "unknown"
+
+
+def _bounded_failure_reference_ids(value: Any) -> list[str]:
+    """Keep only short, unique reference tokens from a typed deterministic refusal."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or len(item) > 1_024
+            or _FAILURE_REFERENCE_ID_RE.fullmatch(item) is None
+            or item in seen
+        ):
+            continue
+        item_bytes = len(item.encode("ascii"))
+        if total_bytes + item_bytes > _MAX_FAILURE_REFERENCE_BYTES:
+            break
+        seen.add(item)
+        result.append(item)
+        total_bytes += item_bytes
+        if len(result) == MAX_FAILURE_REFERENCE_IDS:
+            break
+    return result
+
+
+def _failure_reference_ids(exc: BaseException, failure_class: str) -> list[str] | None:
+    if failure_class not in DETERMINISTIC_REFUSAL_CODES:
+        return None
+    references = _bounded_failure_reference_ids(
+        getattr(exc, "factory_reference_ids", None)
+    )
+    return references or None
 
 
 def _expected_stop_source(reviewer_verdict: str, checks_verdict: str) -> str:
@@ -781,6 +821,17 @@ class Store:
                     or entry["failure_class"] not in FAILURE_CLASS_CODES
                 ):
                     raise StateError(f"Invalid failure classification for stage {stage}")
+                if "reference_ids" in entry:
+                    references = entry["reference_ids"]
+                    if (
+                        entry["status"] != "failed"
+                        or entry.get("failure_class") not in DETERMINISTIC_REFUSAL_CODES
+                        or not isinstance(references, list)
+                        or not references
+                        or len(references) > MAX_FAILURE_REFERENCE_IDS
+                        or _bounded_failure_reference_ids(references) != references
+                    ):
+                        raise StateError(f"Invalid deterministic refusal references for stage {stage}")
                 allowed_history_keys = {
                     "failed": {"attempt", "status", "cause", "failure_class"}
                     if "failure_class" in entry
@@ -801,6 +852,8 @@ class Store:
                         "prerequisites",
                     },
                 }[entry["status"]]
+                if "reference_ids" in entry:
+                    allowed_history_keys.add("reference_ids")
                 if has_review_history:
                     allowed_history_keys.update(_REVIEW_HISTORY_FIELDS)
                 if set(entry) != allowed_history_keys:
@@ -932,12 +985,14 @@ class Store:
     def _record_failure(
         self, state: dict[str, Any], stage: str, exc: BaseException
     ) -> None:
+        failure_class = _failure_class(exc)
         self._record_attempt(
             state,
             stage,
             "failed",
             cause=_cause(exc),
-            failure_class=_failure_class(exc),
+            failure_class=failure_class,
+            reference_ids=_failure_reference_ids(exc, failure_class),
         )
 
     @staticmethod
@@ -952,6 +1007,7 @@ class Store:
         review_sha256: str | None = None,
         prerequisites: dict[str, str] | None = None,
         failure_class: str | None = None,
+        reference_ids: list[str] | None = None,
         review_attempt: dict[str, Any] | None = None,
     ) -> None:
         if status == "failed":
@@ -962,6 +1018,15 @@ class Store:
                 raise StateError("Failed attempt requires a known failure classification")
         elif failure_class is not None:
             raise StateError("Only failed attempts may carry a failure classification")
+        if reference_ids is not None:
+            if (
+                status != "failed"
+                or failure_class not in DETERMINISTIC_REFUSAL_CODES
+                or not reference_ids
+                or len(reference_ids) > MAX_FAILURE_REFERENCE_IDS
+                or _bounded_failure_reference_ids(reference_ids) != reference_ids
+            ):
+                raise StateError("Only deterministic failures may carry bounded reference IDs")
         record = state["stages"][stage]
         attempt = record["attempts"] + 1
         history = list(record["history"])
@@ -970,6 +1035,8 @@ class Store:
             entry["cause"] = cause
         if failure_class is not None:
             entry["failure_class"] = failure_class
+        if reference_ids is not None:
+            entry["reference_ids"] = list(reference_ids)
         if artifact_sha256 is not None:
             entry["artifact_sha256"] = artifact_sha256
         if review_sha256 is not None:

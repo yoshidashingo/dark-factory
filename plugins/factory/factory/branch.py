@@ -49,6 +49,10 @@ class BranchError(ValueError):
     """Raised when an edit or snapshot cannot be represented safely."""
 
 
+class EditValidationError(BranchError):
+    """Raised when proposed edit data violates an explicit edit policy."""
+
+
 def _git(
     repo: Repository,
     *args: str,
@@ -237,48 +241,48 @@ def _normalized_edits(
     total_bytes = 0
     for edit in edits:
         if not isinstance(edit, dict) or set(edit) != {"path", "content"}:
-            raise BranchError("Each edit must contain only path and content")
+            raise EditValidationError("Each edit must contain only path and content")
         path = edit["path"]
         content = edit["content"]
         if not isinstance(path, str):
-            raise BranchError("Edit path must be a string")
+            raise EditValidationError("Edit path must be a string")
         reasons = _path_violations(path)
         if reasons:
-            raise BranchError(f"Unsafe edit path {path!r}: {reasons[0]}")
+            raise EditValidationError(f"Unsafe edit path {path!r}: {reasons[0]}")
         if _is_control_path(path) and not (
             self_host is not None and path in _SELF_HOST_MODULE_PATHS
         ):
-            raise BranchError(f"Edit path is reserved for agent or workflow control: {path!r}")
+            raise EditValidationError(f"Edit path is reserved for agent or workflow control: {path!r}")
         if path in touched:
-            raise BranchError(f"Duplicate edit path: {path!r}")
+            raise EditValidationError(f"Duplicate edit path: {path!r}")
         touched.add(path)
         existing = base.get(path)
         if existing is not None and (
             existing[0] not in {"100644", "100755"} or existing[1] != "blob"
         ):
-            raise BranchError(f"Edit target is not a regular file: {path!r}")
+            raise EditValidationError(f"Edit target is not a regular file: {path!r}")
         components = path.split("/")
         for index in range(1, len(components)):
             ancestor_path = "/".join(components[:index])
             ancestor_entry = base.get(ancestor_path)
             if ancestor_entry is not None:
-                raise BranchError(f"Edit path traverses an existing file: {ancestor_path!r}")
+                raise EditValidationError(f"Edit path traverses an existing file: {ancestor_path!r}")
         if content is None:
             if existing is None:
-                raise BranchError(f"Cannot delete a file absent from the pinned revision: {path!r}")
+                raise EditValidationError(f"Cannot delete a file absent from the pinned revision: {path!r}")
             normalized.append({"path": path, "content": None, "mode": existing[0]})
             continue
         if not isinstance(content, str):
-            raise BranchError("Edit content must be UTF-8 text or null for deletion")
+            raise EditValidationError("Edit content must be UTF-8 text or null for deletion")
         try:
             content_bytes = content.encode("utf-8", "strict")
         except UnicodeEncodeError as exc:
-            raise BranchError("Edit content is not valid UTF-8 text") from exc
+            raise EditValidationError("Edit content is not valid UTF-8 text") from exc
         if len(content_bytes) > MAX_EDIT_BLOB_BYTES:
-            raise BranchError(f"Edit exceeds the per-file byte limit: {path!r}")
+            raise EditValidationError(f"Edit exceeds the per-file byte limit: {path!r}")
         total_bytes += len(content_bytes)
         if total_bytes > MAX_EDIT_TOTAL_BYTES:
-            raise BranchError("Edits exceed the total byte limit")
+            raise EditValidationError("Edits exceed the total byte limit")
         normalized.append(
             {"path": path, "content": content, "mode": existing[0] if existing else "100644"}
         )
@@ -293,7 +297,12 @@ def _normalized_edits(
     for edit in normalized:
         if edit["content"] is not None:
             final[edit["path"]] = (edit["mode"], "blob", "0" * len(commit), 0)
-    _validate_tree_paths(final)
+    try:
+        # The pinned source tree was validated above. A failure here can only be
+        # introduced by the proposed final path set, such as a case collision.
+        _validate_tree_paths(final)
+    except BranchError as exc:
+        raise EditValidationError("Proposed edits create an invalid final path set") from exc
     return normalized, base
 
 
@@ -342,12 +351,12 @@ def _validate_scoped_edits(
     allowed = set(grant.paths)
     touched = {item["path"] for item in normalized}
     if not touched:
-        raise BranchError("A scoped self-host change must contain an effective edit")
+        raise EditValidationError("A scoped self-host change must contain an effective edit")
     for path in touched:
         if _scoped_hard_denied(path):
-            raise BranchError(f"Scoped edit targets a hard-denied control path: {path!r}")
+            raise EditValidationError(f"Scoped edit targets a hard-denied control path: {path!r}")
     if not touched.issubset(allowed):
-        raise BranchError("Scoped edits exceed the exact paths in the self-host grant")
+        raise EditValidationError("Scoped edits exceed the exact paths in the self-host grant")
     raw_by_path = {item["path"]: item for item in edits}
     effective = 0
     for item in normalized:
@@ -355,19 +364,19 @@ def _validate_scoped_edits(
         if path in _SELF_HOST_MODULE_PATHS:
             existing = base.get(path)
             if existing is None or existing[0] not in {"100644", "100755"} or existing[1] != "blob":
-                raise BranchError("Self-host code changes must replace an existing regular Python module")
+                raise EditValidationError("Self-host code changes must replace an existing regular Python module")
             if item["content"] is None:
-                raise BranchError("Scoped self-host changes cannot delete protected plugin code")
+                raise EditValidationError("Scoped self-host changes cannot delete protected plugin code")
         if item["content"] is None:
-            raise BranchError("Scoped self-host changes cannot delete files")
+            raise EditValidationError("Scoped self-host changes cannot delete files")
         content = item["content"]
         if sources._contains_obvious_secret(content):
-            raise BranchError(f"Scoped edit contains content matching a secret pattern: {path!r}")
+            raise EditValidationError(f"Scoped edit contains content matching a secret pattern: {path!r}")
         current = base.get(path)
         if current is not None and current[0] == item["mode"]:
             current_bytes = _git(repo, "cat-file", "blob", current[2]).stdout
             if current_bytes == content.encode("utf-8", "strict"):
-                raise BranchError(f"Scoped edit is a no-op: {path!r}")
+                raise EditValidationError(f"Scoped edit is a no-op: {path!r}")
         effective += 1
         # Confirm this exact path was present in the caller's normalized input.
         if path not in raw_by_path:
