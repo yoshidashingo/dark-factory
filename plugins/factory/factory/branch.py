@@ -718,8 +718,14 @@ def scoped_source_context(
     grant: self_host_policy.Grant,
     *,
     max_bytes: int,
+    allow_omissions: bool = False,
 ) -> list[dict[str, Any]]:
-    """Read only the grant's pinned regular UTF-8 blobs, within a byte cap."""
+    """Read only the grant's pinned regular UTF-8 blobs, within a byte cap.
+
+    When ``allow_omissions`` is true, blobs that exceed a known byte limit are
+    represented by whole-file omission records. Other validation failures
+    continue to raise ``BranchError``.
+    """
     if not isinstance(repo, Repository):
         raise BranchError("repo must be a Repository")
     if not isinstance(grant, self_host_policy.Grant):
@@ -731,6 +737,8 @@ def scoped_source_context(
         or max_bytes > MAX_EDIT_TOTAL_BYTES
     ):
         raise BranchError("max_bytes must be a positive bounded integer")
+    if type(allow_omissions) is not bool:
+        raise BranchError("allow_omissions must be a boolean")
     try:
         grant.check(repo, revision)
     except self_host_policy.SelfHostError as exc:
@@ -751,14 +759,30 @@ def scoped_source_context(
         mode, kind, blob_id, size = entry
         if mode not in {"100644", "100755"} or kind != "blob" or size is None:
             raise BranchError(f"Granted context path is not a regular blob: {path!r}")
-        if size > MAX_EDIT_BLOB_BYTES:
+        per_file_limit = (
+            min(max_bytes, MAX_EDIT_BLOB_BYTES)
+            if allow_omissions
+            else MAX_EDIT_BLOB_BYTES
+        )
+        if size > per_file_limit:
+            if allow_omissions:
+                result.append(
+                    {
+                        "path": path,
+                        "blob": blob_id,
+                        "content": None,
+                        "omission_reason": "serialized_source_context_byte_limit",
+                    }
+                )
+                continue
             raise BranchError(f"Granted context blob exceeds the per-file limit: {path!r}")
-        total_bytes += size
-        if total_bytes > max_bytes:
+        if not allow_omissions and total_bytes + size > max_bytes:
             raise BranchError("Granted context exceeds max_bytes")
         raw = _git(repo, "cat-file", "blob", blob_id).stdout
         if len(raw) != size:
             raise BranchError("Granted context blob size does not match its tree entry")
+        if b"\0" in raw:
+            raise BranchError("Granted context blob contains a binary NUL byte")
         try:
             content = raw.decode("utf-8", "strict")
         except UnicodeDecodeError as exc:
@@ -766,6 +790,8 @@ def scoped_source_context(
         if sources._contains_obvious_secret(content):
             raise BranchError(f"Granted context contains a secret pattern: {path!r}")
         result.append({"path": path, "blob": blob_id, "content": content})
+        if not allow_omissions:
+            total_bytes += size
     return result
 
 

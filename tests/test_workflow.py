@@ -950,8 +950,8 @@ class WorkflowTests(unittest.TestCase):
                 if call["stage"] == "analyze" and call["role"] == "reviewer"
             )
             self.assertEqual(
-                analyze_review["data"]["artifact"],
-                workflow._review_summary("analyze", analysis_artifact),
+                analyze_review["data"]["prerequisites"]["pinned_source_files"],
+                expected_source_context,
             )
             graph_review = next(
                 call for call in self.agent.calls
