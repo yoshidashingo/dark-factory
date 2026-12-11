@@ -20,6 +20,7 @@ from . import branch, preview, self_host, sources
 from .agents import AgentError, AgentResponseContractError
 from .sources import Repository
 from .state import FAILURE_CLASS_CODES, STAGES, StateError, Store
+from .state import _expected_stop_source
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -110,6 +111,63 @@ def _status_review(stage: str, review: dict[str, Any]) -> dict[str, Any]:
     reason_code = _status_review_reason(stage, review)
     if reason_code is not None:
         result["reason_code"] = reason_code
+    reviewer_verdict = review.get("reviewer_verdict")
+    checks_verdict = review.get("checks_verdict")
+    stop_source = review.get("stop_source")
+    if isinstance(reviewer_verdict, str) and reviewer_verdict in {"PASS", "BLOCK"}:
+        result["reviewer_verdict"] = reviewer_verdict
+    if isinstance(checks_verdict, str) and checks_verdict in {"PASS", "BLOCK"}:
+        result["checks_verdict"] = checks_verdict
+    if (
+        isinstance(reviewer_verdict, str)
+        and reviewer_verdict in {"PASS", "BLOCK"}
+        and isinstance(checks_verdict, str)
+        and checks_verdict in {"PASS", "BLOCK"}
+        and stop_source == _expected_stop_source(reviewer_verdict, checks_verdict)
+    ):
+        result["stop_source"] = stop_source
+    return result
+
+
+def _status_attempt(stage: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """Project only bounded per-attempt verdict and identifier metadata."""
+    result: dict[str, Any] = {"attempt": entry["attempt"], "status": entry["status"]}
+    if entry["status"] == "failed":
+        failure_class = entry.get("failure_class")
+        result["failure_class"] = (
+            failure_class
+            if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
+            else "unknown"
+        )
+    fields = (
+        "reviewer_verdict",
+        "checks_verdict",
+        "stop_source",
+        "reason_code",
+        "feedback_ids",
+        "failed_check_ids",
+        "emitted_check_ids",
+    )
+    if not all(key in entry for key in fields):
+        result.update({key: "unrecorded" for key in fields})
+        return result
+
+    reason_code = entry["reason_code"]
+    if entry["status"] == "passed":
+        reason_code = "none" if reason_code == "none" else "unrecorded"
+    else:
+        reason_code = _canonical_review_reason_code(stage, reason_code) or "unrecorded"
+    result.update(
+        {
+            "reviewer_verdict": entry["reviewer_verdict"],
+            "checks_verdict": entry["checks_verdict"],
+            "stop_source": entry["stop_source"],
+            "reason_code": reason_code,
+            "feedback_ids": list(entry["feedback_ids"]),
+            "failed_check_ids": list(entry["failed_check_ids"]),
+            "emitted_check_ids": list(entry["emitted_check_ids"]),
+        }
+    )
     return result
 
 
@@ -1164,6 +1222,9 @@ class Factory:
         stages = {}
         for stage in STAGES:
             record = state["stages"][stage]
+            history = record.get("history")
+            if not isinstance(history, list):
+                history = []
             stage_status = {
                 "status": state["stages"][stage]["status"],
                 "attempts": state["stages"][stage]["attempts"],
@@ -1172,12 +1233,19 @@ class Factory:
                     if stage in state["reviews"]
                     else None
                 ),
+                "history": [
+                    _status_attempt(stage, entry)
+                    for entry in history
+                    if isinstance(entry, dict)
+                ],
             }
             if record["status"] == "failed":
-                latest = record["history"][-1]
+                latest = history[-1] if history and isinstance(history[-1], dict) else {}
                 failure_class = latest.get("failure_class")
                 stage_status["failure_class"] = (
-                    failure_class if failure_class in FAILURE_CLASS_CODES else "unknown"
+                    failure_class
+                    if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
+                    else "unknown"
                 )
             stages[stage] = stage_status
         checks = {
@@ -2429,6 +2497,7 @@ class Factory:
         checks = self._stage_checks(stage, artifact, state)
         reviewer_passed = response["verdict"] == "PASS"
         failed_checks = [item for item in checks if item["passed"] is False]
+        checks_verdict = "BLOCK" if failed_checks else "PASS"
         verdict = "PASS" if reviewer_passed and not failed_checks else "BLOCK"
         if reviewer_passed:
             reason_code = self._reason_code_for_checks(stage, failed_checks)
@@ -2442,6 +2511,9 @@ class Factory:
                 raise AgentError("Blocked review reason code is not structurally known")
         review = {
             "verdict": verdict,
+            "reviewer_verdict": response["verdict"],
+            "checks_verdict": checks_verdict,
+            "stop_source": _expected_stop_source(response["verdict"], checks_verdict),
             "session_id": reviewer["session_id"],
             "evidence": [
                 f"artifact_sha256:{_canonical_digest(artifact)}",
@@ -2450,6 +2522,9 @@ class Factory:
             "checks": checks,
             "reason_code": reason_code if verdict == "BLOCK" else "none",
             "feedback_ids": feedback_ids if verdict == "BLOCK" else [],
+            "reviewer_feedback_ids": (
+                list(response["feedback_ids"]) if response["verdict"] == "BLOCK" else []
+            ),
             "request_settings": {
                 "model": reviewer.get("requested_model", "unreported"),
                 "effort": reviewer.get("requested_effort", "unreported"),

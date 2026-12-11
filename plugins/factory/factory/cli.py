@@ -13,13 +13,14 @@ from .agents import CodexAgents
 from . import sources
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .sources import Repository
-from .state import FAILURE_CLASS_CODES, STAGES
+from .state import FAILURE_CLASS_CODES, MAX_REVIEW_CHECK_IDS, STAGES
 
 
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
 _STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_STATUS_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
 _STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 _MAX_QUERY_EDGES_PER_HIT = 50
 _STOP_REASONS = {
@@ -268,6 +269,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
         PUBLIC_REVIEW_REASON_CODES,
         SPEC_RECIPE_APPROVAL_RECOVERY,
         SPEC_RECIPE_APPROVAL_STOP_REASON,
+        _canonical_review_reason_code,
     )
 
     if not isinstance(value, dict):
@@ -317,6 +319,22 @@ def _safe_status(value: Any) -> dict[str, Any]:
     if isinstance(stages, dict):
         safe_stages: dict[str, Any] = {}
         stop_gate = None
+        raw_checks = value.get("checks")
+        emitted_by_stage: dict[str, list[str]] = {}
+        if isinstance(raw_checks, dict):
+            for check_stage, items in raw_checks.items():
+                if check_stage not in STAGES or not isinstance(items, list):
+                    continue
+                emitted: list[str] = []
+                for item in items[:512]:
+                    identifier = item.get("id") if isinstance(item, dict) else None
+                    if (
+                        isinstance(identifier, str)
+                        and _STATUS_CHECK_ID_RE.fullmatch(identifier)
+                        and identifier not in emitted
+                    ):
+                        emitted.append(identifier)
+                emitted_by_stage[check_stage] = emitted[:MAX_REVIEW_CHECK_IDS]
         for name in STAGES:
             stage = stages.get(name)
             if not isinstance(stage, dict):
@@ -353,18 +371,185 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 reason_code = review.get("reason_code")
                 if isinstance(reason_code, str) and reason_code in PUBLIC_REVIEW_REASON_CODES:
                     safe_review["reason_code"] = reason_code
+                reviewer_verdict = review.get("reviewer_verdict")
+                checks_verdict = review.get("checks_verdict")
+                if isinstance(reviewer_verdict, str) and reviewer_verdict in {"PASS", "BLOCK"}:
+                    safe_review["reviewer_verdict"] = reviewer_verdict
+                if isinstance(checks_verdict, str) and checks_verdict in {"PASS", "BLOCK"}:
+                    safe_review["checks_verdict"] = checks_verdict
+                expected_source = None
+                if (
+                    isinstance(reviewer_verdict, str)
+                    and reviewer_verdict in {"PASS", "BLOCK"}
+                    and isinstance(checks_verdict, str)
+                    and checks_verdict in {"PASS", "BLOCK"}
+                ):
+                    if reviewer_verdict == "BLOCK" and checks_verdict == "BLOCK":
+                        expected_source = "both"
+                    elif reviewer_verdict == "BLOCK":
+                        expected_source = "reviewer_only"
+                    elif checks_verdict == "BLOCK":
+                        expected_source = "deterministic_only"
+                    else:
+                        expected_source = "none"
+                if expected_source is not None and review.get("stop_source") == expected_source:
+                    safe_review["stop_source"] = expected_source
                 for key in ("feedback_ids", "failed_check_ids"):
                     identifiers = review.get(key)
                     if isinstance(identifiers, list):
+                        identifier_pattern = (
+                            _STATUS_CHECK_ID_RE
+                            if key == "failed_check_ids"
+                            or (
+                                key == "feedback_ids"
+                                and review.get("reviewer_verdict") == "PASS"
+                                and review.get("checks_verdict") == "BLOCK"
+                            )
+                            else _STATUS_ID_RE
+                        )
                         safe_identifiers = [
                             identifier
                             for identifier in identifiers[:10]
-                            if isinstance(identifier, str) and _STATUS_ID_RE.fullmatch(identifier)
+                            if isinstance(identifier, str) and identifier_pattern.fullmatch(identifier)
                         ]
                         if safe_identifiers:
                             safe_review[key] = safe_identifiers
                 if safe_review:
                     safe_stage["review"] = safe_review
+            history = stage.get("history")
+            if isinstance(history, list):
+                safe_history: list[dict[str, Any]] = []
+                for ordinal, entry in enumerate(history, start=1):
+                    if not isinstance(entry, dict):
+                        continue
+                    attempt = entry.get("attempt")
+                    attempt_status = entry.get("status")
+                    if (
+                        not isinstance(attempt, int)
+                        or isinstance(attempt, bool)
+                        or attempt != ordinal
+                        or not isinstance(attempt_status, str)
+                        or attempt_status not in {"passed", "failed", "blocked"}
+                    ):
+                        continue
+                    safe_attempt: dict[str, Any] = {
+                        "attempt": attempt,
+                        "status": attempt_status,
+                    }
+                    if attempt_status == "failed":
+                        failure_class = entry.get("failure_class")
+                        safe_attempt["failure_class"] = (
+                            failure_class
+                            if isinstance(failure_class, str)
+                            and failure_class in FAILURE_CLASS_CODES
+                            else "unknown"
+                        )
+                    raw_reviewer = entry.get("reviewer_verdict")
+                    raw_checks = entry.get("checks_verdict")
+                    raw_source = entry.get("stop_source")
+                    reviewer_verdict = (
+                        raw_reviewer
+                        if isinstance(raw_reviewer, str) and raw_reviewer in {"PASS", "BLOCK"}
+                        else "unrecorded"
+                    )
+                    checks_verdict = (
+                        raw_checks
+                        if isinstance(raw_checks, str) and raw_checks in {"PASS", "BLOCK"}
+                        else "unrecorded"
+                    )
+                    expected_source = None
+                    if reviewer_verdict != "unrecorded" and checks_verdict != "unrecorded":
+                        if reviewer_verdict == "BLOCK" and checks_verdict == "BLOCK":
+                            expected_source = "both"
+                        elif reviewer_verdict == "BLOCK":
+                            expected_source = "reviewer_only"
+                        elif checks_verdict == "BLOCK":
+                            expected_source = "deterministic_only"
+                        else:
+                            expected_source = "none"
+                    if expected_source != raw_source or (
+                        (attempt_status == "passed") != (expected_source == "none")
+                    ):
+                        expected_source = "unrecorded"
+                    safe_attempt.update(
+                        {
+                            "reviewer_verdict": reviewer_verdict,
+                            "checks_verdict": checks_verdict,
+                            "stop_source": expected_source,
+                        }
+                    )
+                    raw_reason = entry.get("reason_code")
+                    if raw_reason == "unrecorded":
+                        reason_code = "unrecorded"
+                    elif raw_reason == "none" and attempt_status == "passed":
+                        reason_code = "none"
+                    elif isinstance(raw_reason, str) and raw_reason in PUBLIC_REVIEW_REASON_CODES:
+                        reason_code = _canonical_review_reason_code(name, raw_reason) or "unrecorded"
+                        if reason_code == "other" and raw_reason == "none":
+                            reason_code = "unrecorded"
+                    else:
+                        reason_code = "unrecorded"
+                    safe_attempt["reason_code"] = reason_code
+
+                    raw_feedback = entry.get("feedback_ids")
+                    if raw_feedback == "unrecorded":
+                        feedback_ids: Any = "unrecorded"
+                    elif isinstance(raw_feedback, list):
+                        feedback_ids = [
+                            item
+                            for item in raw_feedback[:256]
+                            if isinstance(item, str) and _STATUS_ID_RE.fullmatch(item)
+                        ][:10]
+                    else:
+                        feedback_ids = "unrecorded"
+                    safe_attempt["feedback_ids"] = feedback_ids
+
+                    raw_emitted = entry.get("emitted_check_ids")
+                    if raw_emitted == "unrecorded":
+                        emitted_ids: Any = "unrecorded"
+                    elif isinstance(raw_emitted, list):
+                        emitted_ids = [
+                            item
+                            for item in raw_emitted[:512]
+                            if isinstance(item, str) and _STATUS_CHECK_ID_RE.fullmatch(item)
+                        ][:MAX_REVIEW_CHECK_IDS]
+                    elif all(
+                        entry.get(key) == "unrecorded"
+                        for key in (
+                            "reviewer_verdict",
+                            "checks_verdict",
+                            "stop_source",
+                            "reason_code",
+                            "feedback_ids",
+                            "failed_check_ids",
+                        )
+                    ):
+                        emitted_ids = "unrecorded"
+                    else:
+                        emitted_ids = list(emitted_by_stage.get(name, []))
+                    safe_attempt["emitted_check_ids"] = emitted_ids
+                    allowed_ids = set(
+                        emitted_ids
+                        if isinstance(emitted_ids, list)
+                        else emitted_by_stage.get(name, [])
+                    )
+
+                    raw_failed = entry.get("failed_check_ids")
+                    if raw_failed == "unrecorded":
+                        failed_ids: Any = "unrecorded"
+                    elif isinstance(raw_failed, list):
+                        failed_ids = [
+                            item
+                            for item in raw_failed[:512]
+                            if isinstance(item, str)
+                            and _STATUS_CHECK_ID_RE.fullmatch(item)
+                            and item in allowed_ids
+                        ][:10]
+                    else:
+                        failed_ids = "unrecorded"
+                    safe_attempt["failed_check_ids"] = failed_ids
+                    safe_history.append(safe_attempt)
+                safe_stage["history"] = safe_history
             if safe_stage:
                 safe_stages[name] = safe_stage
         summary["stages"] = safe_stages
@@ -417,7 +602,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     for key in ("id", "category", "status", "verdict")
                     if isinstance(item.get(key), str)
                     and len(item[key]) <= 128
-                    and (key != "id" or _STATUS_ID_RE.fullmatch(item[key]))
+                    and (key != "id" or _STATUS_CHECK_ID_RE.fullmatch(item[key]))
                 }
                 if type(item.get("passed")) is bool:
                     safe_item["passed"] = item["passed"]
@@ -436,7 +621,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 for item in safe_checks.get(stage, [])
                 if item.get("passed") is False
                 and isinstance(item.get("id"), str)
-                and _STATUS_ID_RE.fullmatch(item["id"])
+                and _STATUS_CHECK_ID_RE.fullmatch(item["id"])
             ][:10]
             if failed_check_ids:
                 review["failed_check_ids"] = failed_check_ids
@@ -730,7 +915,7 @@ def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
     if not isinstance(checks, list) or not checks or any(
         not isinstance(item, dict)
         or not isinstance(item.get("id"), str)
-        or not _STATUS_ID_RE.fullmatch(item["id"])
+        or not _STATUS_CHECK_ID_RE.fullmatch(item["id"])
         or item.get("passed") is not True
         for item in checks
     ):

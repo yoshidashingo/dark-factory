@@ -48,6 +48,42 @@ _SELF_HOST_SCHEMA_VERSION = 2
 _DB_NAME = "state.sqlite3"
 _BUSY_TIMEOUT_MS = 30_000
 _MAX_CAUSE_LENGTH = 1_000
+_MAX_REVIEW_IDS = 10
+# Current maximum is 133: 100 configured checks, 20 acceptance criteria,
+# 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
+# round-number headroom while preserving every emitted check identifier.
+MAX_REVIEW_CHECK_IDS = 256
+_REVIEW_FEEDBACK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_REVIEW_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
+_REVIEW_HISTORY_FIELDS = frozenset(
+    {
+        "reviewer_verdict",
+        "checks_verdict",
+        "stop_source",
+        "reason_code",
+        "feedback_ids",
+        "failed_check_ids",
+        "emitted_check_ids",
+    }
+)
+_REVIEW_METADATA_MARKERS = frozenset(
+    {"reviewer_verdict", "checks_verdict", "stop_source", "reviewer_feedback_ids"}
+)
+_REVIEW_HISTORY_REASON_CODES = frozenset(
+    {
+        "none",
+        "insufficient_context",
+        "requirement_mismatch",
+        "missing_acceptance_mapping",
+        "unsafe_edit",
+        "branch_mismatch",
+        "snapshot_mismatch",
+        "failed_check",
+        "report_mismatch",
+        "other",
+        "stage_inapplicable",
+    }
+)
 
 
 class StateError(ValueError):
@@ -97,6 +133,155 @@ def _failure_class(exc: BaseException) -> str:
     """Return only a trusted fixed classification carried by a typed error."""
     value = getattr(type(exc), "factory_failure_class", None)
     return value if isinstance(value, str) and value in FAILURE_CLASS_CODES else "unknown"
+
+
+def _expected_stop_source(reviewer_verdict: str, checks_verdict: str) -> str:
+    if reviewer_verdict == "BLOCK" and checks_verdict == "BLOCK":
+        return "both"
+    if reviewer_verdict == "BLOCK":
+        return "reviewer_only"
+    if checks_verdict == "BLOCK":
+        return "deterministic_only"
+    return "none"
+
+
+def _bounded_review_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) -> list[str]:
+    if not isinstance(value, list) or len(value) > limit:
+        raise StateError(f"{label} must be a bounded list of identifiers")
+    if any(not isinstance(item, str) or not _REVIEW_FEEDBACK_ID_RE.fullmatch(item) for item in value):
+        raise StateError(f"{label} contains an invalid identifier")
+    return list(value)
+
+
+def _bounded_check_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) -> list[str]:
+    if not isinstance(value, list) or len(value) > limit:
+        raise StateError(f"{label} must be a bounded list of check IDs")
+    if any(not isinstance(item, str) or not _REVIEW_CHECK_ID_RE.fullmatch(item) for item in value):
+        raise StateError(f"{label} contains an invalid check ID")
+    return list(value)
+
+
+def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the bounded independent/deterministic outcome saved for one attempt."""
+    present = _REVIEW_METADATA_MARKERS.intersection(review)
+    if not present:
+        return None
+    if present != _REVIEW_METADATA_MARKERS:
+        raise StateError("Review attempt verdict metadata is incomplete")
+
+    reviewer_verdict = review["reviewer_verdict"]
+    checks_verdict = review["checks_verdict"]
+    if (
+        not isinstance(reviewer_verdict, str)
+        or reviewer_verdict not in {"PASS", "BLOCK"}
+        or not isinstance(checks_verdict, str)
+        or checks_verdict not in {"PASS", "BLOCK"}
+    ):
+        raise StateError("Review attempt verdict metadata is invalid")
+    stop_source = _expected_stop_source(reviewer_verdict, checks_verdict)
+    if review["stop_source"] != stop_source or review.get("verdict") != (
+        "PASS" if stop_source == "none" else "BLOCK"
+    ):
+        raise StateError("Review attempt stop source is inconsistent")
+
+    reason_code = review.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _REVIEW_HISTORY_REASON_CODES:
+        raise StateError("Review attempt reason code is invalid")
+    if (stop_source == "none") != (reason_code == "none"):
+        raise StateError("Review attempt reason code is inconsistent")
+
+    reviewer_feedback_ids = _bounded_review_ids(
+        review.get("reviewer_feedback_ids"), "reviewer feedback IDs"
+    )
+    if reviewer_verdict == "PASS" and reviewer_feedback_ids:
+        raise StateError("Passing reviewer must not include feedback IDs")
+    checks = review.get("checks")
+    if not isinstance(checks, list) or len(checks) > MAX_REVIEW_CHECK_IDS:
+        raise StateError("Review attempt checks exceed the bound")
+    emitted_check_ids: list[str] = []
+    failed_check_ids: list[str] = []
+    failed = False
+    for item in checks:
+        if not isinstance(item, dict) or type(item.get("passed")) is not bool:
+            raise StateError("Review attempt check is invalid")
+        identifier = item.get("id")
+        if not isinstance(identifier, str) or not _REVIEW_CHECK_ID_RE.fullmatch(identifier):
+            raise StateError("Review attempt check ID is invalid")
+        if identifier not in emitted_check_ids:
+            emitted_check_ids.append(identifier)
+        if item["passed"] is False:
+            failed = True
+            if identifier not in failed_check_ids and len(failed_check_ids) < _MAX_REVIEW_IDS:
+                failed_check_ids.append(identifier)
+    expected_checks_verdict = "BLOCK" if failed else "PASS"
+    if checks_verdict != expected_checks_verdict:
+        raise StateError("Review attempt deterministic verdict is inconsistent")
+
+    review_feedback_ids = _bounded_check_ids(
+        review.get("feedback_ids", []), "review feedback IDs"
+    )
+    expected_feedback_ids = (
+        failed_check_ids if reviewer_verdict == "PASS" else reviewer_feedback_ids
+    )
+    if review_feedback_ids != expected_feedback_ids:
+        raise StateError("Review attempt feedback IDs are inconsistent")
+    return {
+        "reviewer_verdict": reviewer_verdict,
+        "checks_verdict": checks_verdict,
+        "stop_source": stop_source,
+        "reason_code": reason_code,
+        "feedback_ids": reviewer_feedback_ids,
+        "failed_check_ids": failed_check_ids,
+        "emitted_check_ids": emitted_check_ids,
+    }
+
+
+def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
+    present = _REVIEW_HISTORY_FIELDS.intersection(entry)
+    if not present:
+        return False
+    if present != _REVIEW_HISTORY_FIELDS:
+        raise StateError(f"Invalid review attempt metadata for stage {stage}")
+    reviewer_verdict = entry.get("reviewer_verdict")
+    checks_verdict = entry.get("checks_verdict")
+    if (
+        not isinstance(reviewer_verdict, str)
+        or reviewer_verdict not in {"PASS", "BLOCK"}
+        or not isinstance(checks_verdict, str)
+        or checks_verdict not in {"PASS", "BLOCK"}
+    ):
+        raise StateError(f"Invalid review attempt verdicts for stage {stage}")
+    stop_source = entry.get("stop_source")
+    if stop_source != _expected_stop_source(reviewer_verdict, checks_verdict):
+        raise StateError(f"Invalid review attempt stop source for stage {stage}")
+    reason_code = entry.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _REVIEW_HISTORY_REASON_CODES or (
+        stop_source == "none"
+    ) != (reason_code == "none"):
+        raise StateError(f"Invalid review attempt reason for stage {stage}")
+    feedback_ids = _bounded_review_ids(entry.get("feedback_ids"), f"review feedback IDs for {stage}")
+    failed_ids = _bounded_check_ids(
+        entry.get("failed_check_ids"), f"failed check IDs for {stage}"
+    )
+    if reviewer_verdict == "PASS" and feedback_ids:
+        raise StateError(f"Passing reviewer has feedback IDs for stage {stage}")
+    if (checks_verdict == "BLOCK") != bool(failed_ids):
+        raise StateError(f"Review attempt failed checks are inconsistent for stage {stage}")
+    emitted_ids = entry.get("emitted_check_ids")
+    if (
+        not isinstance(emitted_ids, list)
+        or len(emitted_ids) > MAX_REVIEW_CHECK_IDS
+        or any(
+            not isinstance(item, str) or not _REVIEW_CHECK_ID_RE.fullmatch(item)
+            for item in emitted_ids
+        )
+        or len(set(emitted_ids)) != len(emitted_ids)
+        or any(item not in emitted_ids for item in failed_ids)
+    ):
+        raise StateError(f"Invalid emitted check IDs for stage {stage}")
+    if (entry.get("status") == "passed") != (stop_source == "none"):
+        raise StateError(f"Review attempt status is inconsistent for stage {stage}")
+    return True
 
 
 def _revision(value: Any) -> str:
@@ -311,6 +496,7 @@ class Store:
                         review(_copy_json(artifact), _copy_json(callback_state)),
                         artifact,
                     )
+                    review_attempt = _review_attempt_record(review_state)
                 except Exception as exc:
                     self._record_failure(state, stage, exc)
                     self._write_state(db, state)
@@ -338,6 +524,7 @@ class Store:
                         artifact_sha256=artifact_digest,
                         review_sha256=review_digest,
                         prerequisites=prerequisites,
+                        review_attempt=review_attempt,
                     )
                     state["checks"][stage] = _copy_json(review_state.get("checks", []))
                     state["reviews"][stage] = review_state
@@ -354,6 +541,7 @@ class Store:
                     artifact_sha256=artifact_digest,
                     review_sha256=review_digest,
                     prerequisites=prerequisites,
+                    review_attempt=review_attempt,
                 )
                 state["checks"][stage] = _copy_json(review_state.get("checks", []))
                 state["reviews"][stage] = review_state
@@ -584,8 +772,19 @@ class Store:
                     self._validate_digest(entry.get("review_sha256"), stage)
                     if not isinstance(entry.get("prerequisites"), dict):
                         raise StateError(f"Invalid prerequisite history for stage {stage}")
+                has_review_history = _validate_review_history(entry, stage)
+                if entry["status"] == "failed" and has_review_history:
+                    raise StateError(f"Failed attempt unexpectedly has a review for stage {stage}")
+                if "failure_class" in entry and (
+                    entry["status"] != "failed"
+                    or not isinstance(entry["failure_class"], str)
+                    or entry["failure_class"] not in FAILURE_CLASS_CODES
+                ):
+                    raise StateError(f"Invalid failure classification for stage {stage}")
                 allowed_history_keys = {
-                    "failed": {"attempt", "status", "cause"},
+                    "failed": {"attempt", "status", "cause", "failure_class"}
+                    if "failure_class" in entry
+                    else {"attempt", "status", "cause"},
                     "blocked": {
                         "attempt",
                         "status",
@@ -602,14 +801,8 @@ class Store:
                         "prerequisites",
                     },
                 }[entry["status"]]
-                if entry["status"] == "failed" and "failure_class" in entry:
-                    failure_class = entry["failure_class"]
-                    if (
-                        not isinstance(failure_class, str)
-                        or failure_class not in FAILURE_CLASS_CODES
-                    ):
-                        raise StateError(f"Invalid failure classification for stage {stage}")
-                    allowed_history_keys = allowed_history_keys | {"failure_class"}
+                if has_review_history:
+                    allowed_history_keys.update(_REVIEW_HISTORY_FIELDS)
                 if set(entry) != allowed_history_keys:
                     raise StateError(f"Invalid attempt history schema for stage {stage}")
             if status == "pending":
@@ -647,6 +840,12 @@ class Store:
                     raise StateError(f"Saved checks are inconsistent for stage {stage}")
                 if _digest(review) != history[-1]["review_sha256"]:
                     raise StateError(f"Latest review digest is inconsistent for stage {stage}")
+                expected_history = _review_attempt_record(review)
+                if expected_history is not None:
+                    if any(history[-1].get(key) != value for key, value in expected_history.items()):
+                        raise StateError(f"Latest review attempt history is inconsistent for stage {stage}")
+                elif _REVIEW_HISTORY_FIELDS.intersection(history[-1]):
+                    raise StateError(f"Unexpected review attempt history for stage {stage}")
             elif stage in state["reviews"]:
                 raise StateError(f"Unexpected review for stage {stage}")
         for entry in state["evidence"]:
@@ -753,6 +952,7 @@ class Store:
         review_sha256: str | None = None,
         prerequisites: dict[str, str] | None = None,
         failure_class: str | None = None,
+        review_attempt: dict[str, Any] | None = None,
     ) -> None:
         if status == "failed":
             if (
@@ -776,6 +976,10 @@ class Store:
             entry["review_sha256"] = review_sha256
         if prerequisites is not None:
             entry["prerequisites"] = prerequisites
+        if review_attempt is not None:
+            if status not in {"passed", "blocked"} or set(review_attempt) != _REVIEW_HISTORY_FIELDS:
+                raise StateError("Review attempt metadata cannot be recorded for this status")
+            entry.update(_copy_json(review_attempt))
         state["checks"].pop(stage, None)
         state["reviews"].pop(stage, None)
         record.clear()
