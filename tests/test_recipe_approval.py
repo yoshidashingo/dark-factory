@@ -347,7 +347,7 @@ class RecipeApprovalTests(unittest.TestCase):
 
         status_run_id = configured.new_run()
         status_state = self.status_state(unevaluated, run_id=status_run_id)
-        with patch.object(configured.store, "load", return_value=status_state):
+        with patch.object(configured.store, "load_status", return_value=status_state):
             safe = cli._safe_status(configured.status(status_run_id))
         self.assertEqual(safe["stop_gate"]["reason"], "fresh_spec_approval_required")
         self.assertIn("Passed stages are immutable", safe["stop_gate"]["recovery"])
@@ -378,7 +378,7 @@ class RecipeApprovalTests(unittest.TestCase):
             "lean": {"decision": "not_applicable"},
         }
         state = self.status_state(legacy_spec, completed=True, run_id=run_id)
-        with patch.object(factory.store, "load", return_value=state):
+        with patch.object(factory.store, "load_status", return_value=state):
             raw = factory.status(run_id)
         safe = cli._safe_status(raw)
         self.assertIsNone(safe["stop_gate"])
@@ -400,7 +400,7 @@ class RecipeApprovalTests(unittest.TestCase):
             "reason_code": "requirement_mismatch",
             "feedback_ids": ["REQ-001"],
         }
-        with patch.object(no_recipe_factory.store, "load", return_value=state):
+        with patch.object(no_recipe_factory.store, "load_status", return_value=state):
             safe = cli._safe_status(no_recipe_factory.status(run_id))
         self.assertEqual(safe["stop_gate"]["reason"], "review_blocked")
         self.assertEqual(

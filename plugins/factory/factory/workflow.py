@@ -2407,7 +2407,7 @@ class Factory:
         }
 
     def status(self, run_id: str) -> dict[str, Any]:
-        state = self.store.load(run_id)
+        state = self.store.load_status(run_id)
         stages = {}
         for stage in STAGES:
             record = state["stages"][stage]

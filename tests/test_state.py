@@ -185,6 +185,48 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(cached["stage"], "analyze")
         self.assertEqual(calls, ["produce"])
 
+    def test_legacy_mixed_self_host_scope_is_readable_for_status_only(self):
+        issue = issue_record()
+        self.store.bind_issue(self.run_id, issue)
+        legacy = self.store.load(self.run_id)
+        legacy["schema_version"] = 2
+        scope = self_host_record(issue, legacy["revision"])
+        scope["paths"] = [
+            "plugins/factory/factory/workflow.py",
+            "tests/test_state.py",
+        ]
+        legacy["self_host_scope"] = scope
+        with contextlib.closing(self.store._connect(self.run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store._write_state(db, legacy)
+            db.commit()
+
+        reopened = Store(self.store.state_dir)
+        status_state = reopened.load_status(self.run_id)
+        stage_before = status_state["stages"]["analyze"]
+        self.assertEqual(status_state["self_host_scope"], scope)
+        self.assertEqual(stage_before["attempts"], 0)
+        with self.assertRaisesRegex(
+            StateError, "Execution and independent verification paths cannot share one grant"
+        ):
+            reopened.load(self.run_id)
+
+        callbacks = []
+        with self.assertRaisesRegex(
+            StateError, "Execution and independent verification paths cannot share one grant"
+        ):
+            reopened.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: callbacks.append("producer") or artifact_for("analyze"),
+                lambda _artifact, _state: callbacks.append("reviewer")
+                or review_for("analyze"),
+            )
+        self.assertEqual(callbacks, [])
+        self.assertEqual(
+            reopened.load_status(self.run_id)["stages"]["analyze"], stage_before
+        )
+
     def test_self_host_v2_rejects_malformed_version_types_and_scope_records(self):
         scope = self_host_record()
         run_id = self.store.create("a" * 40, self_host=scope)

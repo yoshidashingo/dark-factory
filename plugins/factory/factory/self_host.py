@@ -493,7 +493,7 @@ def _validate_path(path: Any) -> str:
     return path
 
 
-def _paths(value: Any) -> list[str]:
+def _paths(value: Any, *, allow_mixed_classes_for_status: bool = False) -> list[str]:
     if not isinstance(value, list) or not value or len(value) > _MAX_GRANT_PATHS:
         raise SelfHostError(f"paths must contain 1 to {_MAX_GRANT_PATHS} exact paths")
     paths = [_validate_path(path) for path in value]
@@ -517,9 +517,18 @@ def _paths(value: Any) -> list[str]:
                 raise SelfHostError("Grant paths contain a file/directory collision")
     if not self_host_scope_allowed(paths):
         classes = {classify_self_host_path(path) for path in paths}
-        if "execution" in classes and "verification" in classes:
+        if (
+            "execution" in classes
+            and "verification" in classes
+            and not allow_mixed_classes_for_status
+        ):
             raise SelfHostError("Execution and independent verification paths cannot share one grant")
-        raise SelfHostError("Grant paths are not allowed by the versioned self-host policy")
+        if not (
+            allow_mixed_classes_for_status
+            and "execution" in classes
+            and "verification" in classes
+        ):
+            raise SelfHostError("Grant paths are not allowed by the versioned self-host policy")
     return sorted(paths)
 
 
@@ -777,8 +786,7 @@ def _grant_payload(value: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_record(value: Any) -> dict[str, Any]:
-    """Validate and return a copy of a path-free persisted grant record."""
+def _validate_record(value: Any, *, allow_mixed_classes_for_status: bool) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != _RECORD_KEYS:
         raise SelfHostError("Persisted self-host scope schema is invalid")
     version = value.get("schema_version")
@@ -791,13 +799,30 @@ def validate_record(value: Any) -> dict[str, Any]:
         "base_revision": _revision(value.get("base_revision")),
         "issue": _canonical_issue(value.get("issue")),
         "issue_sha256": _sha256(value.get("issue_sha256"), "issue_sha256"),
-        "paths": _paths(value.get("paths")),
+        "paths": _paths(
+            value.get("paths"),
+            allow_mixed_classes_for_status=allow_mixed_classes_for_status,
+        ),
         "runner_sha256": _sha256(value.get("runner_sha256"), "runner_sha256"),
         "recipe_sha256": _sha256(value.get("recipe_sha256"), "recipe_sha256"),
         "image_id": value.get("image_id"),
     }
     if not isinstance(record["image_id"], str) or not _IMAGE_ID_RE.fullmatch(record["image_id"]):
         raise SelfHostError("image_id must be a pinned sha256 Docker image identifier")
+    return record
+
+
+def validate_record(value: Any) -> dict[str, Any]:
+    """Validate and return a copy of a path-free persisted grant record."""
+    return _validate_record(value, allow_mixed_classes_for_status=False)
+
+
+def validate_legacy_record_for_status(value: Any) -> dict[str, Any]:
+    """Validate an old mixed-scope record for read-only history display only."""
+    record = _validate_record(value, allow_mixed_classes_for_status=True)
+    classes = {classify_self_host_path(path) for path in record["paths"]}
+    if not {"execution", "verification"}.issubset(classes):
+        raise SelfHostError("Persisted self-host scope is not a legacy mixed-scope record")
     return record
 
 

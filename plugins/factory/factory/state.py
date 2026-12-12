@@ -772,6 +772,13 @@ class Store:
         self._validate_state(state, run_id)
         return state
 
+    def load_status(self, run_id: str) -> dict[str, Any]:
+        """Load history for status display, allowing only old mixed-scope records."""
+        with closing(self._connect(run_id, read_only=True)) as db:
+            state = self._read_state(db, run_id)
+        self._validate_state(state, run_id, allow_legacy_status_scope=True)
+        return state
+
     def bind_issue(
         self,
         run_id: str,
@@ -1642,7 +1649,13 @@ class Store:
         _json_bytes(result)
         return result
 
-    def _validate_state(self, state: dict[str, Any], expected_run_id: str) -> None:
+    def _validate_state(
+        self,
+        state: dict[str, Any],
+        expected_run_id: str,
+        *,
+        allow_legacy_status_scope: bool = False,
+    ) -> None:
         required = {
             "schema_version",
             "run_id",
@@ -1713,7 +1726,14 @@ class Store:
             try:
                 scope = _self_host.validate_record(state["self_host_scope"])
             except _self_host.SelfHostError as exc:
-                raise StateError(str(exc)) from exc
+                if not allow_legacy_status_scope:
+                    raise StateError(str(exc)) from exc
+                try:
+                    scope = _self_host.validate_legacy_record_for_status(
+                        state["self_host_scope"]
+                    )
+                except _self_host.SelfHostError as legacy_exc:
+                    raise StateError(str(legacy_exc)) from legacy_exc
             if scope != state["self_host_scope"]:
                 raise StateError("Self-host scope is not normalized")
             if scope["base_revision"] != state["revision"]:
