@@ -66,11 +66,63 @@ GitHub連携は指定Issueのread-only取得のみで、GitHub書き込みや他
 
 </details>
 
-## 0.12.0候補の最終検証
+## 0.12.0候補の最終検証（2026-12-12 JST）
 
-- package versionは0.12.0です。対象にはCodex/Claude Code用manifests、marketplace、target別ZIP/provenance、Codex CLIの事前確認を含みます。
-- Codex CLI 0.162.1の版・禁止機能の事前確認は[operator tools](operator-tools.md)にあります。この確認はmodelを呼び出していません。providerが返すmodel名・effortの実測値は含みません。
-- 現在の記録には、open issue統合後の最終test count、skip内訳、Docker/Lean/Python環境、Codex/Claude package smokeの結果がありません。最終検証のtarget SHAは未記録です。
-- repository方針が指定するmodel/effortは、計画がgpt-6.2-sol / xhigh、実装・検証・reviewがgpt-6-luna / maxです。実際にproviderが解決した値は履歴に出ていないため、内部設定まで確認したとは記載しません。
-- 最終記録は実行したcommit SHA、環境、pass/fail/skip数、Docker/Leanの有効状態、package targetごとのsmoke結果を確認してから別の証拠commitで追加します。証拠commit自身が参照するtested SHAには、その前に実測したcommitだけを使います。
-- issue coverageは実装/検査対応の索引であり、Issue完了、default branchへのmerge、公開済み配布物を意味しません。再現可能な手順は[packaging](packaging.md)と[release versioning](release-versioning.md)にあります。
+### 検証対象とテスト
+
+| 項目 | 結果 |
+|---|---|
+| 対象コードcommit | `836a81ecb7ab8c2f16ceeb2d327792fc2142db2c` |
+| 対象tree | `19393913a22c0920abc7c501e2a36829eddd4341` |
+| Python | 3.11.14、3.12.12、3.13.14、3.14.6の各環境で346件すべてPASS、skip 0件 |
+| Docker | Docker Desktop Engine 29.10.1で統合テストを実行 |
+| Lean | Lean/Lake 4.31.0で検査。仕様を変異させた9件をすべて拒否 |
+| recipe検査 | 独立review済み、通信なし・read-onlyのrecipeで5項目すべてPASS |
+
+各Python環境で次のコマンドを実行しました。`LEAN_4_31_0`はLean 4.31.0の固定実行ファイルを指します。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory FACTORY_TEST_DOCKER=1 \
+FACTORY_LEAN="$LEAN_4_31_0" \
+python -W error::ResourceWarning -m unittest discover -s tests
+```
+
+recipeはSHA-256 `a163a8f0a314c514e5c2338c343441fbb4321f5cfaa08e59758568affb59ed38`です。5項目は構文、信頼境界と許可範囲、Issue/grantのdigest、BLOCK後の再試行、preview認証と隔離runner identityを確認しました。
+
+### パス、Issue対応、配布物
+
+- 検証対象treeの追跡ファイル113件についてWindows互換の名前検査と文書link検査がPASSしました。[Issue別の実装・検査対応](issue-coverage.md)は76件を掲載し、158件のtest参照を現行ファイルと照合しました。これはWindows実機での動作確認やIssueの完了を意味しません。
+- 対象コードcommitからCodex/Claude Code向けZIPをそれぞれ2回生成し、各2つのZIPが同一であることと、detached provenanceを確認しました。
+- 使用したCLIはCodex CLI 0.162.1とClaude Code 2.1.346です。対象コードcommitから作成したtarget ZIPのSHA-256は、Codex `22f36bdfb0fd90ad3ba2ed14c7a2701170b6dfa2588bd4e923b103f19d7b3203`、Claude Code `c9c5981c25c98210915a17b30606a827492dc041a691f0c9cbd008213a7c8b7c`です。通信を遮断した空の一時homeに各CLIのnative plugin機構で導入し、6 skills、0.12.0の有効化、`--help`、隔離実行時のidentityを確認しました。Codexの25ファイル、Claude Codeの26ファイルは、それぞれ配布ZIPと内容・modeが一致しました。
+- 両CLIで一致したidentity SHA-256は`e7e9d137852357ef1c809145a82be7dd49d263f386ba249e37c4bc081cf1ffe4`です。Python 3.14.6の隔離実行（site無効、bytecode生成なし）で確認しました。
+
+再現用のbuildとnative install smokeは次の形で実行しました。対象コードcommitをHEADとするclean checkoutで出力先を分けて2回生成し、各targetのZIPを比較した後、通信を拒否するmacOS sandbox内でsmokeを実行します。上記ZIPのSHA-256は対象コードcommit `836a81ecb7ab8c2f16ceeb2d327792fc2142db2c`だけに対応し、文書変更を含む後続commitには適用されません。
+
+```sh
+CODE_SHA=836a81ecb7ab8c2f16ceeb2d327792fc2142db2c
+mkdir -p dist/repro-a dist/repro-b
+for target in codex claude-code; do
+  python3.14 scripts/package_factory.py --target "$target" \
+    --source-commit "$CODE_SHA" \
+    --output "dist/repro-a/factory-0.12.0-$target.zip"
+  python3.14 scripts/package_factory.py --target "$target" \
+    --source-commit "$CODE_SHA" \
+    --output "dist/repro-b/factory-0.12.0-$target.zip"
+  cmp "dist/repro-a/factory-0.12.0-$target.zip" \
+    "dist/repro-b/factory-0.12.0-$target.zip"
+done
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3.14 scripts/factory_package_smoke.py \
+  --zip dist/repro-b/factory-0.12.0-codex.zip \
+  --target codex --source-commit "$CODE_SHA"
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3.14 scripts/factory_package_smoke.py \
+  --zip dist/repro-b/factory-0.12.0-claude-code.zip \
+  --target claude-code --source-commit "$CODE_SHA"
+```
+
+### 実行範囲
+
+計画にはgpt-6.2-sol / xhigh、実装・検証・reviewにはgpt-6-luna / maxが指定されていました。providerが解決したmodel名とeffortはAPI応答に含まれず、実設定は未確認です。今回、新たな実model呼び出しや外部deploymentは行っていません。
+
+この記録は上記のtested SHAとtreeに対する結果です。文書のみの変更を含む後続commitのSHAや配布ZIPを検証済みとは扱いません。Issue別の対応表は実装とtest参照の索引であり、Issue完了、default branchへのmerge、公開済み配布物を意味しません。再現手順は[packaging](packaging.md)と[release versioning](release-versioning.md)を参照してください。
