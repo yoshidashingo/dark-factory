@@ -1,10 +1,69 @@
 # 検証記録
 
-この文書では、変更前baseline、以前の0.1.0検証、0.12.0の後続検証と先行統合snapshotを分けます。Issueごとの現行ファイル、参照test ID、制限は[Issue別の実装・検査対応](issue-coverage.md)を参照してください。ファイル名やtest IDが載っていることだけでは、test実行・PASS・Issue closeを示しません。
+この文書では、0.14.1の検証対象コード、0.14.0配布物の範囲制限、変更前baseline、以前の0.1.0・0.12.0検証を分けます。Issueごとの現行ファイル、参照test ID、制限は[Issue別の実装・検査対応](issue-coverage.md)を参照してください。ファイル名やtest IDが載っていることだけでは、test実行・PASS・Issue closeを示しません。
+
+## 0.14.1リリース後検証（2026-12-13 JST）
+
+対象コードcommitは`c376f5867af012070c41e6a15d939bb9297d0a22`、treeは`6f72d27fee6bdc0cf628970bba59f7f377306a7c`です。この記録は検証対象commitの後に別のdocumentation-only変更として追加し、コードの検証対象と記録自身のrevisionを分けています。
+
+### テスト
+
+| Python | 結果 |
+|---|---|
+| 3.11.14 | 440件PASS、skip 0件 |
+| 3.12.12 | 440件PASS、skip 0件 |
+| 3.13.14 | 440件PASS、skip 0件 |
+| 3.14.6 | 440件PASS、skip 0件 |
+
+全環境でDocker統合とLean/Lake検査を有効にし、同じtest commandに`-B -W error::ResourceWarning`を指定しました。前後のmanifestは129ファイルで一致しました。
+
+以下を各環境のPython実行ファイルで実行しました。`LEAN_4_31_0`はLean 4.31.0の固定絶対パスです。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory FACTORY_TEST_DOCKER=1 \
+FACTORY_LEAN="$LEAN_4_31_0" \
+python -B -W error::ResourceWarning -m unittest discover -s tests
+```
+
+### 配布ZIPと隔離CLI smoke
+
+各targetを別出力先へ2回生成し、両回のZIPとprovenance sidecarがtargetごとに一致しました。各ZIPにはREADMEから参照される18件のguideと、`formal/lakefile.toml`が宣言する8件すべてのLean root（`OrderModel`、`OrderInvariant`、`RecipeApproval`、`ReviewVerdicts`、`SelfHostPolicy`、`StageGate`、`BusinessRules`、`ChangeRisk`）が含まれます。
+
+| Target | ZIP members | SHA-256 | 隔離CLI smoke |
+|---|---:|---|---|
+| Codex | 63 | `fba8b4632ebfcce3574701062916da9874b767d201bed70f98f81c625a2c87ce` | Codex CLI 0.162.1、29 plugin files |
+| Claude Code | 64 | `bf0d578da19b760bc2681626af738d18d452a8c4a8038f19445f1de6d54e5ff4` | Claude Code 2.1.346、30 plugin files |
+
+両smokeはnetwork accessを拒否したsandbox内のtemporary homeで実行しました。各CLIでplugin enabled、6 skills、`factory --help`のexit 0を確認し、インストール済みpluginの全file bytesとmodeがZIPと一致しました。`factory self-host identity`はisolated Python 3.14.6で成功しました。これらは隔離CLI検査の記録であり、ユーザー領域のinstallやsync結果を示しません。
+
+再現commandは次の形です。ZIP名とSHA-256は上記source commitにだけ適用されます。
+
+```sh
+CODE_SHA=c376f5867af012070c41e6a15d939bb9297d0a22
+mkdir -p dist/repro-a dist/repro-b
+for target in codex claude-code; do
+  python3.14 scripts/package_factory.py --target "$target" \
+    --source-commit "$CODE_SHA" --output "dist/repro-a/factory-0.14.1-$target.zip"
+  python3.14 scripts/package_factory.py --target "$target" \
+    --source-commit "$CODE_SHA" --output "dist/repro-b/factory-0.14.1-$target.zip"
+  cmp "dist/repro-a/factory-0.14.1-$target.zip" \
+    "dist/repro-b/factory-0.14.1-$target.zip"
+  cmp "dist/repro-a/factory-0.14.1-$target.zip.provenance.json" \
+    "dist/repro-b/factory-0.14.1-$target.zip.provenance.json"
+done
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3.14 scripts/factory_package_smoke.py \
+  --zip dist/repro-b/factory-0.14.1-codex.zip \
+  --target codex --source-commit "$CODE_SHA"
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3.14 scripts/factory_package_smoke.py \
+  --zip dist/repro-b/factory-0.14.1-claude-code.zip \
+  --target claude-code --source-commit "$CODE_SHA"
+```
 
 ## 0.14.0検証の再確認（2026-12-13 JST）
 
-対象はcommit `aafa26b902f2dd93123e3e6b62ed2f17ebfb4b84`、tree `c4be7c91b4f1b0eb36a412f851348dfea1b9b4f1`です。これは0.14.0の検証記録であり、現行ソース内の0.14.1を検証した結果ではありません。
+対象はcommit `aafa26b902f2dd93123e3e6b62ed2f17ebfb4b84`、tree `c4be7c91b4f1b0eb36a412f851348dfea1b9b4f1`です。この節は0.14.0当時の履歴であり、0.14.1の検証結果は直前の節に記録しています。
 
 ### テスト
 
@@ -66,7 +125,7 @@ sandbox-exec -p '(version 1)(allow default)(deny network*)' \
 
 当時のhash・provenance・native install結果は各ZIP内のmemberについての整合性を示しますが、READMEの全リンクやLakeの全rootを網羅したことは示しません。対象ZIPをREADMEと`formal/lakefile.toml`に照合すると、両targetで次のリンク先が欠けていました: `docs/evaluation.md`、`docs/issue-coverage.md`、`docs/issue-intake.md`、`docs/local-ci-contract.md`、`docs/operator-tools.md`、`docs/packaging.md`、`docs/release-versioning.md`、`docs/runtime-controls.md`、`docs/self-hosting.md`、`docs/self-host-migration.md`、`docs/source-tools.md`。Lake rootの`formal/RecipeApproval.lean`、`formal/ReviewVerdicts.lean`、`formal/SelfHostPolicy.lean`、`formal/StageGate.lean`と、`formal/self_host_policy_vectors.json`もZIPにありませんでした。したがって0.14.0のZIP smokeはmemberの整合性と導入を確認した範囲に限られ、完全な配布内容の合格根拠には使いません。
 
-この欠落に対応した現行版は0.14.1です。0.14.0のtest・ZIP hash・CLI結果を0.14.1へ転用せず、0.14.1のpackage build、完全性smoke、native CLI installは未検証として扱います。
+この欠落は0.14.1の配布ZIPで修正し、検査した結果を上の節に記録しました。0.14.0のtest・ZIP hash・CLI結果は、その当時の限定された検査範囲にのみ適用されます。
 
 ## 0.12.0 起動処理の最終検証（2026-12-12 JST）
 
