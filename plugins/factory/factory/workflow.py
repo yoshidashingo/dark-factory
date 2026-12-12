@@ -33,6 +33,9 @@ from .state import _expected_stop_source
 MAX_ISSUE_CHARS = 4_000
 MAX_CONTEXT_FILES = 8
 MAX_SOURCE_CONTEXT_JSON_BYTES = 256_000
+MAX_RETRY_EVIDENCE_CANDIDATES = 32
+MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES = 48_000
+EVIDENCE_RETRY_AUDIT_PREFIX = "evidence_retry_audit_json:"
 MAX_REVIEW_FILES = 12
 MAX_REVIEW_EDGES = 24
 MAX_REVIEW_INVENTORY_FILES = 64
@@ -625,6 +628,9 @@ def _source_context(
     revision: str,
     analysis: dict[str, Any],
     issue: dict[str, Any] | None,
+    *,
+    preferred_paths: list[str] | None = None,
+    max_bytes: int = MAX_SOURCE_CONTEXT_JSON_BYTES,
 ) -> list[dict[str, Any]]:
     """Read complete selected files from the approved pinned Git revision.
 
@@ -638,6 +644,13 @@ def _source_context(
         raise WorkflowError("Source context revision is not a full Git object ID")
     if not isinstance(analysis, dict) or analysis.get("revision") != revision:
         raise WorkflowError("Source context analysis does not match the pinned revision")
+    if (
+        not isinstance(max_bytes, int)
+        or isinstance(max_bytes, bool)
+        or max_bytes < 1
+        or max_bytes > MAX_SOURCE_CONTEXT_JSON_BYTES
+    ):
+        raise WorkflowError("Source context byte limit is invalid")
     files = analysis.get("files")
     if not isinstance(files, list):
         raise WorkflowError("Pinned analysis artifact has no file list")
@@ -657,7 +670,25 @@ def _source_context(
         score = sum(1 for term in terms if term in folded)
         scored.append((score, path, item))
     scored.sort(key=lambda entry: (-entry[0], entry[1]))
-    selected = [item for _score, _path, item in scored[:MAX_CONTEXT_FILES]]
+    if preferred_paths is None:
+        selected = [item for _score, _path, item in scored[:MAX_CONTEXT_FILES]]
+    else:
+        if (
+            not isinstance(preferred_paths, list)
+            or any(not isinstance(path, str) for path in preferred_paths)
+            or len(preferred_paths) != len(set(preferred_paths))
+        ):
+            raise WorkflowError("Preferred source paths are invalid")
+        by_path = {path: item for _score, path, item in scored}
+        if any(path not in by_path for path in preferred_paths):
+            raise WorkflowError("A preferred source path is absent from the pinned analysis")
+        ordered_paths = [*preferred_paths]
+        ordered_set = set(ordered_paths)
+        for _score, path, _item in scored:
+            if path not in ordered_set:
+                ordered_paths.append(path)
+                ordered_set.add(path)
+        selected = [by_path[path] for path in ordered_paths[:MAX_CONTEXT_FILES]]
     if not selected:
         return []
 
@@ -737,14 +768,14 @@ def _source_context(
         }
         for item in (tree_records[path] for path in approved)
     ]
-    if len(_json_text(context).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+    if len(_json_text(context).encode("utf-8", "strict")) > max_bytes:
         raise WorkflowError("Selected source metadata exceeds the serialized context byte limit")
 
     for index, item in enumerate(context):
         metadata = tree_records[item["path"]]
         # A blob larger than the entire serialized-context budget cannot fit;
         # skip cat-file and continue so a later smaller document can be sent.
-        if metadata["size"] > MAX_SOURCE_CONTEXT_JSON_BYTES:
+        if metadata["size"] > max_bytes:
             continue
         try:
             raw = sources.git_run(repo.root, "cat-file", "blob", metadata["blob"]).stdout
@@ -769,16 +800,150 @@ def _source_context(
         }
         previous = context[index]
         context[index] = complete
-        if len(_json_text(context).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+        if len(_json_text(context).encode("utf-8", "strict")) > max_bytes:
             context[index] = previous
 
-    if len(_json_text(context).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+    if len(_json_text(context).encode("utf-8", "strict")) > max_bytes:
         raise WorkflowError("Source context exceeds its serialized byte limit")
     return context
 
 
+def _review_session_sha256(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8", "strict")).hexdigest()
+
+
+def _source_evidence_id(
+    run_id: str, artifact_sha256: str, attempt: int, path: str, blob: str
+) -> str:
+    identity = _canonical_digest(
+        {
+            "run_id": run_id,
+            "artifact_sha256": artifact_sha256,
+            "attempt": attempt,
+            "path": path,
+            "blob": blob,
+        }
+    )
+    return f"ev-{identity[:56]}"
+
+
+def _analysis_file_metadata(analysis: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    files = analysis.get("files")
+    if not isinstance(files, list):
+        raise WorkflowError("Pinned analysis artifact has no file list")
+    result: dict[str, dict[str, Any]] = {}
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        path, blob, size = item.get("path"), item.get("blob"), item.get("size")
+        if (
+            not isinstance(path, str)
+            or not sources._safe_relative_path(path)
+            or sources._is_sensitive_path(path)
+            or not isinstance(blob, str)
+            or not _OID_RE.fullmatch(blob)
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size < 0
+            or size > sources.MAX_BLOB_BYTES
+            or path in result
+        ):
+            continue
+        result[path] = {"path": path, "blob": blob, "size": size}
+    return result
+
+
+def _scoped_review_source_files(
+    context: list[dict[str, Any]], analysis: dict[str, Any]
+) -> list[dict[str, Any]]:
+    metadata = _analysis_file_metadata(analysis)
+    result: list[dict[str, Any]] = []
+    for item in context:
+        normalized = dict(item)
+        path, blob = normalized.get("path"), normalized.get("blob")
+        pinned = metadata.get(path) if isinstance(path, str) else None
+        if (
+            normalized.get("content") is None
+            and isinstance(blob, str)
+            and pinned is not None
+            and pinned["blob"] == blob
+        ):
+            normalized["size"] = pinned["size"]
+        result.append(normalized)
+    bounded = _bounded_scoped_review_context(result)
+    if len(_json_text(bounded).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+        raise WorkflowError("Scoped review source context exceeds its serialized byte limit")
+    return bounded
+
+
+def _available_source_evidence(
+    run_id: str,
+    attempt: int,
+    artifact: dict[str, Any],
+    pinned_source_files: list[dict[str, Any]],
+    *,
+    allowed_paths: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    analysis = artifact
+    metadata = _analysis_file_metadata(analysis)
+    seen_content = {
+        item.get("path")
+        for item in pinned_source_files
+        if isinstance(item, dict) and isinstance(item.get("content"), str)
+    }
+    source_rows: list[dict[str, Any]] = []
+    if allowed_paths is None:
+        for item in analysis.get("files", []):
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            if isinstance(path, str) and path in metadata and path not in seen_content:
+                source_rows.append(metadata[path])
+    else:
+        for item in pinned_source_files:
+            if not isinstance(item, dict):
+                continue
+            path, blob, content = item.get("path"), item.get("blob"), item.get("content")
+            pinned = metadata.get(path) if isinstance(path, str) else None
+            if (
+                isinstance(path, str)
+                and path in allowed_paths
+                and isinstance(blob, str)
+                and content is None
+                and pinned is not None
+                and pinned["blob"] == blob
+                and path not in seen_content
+            ):
+                source_rows.append(pinned)
+
+    result: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    artifact_sha256 = _canonical_digest(artifact)
+    for item in source_rows:
+        path, blob = item["path"], item["blob"]
+        identifier = _source_evidence_id(
+            run_id, artifact_sha256, attempt, path, blob
+        )
+        if identifier in seen_ids:
+            raise WorkflowError("Source evidence catalog ID collision")
+        candidate = {"id": identifier, **item}
+        bounded = [*result, candidate]
+        if len(bounded) > MAX_RETRY_EVIDENCE_CANDIDATES:
+            break
+        if (
+            len(_json_text(bounded).encode("utf-8", "strict"))
+            > MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES
+        ):
+            break
+        result.append(candidate)
+        seen_ids.add(identifier)
+    return result
+
+
 def _bounded_scoped_review_context(
     context: list[dict[str, Any]],
+    *,
+    max_bytes: int = MAX_SOURCE_CONTEXT_JSON_BYTES,
 ) -> list[dict[str, Any]]:
     """Keep exact scoped paths while omitting whole blobs that exceed the review envelope."""
     metadata: list[dict[str, Any]] = []
@@ -788,7 +953,14 @@ def _bounded_scoped_review_context(
             candidate["content"] = None
             candidate["omission_reason"] = "serialized_source_context_byte_limit"
         metadata.append(candidate)
-    if len(_json_text(metadata).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+    if (
+        not isinstance(max_bytes, int)
+        or isinstance(max_bytes, bool)
+        or max_bytes < 1
+        or max_bytes > MAX_SOURCE_CONTEXT_JSON_BYTES
+    ):
+        raise WorkflowError("Scoped source context byte limit is invalid")
+    if len(_json_text(metadata).encode("utf-8", "strict")) > max_bytes:
         raise WorkflowError("Approved scoped source metadata exceeds the serialized context byte limit")
 
     result = [dict(item) for item in metadata]
@@ -797,9 +969,9 @@ def _bounded_scoped_review_context(
             continue
         previous = result[index]
         result[index] = dict(item)
-        if len(_json_text(result).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+        if len(_json_text(result).encode("utf-8", "strict")) > max_bytes:
             result[index] = previous
-    if len(_json_text(result).encode("utf-8", "strict")) > MAX_SOURCE_CONTEXT_JSON_BYTES:
+    if len(_json_text(result).encode("utf-8", "strict")) > max_bytes:
         raise WorkflowError("Approved scoped source context exceeds the serialized byte limit")
     return result
 
@@ -1964,15 +2136,26 @@ class Factory:
         instructions: str,
         data: dict[str, Any],
         schema: dict[str, Any],
+        *,
+        session_digest_sink: list[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
         response, metadata = self.agents.respond(stage, role, instructions, data, schema)
+        reviewer = (
+            _safe_session(metadata, stage, role)
+            if session_digest_sink is not None
+            else None
+        )
+        if session_digest_sink is not None:
+            session_digest_sink.append(
+                _review_session_sha256(reviewer["session_id"])
+            )
         if not _matches_schema(response, schema):
             raise AgentResponseContractError(
                 f"{stage} {role} response failed strict schema validation"
             )
         _assert_no_obvious_secret(response, f"{stage} {role} response")
-        return response, _safe_session(metadata, stage, role)
+        return response, reviewer or _safe_session(metadata, stage, role)
 
     def _worker(
         self,
@@ -2124,10 +2307,22 @@ class Factory:
         revision: str,
         *,
         allow_omissions: bool = False,
+        preferred_paths: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         grant = self._self_host_grant
         if grant is None:
             raise WorkflowError("A self-host grant is required for scoped source context")
+        if (
+            preferred_paths is not None
+            and (
+                not allow_omissions
+                or not isinstance(preferred_paths, list)
+                or any(not isinstance(path, str) for path in preferred_paths)
+                or len(preferred_paths) != len(set(preferred_paths))
+                or not set(preferred_paths).issubset(set(grant.paths))
+            )
+        ):
+            raise WorkflowError("Preferred scoped source paths are invalid")
         cached = None if allow_omissions else self._scoped_context_cache.get(run_id)
         if cached is not None:
             cached_revision, context = cached
@@ -2172,7 +2367,16 @@ class Factory:
                 or path in seen
                 or (
                     (blob is None or content is None)
-                    and not (blob is None and content is None)
+                    and not (
+                        (blob is None and content is None)
+                        or (
+                            allow_omissions
+                            and isinstance(blob, str)
+                            and content is None
+                            and omission_reason
+                            == "serialized_source_context_byte_limit"
+                        )
+                    )
                 )
                 or (
                     blob is not None
@@ -2199,7 +2403,17 @@ class Factory:
             normalized.append(normalized_item)
         if seen != allowed:
             raise WorkflowError("Scoped source context does not cover the exact approved paths")
-        normalized.sort(key=lambda item: item["path"])
+        if preferred_paths is None:
+            normalized.sort(key=lambda item: item["path"])
+        else:
+            by_path = {item["path"]: item for item in normalized}
+            ordered_paths = [*preferred_paths]
+            ordered_set = set(ordered_paths)
+            for path in sorted(by_path):
+                if path not in ordered_set:
+                    ordered_paths.append(path)
+                    ordered_set.add(path)
+            normalized = [by_path[path] for path in ordered_paths]
         if allow_omissions:
             bounded = _bounded_scoped_review_context(normalized)
             if all("omission_reason" not in item for item in bounded):
@@ -3320,6 +3534,327 @@ class Factory:
         state: dict[str, Any],
         run_id: str | None = None,
     ) -> dict[str, Any]:
+        review, catalog, initial_sources = self._review_once(
+            stage, artifact, state, run_id
+        )
+        if stage != "analyze":
+            return review
+
+        request_ids = review.get("reviewer_feedback_ids", [])
+        catalog_by_id = {
+            item["id"]: item for item in catalog if isinstance(item, dict)
+        }
+        eligible = (
+            review.get("verdict") == "BLOCK"
+            and review.get("reviewer_verdict") == "BLOCK"
+            and review.get("reason_code") == "insufficient_context"
+            and review.get("checks_verdict") == "PASS"
+            and bool(review.get("checks"))
+            and all(item.get("passed") is True for item in review["checks"])
+            and isinstance(request_ids, list)
+            and bool(request_ids)
+            and len(request_ids) == len(set(request_ids))
+            and all(isinstance(identifier, str) and identifier in catalog_by_id for identifier in request_ids)
+            and state.get("stages", {}).get("analyze", {}).get("attempts") == 0
+        )
+        if not eligible:
+            return review
+
+        requested = [catalog_by_id[identifier] for identifier in request_ids]
+        requested_ids = list(request_ids)
+        requested_paths = [item["path"] for item in requested]
+        issued_ids = [item["id"] for item in catalog]
+        retry_audit = {
+            "initial": self._review_audit_projection(review),
+            "issued_ids": issued_ids,
+            "requested_ids": requested_ids,
+            "included_ids": [],
+            "retry_status": "no_new_content",
+            "final": self._review_audit_projection(review),
+        }
+        try:
+            retry_sources, displaced, omitted_requested = self._analysis_retry_source_view(
+                artifact, state, run_id, initial_sources, requested_paths
+            )
+        except Exception:
+            retry_audit["retry_status"] = "source_retrieval_failed"
+            return self._attach_evidence_retry_audit(review, retry_audit)
+        retry_by_path = {
+            item.get("path"): item for item in retry_sources or [] if isinstance(item, dict)
+        }
+        included_ids = [
+            identifier
+            for identifier, path in zip(request_ids, requested_paths)
+            if isinstance(retry_by_path.get(path, {}).get("content"), str)
+        ]
+        retry_audit["included_ids"] = included_ids
+        if retry_sources is None or not included_ids:
+            return self._attach_evidence_retry_audit(review, retry_audit)
+
+        try:
+            followup_session_hashes: list[str] = []
+            retried, _catalog, _sources = self._review_once(
+                stage,
+                artifact,
+                state,
+                run_id,
+                source_files_override=retry_sources,
+                displaced_source_files=displaced,
+                omitted_requested_source_files=omitted_requested,
+                include_evidence_catalog=False,
+                excluded_session_ids=(review["session_id"],),
+                session_digest_sink=followup_session_hashes,
+            )
+        except Exception:
+            retry_audit["retry_status"] = "review_failed"
+            review["evidence"].extend(
+                "prior_reviewer_session_sha256:" + digest
+                for digest in dict.fromkeys(followup_session_hashes)
+                if _SHA256_RE.fullmatch(digest)
+                and "prior_reviewer_session_sha256:" + digest
+                not in review["evidence"]
+            )
+            return self._attach_evidence_retry_audit(review, retry_audit)
+
+        retry_audit["retry_status"] = "reviewed"
+        retry_audit["final"] = self._review_audit_projection(retried)
+        retried["evidence"].append(
+            "prior_reviewer_session_sha256:"
+            + retry_audit["initial"]["session_sha256"]
+        )
+        return self._attach_evidence_retry_audit(retried, retry_audit)
+
+    @staticmethod
+    def _attach_evidence_retry_audit(
+        review: dict[str, Any], audit: dict[str, Any]
+    ) -> dict[str, Any]:
+        encoded = _json_text(audit)
+        if len(encoded.encode("utf-8", "strict")) > 4_096:
+            raise WorkflowError("Evidence retry audit exceeds its serialized size limit")
+        review["evidence_retry"] = audit
+        evidence = review.get("evidence")
+        if not isinstance(evidence, list):
+            raise WorkflowError("Review evidence is invalid for retry audit")
+        evidence.append(EVIDENCE_RETRY_AUDIT_PREFIX + encoded)
+        return review
+
+    @staticmethod
+    def _review_audit_projection(review: dict[str, Any]) -> dict[str, Any]:
+        reviewer_evidence_digest = next(
+            (
+                item.partition(":")[2]
+                for item in review.get("evidence", [])
+                if isinstance(item, str) and item.startswith("reviewer_evidence_sha256:")
+            ),
+            _canonical_digest(review.get("evidence", [])),
+        )
+        return {
+            "verdict": review.get("verdict", "BLOCK"),
+            "reason_code": review.get("reason_code", "other"),
+            "session_sha256": _review_session_sha256(review["session_id"]),
+            "evidence_sha256": reviewer_evidence_digest,
+        }
+
+    def _analysis_retry_source_view(
+        self,
+        artifact: dict[str, Any],
+        state: dict[str, Any],
+        run_id: str | None,
+        initial_sources: list[dict[str, Any]],
+        requested_paths: list[str],
+    ) -> tuple[
+        list[dict[str, Any]] | None,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
+        analysis = artifact
+        prior_content_paths = {
+            item.get("path")
+            for item in initial_sources
+            if isinstance(item, dict) and isinstance(item.get("content"), str)
+        }
+        if any(path in prior_content_paths for path in requested_paths):
+            return None, [], []
+        if len(requested_paths) != len(set(requested_paths)):
+            return None, [], []
+
+        metadata = _analysis_file_metadata(analysis)
+        if any(path not in metadata for path in requested_paths):
+            raise WorkflowError("Requested source metadata is absent from pinned analysis")
+        request_order = {path: index for index, path in enumerate(requested_paths)}
+        omission_by_path: dict[str, dict[str, Any]] = {}
+
+        def add_omission(path: str, reason: str) -> None:
+            item = metadata.get(path)
+            if item is None:
+                raise WorkflowError("Requested source metadata is absent from pinned analysis")
+            omission_by_path.setdefault(
+                path,
+                {**item, "content": None, "omission_reason": reason},
+            )
+
+        def omission_records() -> list[dict[str, Any]]:
+            return [
+                omission_by_path[path]
+                for path in requested_paths
+                if path in omission_by_path
+            ]
+
+        requested_by_size = sorted(
+            requested_paths,
+            key=lambda path: (metadata[path]["size"], request_order[path]),
+        )
+
+        if self._self_host_grant is None:
+            # Fit-aware ordering keeps individually oversized requests from
+            # consuming the eight-file selection slots ahead of smaller files.
+            eligible_requested = [
+                path
+                for path in requested_by_size
+                if metadata[path]["size"] <= MAX_SOURCE_CONTEXT_JSON_BYTES
+            ]
+            for path in requested_by_size:
+                if metadata[path]["size"] > MAX_SOURCE_CONTEXT_JSON_BYTES:
+                    add_omission(
+                        path,
+                        "requested_source_file_exceeds_serialized_context_byte_limit",
+                    )
+            selected_requests = eligible_requested[:MAX_CONTEXT_FILES]
+            selected_set = set(selected_requests)
+            for path in eligible_requested:
+                if path not in selected_set:
+                    add_omission(
+                        path, "requested_source_file_exceeds_file_limit"
+                    )
+            preferred_paths = list(selected_requests)
+            preferred_path_set = set(preferred_paths)
+            for item in initial_sources:
+                path = item.get("path") if isinstance(item, dict) else None
+                if isinstance(path, str) and path not in preferred_path_set:
+                    preferred_paths.append(path)
+                    preferred_path_set.add(path)
+            max_bytes = MAX_SOURCE_CONTEXT_JSON_BYTES
+            for _ in range(MAX_CONTEXT_FILES + 2):
+                context = _source_context(
+                    self.repo,
+                    state["revision"],
+                    analysis,
+                    state.get("issue"),
+                    preferred_paths=preferred_paths,
+                    max_bytes=max_bytes,
+                )
+                by_path = {item.get("path"): item for item in context}
+                for path in selected_requests:
+                    row = by_path.get(path)
+                    if row is not None and not isinstance(row.get("content"), str):
+                        add_omission(
+                            path,
+                            "requested_source_file_exceeds_serialized_context_byte_limit",
+                        )
+                    elif row is not None:
+                        omission_by_path.pop(path, None)
+                    elif row is None:
+                        add_omission(
+                            path, "requested_source_file_exceeds_file_limit"
+                        )
+                displaced = self._displaced_source_files(initial_sources, context)
+                combined_bytes = len(
+                    _json_text(
+                        {
+                            "pinned_source_files": context,
+                            "displaced_source_files": displaced,
+                            "omitted_requested_source_files": omission_records(),
+                        }
+                    ).encode("utf-8", "strict")
+                )
+                if combined_bytes <= MAX_SOURCE_CONTEXT_JSON_BYTES:
+                    return context, displaced, omission_records()
+                max_bytes -= combined_bytes - MAX_SOURCE_CONTEXT_JSON_BYTES
+                if max_bytes < 1:
+                    return None, [], []
+            return None, [], []
+
+        if run_id is None:
+            raise WorkflowError("Scoped analysis retry is missing its run identity")
+        if not set(requested_paths).issubset(set(self._self_host_grant.paths)):
+            return None, [], []
+        context = self._scoped_source_context(
+            run_id,
+            state["revision"],
+            allow_omissions=True,
+            preferred_paths=requested_by_size,
+        )
+        context = _scoped_review_source_files(context, analysis)
+        max_bytes = MAX_SOURCE_CONTEXT_JSON_BYTES
+        for _ in range(len(self._self_host_grant.paths) + 2):
+            context = _bounded_scoped_review_context(context, max_bytes=max_bytes)
+            by_path = {item.get("path"): item for item in context}
+            for path in requested_paths:
+                row = by_path.get(path)
+                if row is not None and not isinstance(row.get("content"), str):
+                    add_omission(
+                        path,
+                        "requested_source_file_exceeds_serialized_context_byte_limit",
+                    )
+                elif row is not None:
+                    omission_by_path.pop(path, None)
+            displaced = self._displaced_source_files(initial_sources, context)
+            combined_bytes = len(
+                _json_text(
+                    {
+                        "pinned_source_files": context,
+                        "displaced_source_files": displaced,
+                        "omitted_requested_source_files": omission_records(),
+                    }
+                ).encode("utf-8", "strict")
+            )
+            if combined_bytes <= MAX_SOURCE_CONTEXT_JSON_BYTES:
+                return context, displaced, omission_records()
+            max_bytes -= combined_bytes - MAX_SOURCE_CONTEXT_JSON_BYTES
+            if max_bytes < 1:
+                return None, [], []
+        return None, [], []
+
+    @staticmethod
+    def _displaced_source_files(
+        initial_sources: list[dict[str, Any]],
+        retry_sources: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        retry_by_path = {
+            item.get("path"): item for item in retry_sources if isinstance(item, dict)
+        }
+        displaced: list[dict[str, Any]] = []
+        for item in initial_sources:
+            if not isinstance(item, dict) or not isinstance(item.get("content"), str):
+                continue
+            path = item.get("path")
+            replacement = retry_by_path.get(path)
+            if replacement is None or not isinstance(replacement.get("content"), str):
+                displaced.append(
+                    {
+                        "path": path,
+                        "content": None,
+                        "omission_reason": "displaced_by_requested_evidence",
+                    }
+                )
+        return displaced
+
+    def _review_once(
+        self,
+        stage: str,
+        artifact: dict[str, Any],
+        state: dict[str, Any],
+        run_id: str | None = None,
+        *,
+        source_files_override: list[dict[str, Any]] | None = None,
+        displaced_source_files: list[dict[str, Any]] | None = None,
+        omitted_requested_source_files: list[dict[str, Any]] | None = None,
+        include_evidence_catalog: bool = True,
+        excluded_session_ids: tuple[str, ...] = (),
+        session_digest_sink: list[str] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        source_catalog: list[dict[str, Any]] = []
+        pinned_source_files: list[dict[str, Any]] = []
         if stage == "analyze":
             _validate_analysis_review_artifact(artifact, state["revision"])
         elif stage == "graph":
@@ -3329,23 +3864,43 @@ class Factory:
         prerequisites = self._review_prerequisites(stage, state, run_id)
         artifact_summary = self._review_artifact_summary(stage, artifact)
         if stage == "analyze":
-            if self._self_host_grant is None:
+            if source_files_override is not None:
+                pinned_source_files = source_files_override
+            elif self._self_host_grant is None:
                 pinned_source_files = _source_context(
-                    self.repo,
-                    state["revision"],
-                    artifact,
-                    state.get("issue"),
+                    self.repo, state["revision"], artifact, state.get("issue")
                 )
             else:
                 if run_id is None:
                     raise WorkflowError("Scoped analysis review is missing its run identity")
-                pinned_source_files = self._scoped_source_context(
-                    run_id,
-                    state["revision"],
-                    allow_omissions=True,
+                scoped_context = self._scoped_source_context(
+                    run_id, state["revision"], allow_omissions=True
+                )
+                pinned_source_files = _scoped_review_source_files(
+                    scoped_context, artifact
                 )
             prerequisites = dict(prerequisites)
             prerequisites["pinned_source_files"] = pinned_source_files
+            if displaced_source_files is not None:
+                prerequisites["displaced_source_files"] = displaced_source_files
+            if omitted_requested_source_files is not None:
+                prerequisites["omitted_requested_source_files"] = (
+                    omitted_requested_source_files
+                )
+            if include_evidence_catalog and run_id is not None:
+                allowed_paths = (
+                    set(self._self_host_grant.paths)
+                    if self._self_host_grant is not None
+                    else None
+                )
+                source_catalog = _available_source_evidence(
+                    run_id,
+                    state["stages"]["analyze"]["attempts"] + 1,
+                    artifact,
+                    pinned_source_files,
+                    allowed_paths=allowed_paths,
+                )
+                prerequisites["available_source_evidence"] = source_catalog
             details = artifact_summary.get("file_details")
             if isinstance(details, dict) and isinstance(details.get("items"), list):
                 for item in details["items"]:
@@ -3445,6 +4000,31 @@ class Factory:
                 "acceptance contract; commands and private test inputs are omitted. Check approved edits against "
                 "its visible path, format, and properties."
             )
+        if stage == "analyze":
+            if include_evidence_catalog and state["stages"]["analyze"]["attempts"] == 0:
+                review_scope += (
+                    " One bounded evidence retry is available only when you return BLOCK with "
+                    "reason_code insufficient_context. In that case, put only exact IDs copied from "
+                    "prerequisites.available_source_evidence into feedback_ids to request those pinned "
+                    "whole files. Never put a path, URL, command, or free-form explanation in feedback_ids. "
+                    "Unknown, duplicate, mixed, or out-of-scope IDs will not be retrieved."
+                )
+            elif include_evidence_catalog:
+                review_scope += (
+                    " No automatic evidence retry budget remains for this run. Do not request additional "
+                    "source files in feedback_ids."
+                )
+            else:
+                review_scope += (
+                    " This is the single fresh follow-up review; no further source requests will be acted on. "
+                    "Any feedback_ids are not a retry mechanism."
+                )
+            if omitted_requested_source_files:
+                review_scope += (
+                    " The evidence request was only partially satisfied. Review each visible whole pinned "
+                    "file; null content with omission_reason, including entries in "
+                    "prerequisites.omitted_requested_source_files, remains unseen and must not be inferred."
+                )
         response, reviewer = self._respond(
             stage,
             "reviewer",
@@ -3456,19 +4036,51 @@ class Factory:
             ),
             data,
             _REVIEW_SCHEMA,
+            session_digest_sink=session_digest_sink,
         )
         prior_sessions = {
             item["session_id"]
             for item in state.get("evidence", [])
             if isinstance(item, dict) and isinstance(item.get("session_id"), str)
         }
+        prior_session_hashes = {
+            _review_session_sha256(session_id) for session_id in prior_sessions
+        }
+        prior_sessions.update(excluded_session_ids)
+        prior_session_hashes.update(
+            _review_session_sha256(session_id) for session_id in excluded_session_ids
+        )
         for prior_stage in STAGES:
             prior_artifact = state["stages"][prior_stage].get("artifact")
             if isinstance(prior_artifact, dict):
                 prior_agent = prior_artifact.get("agent")
                 if isinstance(prior_agent, dict) and isinstance(prior_agent.get("session_id"), str):
                     prior_sessions.add(prior_agent["session_id"])
-        if reviewer["session_id"] in prior_sessions:
+                    prior_session_hashes.add(
+                        _review_session_sha256(prior_agent["session_id"])
+                    )
+        for evidence_entry in state.get("evidence", []):
+            items = evidence_entry.get("items") if isinstance(evidence_entry, dict) else None
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if (
+                    isinstance(item, str)
+                    and item.startswith("prior_reviewer_session_sha256:")
+                ):
+                    digest = item.partition(":")[2]
+                    if _SHA256_RE.fullmatch(digest):
+                        prior_session_hashes.add(digest)
+        for prior_review in state.get("reviews", {}).values():
+            audit = prior_review.get("evidence_retry") if isinstance(prior_review, dict) else None
+            initial = audit.get("initial") if isinstance(audit, dict) else None
+            digest = initial.get("session_sha256") if isinstance(initial, dict) else None
+            if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+                prior_session_hashes.add(digest)
+        if (
+            reviewer["session_id"] in prior_sessions
+            or _review_session_sha256(reviewer["session_id"]) in prior_session_hashes
+        ):
             raise AgentError("Reviewer session identity was reused across runtime stages")
         artifact_agent = artifact.get("agent")
         if (
@@ -3522,7 +4134,7 @@ class Factory:
             },
             "evidence_item_count": len(response["evidence"]),
         }
-        return review
+        return review, source_catalog, pinned_source_files
 
     @staticmethod
     def _reason_code_for_checks(stage: str, failed: list[dict[str, Any]]) -> str:
@@ -4010,7 +4622,12 @@ class Factory:
             if not isinstance(review, dict):
                 lines.append(f"| {_markdown_cell(stage)} | UNREVIEWED | — | — |")
                 continue
-            evidence = ", ".join(review.get("evidence", []))
+            evidence = ", ".join(
+                item
+                for item in review.get("evidence", [])
+                if isinstance(item, str)
+                and not item.startswith(EVIDENCE_RETRY_AUDIT_PREFIX)
+            )
             lines.append(
                 f"| {_markdown_cell(stage)} | {_markdown_cell(review['verdict'])} | "
                 f"{_markdown_cell(review['session_id'])} | {_markdown_cell(evidence)} |"
