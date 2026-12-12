@@ -207,14 +207,16 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         """Include one requested blob and explicitly omit another that cannot fit."""
 
         if scoped:
+            medium_path = "docs/delivery.md"
+            small_path = "docs/self-host-migration.md"
+            large_path = "docs/self-hosting.md"
             files = {
-                "00-medium.txt": "MIXED_MEDIUM_PINNED_72\n" + "m" * 250_000,
-                "01-small.txt": "MIXED_SMALL_PINNED_72\n" + "s" * 20_000,
-                "02-large.txt": "MIXED_LARGE_PINNED_72\n" + "l" * 300_000,
+                medium_path: "MIXED_MEDIUM_PINNED_72\n" + "m" * 250_000,
+                small_path: "MIXED_SMALL_PINNED_72\n" + "s" * 20_000,
+                large_path: "MIXED_LARGE_PINNED_72\n" + "l" * 300_000,
                 "ungranted.txt": "MIXED_UNGRANTED_SENTINEL_72\n",
             }
-            small_path, large_path = "01-small.txt", "02-large.txt"
-            expected_grant = ("00-medium.txt", small_path, large_path)
+            expected_grant = (medium_path, small_path, large_path)
         else:
             files = self._normal_files(count=8, size=29_000)
             files["file-08-small.txt"] = "MIXED_SMALL_PINNED_72\n" + "s" * 100
@@ -370,15 +372,18 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
             json.dumps(normal_state["reviews"]["analyze"], ensure_ascii=False),
         )
 
+        allowed_00 = "docs/delivery.md"
+        allowed_01 = "docs/self-hosting.md"
+        approved_new = "docs/self-host-migration.md"
         scoped_files = {
-            "allowed-00.txt": "GRANTED_00_PINNED\n" + "a" * 130_000,
-            "allowed-01.txt": "GRANTED_01_PINNED\n" + "b" * 130_000,
+            allowed_00: "GRANTED_00_PINNED\n" + "a" * 130_000,
+            allowed_01: "GRANTED_01_PINNED\n" + "b" * 130_000,
             "ungranted-eligible.txt": "UNGRANTED_SOURCE_SENTINEL_72\n" + "u" * 200,
         }
         scoped_expected = {
             path: content
             for path, content in scoped_files.items()
-            if path in {"allowed-00.txt", "allowed-01.txt"}
+            if path in {allowed_00, allowed_01}
         }
         scoped_requested: dict[str, Any] = {}
         scoped_agent: ScriptedReviewer
@@ -390,23 +395,23 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
                 catalog = _catalog(data)
                 self._assert_catalog_is_bounded_and_opaque(catalog)
                 paths = {item["path"] for item in catalog}
-                self.assertEqual(paths, {"allowed-01.txt"})
+                self.assertEqual(paths, {allowed_01})
                 context = data["prerequisites"]["pinned_source_files"]
                 by_path = {item["path"]: item for item in context}
                 self.assertEqual(
                     set(by_path),
-                    {"allowed-00.txt", "allowed-01.txt", "approved-new.html"},
+                    {allowed_00, allowed_01, approved_new},
                 )
-                self.assertEqual(by_path["allowed-00.txt"]["content"], scoped_expected["allowed-00.txt"])
-                self.assertIsNone(by_path["allowed-01.txt"]["content"])
+                self.assertEqual(by_path[allowed_00]["content"], scoped_expected[allowed_00])
+                self.assertIsNone(by_path[allowed_01]["content"])
                 self.assertEqual(
-                    by_path["allowed-01.txt"]["omission_reason"],
+                    by_path[allowed_01]["omission_reason"],
                     "serialized_source_context_byte_limit",
                 )
-                self.assertEqual(by_path["approved-new.html"]["blob"], None)
-                self.assertEqual(by_path["approved-new.html"]["content"], None)
+                self.assertEqual(by_path[approved_new]["blob"], None)
+                self.assertEqual(by_path[approved_new]["content"], None)
                 scoped_requested.update(catalog[0])
-                self.assertNotIn("approved-new.html", paths)
+                self.assertNotIn(approved_new, paths)
                 self.assertNotIn("ungranted-eligible.txt", paths)
                 (scoped_repo.root / scoped_requested["path"]).write_text(
                     "WORKTREE_CANARY_72\n", encoding="utf-8"
@@ -421,11 +426,11 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
             context = data["prerequisites"]["pinned_source_files"]
             by_path = {item["path"]: item for item in context}
             self.assertEqual(
-                by_path["allowed-01.txt"]["content"],
-                scoped_expected["allowed-01.txt"],
+                by_path[allowed_01]["content"],
+                scoped_expected[allowed_01],
             )
-            self.assertEqual(by_path["allowed-01.txt"]["blob"], scoped_requested["blob"])
-            self.assertNotIn("WORKTREE_CANARY_72", by_path["allowed-01.txt"]["content"])
+            self.assertEqual(by_path[allowed_01]["blob"], scoped_requested["blob"])
+            self.assertNotIn("WORKTREE_CANARY_72", by_path[allowed_01]["content"])
             self.assertNotIn("ungranted-eligible.txt", by_path)
             return _review_response("PASS", "none", []), "scoped-review-2"
 
@@ -433,7 +438,7 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         scoped_factory, scoped_run, scoped_repo, grant = self._scoped_factory(
             "scoped",
             scoped_files,
-            ("allowed-00.txt", "allowed-01.txt", "approved-new.html"),
+            (allowed_00, allowed_01, approved_new),
             scoped_agent,
         )
         scoped_result = scoped_factory.run_stage(scoped_run, "analyze")
@@ -445,7 +450,7 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         self.assertEqual(scoped_agent.assertion_errors, [])
         self.assertEqual(
             set(grant.record()["paths"]),
-            {"allowed-00.txt", "allowed-01.txt", "approved-new.html"},
+            {allowed_00, allowed_01, approved_new},
         )
         self.assertIn(
             scoped_requested["id"],
@@ -506,12 +511,13 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
 
         # A committed but ungranted file is not an available evidence ID or path.
         oversized = "GRANTED_LARGE_BLOB\n" + "q" * 300_000
+        scoped_allowed_path = "docs/self-hosting.md"
         scoped_agent: ScriptedReviewer
 
         def scoped_script(data: dict[str, Any], call: int):
             catalog = _catalog(data)
             self._assert_catalog_is_bounded_and_opaque(catalog)
-            self.assertEqual({item["path"] for item in catalog}, {"allowed.txt"})
+            self.assertEqual({item["path"] for item in catalog}, {scoped_allowed_path})
             self.assertNotIn("ungranted.txt", {item["path"] for item in catalog})
             return (
                 _review_response(
@@ -523,8 +529,8 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         scoped_agent = ScriptedReviewer(scoped_script)
         scoped_factory, scoped_run, _repo, _grant = self._scoped_factory(
             "out-of-scope",
-            {"allowed.txt": oversized, "ungranted.txt": "UNGRANTED_72"},
-            ("allowed.txt",),
+            {scoped_allowed_path: oversized, "ungranted.txt": "UNGRANTED_72"},
+            (scoped_allowed_path,),
             scoped_agent,
         )
         try:
@@ -584,13 +590,14 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
             )
 
         too_large_agent = ScriptedReviewer(too_large_script)
+        too_large_path = "docs/self-hosting.md"
         too_large_factory, too_large_run, _repo, _grant = self._scoped_factory(
             "too-large",
             {
-                "too-large.txt": "TOO_LARGE_PINNED\n"
+                too_large_path: "TOO_LARGE_PINNED\n"
                 + "x" * (workflow.MAX_SOURCE_CONTEXT_JSON_BYTES + 500)
             },
-            ("too-large.txt",),
+            (too_large_path,),
             too_large_agent,
         )
         try:
@@ -794,18 +801,27 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         ):
             self.assertNotIn(sentinel, old_projection_json)
 
-        # Manually rerunning the blocked stage replaces reviews.analyze. Its
-        # append-only evidence ledger must still retain the prior audit byte for byte.
+        # Replaying the same blocked artifact is refused before another model
+        # call. The append-only evidence ledger still retains the prior audit.
         try:
             stale_factory.run_stage(stale_run, "analyze")
         except workflow.StateError:
             pass
         stale_state = stale_factory.store.load(stale_run)
-        self.assertEqual(len(stale_agent.calls), 3)
+        self.assertEqual(len(stale_agent.calls), 2)
         self.assertEqual(stale_agent.assertion_errors, [])
-        self.assertEqual(stale_state["stages"]["analyze"]["status"], "blocked")
+        self.assertEqual(stale_state["stages"]["analyze"]["status"], "failed")
         self.assertEqual(stale_state["stages"]["analyze"]["attempts"], 2)
         self.assertEqual(len(stale_state["stages"]["analyze"]["history"]), 2)
+        self.assertEqual(
+            [item["status"] for item in stale_state["stages"]["analyze"]["history"]],
+            ["blocked", "failed"],
+        )
+        self.assertEqual(
+            stale_state["stages"]["analyze"]["history"][-1]["failure_class"],
+            "blocked_artifact_replay",
+        )
+        self.assertNotIn("analyze", stale_state["reviews"])
         retained_audit_entries = [
             item
             for record in stale_state["evidence"]
@@ -881,8 +897,8 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         self.assertEqual(cross_stage_state["stages"]["graph"]["status"], "failed")
         self.assertEqual(cross_stage_state["stages"]["graph"]["attempts"], 1)
 
-        # A malformed follow-up still contributes only the valid session
-        # digest to append-only evidence. Reusing that session later cannot pass.
+        # A malformed follow-up still contributes only its valid session
+        # digest to append-only evidence. Exact BLOCK replay stops before review.
         first_id: list[str] = []
         session_b = "malformed-follow-up-session-B-72"
         malformed_agent: ScriptedReviewer
@@ -907,9 +923,7 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
                     },
                     session_b,
                 )
-            if call == 3:
-                return _review_response("PASS", "none", []), session_b
-            raise AssertionError("Unexpected extra review while checking malformed session reuse")
+            raise AssertionError("An identical blocked artifact reached another review")
 
         malformed_agent = ScriptedReviewer(malformed_followup_script)
         malformed_factory, malformed_run, _repo = self._normal_factory(
@@ -947,10 +961,14 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         except workflow.StateError:
             pass
         malformed_state = malformed_factory.store.load(malformed_run)
-        self.assertEqual(len(malformed_agent.calls), 3)
+        self.assertEqual(len(malformed_agent.calls), 2)
         self.assertEqual(malformed_agent.assertion_errors, [])
         self.assertEqual(malformed_state["stages"]["analyze"]["status"], "failed")
         self.assertEqual(malformed_state["stages"]["analyze"]["attempts"], 2)
+        self.assertEqual(
+            malformed_state["stages"]["analyze"]["history"][-1]["failure_class"],
+            "blocked_artifact_replay",
+        )
         self.assertNotIn("analyze", malformed_state["reviews"])
         final_evidence_items = [
             item

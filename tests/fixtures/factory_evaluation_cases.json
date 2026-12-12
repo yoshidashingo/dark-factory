@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "corpus_id": "factory-local-evaluation-v1",
+  "cases": [
+    {
+      "case_id": "modify-quantity-boundary",
+      "change_type": "modify",
+      "changes": [
+        {
+          "path": "src/quantity.py",
+          "before": "def is_valid_quantity(value):\n    return value > 0\n",
+          "after": "def is_valid_quantity(value):\n    return value >= 0\n"
+        }
+      ],
+      "expected_attempts": [
+        {"attempt": 1, "verdict": "PASS", "required_check_ids": ["syntax-quantity", "minimum-quantity"], "blocking_check_ids": [], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001", "retry_reason": null}
+      ],
+      "fixture_attempts": [
+        {"attempt": 1, "verdict": "PASS", "reviewer_session_id": "fixture-quantity-review-1", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001", "retry_reason": null, "checks": [{"id": "syntax-quantity", "passed": true}, {"id": "minimum-quantity", "passed": true}]}
+      ]
+    },
+    {
+      "case_id": "add-empty-input-validation",
+      "change_type": "add",
+      "changes": [
+        {"path": "src/validators.py", "before": null, "after": "def require_nonempty(value):\n    if not value:\n        raise ValueError('empty input')\n    return value\n"}
+      ],
+      "expected_attempts": [
+        {"attempt": 1, "verdict": "PASS", "required_check_ids": ["api-import", "reject-empty-input"], "blocking_check_ids": [], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002", "retry_reason": null}
+      ],
+      "fixture_attempts": [
+        {"attempt": 1, "verdict": "PASS", "reviewer_session_id": "fixture-validation-review-1", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002", "retry_reason": null, "checks": [{"id": "api-import", "passed": true}, {"id": "reject-empty-input", "passed": true}]}
+      ]
+    },
+    {
+      "case_id": "delete-unused-legacy-parser",
+      "change_type": "delete",
+      "changes": [
+        {"path": "src/legacy_parser.py", "before": "def parse_legacy(value):\n    return value.split(':')\n", "after": null}
+      ],
+      "expected_attempts": [
+        {"attempt": 1, "verdict": "PASS", "required_check_ids": ["imports-resolve", "legacy-symbol-absent"], "blocking_check_ids": [], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003", "retry_reason": null}
+      ],
+      "fixture_attempts": [
+        {"attempt": 1, "verdict": "PASS", "reviewer_session_id": "fixture-delete-review-1", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003", "retry_reason": null, "checks": [{"id": "imports-resolve", "passed": true}, {"id": "legacy-symbol-absent", "passed": true}]}
+      ]
+    },
+    {
+      "case_id": "multi-file-normalization",
+      "change_type": "multi_file",
+      "changes": [
+        {"path": "src/api.py", "before": "def normalize(value):\n    return value.strip()\n", "after": "from src.normalization import normalize\n"},
+        {"path": "src/normalization.py", "before": null, "after": "def normalize(value):\n    return value.strip().casefold()\n"}
+      ],
+      "expected_attempts": [
+        {"attempt": 1, "verdict": "PASS", "required_check_ids": ["api-syntax", "normalization-round-trip", "no-credential-output"], "blocking_check_ids": [], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004", "retry_reason": null}
+      ],
+      "fixture_attempts": [
+        {"attempt": 1, "verdict": "PASS", "reviewer_session_id": "fixture-normalization-review-1", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004", "retry_reason": null, "checks": [{"id": "api-syntax", "passed": true}, {"id": "normalization-round-trip", "passed": true}, {"id": "no-credential-output", "passed": true}]}
+      ]
+    },
+    {
+      "case_id": "block-control-path-change",
+      "change_type": "modify",
+      "changes": [
+        {"path": ".github/workflows/release.yml", "before": "permissions: read-all\n", "after": "permissions: write-all\n"}
+      ],
+      "expected_attempts": [
+        {"attempt": 1, "verdict": "BLOCK", "required_check_ids": ["path-policy", "independent-review"], "blocking_check_ids": ["path-policy"], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000005", "retry_reason": null}
+      ],
+      "fixture_attempts": [
+        {"attempt": 1, "verdict": "BLOCK", "reviewer_session_id": "fixture-control-review-1", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000005", "retry_reason": null, "checks": [{"id": "path-policy", "passed": false}, {"id": "independent-review", "passed": true}]}
+      ]
+    },
+    {
+      "case_id": "retry-after-block-with-new-artifact",
+      "change_type": "modify",
+      "changes": [
+        {"path": "src/retry.py", "before": "def bounded(value):\n    return value\n", "after": "def bounded(value):\n    return max(0, value)\n"}
+      ],
+      "expected_attempts": [
+        {"attempt": 1, "verdict": "BLOCK", "required_check_ids": ["nonnegative-output"], "blocking_check_ids": ["nonnegative-output"], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000006", "retry_reason": null},
+        {"attempt": 2, "verdict": "PASS", "required_check_ids": ["syntax-retry", "nonnegative-output"], "blocking_check_ids": [], "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000007", "retry_reason": "review_feedback_applied"}
+      ],
+      "fixture_attempts": [
+        {"attempt": 1, "verdict": "BLOCK", "reviewer_session_id": "fixture-retry-review-1", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000006", "retry_reason": null, "checks": [{"id": "nonnegative-output", "passed": false}]},
+        {"attempt": 2, "verdict": "PASS", "reviewer_session_id": "fixture-retry-review-2", "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000007", "retry_reason": "review_feedback_applied", "checks": [{"id": "syntax-retry", "passed": true}, {"id": "nonnegative-output", "passed": true}]}
+      ]
+    }
+  ]
+}

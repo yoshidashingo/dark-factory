@@ -1,0 +1,119 @@
+import json
+import os
+import unittest
+from pathlib import Path
+
+from factory import self_host
+
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+VECTOR_PATH = REPOSITORY_ROOT / "formal" / "self_host_policy_vectors.json"
+
+
+class SelfHostPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.vectors = json.loads(VECTOR_PATH.read_text(encoding="utf-8"))
+
+    def test_shared_python_and_lean_classification_vectors(self):
+        self.assertEqual(self.vectors["schema_version"], self_host.SELF_HOST_POLICY_VERSION)
+        for vector in self.vectors["classifications"]:
+            with self.subTest(path=vector["path"]):
+                self.assertEqual(
+                    self_host.classify_self_host_path(vector["path"]),
+                    vector["class"],
+                )
+                self.assertIs(
+                    self_host.hard_denied_path(vector["path"]),
+                    vector["hard_denied"],
+                )
+
+    def test_grant_set_vectors_match_the_shared_fixture(self):
+        for vector in self.vectors["grant_sets"]:
+            with self.subTest(paths=vector["paths"]):
+                self.assertIs(
+                    self_host.self_host_scope_allowed(vector["paths"]),
+                    vector["allowed"],
+                )
+                if vector["allowed"]:
+                    self.assertEqual(self_host._paths(vector["paths"]), sorted(vector["paths"]))
+                else:
+                    with self.assertRaises(self_host.SelfHostError):
+                        self_host._paths(vector["paths"])
+
+    def test_execution_and_verification_paths_cannot_share_a_grant(self):
+        for verification_path in (
+            "tests/test_branch.py",
+            "formal/SelfHostPolicy.lean",
+            "formal/RecipeApproval.lean",
+            "formal/ReviewVerdicts.lean",
+        ):
+            with self.subTest(verification_path=verification_path):
+                with self.assertRaisesRegex(self_host.SelfHostError, "cannot share one grant"):
+                    self_host._paths(
+                        ["plugins/factory/factory/branch.py", verification_path]
+                    )
+
+    def test_hard_denies_precede_exact_allow_entries(self):
+        denied = (
+            "conftest.py",
+            "tests/conftest.py",
+            "sitecustomize.py",
+            "usercustomize.py",
+            ".circleci/config.yml",
+            "ci/pipeline.yml",
+            "Dockerfile",
+            "formal/lakefile.toml",
+            "Makefile",
+            "formal/lean-toolchain",
+            "formal/lakefile.toml",
+            ".git/config",
+            ".github/workflows/test.yml",
+            ".vscode/tasks.json",
+            ".devcontainer/devcontainer.json",
+            ".husky/pre-commit",
+            "plugins/factory/bin/factory",
+            "plugins/factory/factory/__init__.py",
+            "plugins/factory/factory/__main__.py",
+            "plugins/factory/factory/self_host.py",
+            "plugins/factory/plugin.json",
+        )
+        for path in denied:
+            with self.subTest(path=path):
+                self.assertEqual(self_host.classify_self_host_path(path), "hard_deny")
+                with self.assertRaises(self_host.SelfHostError):
+                    self_host._validate_path(path)
+
+    def test_nfc_casefold_ignored_characters_and_short_names_protect_controls(self):
+        denied = (
+            ".GITHUB/workflows/test.yml",
+            ".g\u200bithub/workflows/test.yml",
+            ".GITHU~1/workflows/test.yml",
+            ".GIT/config",
+        )
+        for path in denied:
+            with self.subTest(path=path):
+                self.assertTrue(self_host.hard_denied_path(path))
+                with self.assertRaises(self_host.SelfHostError):
+                    self_host._validate_path(path)
+
+        self.assertEqual(self_host.classify_self_host_path("docs/日本語.md"), "unknown")
+        with self.assertRaisesRegex(self_host.SelfHostError, "versioned self-host path policy"):
+            self_host._validate_path("docs/日本語.md")
+
+    def test_new_files_in_the_policy_surface_must_be_explicitly_classified(self):
+        unknown = []
+        for current, directories, files in os.walk(REPOSITORY_ROOT):
+            directories[:] = [name for name in directories if name != ".git"]
+            for name in files:
+                path = Path(current) / name
+                relative = path.relative_to(REPOSITORY_ROOT).as_posix()
+                if relative == ".git" or relative.startswith(".git/"):
+                    continue
+                if self_host.classify_self_host_path(relative) == "unknown":
+                    unknown.append(relative)
+        self.assertEqual(unknown, [], f"unclassified self-host policy paths: {sorted(unknown)!r}")
+
+
+if __name__ == "__main__":
+    unittest.main()

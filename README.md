@@ -1,54 +1,64 @@
 # dark-factory
 
-dark-factoryは、チケットを起点に、既存システムの調査、要求と仕様の整理、実装、独立レビュー、ローカル検証までを進めるAIソフトウェアファクトリーの実装プロジェクトです。現在は固定したGitコミットに含まれるファイルをnodeとし、Python import、Markdownリンク、限定した`[[path]]`形式のwiki linkから根拠付きedgeを作るsource graphを実装しています。業務ルールやサービス全体の知識を長期保存するナレッジグラフ、各種開発サービスとの連携は今後の目標です。
+dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.12.0** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
 
-## 現在の実装
+外部サービスへのpull request作成やレビュー環境へのdeployは行いません。GitHub連携は指定Issueなどの読み取りに限り、IssueやPRの作成・更新・コメント・closeは行いません。配布用ZIPの作成、検証、tag付け、公開はそれぞれ別の操作です。
 
-v0.11.0では、Codex pluginとローカルCLIによる、承認ゲート付きの開発フローを提供します。実装済みのフローは `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階です。各段階の成果物は別のレビューで確認し、拒否または必須検査の失敗があれば後続段階を止めます。
+## 主な機能
 
-既存ソースの調査は開始時に固定したGitコミットから行い、Python import、Markdownリンク、対応するwiki linkから得た関係をsource graphに記録します。provenanceの許可済みmethod/classificationは `python-import`/`INFERRED`、`markdown-link`/`EXTRACTED`、`markdown-directory-index`/`INFERRED`、`markdown-wiki-path`/`EXTRACTED`、`markdown-wiki-resolution`/`INFERRED` です。拡張子付きの相対pathがlink元からのpathとして一致した場合は `EXTRACTED`、拡張子なしpathまたは直接一致しないbare filenameが一意に解決した場合は `INFERRED` とします。解決できない名前や複数候補に当たる名前からはedgeを作りません。対応するsyntaxは `[[path]]`、`[[path|alias]]`、`[[path#fragment]]` に限り、aliasとfragmentはファイル全体に対応付け、見出し単位のnodeは作りません。GitHub issueは指定されたissueの読み取りに限り、作成、更新、コメント、closeは行いません。生成した変更は固定した元コミットからローカルのレビュー用branchにまとめ、対象の作業ツリーとindexを変更しません。
+Factoryには `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階があります。各段階は固定した先行成果物、workerのartifact、独立review、決定的checkを検査します。実行前の構成は読み取り専用の `factory workflow` でJSON表示できます。
 
-`analyze` の独立レビューでは、固定したGitコミットから通常は最大8ファイル、Scoped runではgrantが指定した正確なpath集合を対象にします。モデルへ渡すソース情報のJSONシリアライズ後サイズには256,000バイトの上限があります。上限に収まるファイルは本文全体を渡します。収まらないファイルは途中で切らず、メタデータと全文の省略理由を渡します。Scoped runのscope metadataも保持します。
+- **レビュー拒否後の再試行:** 1段階の試行上限は、再開をまたいで合計3回です。自動再試行は保存済みの一時的なモデルtimeoutに限ります。#72では、analyzeの独立レビューが不足資料を示す有効なIDを返した場合だけ、固定commitの追加資料を使って新しいレビューを1回実行します。#76では、以前BLOCKされた成果物と同じ安定digestを再レビューしてPASSにできません。変更成果物の再試行には固定reason codeが必要で、試行予算はリセットされません。
+- **固定ソースの調査:** Git commitからソースグラフを作り、Python import・定義・参照、Markdown相対link、限定したWiki linkを根拠付きで記録します。検索/export、行範囲・symbol取得、reverse dependency impact、型付き範囲編集、任意のparser cache、systemごとの承認済みfacts/rulesを使えます。これらは選択したcommitから読み、dirty worktreeの本文を証拠として使いません。
+- **Issue受付:** 指定Issueや明示選択したcommentを読み、長い本文の範囲選択、独立した採否レビュー、依存順の診断、ローカルqueue、branch更新の再評価を行えます。Issue本文とcommentは未信頼データとして扱います。
+- **recipeに基づくpreview:** 運用者のrecipeは対象repositoryの外に置きます。Docker previewはローカルのimmutable imageを使い、networkなし、read-only snapshot、非rootで実行します。verify/serveでは同じrecipeとkeyed preview authorizationを再確認します。serveはloopbackだけで公開し、TTLまたは終了操作で片付けます。
+- **自己改修のscope:** self-host runner、Issue、base、recipe、image、許可pathをdigestで結びます。executionとverificationのgrantを分け、既知の制御pathと未知pathを拒否します。
+- **ローカル受け渡し記録:** 検証receipt、offline Draft PR plan、local fake provider lifecycleを記録できます。これらは外部へのPR作成やprovider deployではありません。
 
-モデルへ段階データを送る `start`、`stage`、再開用の `issue --through` では、`--allow-model-data` による明示的な許可が必要です。issueをbindするだけの`issue`はこの許可を必要とせず、model requestも行いません。送信するのは各段階に必要な範囲のデータです。通常の `requirements`／`implement` では、選択した固定コミットのソース本文全体を作業者と独立レビューに渡し、予算超過で省略するファイルには理由を付けます。プレビューには対象リポジトリの外に置いたoperator recipeを使います。trusted local Docker上でrecipeのイメージを検査して実際のimage IDを固定し、レビュー済みsnapshotだけをread-onlyでマウントしたネットワークなしのcontainerを起動します。
-
-preview stageはrecipeによる検査の間だけcontainerを起動し、検査後に停止・削除します。`serve`は同じ検証済みsnapshotを使うreview previewをforegroundで提供します。そのloopback URLは`serve`コマンドの実行中だけ利用できます。このリリースはローカルでの実装と検証を対象とし、外部のレビュー環境へのdeployやCI/CD接続は提供しません。受け入れ検証の記録は[docs/verification.md](docs/verification.md)、条件の一覧は[docs/acceptance.md](docs/acceptance.md)を参照してください。
+モデルへstage dataを送る `start`、`stage`、再開用の `issue --through` では `--allow-model-data` が必要です。Codex実行時は、確認済みの対応版と禁止機能の無効化を入力前に調べます。現在のローカル確認対象はCodex CLI `0.162.1` です。providerが返さないmodel名やeffortは観測済みとは記録しません。
 
 ## 必要な環境
 
-- Python 3.11以降、Git、GitHub issueを読む場合は認証済みの `gh`
-- Codex CLI。検証した版は `0.162.1` です。
-- previewとserveには、operatorが信頼するローカルDocker Engine（Linux containers）と、recipeが指定するローカルイメージが必要です。イメージにはpreview用のPython 3を含めてください。
-- Leanは任意です。検証pilotで使ったLean 4.31.0と対象範囲は[docs/lean.md](docs/lean.md)を参照してください。
+- Python 3.11以降とGit。
+- model実行には、確認済みのCodex CLI `0.162.1` と必要なruntime controls。
+- live GitHub Issueを読む場合は、認証済み `gh`。オフラインではIssue fixtureも使えます。
+- preview/verify/serveにはローカルDocker Engineと、recipeで指定した既存imageが必要です。imageのpullやremote Docker接続は行いません。
+- Lean 4.31.0は形式検証に使います。実行契約は[docs/local-ci-contract.md](docs/local-ci-contract.md)、形式モデルの境界は[docs/lean.md](docs/lean.md)を参照してください。
+- Claude Code CLIはClaude Code向けpluginを導入・smoke確認する場合に必要です。
 
-## Codex pluginの導入
+## プラグインの導入
 
-ローカルcheckoutまたは展開済みの配布ZIPをmarketplaceとして登録し、pluginを有効にします。
+Codex向けのsource checkoutまたは展開済みZIPをmarketplaceとして登録します。
 
 ```sh
 codex plugin marketplace add /path/to/dark-factory
 codex plugin add factory@dark-factory
 ```
 
-開発者はsource checkoutのrootから次のコマンドで配布ZIPを作成できます。このbuild commandはsource tree用で、配布ZIPを使うだけの利用者は実行不要です。
+Claude Code向けはnative marketplaceとplugin manifestを使います。
 
 ```sh
-python3 scripts/package_factory.py
+claude plugin marketplace add /path/to/dark-factory --scope user
+claude plugin install factory@dark-factory --scope user --yes
 ```
 
-出力先は `dist/factory-0.11.0.zip` です。利用者はZIPを展開し、そのディレクトリをmarketplaceとして登録します。導入確認の結果は[F01](docs/verification.md#機能別の結果)に記録します。
-
-pluginは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` のnative skillsを公開します。
+両方のプラグインは `factory:start`、`factory:stage`、`factory:issue`、`factory:status`、`factory:graph`、`factory:serve` の6 skillsを含みます。導入確認では対象CLI用の隔離設定を使い、通常のユーザー設定を変更しません。
 
 ## CLIの使い方
 
-checkout内のCLIを直接使う場合は次のように実行します。
+source checkout内のCLIを直接使う場合:
 
 ```sh
 python3 plugins/factory/bin/factory --help
 ```
 
-issueなしで開始すると、固定コミットの解析とgraph作成・reviewを行い、issueが必要な`requirements`の直前で停止します。`--through analyze`を指定すればgraphより前で止められます。
+固定stage順、各段階の先行依存とgateは読み取り専用JSONで確認できます。このcommandはrepository、run state、agent、GitHub、Dockerにアクセスしません。
+
+```sh
+python3 plugins/factory/bin/factory workflow
+```
+
+Issueなしで開始すると、固定commitのanalyzeとgraphを実行し、requirementsの前で停止します。モデルへデータを送るため、明示的な同意が必要です。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -56,7 +66,7 @@ python3 plugins/factory/bin/factory start \
   --allow-model-data
 ```
 
-出力されたrun IDにissueだけをbindする操作は、GitHubからのissue読み取りとローカルstate更新を行います。`--through`を指定しないこの操作ではモデル呼び出しをしません。後続の実行は `start --repo ... --run RUN_ID --recipe ... --allow-model-data` で再開できます。
+Issueだけをrunへbindする操作は、GitHubからIssueを読み、ローカルstateを更新します。次の例は `--through` がないのでmodelを呼びません。
 
 ```sh
 python3 plugins/factory/bin/factory issue \
@@ -65,7 +75,7 @@ python3 plugins/factory/bin/factory issue \
   --issue "owner/repository#123"
 ```
 
-issue、recipe、明示的なモデルデータ許可を指定して全段階を実行する例です。`--through` を追加すると指定した段階までで停止します。
+Issue、運用者のrecipe、model-data consentを指定して実行する例です。長いIssue本文や選択commentの範囲指定、triageのHOLD releaseは[docs/issue-intake.md](docs/issue-intake.md)を参照してください。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -75,115 +85,89 @@ python3 plugins/factory/bin/factory start \
   --allow-model-data
 ```
 
-verifyが停止したrunでは、`status` の `verification_recovery.classification` に失敗原因の分類が表示されます。`candidate_revision_required` は候補変更の検査失敗を示し、`retry_environment` は型付きの一時的な環境失敗を示します。`unknown` は根拠が不足しており、失敗原因を特定できない状態です。`candidate_revision_required` の場合は `start --recover-from RUN_ID` で新しいrunを開始します。`retry_environment` は元のrunに対してverifyを再実行します。
-
-`--recover-from` は元runの固定候補とprovenanceを記録した別のrunを作ります。元runは変更されず、新runではissueのbindと各段階のレビュー承認を改めて行います。Scoped runから復旧する場合も、通常のScoped operationと同様に現在の `--self-host-grant` と `--recipe` を指定してください。grantとrecipeは元runのscopeに一致する必要があります。
+`stage` は1段階を実行します。verifyには承認済みpreviewと同じrecipeを再指定します。BLOCK後に修正artifactを明示的に再試行するときは固定reason codeを渡します。
 
 ```sh
-python3 plugins/factory/bin/factory start \
-  --repo /path/to/application \
-  --recover-from OLD_RUN_ID \
-  --issue "owner/repository#123" \
+python3 plugins/factory/bin/factory stage verify \
+  --repo /path/to/application --run RUN_ID \
   --recipe /absolute/path/to/preview-recipe.json \
-  --self-host-grant /absolute/path/to/self-host-grant.json \
+  --allow-model-data
+
+python3 plugins/factory/bin/factory stage requirements \
+  --repo /path/to/application --run RUN_ID \
+  --retry-reason independent_evidence_added \
   --allow-model-data
 ```
 
-`stage` は1段階を直接実行し、`status` は安全に絞ったrun状態を表示します。`graph query` は固定コミットに基づくsource graphを検索します。`graph export` はレビュー済みgraphを決定的なJSONとして出力します。出力にはrun ID、pinned revision、graph schema、件数、node/edgeのID・kind・相対path・blob/size、edgeのpinned locationと許可済みprovenanceだけを含みます。ソースexcerpt、evidence本文、issue、user、model情報、その他のartifact fieldsは含めません。`serve` は検証済みの同じsnapshotをloopbackで提供し、終了時にcontainerを停止・削除します。
+`status` はrunの安全な投影を表示し、`graph query/export` は承認済みpinned graphを扱います。recipe, issue, events, timeout, deliveryのその他のCLI例は各ガイドを参照してください。
 
 ```sh
-python3 plugins/factory/bin/factory stage verify --repo /path/to/application --run RUN_ID --allow-model-data
 python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
 python3 plugins/factory/bin/factory graph query "payment" --repo /path/to/application --run RUN_ID
 python3 plugins/factory/bin/factory graph export --repo /path/to/application --run RUN_ID
-python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_ID
+python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_ID \
+  --recipe /absolute/path/to/preview-recipe.json --ttl-seconds 3600
 ```
 
-graph queryの新規graph結果には `graph_schema_version: 2` と、edgeごとの許可済み `evidence.provenance` が含まれます。`graph export` 自体の `schema_version` は1です。旧形式の承認済みgraphではqueryは元の結果形を保って `graph_schema_version` を省き、exportは `graph_schema_version: 1` を示します。どちらも保存時に存在しなかったprovenanceは補いません。
+### オペレーター用コマンド
 
-## Self-hostの操作
-
-対象repositoryの外にある信頼済みworking directoryから、導入済みのrunnerを実行してください。`factory self-host identity` はactive runnerの `runner_sha256` だけを表示します。`factory self-host receipt --repo PATH --run RUN --self-host-grant ABS --recipe PATH` は完了済みrunを読み取り専用で検証し、結果を表示します。receiptはインストールを行いません。
-
-Scoped operationには、次の10キーだけを持つJSON grantを作成します。`paths`には1〜12件のcase-sensitiveなrepository相対pathを指定します。hard-deny対象はpathをgrantに記載しても拒否されます。
-
-```json
-{
-  "schema_version": 1,
-  "repo_root": "/absolute/canonical/worktree/path",
-  "git_common_dir": "/absolute/canonical/git/common/path",
-  "base_revision": "<full Git object ID>",
-  "issue": "owner/repository#123",
-  "issue_sha256": "<64 lowercase hex>",
-  "paths": ["README.md"],
-  "runner_sha256": "<64 lowercase hex>",
-  "recipe_sha256": "<64 lowercase hex>",
-  "image_id": "sha256:<64 lowercase hex>"
-}
+```sh
+python3 scripts/factory_doctor.py --json
+python3 scripts/factory_recipe_check.py --repo /path/to/application --recipe /path/to/recipe.json
+python3 scripts/factory_issue_triage.py dependencies --input /path/to/dependencies.json
+python3 scripts/factory_run_index.py --repo /path/to/application
+factory status --repo /path/to/application --run RUN_ID \
+  | python3 scripts/factory_run_metrics.py
 ```
 
-`base_revision`はfull object IDです。`issue_sha256`はそのbase、canonical repository/issue number、title、bodyを結びます。`issue`とそのdigestは導入済みtrusted runnerの `factory.self_host.issue_reference(issue)` と `factory.self_host.issue_digest(issue, base_revision)`、`runner_sha256`は `factory self-host identity` の出力または同じrunnerの `factory.self_host.runner_sha256()` を使います。recipe digestは導入済みrunnerの `factory.preview.normalize_recipe(recipe)` の戻り値を次のcanonical JSON形式でUTF-8化してSHA-256を計算します。
+`factory_doctor.py` と `factory_recipe_check.py` はmodelやDockerを起動しません。運用条件と各commandの入出力は[docs/operator-tools.md](docs/operator-tools.md)と[docs/issue-intake.md](docs/issue-intake.md)を参照してください。
 
-```python
-from factory import preview
-import hashlib, json
+## 自己改修
 
-normalized = preview.normalize_recipe(recipe)
-recipe_sha256 = hashlib.sha256(
-    json.dumps(normalized, ensure_ascii=False, allow_nan=False,
-               sort_keys=True, separators=(",", ":")).encode("utf-8")
-).hexdigest()
+self-host操作は対象repository外の信頼済みrunnerから起動してください。直接実行するlauncherはPythonの隔離flagを指定します。identityはrunner fingerprintと、秘密pathを出さないPython isolation情報を表示します。
+
+```sh
+python3 -I -S -B plugins/factory/bin/factory self-host identity
+python3 -I -S -B plugins/factory/bin/factory self-host receipt \
+  --repo /path/to/dark-factory --run RUN_ID \
+  --self-host-grant /path/outside/repository/grant.json \
+  --recipe /path/outside/repository/preview-recipe.json
 ```
 
-`image_id`はnormalized recipeに指定するimmutableな `sha256:<64 lowercase hex>` と一致させます。
+Scoped runのgrantはcaller-owned regular JSON fileで、対象repositoryとGit common directoryの外に置きます。runner、issue、base、recipe、image、許可pathのdigestを照合します。execution pathと独立verification pathは同じgrantに含められません。詳細は[self-hosting guide](docs/self-hosting.md)と[self-host migration design](docs/self-host-migration.md)を参照してください。
 
-grantはtarget checkoutとGit common directoryの外に置くcaller-owned regular fileとし、symlinkでなく、group/world writableにせず、16 KiB以下にします。Scoped operationでは `start`、`stage`、`issue`、`serve` に絶対pathの `--self-host-grant ABS` とoperator作成の `--recipe PATH` を渡します。既存CLIで必要な `--allow-model-data` の許可も引き続き必要です。
+## 0.12.0配布物の作成と検査
 
-## Preview recipeの例
+`0.12.0` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
 
-recipeはUTF-8 JSONで作成し、対象リポジトリの外に保存してください。次の例は `index.html` を返す静的preview用です。3種類の検査を明示し、ホストの環境変数や認証情報をrecipeに含めません。イメージは先にoperatorが検査してローカルに用意してください。実行時には実際のimage IDとsnapshot digestが固定され、別のイメージやsnapshotに置き換わるとgateが停止します。
+```sh
+SOURCE_COMMIT="$(git rev-parse HEAD)"
+python3 scripts/package_factory.py --target codex \
+  --source-commit "$SOURCE_COMMIT" \
+  --output dist/factory-0.12.0-codex.zip
+python3 scripts/package_factory.py --target claude-code \
+  --source-commit "$SOURCE_COMMIT" \
+  --output dist/factory-0.12.0-claude-code.zip
 
-`acceptance` checkには任意で `acceptance_contract` を付けられます。これは実行しない公開仕様で、`path` はrepository相対path、`expected_format` は期待する形式、`properties` は重複しない検証property IDの配列です。仕様・実装・独立レビューに渡す項目はcheck ID、説明、公開契約に限定されます。
-
-同じ終了コードで異なる失敗条件を区別したいcheckには、任意の `diagnostic_ids` で許可するIDをcheckごとに列挙します。現在の固定IDは `format_mismatch`（期待形式との不一致）と `missing_expected_field`（期待するfieldの欠落）です。失敗時に診断IDを返す場合、出力は `factory-diagnostic:<ID>\n` の1行だけにし、stdoutまたはstderrの片方だけに出してください。もう片方は空である必要があります。checkに列挙されていないID、追加の出力、byte数不一致、切り詰め、timeout時のmarkerは公開せず、診断を `diagnostic_suppressed` とします。`diagnostic_ids` を指定しない既存recipeの終了コード・timeout判定は従来どおりです。
-
-```json
-{
-  "version": 1,
-  "image": "python:3.12-slim",
-  "argv": ["python3", "-I", "-m", "http.server", "8080", "--bind", "127.0.0.1", "--directory", "/workspace"],
-  "port": 8080,
-  "health_path": "/",
-  "checks": [
-    {
-      "id": "static-index",
-      "category": "static",
-      "description": "Confirm the exported site entrypoint exists.",
-      "argv": ["python3", "-I", "-c", "from pathlib import Path; assert Path('/workspace/index.html').is_file()"]
-    },
-    {
-      "id": "acceptance-http",
-      "category": "acceptance",
-      "description": "Confirm the preview responds with HTTP success.",
-      "acceptance_contract": {
-        "path": "index.html",
-        "expected_format": "HTTP 200 response",
-        "properties": ["http_status"]
-      },
-      "argv": ["python3", "-I", "-c", "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2).status == 200"]
-    },
-    {
-      "id": "red-team-egress",
-      "category": "red_team",
-      "description": "Confirm the preview container cannot reach an external TCP endpoint.",
-      "argv": ["python3", "-I", "-c", "import socket; s=socket.socket(); s.settimeout(1); result=s.connect_ex(('203.0.113.1', 80)); s.close(); raise SystemExit(result == 0)"]
-    }
-  ]
-}
+python3 scripts/factory_package_smoke.py \
+  --zip dist/factory-0.12.0-codex.zip --target codex \
+  --source-commit "$SOURCE_COMMIT"
+python3 scripts/factory_package_smoke.py \
+  --zip dist/factory-0.12.0-claude-code.zip --target claude-code \
+  --source-commit "$SOURCE_COMMIT"
 ```
 
-recipeの形式と実行制約は[plugins/factory/factory/preview.py](plugins/factory/factory/preview.py)で定義しています。任意のcheck commandもoperatorが作成し、recipeで明示します。
+ZIPを作成してもtag付けや公開は行われません。再現可能な配布とrollbackは[docs/packaging.md](docs/packaging.md)と[docs/release-versioning.md](docs/release-versioning.md)に記録しています。
 
-## Lean検証pilot
+## ドキュメントと検証記録
 
-このプロジェクトには、注文状態遷移の性質をLeanで検証し、mutantとPython runtime fixtureで反例を確かめる小さなpilotがあります。証明の範囲はその有限モデルに限られ、factoryや顧客アプリケーション全体の正しさは証明しません。詳細は[docs/lean.md](docs/lean.md)を参照してください。
+- [ソースgraph、knowledge、型付き編集](docs/source-tools.md)
+- [Issue受付、triage、queue](docs/issue-intake.md)
+- [recipe、doctor、timeout、retry、event](docs/operator-tools.md)
+- [runtime controls、recipe binding、preview期間](docs/runtime-controls.md)
+- [receipt、offline PR plan、provider contract](docs/delivery.md)
+- [Local CIとPython/Lean/Dockerの実行契約](docs/local-ci-contract.md)
+- [固定評価corpus](docs/evaluation.md)
+- [self-host運用](docs/self-hosting.md) / [移行設計](docs/self-host-migration.md)
+- [Issue別の実装・検査対応](docs/issue-coverage.md)
+- [以前の検証と現行候補の検証範囲](docs/verification.md)

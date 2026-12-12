@@ -148,6 +148,12 @@ class BaselineComparisonTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        self.snapshot_root = self.root / "snapshots"
+        snapshot_root_patch = patch(
+            "factory.workflow._default_snapshot_root", return_value=self.snapshot_root
+        )
+        snapshot_root_patch.start()
+        self.addCleanup(snapshot_root_patch.stop)
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
@@ -179,6 +185,9 @@ class BaselineComparisonTests(unittest.TestCase):
         _Deployment.baseline_results = self.baseline_outcomes
         _Deployment.fail_baseline_startup = False
         self.factory = Factory(self.repo, _Agents(), self.recipe)
+        # These checks focus on exact baseline/candidate comparison behavior.
+        # Preview authorization has dedicated coverage in runtime-auth tests.
+        self.factory._preview_authentication = lambda *_args, **_kwargs: True
 
     def git(self, *args):
         return subprocess.run(
@@ -191,14 +200,20 @@ class BaselineComparisonTests(unittest.TestCase):
     def git_text(self, *args):
         return self.git(*args).stdout.decode("utf-8", "strict").strip()
 
+    def _approved_spec(self):
+        return {
+            "criteria": [],
+            "recipe_digest": self.factory.recipe_digest,
+            "acceptance_mapping_status": "evaluated",
+        }
+
     def _candidate(self, run_id=RUN_ID):
         edits = [
             {"path": "index.html", "content": "candidate-index\n"},
             {"path": "added.html", "content": "candidate-only-file\n"},
         ]
         branch_result = branch.create_review_branch(self.repo, self.base, run_id, edits)
-        candidate_parent = self.root / f"candidate-parent-{run_id[:4]}"
-        candidate_parent.mkdir(mode=0o700)
+        candidate_parent = self.factory._snapshot_parent(run_id)
         candidate_snapshot = branch.export_snapshot(
             self.repo, branch_result, candidate_parent / "candidate"
         )
@@ -227,7 +242,7 @@ class BaselineComparisonTests(unittest.TestCase):
             "revision": self.base,
             "stages": {
                 "preview": {"artifact": pinned},
-                "spec": {"artifact": {"criteria": []}},
+                "spec": {"artifact": self._approved_spec()},
             },
         }
 
@@ -406,7 +421,7 @@ class BaselineComparisonTests(unittest.TestCase):
             "analyze": {"fixture": "analysis"},
             "graph": {"fixture": "graph"},
             "requirements": {"fixture": "requirements"},
-            "spec": {"criteria": []},
+            "spec": self._approved_spec(),
             "implement": {"fixture": "implementation"},
             "preview": pinned,
         }
@@ -454,7 +469,11 @@ class BaselineComparisonTests(unittest.TestCase):
         self.baseline_outcomes.update({identifier: True for identifier in self.baseline_outcomes})
         self.baseline_outcomes["both-fail"] = False
         with patch("factory.workflow.preview.deployment", _Deployment):
-            self.factory.run_stage(run_id, "verify")
+            self.factory.run_stage(
+                run_id,
+                "verify",
+                retry_reason="review_feedback_applied",
+            )
         passed_state = self.factory.store.load(run_id)
         self.assertEqual(passed_state["reviews"]["verify"]["verdict"], "PASS")
         self.assertEqual(passed_state["stages"]["verify"]["status"], "passed")

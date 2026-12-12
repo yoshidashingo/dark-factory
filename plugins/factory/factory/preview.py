@@ -47,6 +47,8 @@ MAX_REPORTED_CHECK_BYTES = 2_147_483_647
 MAX_REPORTED_CHECK_SECONDS = 3_600.0
 MAX_PROXY_BODY_BYTES = 1_048_576
 MAX_PROXY_OUTPUT_BYTES = 1_500_000
+MAX_SERVE_TTL_SECONDS = 86_400
+DEFAULT_SERVE_TTL_SECONDS = 3_600
 DEFAULT_CHECK_TIMEOUT = 30.0
 MAX_CHECK_TIMEOUT = 120.0
 HEALTH_TIMEOUT = 30.0
@@ -443,7 +445,14 @@ def _acceptance_contract(value: Any, label: str) -> dict[str, Any]:
         f"{label}.path",
         max_length=MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH,
     )
-    if not sources._safe_relative_path(path) or sources._is_sensitive_path(path):
+    basename = path.rsplit("/", 1)[-1].casefold()
+    if (
+        not sources._safe_relative_path(path)
+        or sources._is_sensitive_path(path)
+        # Source analysis may inspect these exact templates after content
+        # scanning; public contract metadata must not point at credential files.
+        or basename in {".env.example", ".env.sample", ".env.template"}
+    ):
         raise PreviewError(f"{label}.path must be a non-sensitive repository-relative path")
     components = path.split("/")
     if (
@@ -1018,12 +1027,43 @@ _CSP = (
 class PreviewDeployment:
     """A scoped Docker preview with unconditional stop/remove cleanup."""
 
-    def __init__(self, snapshot: Path | str, recipe: dict[str, Any]):
+    def __init__(
+        self,
+        snapshot: Path | str,
+        recipe: dict[str, Any],
+        *,
+        holdout_snapshot: Path | str | None = None,
+        run_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ):
         self.snapshot = _snapshot_path(snapshot)
+        self.holdout_snapshot = (
+            None if holdout_snapshot is None else _snapshot_path(holdout_snapshot)
+        )
+        if self.holdout_snapshot is not None and (
+            self.holdout_snapshot == self.snapshot
+            or self.holdout_snapshot in self.snapshot.parents
+            or self.snapshot in self.holdout_snapshot.parents
+        ):
+            raise PreviewError("operator scenario mount must be separate from the candidate snapshot")
         self.recipe = normalize_recipe(recipe)
+        if run_id is not None and (
+            not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None
+        ):
+            raise PreviewError("preview owner run ID is invalid")
+        if ttl_seconds is not None and (
+            type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_SERVE_TTL_SECONDS
+        ):
+            raise PreviewError("preview TTL must be from 1 through 86400 seconds")
+        self.run_id = run_id
+        self.ttl_seconds = ttl_seconds
+        self.expires_at = (
+            int(time.time()) + ttl_seconds if ttl_seconds is not None else None
+        )
         self.context: str | None = None
         self._docker_host: str | None = None
-        self.container_name = f"dark-factory-preview-{uuid.uuid4().hex}"
+        owner_suffix = f"-{run_id}" if run_id is not None else ""
+        self.container_name = f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
         self.container_id: str | None = None
         self.image_id: str | None = None
         self.health: dict[str, Any] = {
@@ -1113,6 +1153,13 @@ class PreviewDeployment:
         if "," in str(self.snapshot):
             raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
         mount = f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate"
+        mounts = ["--mount", mount]
+        if self.holdout_snapshot is not None:
+            holdout_mount = (
+                f"type=bind,src={self.holdout_snapshot},dst=/factory-holdout,"
+                "readonly,bind-propagation=rprivate"
+            )
+            mounts.extend(["--mount", holdout_mount])
         self._start_attempted = True
         command = [
             "run",
@@ -1133,14 +1180,19 @@ class PreviewDeployment:
             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
             "--log-driver=none",
             "--workdir=/workspace",
-            "--mount",
-            mount,
+            *mounts,
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
             f"--entrypoint={self.recipe['argv'][0]}",
             self.image_id,
             *self.recipe["argv"][1:],
         ]
+        if self.run_id is not None:
+            command.extend(["--label", f"dark-factory.run_id={self.run_id}"])
+            if self.expires_at is not None:
+                command.extend(
+                    ["--label", f"dark-factory.expires_at={self.expires_at}"]
+                )
         result = self._docker(*command, timeout=60.0)
         container_id = result["stdout"].strip()
         if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
@@ -1276,6 +1328,85 @@ class PreviewDeployment:
             evidence.append(check_result)
         return evidence
 
+    def run_holdout_checks(self, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Run externally pinned Python checks from their separate read-only mount."""
+        if self._closed or self.container_id is None or self.holdout_snapshot is None:
+            raise PreviewError("operator scenario is not mounted in this preview")
+        if not isinstance(checks, list) or not checks or len(checks) > MAX_CHECKS:
+            raise PreviewError("operator scenario checks are invalid")
+        evidence: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for check in checks:
+            if not isinstance(check, dict):
+                raise PreviewError("operator scenario check is malformed")
+            try:
+                normalized = normalize_recipe(
+                    {**self.recipe, "checks": [check]}
+                )["checks"][0]
+            except PreviewError as exc:
+                raise PreviewError("operator scenario check identity is invalid") from exc
+            identifier = normalized["id"]
+            if identifier in seen:
+                raise PreviewError("operator scenario check identity is invalid")
+            argv = normalized["argv"]
+            script_index = (
+                2
+                if len(argv) >= 3 and argv[:2] == ["python3", "-I"]
+                else 1
+                if len(argv) >= 2 and argv[0] in {"node", "sh", "bash", "ruby", "perl", "php", "lua"}
+                else None
+            )
+            script = argv[script_index] if script_index is not None else None
+            relative = (
+                script.removeprefix("/factory-holdout/")
+                if isinstance(script, str) and script.startswith("/factory-holdout/")
+                else ""
+            )
+            if (
+                not relative
+                or not sources._safe_relative_path(relative)
+                or not (self.holdout_snapshot / relative).is_file()
+            ):
+                raise PreviewError("operator scenario script is not present in its separate mount")
+            seen.add(identifier)
+            command = [
+                "exec",
+                "--workdir",
+                "/workspace",
+                self.container_id,
+                *normalized["argv"],
+            ]
+            started = time.monotonic()
+            try:
+                result = self._docker(
+                    *command,
+                    timeout=normalized["timeout_seconds"],
+                    output_limit=MAX_EVIDENCE_BYTES,
+                )
+            except PreviewError:
+                result = {
+                    "returncode": None,
+                    "timed_out": False,
+                    "stdout_bytes": 0,
+                    "stderr_bytes": 0,
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                }
+            passed = (
+                type(result.get("returncode")) is int
+                and result["returncode"] == 0
+                and result.get("timed_out") is False
+            )
+            item = {
+                "id": identifier,
+                "category": normalized["category"],
+                "passed": passed,
+            }
+            item.update(safe_check_metadata(result))
+            evidence.append(item)
+        return evidence
+
     def start_proxy(self, port: int = 0) -> str:
         """Start the local review proxy in the background and return its URL."""
         if self._closed or self.container_id is None:
@@ -1315,14 +1446,29 @@ class PreviewDeployment:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
-    def serve(self, port: int = 0) -> str:
+    def serve(
+        self,
+        port: int = 0,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> str:
         """Serve a loopback-only preview in the foreground until interrupted."""
+        ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
+        if ttl is not None and (type(ttl) is not int or not 1 <= ttl <= MAX_SERVE_TTL_SECONDS):
+            raise PreviewError("preview TTL must be from 1 through 86400 seconds")
         url = self.start_proxy(port)
         assert self._proxy_thread is not None
         print(f"Review URL: {url}", flush=True)
+        deadline = None if ttl is None else time.monotonic() + ttl
         try:
             while self._proxy_thread.is_alive():
-                self._proxy_thread.join(timeout=0.25)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._proxy_thread.join(timeout=min(0.25, remaining))
+                else:
+                    self._proxy_thread.join(timeout=0.25)
         finally:
             self.stop_proxy()
         return url
@@ -1386,9 +1532,71 @@ class PreviewDeployment:
                 raise PreviewError("preview container cleanup could not be confirmed")
 
 
-def deployment(snapshot: Path | str, recipe: dict[str, Any]) -> PreviewDeployment:
+def deployment(
+    snapshot: Path | str,
+    recipe: dict[str, Any],
+    *,
+    holdout_snapshot: Path | str | None = None,
+    run_id: str | None = None,
+    ttl_seconds: int | None = None,
+) -> PreviewDeployment:
     """Construct a context-managed Docker preview deployment."""
-    return PreviewDeployment(snapshot, recipe)
+    return PreviewDeployment(
+        snapshot,
+        recipe,
+        holdout_snapshot=holdout_snapshot,
+        run_id=run_id,
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def run_residue(run_id: str) -> dict[str, Any]:
+    """Read-only count of containers explicitly labeled as owned by one run."""
+    if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+        raise PreviewError("preview owner run ID is invalid")
+    environment = _docker_environment()
+    _context, endpoint, environment = _check_local_docker(environment)
+    result = _bounded_process(
+        [
+            "docker",
+            "--host",
+            endpoint,
+            "ps",
+            "--all",
+            "--filter",
+            f"label=dark-factory.run_id={run_id}",
+            "--format",
+            '{{.ID}} {{.Label "dark-factory.run_id"}} {{.Label "dark-factory.expires_at"}}',
+        ],
+        timeout=8.0,
+        output_limit=8_192,
+        environment=environment,
+    )
+    if result["timed_out"] or result["returncode"] != 0 or result["stdout_truncated"]:
+        return {"status": "unavailable"}
+    active = 0
+    expired = 0
+    for line in result["stdout"].splitlines():
+        fields = line.split()
+        if (
+            len(fields) != 3
+            or re.fullmatch(r"[0-9a-f]{12,64}", fields[0]) is None
+        ):
+            return {"status": "invalid"}
+        if fields[1] != run_id:
+            continue
+        if fields[2] == "<no value>":
+            active += 1
+        elif re.fullmatch(r"[0-9]{1,12}", fields[2]) is not None:
+            if int(fields[2], 10) <= int(time.time()):
+                expired += 1
+            else:
+                active += 1
+        else:
+            return {"status": "invalid"}
+    if active == 0 and expired == 0:
+        return {"status": "absent", "active": 0, "expired": 0}
+    return {"status": "present", "active": active, "expired": expired}
 
 
 def serve(snapshot: Path | str, recipe: dict[str, Any], *, port: int = 0) -> str:

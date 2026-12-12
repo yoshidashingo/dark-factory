@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, workflow
+from factory import cli, delivery, workflow
 from factory.preview import _IMAGE_ID_RE
 from factory.sources import Repository
 from factory.state import STAGES
@@ -35,6 +35,27 @@ class E2EFixtureAgents:
             "requested_model": "synthetic-fixture",
             "requested_effort": "deterministic",
         }
+        if stage == "issue_triage":
+            if role == "worker":
+                return (
+                    {
+                        "decision": "adopt",
+                        "rationale": "The fixture issue has an actionable bounded scope.",
+                        "reasons": ["The requested change is testable."],
+                        "dependencies": [],
+                        "estimate_minutes": 30,
+                        "reconsideration": "Revisit if the approved scope changes.",
+                    },
+                    metadata,
+                )
+            return (
+                {
+                    "verdict": "PASS",
+                    "decision": "adopt",
+                    "rationale": "The independent issue decision matches the worker.",
+                },
+                metadata,
+            )
         if role == "reviewer":
             return (
                 {
@@ -169,9 +190,16 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        snapshot_root_patch = patch(
+            "factory.workflow._default_snapshot_root",
+            return_value=self.root / "snapshots",
+        )
+        snapshot_root_patch.start()
+        self.addCleanup(snapshot_root_patch.stop)
         self.repo_root = self.root / "synthetic-repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
         self.git("config", "user.email", "factory-e2e@example.invalid")
         self.git("config", "user.name", "Factory E2E Fixture")
         (self.repo_root / "index.html").write_text(
@@ -213,12 +241,51 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         self.recipe_path.write_text(json.dumps(_recipe()), encoding="utf-8")
         self.assertFalse(self.recipe_path.is_relative_to(self.repo_root))
         self.assertFalse(self.issue_fixture.is_relative_to(self.repo_root))
+        self.holdout_path = self.root / "operator-holdout.json"
+        self.holdout_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": [
+                        {
+                            "path": "checks/checkout.py",
+                            "content": (
+                                "from pathlib import Path\n"
+                                "page = Path('/workspace/index.html').read_text()\n"
+                                "assert 'Factory review complete.' in page\n"
+                            ),
+                        }
+                    ],
+                    "checks": [
+                        {
+                            "id": "external-checkout",
+                            "category": "acceptance",
+                            "description": "Check the operator-supplied checkout scenario.",
+                            "file": "checks/checkout.py",
+                            "argv": [
+                                "python3",
+                                "-I",
+                                "/factory-holdout/checks/checkout.py",
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.holdout = delivery.load_holdout_scenario(self.holdout_path, self.repo_root)
+        self.auth_dir = self.root / "runtime-auth"
 
         self.agents = E2EFixtureAgents()
         self.factories: list[Factory] = []
 
-        def factory_builder(repo, _cli_agents, recipe):
-            factory = Factory(repo, self.agents, recipe=recipe)
+        def factory_builder(repo, _cli_agents, recipe, *, holdout_scenario=None):
+            factory = Factory(
+                repo,
+                self.agents,
+                recipe=recipe,
+                holdout_scenario=holdout_scenario,
+            )
             self.factories.append(factory)
             return factory
 
@@ -242,7 +309,10 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = cli.main(args, factory_factory=factory_builder)
-        return code, json.loads(stdout.getvalue()), stderr.getvalue()
+        output = stdout.getvalue()
+        if not output:
+            raise AssertionError(f"CLI produced no JSON output: {stderr.getvalue()}")
+        return code, json.loads(output), stderr.getvalue()
 
     def test_cli_start_runs_reviewed_docker_workflow_through_report(self) -> None:
         scratch = self.root / "scratch"
@@ -250,14 +320,15 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         real_deployment = workflow.preview.deployment
         deployments = []
 
-        def track_deployment(snapshot, recipe):
-            deployment = real_deployment(snapshot, recipe)
+        def track_deployment(snapshot, recipe, **kwargs):
+            deployment = real_deployment(snapshot, recipe, **kwargs)
             deployments.append(deployment)
             return deployment
 
         with (
             patch("factory.workflow.tempfile.gettempdir", return_value=str(scratch)),
             patch("factory.workflow.preview.deployment", side_effect=track_deployment),
+            patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.auth_dir)}),
         ):
             code, result, stderr = self.run_cli(
                 [
@@ -270,6 +341,8 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
                     str(self.issue_fixture),
                     "--recipe",
                     str(self.recipe_path),
+                    "--holdout-scenario",
+                    str(self.holdout_path),
                     "--allow-model-data",
                 ],
                 self.factory_builder,
@@ -288,10 +361,11 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all").stdout, "")
         self.assertEqual((self.repo_root / "index.html").read_bytes(), self.initial_page)
 
-        status_code, status_result, status_stderr = self.run_cli(
-            ["status", "--repo", str(self.repo_root), "--run", run_id],
-            self.factory_builder,
-        )
+        with patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.auth_dir)}):
+            status_code, status_result, status_stderr = self.run_cli(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                self.factory_builder,
+            )
         self.assertEqual(status_code, 0, status_stderr)
         self.assertEqual(status_stderr, "")
         status = status_result["status"]
@@ -328,6 +402,63 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
                 "Factory review complete.</p></body></html>"
             ),
         )
+
+        factory = self.factories[0]
+        state = factory.store.load(run_id)
+        self.assertEqual(
+            state["stages"]["spec"]["artifact"]["operator_scenario_sha256"],
+            self.holdout["sha256"],
+        )
+        for stage in ("preview", "verify"):
+            artifact = state["stages"][stage]["artifact"]
+            self.assertEqual(artifact["operator_scenario_sha256"], self.holdout["sha256"])
+            self.assertEqual(
+                [item["id"] for item in artifact["operator_scenario_checks"]],
+                ["external-checkout"],
+            )
+            self.assertTrue(all(item["passed"] for item in artifact["operator_scenario_checks"]))
+
+        receipt_path = self.root / "verification-receipt.json"
+        receipt_code, receipt_output, receipt_stderr = self.run_cli(
+            [
+                "delivery",
+                "receipt",
+                "--repo",
+                str(self.repo_root),
+                "--run",
+                run_id,
+                "--holdout-scenario",
+                str(self.holdout_path),
+            ],
+            self.factory_builder,
+        )
+        self.assertEqual((receipt_code, receipt_stderr), (0, ""))
+        receipt = receipt_output
+        self.assertEqual(
+            receipt["identity"]["operator_scenario_sha256"], self.holdout["sha256"]
+        )
+        self.assertIn(
+            {"kind": "operator_scenario", "id": "external-checkout", "passed": True},
+            receipt["verification"]["checks"],
+        )
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        verify_code, verify_output, verify_stderr = self.run_cli(
+            [
+                "delivery",
+                "verify",
+                "--repo",
+                str(self.repo_root),
+                "--run",
+                run_id,
+                "--receipt",
+                str(receipt_path),
+                "--holdout-scenario",
+                str(self.holdout_path),
+            ],
+            self.factory_builder,
+        )
+        self.assertEqual((verify_code, verify_stderr), (0, ""))
+        self.assertEqual(verify_output["trust"], "local_integrity_only")
 
         query_code, query_result, query_stderr = self.run_cli(
             [

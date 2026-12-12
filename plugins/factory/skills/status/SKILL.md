@@ -9,7 +9,7 @@ Use the status command for a read-only summary of a known run. It reports the ru
 
 ## Run the CLI
 
-Resolve the absolute path of this loaded `SKILL.md`. Set the plugin root to `Path(skill_md).resolve().parents[2]`, the directory containing `plugin.json`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
+For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
 
 The target repository and 32-character run ID are required:
 

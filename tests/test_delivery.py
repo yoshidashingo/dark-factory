@@ -1,0 +1,479 @@
+import json
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+import contextlib
+import io
+from pathlib import Path
+from unittest.mock import patch
+
+from factory import cli, delivery, preview, workflow
+from factory.sources import Repository
+
+
+RUN_ID = "0123456789abcdef0123456789abcdef"
+RECIPE = {
+    "version": 1,
+    "image": "python:3.12-slim",
+    "argv": [
+        "python3",
+        "-I",
+        "-m",
+        "http.server",
+        "8765",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "/workspace",
+    ],
+    "port": 8765,
+    "health_path": "/",
+    "checks": [],
+}
+
+
+class FakeStore:
+    def __init__(self, state, artifacts, run_dir):
+        self.state = state
+        self.artifacts = artifacts
+        self.directory = run_dir
+
+    def load(self, _run_id):
+        return self.state
+
+    def get_artifact(self, _run_id, stage):
+        return self.artifacts[stage]
+
+    def run_dir(self, _run_id):
+        return self.directory
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.repo_root = root / "target-repo"
+        self.repo_root.mkdir()
+        self._git("init", "-b", "main")
+        self._git("config", "user.name", "Factory Fixture")
+        self._git("config", "user.email", "fixture@example.invalid")
+        self._git("config", "remote.origin.url", "https://github.com/example/repo.git")
+        (self.repo_root / "index.html").write_text("base\n", encoding="utf-8")
+        self._git("add", "index.html")
+        self._git("commit", "-m", "base")
+        self.base_sha = self._git_text("rev-parse", "HEAD")
+        self._git("checkout", "-b", f"factory/{RUN_ID}")
+        (self.repo_root / "index.html").write_text("candidate\n", encoding="utf-8")
+        self._git("commit", "-am", "candidate")
+        self.candidate_sha = self._git_text("rev-parse", "HEAD")
+        self.tree_sha = self._git_text("rev-parse", "HEAD^{tree}")
+        self._git("checkout", "main")
+        self.repo = Repository(self.repo_root)
+        self.snapshot_root = root / "factory-snapshots"
+        snapshot_patcher = patch(
+            "factory.workflow._default_snapshot_root",
+            return_value=self.snapshot_root,
+        )
+        snapshot_patcher.start()
+        self.addCleanup(snapshot_patcher.stop)
+        repo_identity = hashlib.sha256(os.fsencode(str(self.repo.root.resolve()))).hexdigest()
+        self.snapshot_root.mkdir(mode=0o700)
+        repo_snapshot_root = self.snapshot_root / repo_identity
+        repo_snapshot_root.mkdir(mode=0o700)
+        run_snapshot_root = repo_snapshot_root / RUN_ID
+        run_snapshot_root.mkdir(mode=0o700)
+        self.snapshot = run_snapshot_root / "snapshot-1-fixture"
+        self.snapshot.mkdir(mode=0o700)
+        (self.snapshot / "index.html").write_text("candidate\n", encoding="utf-8")
+        manifest = workflow._snapshot_manifest(self.snapshot)
+        self.run_dir = root / "state" / "runs" / RUN_ID
+        self.run_dir.mkdir(parents=True)
+        self.artifacts = {
+            "spec": {"operator_scenario_sha256": None},
+            "preview": {
+                "revision": self.base_sha,
+                "commit": self.candidate_sha,
+                "tree": self.tree_sha,
+                "branch": f"factory/{RUN_ID}",
+                "snapshot_path": str(self.snapshot),
+                "snapshot_manifest": manifest,
+                "snapshot_digest": delivery.canonical_sha256(manifest),
+                "recipe": RECIPE,
+                "recipe_digest": delivery.canonical_sha256(RECIPE),
+                "health": {"image_id": "sha256:" + "b" * 64},
+                "operator_scenario_sha256": None,
+            },
+            "verify": {
+                "recipe_digest": delivery.canonical_sha256(RECIPE),
+                "snapshot_digest": delivery.canonical_sha256(manifest),
+                "checks": [{"id": "static-check", "category": "static", "passed": True}],
+                "deterministic_checks": [{"id": "same_snapshot", "passed": True}],
+                "operator_scenario_sha256": None,
+                "operator_scenario_checks": [],
+            },
+        }
+        self.state = {
+            "run_id": RUN_ID,
+            "revision": self.base_sha,
+            "stages": {
+                stage: {
+                    "status": "passed",
+                    "artifact_sha256": f"{index:064x}",
+                    "review_sha256": f"{index + 10:064x}",
+                    "prerequisites": {},
+                }
+                for index, stage in ((1, "spec"), (2, "preview"), (3, "verify"))
+            },
+            "checks": {"verify": [{"id": "chain", "passed": True}]},
+            "reviews": {"verify": {"verdict": "PASS"}},
+            "approval_requirements": ["verify"],
+            "operator_approvals": {
+                "verify": {
+                    "stage": "verify",
+                    "artifact_sha256": f"{3:064x}",
+                    "review_sha256": f"{13:064x}",
+                    "prerequisites": {},
+                }
+            },
+        }
+        self.store = FakeStore(self.state, self.artifacts, self.run_dir)
+
+    def _git(self, *args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.repo_root,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def _git_text(self, *args):
+        return self._git(*args).stdout.decode("ascii").strip()
+
+    def run_delivery_cli(self, arguments):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(cli, "Repository", return_value=self.repo),
+            patch.object(cli, "Store", return_value=self.store),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(arguments)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_receipt_round_trip_detects_tampering_and_unsupported_versions(self):
+        receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        self.assertEqual(delivery.verify_receipt(receipt), receipt)
+        self.assertEqual(
+            delivery.verify_receipt_against_run(receipt, self.repo, self.store), receipt
+        )
+        changed = json.loads(json.dumps(receipt))
+        changed["verification"]["checks"][0]["passed"] = False
+        with self.assertRaisesRegex(delivery.DeliveryError, "digest"):
+            delivery.verify_receipt(changed)
+        unsupported = dict(receipt, schema_version=999)
+        with self.assertRaisesRegex(delivery.DeliveryError, "version"):
+            delivery.verify_receipt(unsupported)
+
+    def test_receipt_rejects_a_candidate_ref_that_moved_after_review(self):
+        receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        self._git("update-ref", f"refs/heads/factory/{RUN_ID}", self.base_sha)
+        with self.assertRaisesRegex(delivery.DeliveryError, "candidate ref"):
+            delivery.verify_receipt_against_run(receipt, self.repo, self.store)
+
+    def test_receipt_and_operator_scenario_are_bound_through_the_cli(self):
+        scenario_path = Path(self.temporary.name) / "operator-holdout.json"
+        scenario_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": [
+                        {"path": "tests/checkout.py", "content": "assert True\n"}
+                    ],
+                    "checks": [
+                        {
+                            "id": "checkout-holdout",
+                            "category": "acceptance",
+                            "description": "Check the external checkout scenario.",
+                            "file": "tests/checkout.py",
+                            "argv": [
+                                "python3",
+                                "-I",
+                                "/factory-holdout/tests/checkout.py",
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        scenario = delivery.load_holdout_scenario(scenario_path, self.repo.root)
+        scenario_check = {"id": "checkout-holdout", "passed": True}
+        self.artifacts["spec"]["operator_scenario_sha256"] = scenario["sha256"]
+        self.artifacts["preview"]["operator_scenario_sha256"] = scenario["sha256"]
+        self.artifacts["preview"]["operator_scenario_checks"] = [scenario_check]
+        self.artifacts["verify"]["operator_scenario_sha256"] = scenario["sha256"]
+        self.artifacts["verify"]["operator_scenario_checks"] = [scenario_check]
+
+        code, output, error = self.run_delivery_cli(
+            [
+                "delivery",
+                "receipt",
+                "--repo",
+                str(self.repo.root),
+                "--run",
+                RUN_ID,
+                "--holdout-scenario",
+                str(scenario_path),
+            ]
+        )
+        self.assertEqual((code, error), (0, ""))
+        receipt = json.loads(output)
+        self.assertEqual(
+            receipt["identity"]["operator_scenario_sha256"], scenario["sha256"]
+        )
+        self.assertIn(
+            {"kind": "operator_scenario", "id": "checkout-holdout", "passed": True},
+            receipt["verification"]["checks"],
+        )
+
+        receipt_path = Path(self.temporary.name) / "verification-receipt.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        code, output, error = self.run_delivery_cli(
+            [
+                "delivery",
+                "verify",
+                "--repo",
+                str(self.repo.root),
+                "--run",
+                RUN_ID,
+                "--receipt",
+                str(receipt_path),
+                "--holdout-scenario",
+                str(scenario_path),
+            ]
+        )
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(json.loads(output)["trust"], "local_integrity_only")
+
+    def test_draft_pr_plan_is_idempotent_and_checks_target_identity(self):
+        receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        args = {
+            "target_repository": "example/repo",
+            "target_ref": "main",
+            "target_sha": self.base_sha,
+            "receipt": receipt,
+        }
+        first = delivery.create_draft_pr_plan(self.repo, self.store, RUN_ID, **args)
+        second = delivery.create_draft_pr_plan(self.repo, self.store, RUN_ID, **args)
+        self.assertEqual(first, second)
+        self.assertEqual((self.run_dir / "draft-pr-plan.json").exists(), True)
+        with self.assertRaisesRegex(delivery.DeliveryError, "repository"):
+            delivery.create_draft_pr_plan(
+                self.repo,
+                self.store,
+                RUN_ID,
+                **dict(args, target_repository="other/repo"),
+            )
+        with self.assertRaisesRegex(delivery.DeliveryError, "SHA"):
+            delivery.create_draft_pr_plan(
+                self.repo,
+                self.store,
+                RUN_ID,
+                **dict(args, target_sha=self.candidate_sha),
+            )
+
+    def test_local_provider_checks_expiry_candidate_and_stop_state(self):
+        adapter = delivery.LocalProviderAdapter(self.repo, self.store, RUN_ID)
+        record = adapter.start(expires_at=1_700_000_100, now=1_700_000_000)
+        self.assertEqual(
+            adapter.start(expires_at=1_700_000_100, now=1_700_000_001), record
+        )
+        self.assertEqual(adapter.validate(now=1_700_000_050), record)
+        with self.assertRaisesRegex(delivery.DeliveryError, "expired"):
+            adapter.validate(now=1_700_000_100)
+        stopped = adapter.stop(now=1_700_000_060)
+        self.assertEqual(stopped["state"], "stopped")
+        with self.assertRaisesRegex(delivery.DeliveryError, "stopped"):
+            adapter.validate(now=1_700_000_070)
+
+    def test_scenario_is_external_digest_pinned_and_kept_separate_from_candidate(self):
+        scenario_path = Path(self.temporary.name) / "holdout.json"
+        test_content = "assert open('/workspace/index.html').read() == 'candidate\\n'\n"
+        scenario_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": [{"path": "tests/checkout.py", "content": test_content}],
+                    "checks": [
+                        {
+                            "id": "checkout-acceptance",
+                            "category": "acceptance",
+                            "description": "Check the pinned candidate page.",
+                            "file": "tests/checkout.py",
+                            "argv": [
+                                "python3",
+                                "-I",
+                                "/factory-holdout/tests/checkout.py",
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        scenario = delivery.load_holdout_scenario(scenario_path, self.repo.root)
+        self.assertEqual(delivery.load_holdout_scenario(scenario_path, self.repo.root), scenario)
+        command = delivery.holdout_commands(scenario)[0]
+        self.assertEqual(command["argv"][2], "/factory-holdout/tests/checkout.py")
+        spec_summary = workflow._review_summary(
+            "spec",
+            {
+                "summary": "fixture",
+                "criteria": [],
+                "lean": {},
+                "recipe_digest": "a" * 64,
+                "acceptance_mapping_status": "evaluated",
+                "operator_scenario_sha256": scenario["sha256"],
+            },
+        )
+        self.assertNotIn(test_content, json.dumps(spec_summary))
+        self.assertNotIn("operator_scenario_sha256", spec_summary)
+        with delivery.materialize_holdout_scenario(scenario) as mounted:
+            self.assertEqual(
+                (mounted / "tests" / "checkout.py").read_text(encoding="utf-8"),
+                test_content,
+            )
+            self.assertNotEqual(mounted, self.snapshot)
+
+    def test_scenario_rejects_casefold_collisions_and_reserved_windows_names(self):
+        scenario_path = Path(self.temporary.name) / "invalid-holdout.json"
+        base = {
+            "schema_version": 1,
+            "files": [
+                {"path": "Readme.py", "content": "pass\n"},
+                {"path": "README.py", "content": "pass\n"},
+            ],
+            "checks": [
+                {"id": "one", "category": "static", "description": "One.", "file": "Readme.py"}
+            ],
+        }
+        scenario_path.write_text(json.dumps(base), encoding="utf-8")
+        with self.assertRaisesRegex(delivery.DeliveryError, "collision"):
+            delivery.load_holdout_scenario(scenario_path, self.repo.root)
+        base["files"] = [{"path": "NUL.txt", "content": "pass\n"}]
+        base["checks"][0]["file"] = "NUL.txt"
+        scenario_path.write_text(json.dumps(base), encoding="utf-8")
+        with self.assertRaisesRegex(delivery.DeliveryError, "safe relative"):
+            delivery.load_holdout_scenario(scenario_path, self.repo.root)
+
+    def test_scenario_paths_fail_closed_with_typed_errors(self):
+        scenario_path = Path(self.temporary.name) / "valid-holdout.json"
+        scenario_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": [{"path": "tests/check.py", "content": "pass\n"}],
+                    "checks": [
+                        {
+                            "id": "check",
+                            "category": "static",
+                            "description": "Run the pinned script.",
+                            "file": "tests/check.py",
+                            "argv": [
+                                "python3",
+                                "-I",
+                                "/factory-holdout/tests/check.py",
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        missing_scenario = Path(self.temporary.name) / "missing-holdout.json"
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.load_holdout_scenario(missing_scenario, self.repo.root)
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.load_holdout_scenario(str(scenario_path) + "\x00", self.repo.root)
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.load_holdout_scenario(scenario_path, str(self.repo.root) + "\x00")
+
+        scenario_link = Path(self.temporary.name) / "holdout-link.json"
+        scenario_link.symlink_to(scenario_path)
+        with self.assertRaisesRegex(delivery.DeliveryError, "symlink"):
+            delivery.load_holdout_scenario(scenario_link, self.repo.root)
+
+        repo_link = Path(self.temporary.name) / "repo-link"
+        repo_link.symlink_to(self.repo.root, target_is_directory=True)
+        with self.assertRaisesRegex(delivery.DeliveryError, "symlink"):
+            delivery.load_holdout_scenario(scenario_path, repo_link)
+
+        invalid_repo = Path(self.temporary.name) / "not-a-repository"
+        invalid_repo.mkdir()
+        with self.assertRaises(delivery.DeliveryError):
+            delivery.load_holdout_scenario(scenario_path, invalid_repo)
+
+    def test_preview_mounts_operator_scenario_separately_and_runs_exact_path(self):
+        candidate = Path(self.temporary.name) / "candidate"
+        candidate.mkdir()
+        (candidate / "tests").mkdir()
+        (candidate / "tests" / "checkout.py").write_text("candidate shadow\n", encoding="utf-8")
+        holdout = Path(self.temporary.name) / "holdout"
+        holdout.mkdir()
+        (holdout / "tests").mkdir()
+        (holdout / "tests" / "checkout.py").write_text("operator test\n", encoding="utf-8")
+        deployment = preview.PreviewDeployment(candidate, RECIPE, holdout_snapshot=holdout)
+        deployment.image_id = "sha256:" + "c" * 64
+        deployment.context = "default"
+        deployment._docker_host = "unix:///tmp/docker.sock"
+        deployment._environment = {}
+        with patch.object(
+            deployment,
+            "_docker",
+            return_value={"stdout": "a" * 12, "returncode": 0, "timed_out": False},
+        ) as docker:
+            deployment._start_container()
+            argv = docker.call_args.args
+        mounts = [argv[index + 1] for index, value in enumerate(argv[:-1]) if value == "--mount"]
+        self.assertEqual(len(mounts), 2)
+        self.assertTrue(any("dst=/workspace,readonly" in mount for mount in mounts))
+        self.assertTrue(any("dst=/factory-holdout,readonly" in mount for mount in mounts))
+        with patch.object(
+            deployment,
+            "_docker",
+            return_value={
+                "stdout": "",
+                "stderr": "",
+                "stdout_bytes": 0,
+                "stderr_bytes": 0,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "returncode": 0,
+                "timed_out": False,
+                "duration_seconds": 0.01,
+            },
+        ) as docker:
+            result = deployment.run_holdout_checks(
+                [
+                    {
+                        "id": "checkout",
+                        "category": "acceptance",
+                        "description": "Run the independent checkout test.",
+                    "argv": ["python3", "-I", "/factory-holdout/tests/checkout.py"],
+                        "timeout_seconds": 5,
+                    }
+                ]
+            )
+        self.assertTrue(result[0]["passed"])
+        self.assertIn("/factory-holdout/tests/checkout.py", docker.call_args.args)
+        self.assertNotIn("/workspace/tests/checkout.py", docker.call_args.args)
+
+
+if __name__ == "__main__":
+    unittest.main()

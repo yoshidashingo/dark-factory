@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli
+from factory import cli, issue_intake
 from factory.sources import Repository
 from factory.state import STAGES
 from factory.workflow import Factory
@@ -22,6 +22,8 @@ class FixtureFactory:
     def __init__(self):
         self.calls = []
         self.issue = None
+        self.issue_body = "untrusted issue body"
+        self.triage_decision = "adopt"
         self.stages = {
             stage: {"status": "pending", "attempts": 0, "review": None}
             for stage in STAGES
@@ -41,7 +43,7 @@ class FixtureFactory:
         self.issue = {
             "number": 9,
             "title": "untrusted issue title",
-            "body": "untrusted issue body",
+            "body": self.issue_body,
             "url": "https://github.com/example/repo/issues/9",
             "state": "open",
             "repository": "example/repo",
@@ -56,6 +58,57 @@ class FixtureFactory:
             "review": {"verdict": "PASS", "session_id": f"session-{stage}"},
         }
         return {"artifact_secret": "untrusted artifact body"}
+
+    def triage_issue_intake(
+        self,
+        run_id,
+        *,
+        body_ranges=None,
+        comments=None,
+        hold_truncated=False,
+        redecision_after_release_id=None,
+    ):
+        self.calls.append(("triage_issue_intake", run_id, redecision_after_release_id))
+
+        class FixtureAgents:
+            def __init__(self):
+                self.sequence = 0
+
+            def respond(self, stage, role, _instructions, _data, _schema):
+                if stage != "issue_triage":
+                    raise AssertionError("unexpected stage")
+                self.sequence += 1
+                if role == "worker":
+                    response = {
+                        "decision": self_outer.triage_decision,
+                        "rationale": f"Fixture supports {self_outer.triage_decision}.",
+                        "reasons": ["fixture evidence"],
+                        "dependencies": [],
+                        "estimate_minutes": 30,
+                        "reconsideration": "Revisit if the fixture changes.",
+                    }
+                else:
+                    response = {
+                        "verdict": "PASS",
+                        "decision": self_outer.triage_decision,
+                        "rationale": "Independent fixture review passed.",
+                    }
+                return response, {"session_id": f"fixture-intake-{self.sequence}"}
+
+        if self.issue is None:
+            raise ValueError("issue must be bound before triage")
+        if hold_truncated:
+            return issue_intake.operator_truncation_hold(self.issue)
+        self_outer = self
+        result = issue_intake.triage_issue(
+            self.issue,
+            FixtureAgents(),
+            body_ranges=body_ranges,
+            comments=comments,
+        )
+        if result["decision"] == "hold":
+            result["decision_id"] = "e" * 32
+        return result
 
     def status(self, run_id):
         self.calls.append(("status", run_id))
@@ -188,7 +241,7 @@ class FixtureFactory:
             ],
         }
 
-    def serve(self, run_id, port=0):
+    def serve(self, run_id, port=0, ttl_seconds=3_600):
         self.calls.append(("serve", run_id, port))
         return {"status": "stopped", "url": "http://127.0.0.1:45678", "active_while_command_ran": True}
 
@@ -232,7 +285,7 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            patch("factory.cli.Repository", return_value=object()),
+            patch("factory.cli.Repository", return_value=SimpleNamespace(root=Path("."))),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -309,8 +362,71 @@ class CliTests(unittest.TestCase):
             [call[2] for call in self.factory.calls if call[0] == "run_stage"],
             ["analyze", "graph", "requirements"],
         )
+        calls = [call[0] for call in self.factory.calls]
+        self.assertLess(calls.index("triage_issue_intake"), calls.index("run_stage", calls.index("triage_issue_intake")))
         self.assertNotIn("untrusted issue body", stdout)
         self.assertNotIn("untrusted artifact body", stdout)
+
+    def test_start_holds_before_requirements_and_prints_operator_release_path(self):
+        self.factory.triage_decision = "hold"
+        with patch("factory.cli._preflight_issue"):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "start",
+                    "--repo",
+                    ".",
+                    "--issue",
+                    "example/repo#9",
+                    "--issue-fixture",
+                    "/tmp/issue.json",
+                    "--through",
+                    "requirements",
+                    "--allow-model-data",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["state"], "paused_for_issue_decision")
+        self.assertEqual(output["issue_intake"]["decision"], "hold")
+        self.assertIn("factory issue-release", output["next_step"]["release_command"])
+        self.assertIn("--issue-redecision-after-release", output["next_step"]["fresh_review_command"])
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_start_reports_long_issue_body_choice_before_triage(self):
+        self.factory.issue_body = "x" * (issue_intake.MAX_SELECTED_BODY_CHARS + 500)
+        with patch("factory.cli._preflight_issue"):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "start",
+                    "--repo",
+                    ".",
+                    "--issue",
+                    "example/repo#9",
+                    "--issue-fixture",
+                    "/tmp/issue.json",
+                    "--through",
+                    "requirements",
+                    "--allow-model-data",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        intake = output["issue_intake"]
+        self.assertEqual(intake["status"], "awaiting_operator_input")
+        self.assertEqual(
+            intake["required_operator_choice"], "additional_bounded_range_or_hold"
+        )
+        self.assertEqual(
+            intake["provenance"]["body_length"],
+            issue_intake.MAX_SELECTED_BODY_CHARS + 500,
+        )
+        self.assertRegex(intake["provenance"]["issue_sha256"], r"^[0-9a-f]{64}$")
+        self.assertFalse(any(call[0] == "respond" for call in self.factory.calls))
 
     def test_start_with_issue_defaults_through_report(self):
         stdout = io.StringIO()
@@ -467,7 +583,7 @@ class CliTests(unittest.TestCase):
             cli._safe_graph_export(duplicate, RUN_ID)
 
         unsupported = self.factory.export_graph(RUN_ID)
-        unsupported["schema_version"] = 3
+        unsupported["schema_version"] = 99
         with self.assertRaisesRegex(ValueError, "unsupported graph schema"):
             cli._safe_graph_export(unsupported, RUN_ID)
 
@@ -536,8 +652,10 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(export_code, 0, export_stderr)
             exported = json.loads(export_stdout)
-            self.assertEqual(exported["graph_schema_version"], 2)
+            self.assertEqual(exported["graph_schema_version"], cli.sources.GRAPH_SCHEMA_VERSION)
             self.assertEqual(exported["revision"], repo.revision)
+            self.assertIn("symbol_graph", exported)
+            self.assertTrue(exported["symbol_graph"]["nodes"])
             self.assertTrue(exported["edges"])
             self.assertTrue(
                 any(
@@ -570,7 +688,7 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(query_code, 0, query_stderr)
             query = json.loads(query_stdout)["query"]
-            self.assertEqual(query["graph_schema_version"], 2)
+            self.assertEqual(query["graph_schema_version"], cli.sources.GRAPH_SCHEMA_VERSION)
             self.assertEqual(
                 query["hits"][0]["edges"][0]["evidence"]["provenance"]["method"],
                 "python-import",
@@ -669,27 +787,52 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("reason_code", review)
 
     def test_serve_emits_json_lifecycle_status(self):
-        code, stdout, _stderr = self.run_cli(
-            ["serve", "--repo", ".", "--run", RUN_ID, "--port", "1234"]
-        )
+        with patch("factory.cli.load_recipe", return_value={"version": 1}):
+            code, stdout, _stderr = self.run_cli(
+                [
+                    "serve",
+                    "--repo",
+                    ".",
+                    "--run",
+                    RUN_ID,
+                    "--recipe",
+                    "/tmp/recipe.json",
+                    "--port",
+                    "1234",
+                ]
+            )
         self.assertEqual(code, 0)
         value = json.loads(stdout)
         self.assertEqual(value["result"]["status"], "stopped")
         self.assertEqual(value["result"]["url"], "http://127.0.0.1:45678")
 
-    def test_self_host_identity_emits_only_the_current_runner_fingerprint(self):
+    def test_self_host_identity_reports_runner_and_safe_python_context(self):
         fingerprint = "a" * 64
+        python_context = {
+            "python_implementation": "cpython",
+            "python_version": "3.14.2",
+            "isolated": True,
+            "no_site": True,
+            "dont_write_bytecode": True,
+            "import_path_sha256": "b" * 64,
+        }
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
+            patch("factory.self_host.is_isolated_runner", return_value=True),
             patch("factory.self_host.runner_sha256", return_value=fingerprint),
+            patch("factory.self_host.runner_environment_summary", return_value=python_context),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
             code = cli.main(["self-host", "identity"])
         self.assertEqual(code, 0)
         self.assertEqual(stderr.getvalue(), "")
-        self.assertEqual(json.loads(stdout.getvalue()), {"runner_sha256": fingerprint})
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {"runner_sha256": fingerprint, "python": python_context},
+        )
+        self.assertNotIn("/Users/", stdout.getvalue())
 
     def test_scoped_cli_passes_grant_by_keyword_and_keeps_recipe_consent(self):
         repo = SimpleNamespace(root=Path("/target/repo"), revision="a" * 40)
@@ -706,6 +849,7 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
+            patch("factory.self_host.is_isolated_runner", return_value=True),
             patch("factory.cli.Repository", return_value=repo),
             patch("factory.cli.load_recipe", return_value=recipe_value),
             patch("factory.self_host.load_grant", return_value=grant),
@@ -755,6 +899,7 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
+            patch("factory.self_host.is_isolated_runner", return_value=True),
             patch("factory.cli.Repository", return_value=repo),
             patch("factory.cli.load_recipe", return_value={"normalized": "fixture"}),
             patch("factory.self_host.load_grant", return_value=grant),

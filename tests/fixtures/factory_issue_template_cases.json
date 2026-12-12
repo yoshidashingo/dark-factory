@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "minimal-complete",
+      "valid": true,
+      "answers": {
+        "target": "Local preview launcher",
+        "current_behavior": "The launcher exits before showing help.",
+        "expected_behavior": "The launcher shows its command usage.",
+        "acceptance_criteria": "Running --help exits zero and prints usage.",
+        "out_of_scope": "No workflow behavior changes.",
+        "source_commit": "未確認",
+        "test_status": "未実施",
+        "test_details": "Run the focused launcher test.",
+        "hold_conditions": "なし"
+      }
+    },
+    {
+      "id": "missing-acceptance-evidence",
+      "valid": false,
+      "answers": {
+        "target": "Local preview launcher",
+        "current_behavior": "The launcher exits before showing help.",
+        "expected_behavior": "The launcher shows its command usage.",
+        "acceptance_criteria": "",
+        "out_of_scope": "No workflow behavior changes.",
+        "source_commit": "未確認",
+        "test_status": "未実施",
+        "test_details": "Run the focused launcher test.",
+        "hold_conditions": "なし"
+      }
+    }
+  ]
+}

@@ -1,41 +1,36 @@
 #!/usr/bin/env python3
-"""Build a deterministic, repo-scoped Codex factory plugin ZIP."""
+"""Build a deterministic Factory ZIP from an explicit, clean Git commit."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import unicodedata
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.11.0"
-DEFAULT_OUTPUT = ROOT / "dist" / f"factory-{VERSION}.zip"
+VERSION = "0.12.0"
+TARGETS = ("codex", "claude-code")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
-PY_MODULES = (
-    "__init__.py",
-    "__main__.py",
-    "agents.py",
-    "branch.py",
-    "cli.py",
-    "preview.py",
-    "sources.py",
-    "self_host.py",
-    "state.py",
-    "workflow.py",
-)
-PACKAGE_PATHS = (
-    ".agents/plugins/marketplace.json",
+CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
+CLAUDE_MARKETPLACE = ".claude-plugin/marketplace.json"
+CODEX_PLUGIN = "plugins/factory/plugin.json"
+CLAUDE_PLUGIN = "plugins/factory/.claude-plugin/plugin.json"
+COMMON_STATIC_PATHS = (
     "README.md",
     "docs/acceptance.md",
+    "docs/delivery.md",
     "docs/verification.md",
     "docs/lean.md",
     "formal/OrderInvariant.lean",
@@ -43,13 +38,11 @@ PACKAGE_PATHS = (
     "formal/lean-toolchain",
     "formal/runtime_order_model.py",
     "tests/test_lean.py",
-    "plugins/factory/plugin.json",
     "plugins/factory/bin/factory",
-    *(f"plugins/factory/factory/{name}" for name in PY_MODULES),
-    *(f"plugins/factory/skills/{skill}/SKILL.md" for skill in SKILLS),
 )
 _INVALID_WINDOWS_CHARS = set('<>:"/\\|?*')
 _RESERVED_DEVICE_STEM = re.compile(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$")
+_FULL_COMMIT = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _DEVELOPER_ABSOLUTE_PATH = re.compile(
     rb"(?:/Users/[A-Za-z0-9._-]+(?:/|$)|/home/[A-Za-z0-9._-]+(?:/|$)|"
     rb"[A-Za-z]:\\Users\\[^\\\s]+(?:\\|$))"
@@ -70,7 +63,25 @@ _SECRET_MARKERS = (
 
 
 class PackageError(ValueError):
-    """Raised when the source tree cannot be packaged safely."""
+    """Raised when a source commit or output archive is invalid."""
+
+
+@dataclass(frozen=True)
+class GitFile:
+    path: str
+    mode: str
+    object_id: str
+
+
+@dataclass(frozen=True)
+class PackageBuild:
+    output: Path
+    provenance: Path
+    files: tuple[str, ...]
+    source_commit: str
+    target: str
+    version: str
+    zip_sha256: str
 
 
 def _windows_path_error(path: str) -> str | None:
@@ -95,6 +106,7 @@ def _collision_key(path: str) -> str:
 
 
 def _check_paths(paths: Iterable[str]) -> None:
+    """Reject unsafe paths, exact duplicates, and case/Unicode path collisions."""
     seen_nodes: dict[str, str] = {}
     terminal_nodes: dict[str, str] = {}
     for path in paths:
@@ -135,61 +147,183 @@ def _check_paths(paths: Iterable[str]) -> None:
                 )
 
 
-def _source_file(relative: str) -> tuple[Path, bytes]:
-    path = ROOT / PurePosixPath(relative)
-    current = ROOT
-    for component in PurePosixPath(relative).parts:
-        current = current / component
-        try:
-            mode = current.lstat().st_mode
-        except OSError as exc:
-            raise PackageError(f"Required package file is missing: {relative}") from exc
-        if stat.S_ISLNK(mode):
-            raise PackageError(f"Symlinks are not allowed in package paths: {relative}")
+def _git(repo_root: Path, *args: str, binary: bool = False) -> bytes | str:
     try:
-        mode = path.lstat().st_mode
-        if not stat.S_ISREG(mode):
-            raise PackageError(f"Package path is not a regular file: {relative}")
-        data = path.read_bytes()
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
     except OSError as exc:
-        raise PackageError(f"Could not read package file: {relative}") from exc
+        raise PackageError("Git is required to build a source-pinned package") from exc
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise PackageError(f"Git command failed: {detail or 'unknown error'}")
+    return result.stdout if binary else result.stdout.decode("utf-8", "strict").strip()
+
+
+def _resolve_commit(repo_root: Path, requested: str) -> str:
+    if not _FULL_COMMIT.fullmatch(requested):
+        raise PackageError("--source-commit must be a full 40- or 64-character commit ID")
+    resolved = str(_git(repo_root, "rev-parse", "--verify", f"{requested}^{{commit}}"))
+    head = str(_git(repo_root, "rev-parse", "--verify", "HEAD^{commit}"))
+    if resolved != requested.lower():
+        raise PackageError("Resolved source commit does not match the full requested commit ID")
+    if resolved != head:
+        raise PackageError("Source commit must equal HEAD; check it out in a clean worktree first")
+    dirty = str(
+        _git(
+            repo_root,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            CODEX_MARKETPLACE,
+            CLAUDE_MARKETPLACE,
+            "plugins/factory",
+            *COMMON_STATIC_PATHS,
+        )
+    )
+    if dirty:
+        raise PackageError("Package inputs differ from HEAD; commit them before packaging")
+    return resolved
+
+
+def _git_tree(repo_root: Path, commit: str) -> dict[str, GitFile]:
+    raw = _git(repo_root, "ls-tree", "-rz", "--full-tree", commit, binary=True)
+    assert isinstance(raw, bytes)
+    files: dict[str, GitFile] = {}
+    for record in raw.split(b"\0"):
+        if not record:
+            continue
+        try:
+            header, path_bytes = record.split(b"\t", 1)
+            mode, object_type, object_id = header.decode("ascii").split(" ")
+            path = path_bytes.decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise PackageError("Git tree contains an invalid package path") from exc
+        if object_type == "blob":
+            files[path] = GitFile(path, mode, object_id)
+    return files
+
+
+def _package_paths(target: str, tree: dict[str, GitFile]) -> tuple[str, ...]:
+    if target not in TARGETS:
+        raise PackageError(f"Unsupported target: {target}")
+    marketplace = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
+    python_files = [
+        path
+        for path in tree
+        if path.startswith("plugins/factory/factory/") and path.endswith(".py")
+    ]
+    skill_files = [
+        path
+        for path in tree
+        if path.startswith("plugins/factory/skills/") and path.endswith("/SKILL.md")
+    ]
+    expected_skills = {f"plugins/factory/skills/{skill}/SKILL.md" for skill in SKILLS}
+    if set(skill_files) != expected_skills:
+        missing = sorted(expected_skills - set(skill_files))
+        extra = sorted(set(skill_files) - expected_skills)
+        raise PackageError(f"Expected exactly six skills; missing={missing}, extra={extra}")
+    if not python_files:
+        raise PackageError("The committed Factory Python package is empty")
+    # The isolated launcher fingerprints plugin.json on both targets, so the
+    # Codex plugin manifest is shared runtime identity metadata. Claude also
+    # receives its native .claude-plugin manifest and marketplace separately.
+    plugin_manifests = (CODEX_PLUGIN, CLAUDE_PLUGIN) if target == "claude-code" else (CODEX_PLUGIN,)
+    paths = (marketplace, *plugin_manifests, *COMMON_STATIC_PATHS, *python_files, *skill_files)
+    _check_paths(paths)
+    missing = sorted(set(paths) - set(tree))
+    if missing:
+        raise PackageError(f"Required package files are missing from Git: {missing}")
+    return tuple(sorted(paths))
+
+
+def _read_blob(repo_root: Path, commit: str, git_file: GitFile) -> bytes:
+    if git_file.mode not in {"100644", "100755"}:
+        raise PackageError(f"Unsupported Git file mode {git_file.mode} for {git_file.path}")
+    try:
+        data = _git(repo_root, "cat-file", "blob", f"{commit}:{git_file.path}", binary=True)
+    except PackageError as exc:
+        raise PackageError(f"Could not read committed package file: {git_file.path}") from exc
+    assert isinstance(data, bytes)
     if _DEVELOPER_ABSOLUTE_PATH.search(data):
-        raise PackageError(f"Developer-specific absolute path found in {relative}")
+        raise PackageError(f"Developer-specific absolute path found in {git_file.path}")
     if any(marker in data for marker in _SECRET_MARKERS):
-        raise PackageError(f"Private-key material found in {relative}")
+        raise PackageError(f"Private-key material found in {git_file.path}")
     if any(pattern.search(data) for pattern in _CREDENTIAL_PATTERNS):
-        raise PackageError(f"Credential-like token found in {relative}")
-    return path, data
+        raise PackageError(f"Credential-like token found in {git_file.path}")
+    return data
+
+
+def _json_object(contents: dict[str, bytes], path: str) -> dict[str, object]:
+    try:
+        value = json.loads(contents[path].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PackageError(f"Manifest is not valid UTF-8 JSON: {path}") from exc
+    if not isinstance(value, dict):
+        raise PackageError(f"Manifest root must be a JSON object: {path}")
+    return value
 
 
 def _validate_manifests(contents: dict[str, bytes]) -> None:
-    try:
-        marketplace = json.loads(contents[".agents/plugins/marketplace.json"].decode("utf-8"))
-        manifest = json.loads(contents["plugins/factory/plugin.json"].decode("utf-8"))
-    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise PackageError("Marketplace or plugin manifest is not valid UTF-8 JSON") from exc
+    codex_marketplace = _json_object(contents, CODEX_MARKETPLACE)
+    codex_manifest = _json_object(contents, CODEX_PLUGIN)
+    claude_marketplace = _json_object(contents, CLAUDE_MARKETPLACE)
+    claude_manifest = _json_object(contents, CLAUDE_PLUGIN)
 
-    if marketplace.get("name") != "dark-factory":
-        raise PackageError("Marketplace name must be dark-factory")
-    plugins = marketplace.get("plugins")
-    if not isinstance(plugins, list) or len(plugins) != 1 or not isinstance(plugins[0], dict):
-        raise PackageError("Marketplace must expose exactly one factory plugin")
-    entry = plugins[0]
-    source = entry.get("source")
+    if codex_marketplace.get("name") != "dark-factory":
+        raise PackageError("Codex marketplace name must be dark-factory")
+    codex_plugins = codex_marketplace.get("plugins")
+    if not isinstance(codex_plugins, list) or len(codex_plugins) != 1 or not isinstance(codex_plugins[0], dict):
+        raise PackageError("Codex marketplace must expose exactly one Factory plugin")
+    codex_entry = codex_plugins[0]
+    codex_source = codex_entry.get("source")
     if (
-        entry.get("name") != "factory"
-        or not isinstance(source, dict)
-        or source.get("source") != "local"
-        or source.get("path") != "./plugins/factory"
+        codex_entry.get("name") != "factory"
+        or not isinstance(codex_source, dict)
+        or codex_source.get("source") != "local"
+        or codex_source.get("path") != "./plugins/factory"
     ):
-        raise PackageError("Marketplace source must point to ./plugins/factory")
+        raise PackageError("Codex marketplace source must point to ./plugins/factory")
     if (
-        manifest.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
-        or manifest.get("name") != "factory"
-        or manifest.get("version") != VERSION
-        or not isinstance(manifest.get("description"), str)
+        codex_manifest.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+        or codex_manifest.get("name") != "factory"
+        or codex_manifest.get("version") != VERSION
+        or not isinstance(codex_manifest.get("description"), str)
+        or not codex_manifest.get("description")
     ):
-        raise PackageError("Plugin manifest identity or version is invalid")
+        raise PackageError("Codex plugin manifest identity or version is invalid")
+
+    if claude_marketplace.get("name") != "dark-factory":
+        raise PackageError("Claude marketplace name must be dark-factory")
+    owner = claude_marketplace.get("owner")
+    claude_plugins = claude_marketplace.get("plugins")
+    if (
+        not isinstance(owner, dict)
+        or not isinstance(owner.get("name"), str)
+        or not owner.get("name")
+        or not isinstance(claude_plugins, list)
+        or len(claude_plugins) != 1
+        or not isinstance(claude_plugins[0], dict)
+    ):
+        raise PackageError("Claude marketplace must have an owner and exactly one Factory plugin")
+    claude_entry = claude_plugins[0]
+    if (
+        claude_entry.get("name") != "factory"
+        or claude_entry.get("source") != "./plugins/factory"
+        or claude_entry.get("version") != VERSION
+    ):
+        raise PackageError("Claude marketplace must use the relative Factory source and current version")
+    if (
+        claude_manifest.get("name") != "factory"
+        or claude_manifest.get("version") != VERSION
+        or not isinstance(claude_manifest.get("description"), str)
+        or not claude_manifest.get("description")
+    ):
+        raise PackageError("Claude plugin manifest identity or version is invalid")
 
     for skill in SKILLS:
         relative = f"plugins/factory/skills/{skill}/SKILL.md"
@@ -202,79 +336,144 @@ def _validate_manifests(contents: dict[str, bytes]) -> None:
             raise PackageError(f"Skill frontmatter is incomplete: {relative}")
 
 
-def _output_path(raw: str | None) -> Path:
-    candidate = Path(raw) if raw is not None else DEFAULT_OUTPUT
-    if not candidate.is_absolute():
-        candidate = Path.cwd() / candidate
-    # Resolve the parent but preserve the final component so an existing final
-    # symlink can be rejected instead of following it.
-    parent = candidate.parent.resolve(strict=False)
-    output = parent / candidate.name
-    if output.suffix.lower() != ".zip":
-        raise PackageError("Output path must end in .zip")
-    if _collision_key(str(output)) in {
-        _collision_key(str((ROOT / PurePosixPath(path)).resolve(strict=False)))
-        for path in PACKAGE_PATHS
-    }:
-        raise PackageError("Output path would overwrite a package input")
+def _canonical_json(value: object) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def provenance_path(output: Path) -> Path:
+    return output.with_suffix(output.suffix + ".provenance.json")
+
+
+def _write_temp(directory: Path, prefix: str, suffix: str, data_writer) -> Path:
     try:
-        if output.is_symlink():
-            raise PackageError("Output path must not be a symlink")
+        fd, name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
+        os.close(fd)
     except OSError as exc:
-        raise PackageError("Output path cannot be inspected") from exc
-    return output
+        raise PackageError("Could not create a temporary package file") from exc
+    path = Path(name)
+    try:
+        data_writer(path)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
-def build(output: Path) -> tuple[str, ...]:
-    _check_paths(PACKAGE_PATHS)
-    contents: dict[str, bytes] = {}
-    for relative in PACKAGE_PATHS:
-        _, data = _source_file(relative)
-        contents[relative] = data
+def build(
+    output: Path,
+    *,
+    source_commit: str,
+    target: str = "codex",
+    repo_root: Path = ROOT,
+) -> PackageBuild:
+    if target not in TARGETS:
+        raise PackageError(f"--target must be one of: {', '.join(TARGETS)}")
+    repo_root = repo_root.resolve()
+    source = _resolve_commit(repo_root, source_commit)
+    tree = _git_tree(repo_root, source)
+    paths = _package_paths(target, tree)
+    contents = {path: _read_blob(repo_root, source, tree[path]) for path in paths}
+    # Check both targets' manifests even though each archive contains only its own.
+    for required in (CODEX_MARKETPLACE, CODEX_PLUGIN, CLAUDE_MARKETPLACE, CLAUDE_PLUGIN):
+        if required not in contents:
+            contents[required] = _read_blob(repo_root, source, tree[required])
     _validate_manifests(contents)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd, temp_name = tempfile.mkstemp(prefix=".factory-package-", suffix=".zip", dir=output.parent)
-        os.close(fd)
-    except OSError as exc:
-        raise PackageError("Could not create temporary archive") from exc
-    temp_path = Path(temp_name)
-    try:
-        with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_STORED, strict_timestamps=True) as archive:
-            for relative in PACKAGE_PATHS:
+    provenance = provenance_path(output)
+    if output.is_symlink() or provenance.is_symlink():
+        raise PackageError("ZIP and provenance output paths must not be symlinks")
+    if output.suffix.lower() != ".zip":
+        raise PackageError("Output path must end in .zip")
+    source_outputs = {
+        _collision_key(str((repo_root / PurePosixPath(path)).resolve(strict=False)))
+        for path in (*paths, CODEX_MARKETPLACE, CLAUDE_MARKETPLACE, CODEX_PLUGIN, CLAUDE_PLUGIN)
+    }
+    if _collision_key(str(output.resolve(strict=False))) in source_outputs:
+        raise PackageError("Output path would overwrite a package input")
+    if _collision_key(str(provenance.resolve(strict=False))) in source_outputs:
+        raise PackageError("Provenance path would overwrite a package input")
+    if _collision_key(str(output.resolve(strict=False))) == _collision_key(str(provenance.resolve(strict=False))):
+        raise PackageError("ZIP and provenance outputs collide")
+
+    def write_zip(path: Path) -> None:
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED, strict_timestamps=True) as archive:
+            for relative in paths:
                 info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
                 info.compress_type = zipfile.ZIP_STORED
-                mode = 0o100755 if relative == "plugins/factory/bin/factory" else 0o100644
+                mode = int(tree[relative].mode, 8)
                 info.external_attr = (mode & 0xFFFF) << 16
                 archive.writestr(info, contents[relative])
-        os.replace(temp_path, output)
+
+    temp_zip = _write_temp(output.parent, ".factory-package-", ".zip", write_zip)
+    temp_provenance: Path | None = None
+    try:
+        zip_bytes = temp_zip.read_bytes()
+        zip_hash = _sha256(zip_bytes)
+        members = [
+            {
+                "path": path,
+                "mode": tree[path].mode,
+                "size": len(contents[path]),
+                "sha256": _sha256(contents[path]),
+            }
+            for path in paths
+        ]
+        metadata = {
+            "schema_version": 1,
+            "target": target,
+            "version": VERSION,
+            "source_commit": source,
+            "zip_sha256": zip_hash,
+            "members": members,
+        }
+        encoded = _canonical_json(metadata)
+        temp_provenance = _write_temp(
+            output.parent,
+            ".factory-provenance-",
+            ".json",
+            lambda path: path.write_bytes(encoded),
+        )
+        os.replace(temp_zip, output)
+        os.replace(temp_provenance, provenance)
         os.chmod(output, 0o644)
+        os.chmod(provenance, 0o644)
     except OSError as exc:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise PackageError("Could not write package archive") from exc
-    return PACKAGE_PATHS
+        temp_zip.unlink(missing_ok=True)
+        if temp_provenance is not None:
+            temp_provenance.unlink(missing_ok=True)
+        raise PackageError("Could not write ZIP and detached provenance") from exc
+    return PackageBuild(output, provenance, paths, source, target, VERSION, zip_hash)
+
+
+def _default_output(target: str) -> Path:
+    safe_target = "claude-code" if target == "claude-code" else "codex"
+    return ROOT / "dist" / f"factory-{VERSION}-{safe_target}.zip"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--output",
-        help=f"ZIP output path (default: dist/factory-{VERSION}.zip under the repository root; relative custom paths use the current directory)",
-    )
+    parser.add_argument("--target", choices=TARGETS, default="codex")
+    parser.add_argument("--source-commit", required=True, help="Full commit ID equal to the clean worktree HEAD")
+    parser.add_argument("--output", help="ZIP output path; a detached .provenance.json file is written beside it")
     args = parser.parse_args(argv)
+    output = Path(args.output) if args.output else _default_output(args.target)
+    if not output.is_absolute():
+        output = Path.cwd() / output
     try:
-        output = _output_path(args.output)
-        files = build(output)
+        result = build(output, target=args.target, source_commit=args.source_commit)
     except (OSError, PackageError) as exc:
         print(f"package_factory: {exc}", file=sys.stderr)
         return 1
-    print(f"Wrote {output}")
-    print(f"Included {len(files)} files")
+    print(f"Wrote {result.output}")
+    print(f"Wrote detached provenance {result.provenance}")
+    print(f"Target {result.target} version {result.version} source {result.source_commit}")
+    print(f"ZIP SHA-256 {result.zip_sha256}; included {len(result.files)} files")
     return 0
 
 

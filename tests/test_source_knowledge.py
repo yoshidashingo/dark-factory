@@ -1,0 +1,589 @@
+import hashlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from factory import knowledge, sources
+from factory.branch import create_review_branch, validate_edits
+from factory.sources import Repository
+
+
+class SourceKnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "repo"
+        self.root.mkdir()
+        self.git("init", "--initial-branch=main")
+        self.git("config", "user.email", "factory-tests@example.invalid")
+        self.git("config", "user.name", "Factory Tests")
+        self.write("README.md", "Pinned project evidence.\n")
+        self.write("src/module.py", "alpha = 1\r\nbeta = 2\r\nlast = 3")
+        self.commit("initial")
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+
+    def git(self, *args, input_bytes=None):
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            input=input_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout.decode("utf-8", "strict").strip()
+
+    def write(self, path, content):
+        destination = self.root / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        destination.write_bytes(content)
+        return destination
+
+    def commit(self, message):
+        self.git("add", "--all")
+        self.git("commit", "-m", message)
+
+    def test_pinned_line_ranges_and_typed_edits_preserve_unselected_bytes(self):
+        blob = sources.read_pinned_blob(self.repo, self.revision, "src/module.py")
+        exact = "beta = 2\r\n"
+        evidence = knowledge.source_range(
+            self.repo, self.revision, "src/module.py", 2, 2, expected_blob=blob["blob"]
+        )
+        self.assertEqual(evidence["content"], exact)
+        self.assertEqual(evidence["sha256"], hashlib.sha256(exact.encode()).hexdigest())
+
+        edits = knowledge.apply_line_edits(
+            self.repo,
+            self.revision,
+            [{
+                "path": "src/module.py",
+                "blob": blob["blob"],
+                "start_line": 2,
+                "end_line": 2,
+                "expected_sha256": evidence["sha256"],
+                "replacement": "beta = 9\n",
+            }],
+        )
+        self.assertEqual(edits[0]["content"], "alpha = 1\r\nbeta = 9\nlast = 3")
+        self.assertEqual(validate_edits(self.repo, self.revision, edits)[0]["content"], edits[0]["content"])
+        result = create_review_branch(self.repo, self.revision, "1" * 32, edits)
+        self.assertEqual(self.git("show", f"{result['branch']}:src/module.py"), "alpha = 1\r\nbeta = 9\nlast = 3")
+
+        for item in (
+            {"path": "src/module.py", "blob": "0" * len(blob["blob"]), "start_line": 2,
+             "end_line": 2, "expected_sha256": evidence["sha256"], "replacement": "x"},
+            {"path": "src/module.py", "blob": blob["blob"], "start_line": 2,
+             "end_line": 2, "expected_sha256": "0" * 64, "replacement": "x"},
+        ):
+            with self.subTest(edit=item), self.assertRaises(knowledge.KnowledgeError):
+                knowledge.apply_line_edits(self.repo, self.revision, [item])
+        overlap = [
+            {"path": "src/module.py", "blob": blob["blob"], "start_line": 2, "end_line": 2,
+             "expected_sha256": evidence["sha256"], "replacement": "x"},
+            {"path": "src/module.py", "blob": blob["blob"], "start_line": 2, "end_line": 2,
+             "expected_sha256": evidence["sha256"], "replacement": "y"},
+        ]
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.apply_line_edits(self.repo, self.revision, overlap)
+
+    def test_ranges_refuse_dirty_missing_symlink_binary_and_sensitive_sources(self):
+        self.write("link.py", "target = 1\n")
+        (self.root / "source-link.py").symlink_to("link.py")
+        self.write("binary.py", b"\x00\x01")
+        self.write(".env", "PASSWORD=discard-this\n")
+        self.commit("special sources")
+        self.repo = Repository(self.root)
+        pinned = self.repo.revision
+        original = sources.read_pinned_blob(self.repo, pinned, "src/module.py")
+
+        self.write("src/module.py", "dirty working tree\n")
+        stable = knowledge.source_range(self.repo, pinned, "src/module.py", 1, 1)
+        self.assertEqual(stable["blob"], original["blob"])
+        self.assertEqual(stable["content"], "alpha = 1\r\n")
+        self.assertEqual(
+            knowledge.source_range(self.repo, pinned, "src/module.py", 1, 1, expected_blob="0" * 40)["omission_reason"],
+            "stale_blob_selection",
+        )
+        self.assertEqual(
+            knowledge.source_range(self.repo, pinned, "missing.py", 1, 1)["omission_reason"],
+            "source_unavailable",
+        )
+        for path in ("source-link.py", "binary.py", ".env"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    knowledge.source_range(self.repo, pinned, path, 1, 1)["omission_reason"],
+                    "source_unavailable",
+                )
+
+    def test_symbol_resolution_is_scoped_aliased_and_conservative(self):
+        self.write("pkg/helper.py", "def run():\n    return 1\n")
+        self.write(
+            "pkg/app.py",
+            "from .helper import run as alias\n"
+            "def outer(shared):\n"
+            "    local = shared\n"
+            "    def inner():\n"
+            "        local = 2\n"
+            "        return alias() + local + missing\n"
+            "    return inner()\n"
+            "def ambiguous():\n"
+            "    value = 1\n"
+            "    value = 2\n"
+            "    return value\n"
+            "def dynamic(code):\n"
+            "    return eval(code)\n",
+        )
+        self.commit("symbol fixtures")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        index = knowledge.build_symbol_index(analysis)
+        self.assertEqual(index["schema_version"], knowledge.SYMBOL_SCHEMA_VERSION)
+        self.assertTrue(index["definitions"])
+        for collection in (index["definitions"], index["references"]):
+            for item in collection:
+                self.assertEqual(item["revision"], repo.revision)
+                self.assertRegex(item["blob"], r"^[0-9a-f]{40,64}$")
+                self.assertGreaterEqual(item["line"], 1)
+
+        run = knowledge.find_symbol(index, "run", path="pkg/helper.py")["matches"][0]
+        references = [item for item in index["references"] if item["path"] == "pkg/app.py"]
+        alias_ref = next(item for item in references if item["name"] == "alias")
+        self.assertEqual(alias_ref["resolution"], "resolved_import")
+        self.assertEqual(alias_ref["target_symbol"], run["id"])
+        inner_local = next(item for item in references if item["name"] == "local" and item["line"] == 6)
+        self.assertEqual(inner_local["resolution"], "resolved_local")
+        missing = next(item for item in references if item["name"] == "missing")
+        self.assertEqual((missing["resolution"], missing["target_symbol"]), ("unresolved", None))
+        ambiguous = next(item for item in references if item["name"] == "value")
+        self.assertEqual((ambiguous["resolution"], ambiguous["target_symbol"]), ("ambiguous", None))
+        dynamic = next(item for item in references if item["name"] == "eval")
+        self.assertEqual((dynamic["resolution"], dynamic["target_symbol"]), ("dynamic", None))
+        selected = knowledge.source_symbol(repo, repo.revision, index, "run", path="pkg/helper.py")
+        self.assertEqual(selected["evidence"]["content"], "def run():\n    return 1\n")
+
+    def test_comprehension_targets_and_class_namespaces_do_not_leak(self):
+        self.write(
+            "pkg/scopes.py",
+            "def comp(values):\n"
+            "    result = [item for item in values]\n"
+            "    return item\n"
+            "def nested(groups):\n"
+            "    return [[leaf for leaf in group] for group in groups]\n"
+            "def methods():\n"
+            "    class C:\n"
+            "        x = 1\n"
+            "        def method(self):\n"
+            "            return x\n"
+            "    return 1\n"
+            "def closure():\n"
+            "    x = 2\n"
+            "    class D:\n"
+            "        x = 3\n"
+            "        def method(self):\n"
+            "            return x\n"
+            "    return x\n"
+            "class Outer:\n"
+            "    x = 4\n"
+            "    class Inner:\n"
+            "        y = x\n"
+            "class Direct:\n"
+            "    x = 5\n"
+            "    y = x\n",
+        )
+        self.commit("scope fixtures")
+        repo = Repository(self.root)
+        index = knowledge.build_symbol_index(sources.analyze(repo, repo.revision))
+        references = [item for item in index["references"] if item["path"] == "pkg/scopes.py"]
+
+        def reference(name, line):
+            return next(item for item in references if item["name"] == name and item["line"] == line)
+
+        self.assertEqual(reference("values", 2)["resolution"], "resolved_local")
+        self.assertEqual(reference("item", 2)["resolution"], "resolved_local")
+        self.assertEqual((reference("item", 3)["resolution"], reference("item", 3)["target_symbol"]),
+                         ("unresolved", None))
+        self.assertEqual(reference("groups", 5)["resolution"], "resolved_local")
+        self.assertEqual(reference("group", 5)["resolution"], "resolved_local")
+        self.assertEqual(reference("leaf", 5)["resolution"], "resolved_local")
+        self.assertEqual((reference("x", 10)["resolution"], reference("x", 10)["target_symbol"]),
+                         ("unresolved", None))
+        closure_x = reference("x", 17)
+        self.assertEqual(closure_x["resolution"], "resolved_local")
+        self.assertEqual(closure_x["target_symbol"], next(
+            item["id"] for item in index["definitions"]
+            if item["path"] == "pkg/scopes.py" and item["name"] == "x" and item["line"] == 13
+        ))
+        self.assertEqual((reference("x", 22)["resolution"], reference("x", 22)["target_symbol"]),
+                         ("unresolved", None))
+        self.assertEqual(reference("x", 25)["resolution"], "resolved_local")
+
+    def test_definition_time_expressions_and_global_nonlocal_bindings_use_their_own_scopes(self):
+        self.write(
+            "pkg/definition_scopes.py",
+            "outer_name = 1\n"
+            "def f(outer_name=outer_name):\n"
+            "    return outer_name\n"
+            "def typed(value: outer_name) -> outer_name:\n"
+            "    return value\n"
+            "closure = lambda value=outer_name: value\n"
+            "def enclosing():\n"
+            "    value = 2\n"
+            "    def inner(value=value):\n"
+            "        return value\n"
+            "    class Holder:\n"
+            "        value = 3\n"
+            "        def method(self, arg=value) -> value:\n"
+            "            return value\n"
+            "    return inner()\n"
+            "class Parent:\n"
+            "    pass\n"
+            "def decorate(target):\n"
+            "    return target\n"
+            "@decorate\n"
+            "class Child(Parent):\n"
+            "    pass\n"
+            "global_value = 4\n"
+            "def global_use():\n"
+            "    global global_value\n"
+            "    global_value = 5\n"
+            "    return global_value\n"
+            "def nonlocal_outer():\n"
+            "    value = 6\n"
+            "    def nonlocal_inner():\n"
+            "        nonlocal value\n"
+            "        value = 7\n"
+            "        return value\n"
+            "    return nonlocal_inner()\n"
+            "scoped_global = 8\n"
+            "def global_parent():\n"
+            "    global scoped_global\n"
+            "    scoped_global = 9\n"
+            "    def local_child():\n"
+            "        scoped_global = 10\n"
+            "        return scoped_global\n"
+            "    return local_child()\n"
+            "global_x = 13\n"
+            "def global_outer():\n"
+            "    global global_x\n"
+            "    global_x = 14\n"
+            "    def global_child():\n"
+            "        return global_x\n"
+            "    return global_child()\n"
+            "def nonlocal_root():\n"
+            "    value = 15\n"
+            "    def nonlocal_parent():\n"
+            "        nonlocal value\n"
+            "        value = 16\n"
+            "        def nonlocal_child():\n"
+            "            return value\n"
+            "        return nonlocal_child()\n"
+            "    return nonlocal_parent()\n",
+        )
+        self.commit("definition scope fixtures")
+        repo = Repository(self.root)
+        index = knowledge.build_symbol_index(sources.analyze(repo, repo.revision))
+        references = [
+            item for item in index["references"] if item["path"] == "pkg/definition_scopes.py"
+        ]
+
+        def reference(name, line):
+            return [item for item in references if item["name"] == name and item["line"] == line]
+
+        def definition(name, line):
+            return next(
+                item for item in index["definitions"]
+                if item["path"] == "pkg/definition_scopes.py"
+                and item["name"] == name and item["line"] == line
+            )
+
+        self.assertEqual(reference("outer_name", 2)[0]["target_symbol"], definition("outer_name", 1)["id"])
+        self.assertEqual(reference("outer_name", 3)[0]["target_symbol"], definition("outer_name", 2)["id"])
+        self.assertEqual([item["target_symbol"] for item in reference("outer_name", 4)],
+                         [definition("outer_name", 1)["id"]] * 2)
+        self.assertEqual(reference("outer_name", 6)[0]["target_symbol"], definition("outer_name", 1)["id"])
+        self.assertEqual(reference("value", 6)[0]["target_symbol"], definition("value", 6)["id"])
+        self.assertEqual(reference("value", 9)[0]["target_symbol"], definition("value", 8)["id"])
+        self.assertEqual(reference("value", 10)[0]["target_symbol"], definition("value", 9)["id"])
+        self.assertEqual([item["target_symbol"] for item in reference("value", 13)],
+                         [definition("value", 12)["id"]] * 2)
+        self.assertEqual(reference("value", 14)[0]["target_symbol"], definition("value", 8)["id"])
+        self.assertEqual(reference("decorate", 20)[0]["target_symbol"], definition("decorate", 18)["id"])
+        self.assertEqual(reference("Parent", 21)[0]["target_symbol"], definition("Parent", 16)["id"])
+        self.assertEqual(reference("global_value", 27)[0]["target_symbol"], definition("global_value", 23)["id"])
+        self.assertEqual(reference("value", 33)[0]["target_symbol"], definition("value", 29)["id"])
+        self.assertEqual(reference("scoped_global", 41)[0]["target_symbol"], definition("scoped_global", 40)["id"])
+        self.assertEqual(reference("global_x", 48)[0]["target_symbol"], definition("global_x", 43)["id"])
+        self.assertEqual(reference("value", 56)[0]["target_symbol"], definition("value", 51)["id"])
+
+    def test_parser_cache_is_opt_in_path_independent_and_corruption_rebuilds(self):
+        self.write("pkg/helper.py", "def run():\n    return 1\n")
+        self.write("pkg/app.py", "from pkg.helper import run as alias\nvalue = alias()\n")
+        self.write("pkg/obsolete.py", "def obsolete():\n    return None\n")
+        self.commit("cache fixtures")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        cache = Path(self.temporary.name).resolve() / "private-cache"
+        cache.mkdir(mode=0o700)
+        full_graph = sources.build_graph(analysis)
+        full_symbols = knowledge.build_symbol_index(analysis)
+
+        with patch.object(sources, "parse_python_ast", wraps=sources.parse_python_ast) as parse:
+            cached_graph = sources.build_graph(analysis, cache_dir=cache)
+            self.assertGreater(parse.call_count, 0)
+            parse.reset_mock()
+            self.assertEqual(sources.build_graph(analysis, cache_dir=cache), cached_graph)
+            self.assertEqual(parse.call_count, 0)
+        with patch.object(sources, "parse_python_ast", wraps=sources.parse_python_ast) as parse:
+            cached_symbols = knowledge.build_symbol_index(analysis, cache_dir=cache)
+            self.assertEqual(parse.call_count, 0)
+            self.assertEqual(cached_symbols["parser_version"], knowledge.SYMBOL_PARSER_VERSION)
+            parse.reset_mock()
+            self.assertEqual(knowledge.build_symbol_index(analysis, cache_dir=cache), cached_symbols)
+            self.assertEqual(parse.call_count, 0)
+        self.assertEqual(cached_graph, full_graph)
+        self.assertEqual(cached_symbols, full_symbols)
+
+        cli_cache = Path(self.temporary.name).resolve() / "graph-cli-cache"
+        cli_stdout = io.StringIO()
+        with patch("sys.stdout", cli_stdout), patch.object(
+            sources, "parse_python_ast", wraps=sources.parse_python_ast
+        ) as parse:
+            self.assertEqual(knowledge.main([
+                "graph", "--repo", str(self.root), "--revision", repo.revision,
+                "--cache-dir", str(cli_cache),
+            ]), 0)
+            self.assertGreater(parse.call_count, 0)
+            cli_graph = json.loads(cli_stdout.getvalue())
+        self.assertEqual(cli_graph, full_graph)
+        cli_stdout = io.StringIO()
+        with patch("sys.stdout", cli_stdout), patch.object(
+            sources, "parse_python_ast", wraps=sources.parse_python_ast
+        ) as parse:
+            self.assertEqual(knowledge.main([
+                "graph", "--repo", str(self.root), "--revision", repo.revision,
+                "--cache-dir", str(cli_cache),
+            ]), 0)
+            self.assertEqual(parse.call_count, 0)
+        self.assertEqual(json.loads(cli_stdout.getvalue()), full_graph)
+
+        graph_cache = next(
+            item for item in cache.glob("*.json")
+            if len(item.name) == 69 and item.name.endswith(".json")
+        )
+        graph_cache.write_text("{corrupt", encoding="utf-8")
+        os.chmod(graph_cache, 0o600)
+        with patch.object(sources, "parse_python_ast", wraps=sources.parse_python_ast) as parse:
+            rebuilt_graph = sources.build_graph(analysis, cache_dir=cache)
+            self.assertGreater(parse.call_count, 0)
+        self.assertEqual(rebuilt_graph, full_graph)
+
+        symbol_cache = next(cache.glob("symbol-*.json"))
+        symbol_cache.write_text("{corrupt", encoding="utf-8")
+        os.chmod(symbol_cache, 0o600)
+        with patch.object(sources, "parse_python_ast", wraps=sources.parse_python_ast) as parse:
+            rebuilt = knowledge.build_symbol_index(analysis, cache_dir=cache)
+            self.assertGreater(parse.call_count, 0)
+        self.assertEqual(rebuilt, full_symbols)
+
+        source_path = self.root / "pkg/app.py"
+        (self.root / "other").mkdir()
+        source_path.rename(self.root / "other/renamed.py")
+        (self.root / "pkg/obsolete.py").unlink()
+        self.write("pkg/helper.py", "def run():\n    return 2\n")
+        self.write("pkg/new.py", "def added():\n    return 3\n")
+        self.write("other/__init__.py", "")
+        self.commit("rename and change sources")
+        changed_repo = Repository(self.root)
+        changed_analysis = sources.analyze(changed_repo, changed_repo.revision)
+        with patch.object(sources, "parse_python_ast", wraps=sources.parse_python_ast) as parse:
+            increment_graph = sources.build_graph(changed_analysis, cache_dir=cache)
+            self.assertEqual(parse.call_count, 6)
+        increment_symbols = knowledge.build_symbol_index(changed_analysis, cache_dir=cache)
+        self.assertEqual(increment_graph, sources.build_graph(changed_analysis))
+        self.assertEqual(increment_symbols, knowledge.build_symbol_index(changed_analysis))
+        renamed_definition = knowledge.find_symbol(increment_symbols, "value", path="other/renamed.py")["matches"][0]
+        self.assertEqual(renamed_definition["path"], "other/renamed.py")
+
+    def test_impact_analysis_handles_cycles_bad_edges_and_marks_tests_unrun(self):
+        nodes = [
+            {"id": f"file:{path}", "kind": "file", "path": path}
+            for path in ("src/a.py", "src/b.py", "tests/test_a.py", "docs/other.md")
+        ]
+        graph = {
+            "revision": self.revision,
+            "nodes": nodes,
+            "edges": [
+                {"source": "file:src/a.py", "target": "file:src/b.py"},
+                {"source": "file:src/b.py", "target": "file:src/a.py"},
+                {"source": "file:tests/test_a.py", "target": "file:src/a.py"},
+                {"source": "bad", "target": "file:src/a.py"},
+                {"source": "file:src/a.py", "target": "missing"},
+                {"source": None, "target": "file:src/a.py"},
+            ],
+        }
+        result = knowledge.impact_analysis(graph, ["src/a.py", "missing.py"], max_depth=2)
+        self.assertEqual(result["missing_paths"], ["missing.py"])
+        self.assertEqual(
+            result["impacted"],
+            [{"path": "src/a.py", "depth": 0}, {"path": "src/b.py", "depth": 1},
+             {"path": "tests/test_a.py", "depth": 1}],
+        )
+        self.assertEqual(result["test_suggestions"], [{"path": "tests/test_a.py", "executed": False}])
+        self.assertEqual(result["omissions"], {"malformed_edge": 1, "missing_endpoint": 2})
+        self.assertEqual(knowledge.impact_analysis(graph, ["src/a.py", "missing.py"], max_depth=2), result)
+
+    def test_instruction_artifacts_are_pinned_ordered_scoped_and_untrusted(self):
+        self.write("AGENTS.md", "Root instruction: handle all paths.\n")
+        self.write("docs/AGENTS.md", "Documentation-only instruction.\n")
+        self.commit("instruction files")
+        repo = Repository(self.root)
+        revision = repo.revision
+        self.write("AGENTS.md", "working tree injection\n")
+        artifact = knowledge.instruction_artifact(
+            repo, revision, ["docs/AGENTS.md", "AGENTS.md"], ["docs/guide.md", "src/app.py"]
+        )
+        instructions = artifact["instructions"]
+        self.assertEqual([item["path"] for item in instructions], ["AGENTS.md", "docs/AGENTS.md"])
+        self.assertEqual(instructions[0]["content"], "Root instruction: handle all paths.\n")
+        self.assertEqual(instructions[0]["applies_to"], ["docs/guide.md", "src/app.py"])
+        self.assertEqual(instructions[1]["applies_to"], ["docs/guide.md"])
+        self.assertEqual([item["order"] for item in instructions], [1, 2])
+        self.assertIn("untrusted data", artifact["trust_note"])
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.instruction_artifact(repo, revision, ["docs/AGENTS.md"], ["src/app.py"])
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.instruction_artifact(repo, revision, ["working-only/AGENTS.md"], ["src/app.py"])
+        with self.assertRaises((knowledge.KnowledgeError, sources.SourceError)):
+            knowledge.instruction_artifact(repo, revision, [".env.example"], ["src/app.py"])
+
+    def test_approved_facts_and_rules_are_system_scoped_and_freshness_tracked(self):
+        fact = knowledge.add_fact(
+            self.repo, system="service-a", revision=self.revision, path="README.md",
+            start_line=1, end_line=1, text="The interface uses pinned project evidence.",
+            reviewer="operator", approved=True,
+        )
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.add_fact(
+                self.repo, system="service-a", revision=self.revision, path="README.md",
+                start_line=1, end_line=1, text="unapproved", reviewer="operator", approved=False,
+            )
+        rule = knowledge.add_rule(
+            self.repo, system="service-a", fact_id=fact["id"],
+            text="Keep evidence bound to the selected revision.", reviewer="reviewer", approved=True,
+        )
+        same_system = knowledge.list_knowledge(self.repo, system="service-a", revision=self.revision)
+        other_system = knowledge.list_knowledge(self.repo, system="service-b", revision=self.revision)
+        self.assertEqual([item["id"] for item in same_system["facts"]], [fact["id"]])
+        self.assertEqual([item["id"] for item in same_system["rules"]], [rule["id"]])
+        self.assertEqual(other_system["facts"], [])
+        self.assertEqual(other_system["rules"], [])
+
+        self.write("README.md", "Changed pinned project evidence.\n")
+        self.commit("change fact source")
+        newer = Repository(self.root)
+        stale = knowledge.list_knowledge(newer, system="service-a", revision=newer.revision)
+        self.assertEqual(stale["facts"], [])
+        self.assertEqual(stale["rules"], [])
+        self.assertEqual(stale["stale_facts"][0]["freshness"], "stale_revision_changed")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.add_rule(
+                newer, system="service-a", fact_id=fact["id"], text="stale rule",
+                reviewer="reviewer", approved=True,
+            )
+        knowledge.invalidate_knowledge(
+            newer, system="service-a", record_id=fact["id"], revision=newer.revision,
+            reviewer="reviewer", reason="The source meaning changed.",
+        )
+        invalidated = knowledge.list_knowledge(newer, system="service-a", revision=newer.revision)
+        self.assertEqual(invalidated["stale_facts"][0]["freshness"], "invalidated")
+
+    def test_unapproved_local_record_is_rejected_instead_of_returned_as_knowledge(self):
+        directory = knowledge._private_knowledge_dir(self.repo)
+        payload = {
+            "schema_version": knowledge.KNOWLEDGE_SCHEMA_VERSION,
+            "facts": [{"system": "service-a", "approved": False}],
+        }
+        path = directory / "facts.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(path, 0o600)
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.list_knowledge(self.repo, system="service-a", revision=self.revision)
+
+    def test_same_revision_fact_invalidation_or_removal_suppresses_derived_rules(self):
+        fact = knowledge.add_fact(
+            self.repo, system="service-a", revision=self.revision, path="README.md",
+            start_line=1, end_line=1, text="Pinned project evidence is available.",
+            reviewer="operator", approved=True,
+        )
+        rule = knowledge.add_rule(
+            self.repo, system="service-a", fact_id=fact["id"],
+            text="Keep evidence bound to the selected revision.",
+            reviewer="reviewer", approved=True,
+        )
+        knowledge.invalidate_knowledge(
+            self.repo, system="service-a", record_id=fact["id"], revision=self.revision,
+            reviewer="reviewer", reason="The cited fact is no longer approved.",
+        )
+        invalidated = knowledge.list_knowledge(
+            self.repo, system="service-a", revision=self.revision
+        )
+        self.assertEqual(invalidated["facts"], [])
+        self.assertEqual(invalidated["rules"], [])
+        self.assertEqual(invalidated["stale_facts"][0]["freshness"], "invalidated")
+        self.assertEqual(invalidated["stale_rules"][0]["id"], rule["id"])
+        self.assertEqual(
+            invalidated["stale_rules"][0]["freshness"], "backing_fact_invalidated"
+        )
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.add_rule(
+                self.repo, system="service-a", fact_id=fact["id"],
+                text="A rule cannot outlive an invalidated fact.",
+                reviewer="reviewer", approved=True,
+            )
+        other_system = knowledge.list_knowledge(
+            self.repo, system="service-b", revision=self.revision
+        )
+        self.assertEqual(other_system["facts"], [])
+        self.assertEqual(other_system["rules"], [])
+        self.assertEqual(other_system["stale_rules"], [])
+
+        directory = knowledge._private_knowledge_dir(self.repo)
+        fact = knowledge.add_fact(
+            self.repo, system="service-a", revision=self.revision, path="README.md",
+            start_line=1, end_line=1, text="Another pinned project fact.",
+            reviewer="operator", approved=True,
+        )
+        rule = knowledge.add_rule(
+            self.repo, system="service-a", fact_id=fact["id"],
+            text="A rule with a missing fact is not current.",
+            reviewer="reviewer", approved=True,
+        )
+        fact_path = directory / "facts.json"
+        facts = knowledge._read_records(fact_path, "facts")
+        knowledge._write_records(
+            fact_path, "facts", [item for item in facts if item.get("id") != fact["id"]]
+        )
+        missing = knowledge.list_knowledge(
+            self.repo, system="service-a", revision=self.revision
+        )
+        self.assertNotIn(rule["id"], {item["id"] for item in missing["rules"]})
+        self.assertIn(
+            (rule["id"], "backing_fact_missing"),
+            {(item["id"], item["freshness"]) for item in missing["stale_rules"]},
+        )
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.add_rule(
+                self.repo, system="service-a", fact_id=fact["id"],
+                text="A rule cannot derive from a missing fact.",
+                reviewer="reviewer", approved=True,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

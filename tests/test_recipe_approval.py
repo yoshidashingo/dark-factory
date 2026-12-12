@@ -183,6 +183,10 @@ class RecipeApprovalTests(unittest.TestCase):
         }
 
     def approved_spec(self, factory):
+        # Recipe binding is the subject of these unit tests; issue adoption is
+        # covered by the issue-intake workflow tests.
+        factory._require_issue_adopted = lambda _run_id, _state: {}
+        factory._issue_intake_context = lambda _run_id, _issue: None
         state = self.factory_state()
         artifact = factory._spec(state)
         review = factory._review("spec", artifact, state, state["run_id"])
@@ -264,6 +268,8 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(original.recipe_digest, resumed.recipe_digest)
         state = self.preview_state(approved)
         omitted_recipe_caller = Factory(self.repo, _Agents(), None)
+        omitted_recipe_caller._require_issue_adopted = lambda _run_id, _state: {}
+        omitted_recipe_caller._issue_intake_context = lambda _run_id, _issue: None
         with self.assertRaisesRegex(WorkflowError, "recipe bound to the approved specification"):
             omitted_recipe_caller._implement(state, state["run_id"])
         self.assertEqual(omitted_recipe_caller.agents.calls, [])
@@ -331,6 +337,8 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(unevaluated["criteria"][0]["check_ids"], [])
 
         configured = Factory(self.repo, _Agents(), recipe())
+        configured._require_issue_adopted = lambda _run_id, _state: {}
+        configured._issue_intake_context = lambda _run_id, _issue: None
         state = self.preview_state(unevaluated)
         self.assert_preview_effects_not_reached(configured, state)
         with self.assertRaisesRegex(WorkflowError, "acceptance mapping is unevaluated"):

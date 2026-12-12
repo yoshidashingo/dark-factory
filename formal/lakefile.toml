@@ -1,0 +1,13 @@
+name = "FactoryFormal"
+defaultTargets = ["FactoryFormal"]
+
+[[lean_lib]]
+name = "FactoryFormal"
+roots = [
+  "OrderModel",
+  "OrderInvariant",
+  "RecipeApproval",
+  "ReviewVerdicts",
+  "SelfHostPolicy",
+  "StageGate",
+]

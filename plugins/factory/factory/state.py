@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
+import threading
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -24,13 +28,23 @@ STAGES = (
     "verify",
     "report",
 )
+MAX_STAGE_ATTEMPTS = 3
+RETRY_REASON_CODES = frozenset(
+    {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
+)
 
 FAILURE_CLASS_CODES = frozenset(
     {
         "model_timeout",
         "response_contract",
         "edit_rejected",
+        "control_path",
+        "sensitive_path",
+        "git_index_rejected",
+        "git_tree_mismatch",
         "preview_start_failed",
+        "blocked_artifact_replay",
+        "retry_reason_required",
         "unknown_check_id",
         "unknown",
     }
@@ -60,6 +74,8 @@ _SELF_HOST_SCHEMA_VERSION = 2
 _DB_NAME = "state.sqlite3"
 _BUSY_TIMEOUT_MS = 30_000
 _MAX_CAUSE_LENGTH = 1_000
+_STAGE_LEASE_SECONDS = 180
+_STAGE_HEARTBEAT_SECONDS = 30
 _MAX_REVIEW_IDS = 10
 # Current maximum is 133: 100 configured checks, 20 acceptance criteria,
 # 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
@@ -76,6 +92,21 @@ _REVIEW_HISTORY_FIELDS = frozenset(
         "feedback_ids",
         "failed_check_ids",
         "emitted_check_ids",
+    }
+)
+_REVIEW_HISTORY_EXTENDED_FIELDS = frozenset({"feedback_status", "feedback_registry"})
+_FEEDBACK_PROVENANCE_CODES = frozenset(
+    {
+        "approved_acceptance",
+        "approved_requirement",
+        "candidate_acceptance",
+        "candidate_edit",
+        "candidate_requirement",
+        "deterministic_check",
+        "pinned_graph",
+        "pinned_source",
+        "reviewed_edit",
+        "operator_recipe",
     }
 )
 _REVIEW_METADATA_MARKERS = frozenset(
@@ -102,6 +133,144 @@ class StateError(ValueError):
     """Raised when a run state is invalid or a stage gate is not satisfied."""
 
 
+class BlockedArtifactReplayError(StateError):
+    """Raised when an earlier terminal BLOCK covers the same stable artifact."""
+
+    factory_failure_class = "blocked_artifact_replay"
+
+    def __init__(self, artifact_digest: str, stable_digest: str):
+        super().__init__("The same stage artifact was already blocked; start a fresh run or change it")
+        self.factory_artifact_sha256 = artifact_digest
+        self.factory_stable_artifact_sha256 = stable_digest
+
+
+class RetryReasonRequiredError(StateError):
+    """Raised when a changed artifact is retried without an operator reason."""
+
+    factory_failure_class = "retry_reason_required"
+
+    def __init__(self, artifact_digest: str, stable_digest: str):
+        super().__init__("A fixed operator retry reason is required after a BLOCK")
+        self.factory_artifact_sha256 = artifact_digest
+        self.factory_stable_artifact_sha256 = stable_digest
+
+
+_LOCAL_STAGE_LOCKS: dict[Path, threading.Lock] = {}
+_LOCAL_STAGE_LOCKS_GUARD = threading.Lock()
+
+
+class _RunFileLock:
+    """Cross-process run lock paired with a same-process thread lock."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.local: threading.Lock | None = None
+        self.descriptor: int | None = None
+        with _LOCAL_STAGE_LOCKS_GUARD:
+            self.local = _LOCAL_STAGE_LOCKS.setdefault(path, threading.Lock())
+
+    def __enter__(self) -> "_RunFileLock":
+        assert self.local is not None
+        if not self.local.acquire(timeout=_BUSY_TIMEOUT_MS / 1_000):
+            raise StateError("Another stage attempt already owns this run")
+        try:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            self.descriptor = os.open(self.path, flags, 0o600)
+            info = os.fstat(self.descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise StateError("Run ownership lock is invalid")
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(self.descriptor, 0, os.SEEK_SET)
+                if os.fstat(self.descriptor).st_size == 0:
+                    os.write(self.descriptor, b"0")
+                    os.lseek(self.descriptor, 0, os.SEEK_SET)
+                deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1_000
+                while True:
+                    try:
+                        msvcrt.locking(self.descriptor, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.025)
+            else:
+                import fcntl
+
+                deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1_000
+                while True:
+                    try:
+                        fcntl.flock(self.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.025)
+            return self
+        except (BlockingIOError, OSError) as exc:
+            self._close()
+            raise StateError("Another stage attempt already owns this run") from exc
+        except Exception:
+            self._close()
+            raise
+
+    def _close(self) -> None:
+        if self.descriptor is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(self.descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(self.descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self.descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.descriptor)
+            except OSError:
+                pass
+            self.descriptor = None
+        if self.local is not None and self.local.locked():
+            self.local.release()
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self._close()
+
+
+class _LeaseHeartbeat:
+    """Renew an attempt lease while its callbacks run outside SQLite locks."""
+
+    def __init__(self, store: "Store", run_id: str, stage: str, token: str):
+        self.store = store
+        self.run_id = run_id
+        self.stage = stage
+        self.token = token
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self) -> "_LeaseHeartbeat":
+        self.thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self.stopped.wait(_STAGE_HEARTBEAT_SECONDS):
+            try:
+                self.store._renew_attempt(self.run_id, self.stage, self.token)
+            except Exception:
+                # Finalization still checks the fencing token. A heartbeat failure
+                # cannot grant a second process ownership while the OS lock is held.
+                return
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.stopped.set()
+        self.thread.join(timeout=_STAGE_HEARTBEAT_SECONDS + 1)
+
+
 def _json_text(value: Any, *, sort_keys: bool) -> str:
     try:
         return json.dumps(
@@ -121,6 +290,41 @@ def _json_bytes(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
+_VOLATILE_ARTIFACT_KEYS = frozenset(
+    {
+        "agent",
+        "created_at",
+        "docker_context",
+        "elapsed_ms",
+        "observed_url",
+        "preview_auth",
+        "request_settings",
+        "runtime",
+        "session_id",
+        "snapshot_path",
+        "timestamp",
+        "updated_at",
+    }
+)
+
+
+def _stable_artifact_digest(value: Any) -> str:
+    """Hash artifact substance while excluding known execution metadata."""
+    return _digest(_stable_artifact_value(value))
+
+
+def _stable_artifact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _stable_artifact_value(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_ARTIFACT_KEYS
+        }
+    if isinstance(value, list):
+        return [_stable_artifact_value(item) for item in value]
+    return value
 
 
 def _copy_json(value: Any) -> Any:
@@ -144,6 +348,10 @@ def _cause(exc: BaseException) -> dict[str, str]:
 def _failure_class(exc: BaseException) -> str:
     """Return only a trusted fixed classification carried by a typed error."""
     value = getattr(type(exc), "factory_failure_class", None)
+    if not isinstance(value, str):
+        value = getattr(exc, "factory_failure_class", None)
+    if not isinstance(value, str):
+        value = getattr(exc, "reason_code", None)
     return value if isinstance(value, str) and value in FAILURE_CLASS_CODES else "unknown"
 
 
@@ -206,6 +414,31 @@ def _bounded_check_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) 
     if any(not isinstance(item, str) or not _REVIEW_CHECK_ID_RE.fullmatch(item) for item in value):
         raise StateError(f"{label} contains an invalid check ID")
     return list(value)
+
+
+def _feedback_registry_record(value: Any, stage: str) -> list[dict[str, str]]:
+    if not isinstance(value, list) or len(value) > MAX_REVIEW_CHECK_IDS:
+        raise StateError(f"Feedback registry is invalid for stage {stage}")
+    result: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"id", "provenance"}
+            or not isinstance(item.get("id"), str)
+            or not _REVIEW_CHECK_ID_RE.fullmatch(item["id"])
+            or not isinstance(item.get("provenance"), str)
+            or item["provenance"] not in _FEEDBACK_PROVENANCE_CODES
+        ):
+            raise StateError(f"Feedback registry entry is invalid for stage {stage}")
+        pair = (item["id"], item["provenance"])
+        if pair in seen:
+            raise StateError(f"Feedback registry contains duplicates for stage {stage}")
+        seen.add(pair)
+        result.append({"id": pair[0], "provenance": pair[1]})
+    if result != sorted(result, key=lambda entry: (entry["id"], entry["provenance"])):
+        raise StateError(f"Feedback registry is not normalized for stage {stage}")
+    return result
 
 
 def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
@@ -272,7 +505,7 @@ def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
     )
     if review_feedback_ids != expected_feedback_ids:
         raise StateError("Review attempt feedback IDs are inconsistent")
-    return {
+    result = {
         "reviewer_verdict": reviewer_verdict,
         "checks_verdict": checks_verdict,
         "stop_source": stop_source,
@@ -281,6 +514,36 @@ def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
         "failed_check_ids": failed_check_ids,
         "emitted_check_ids": emitted_check_ids,
     }
+    extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(review)
+    if extended:
+        if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
+            raise StateError("Review feedback evidence metadata is incomplete")
+        registry = _feedback_registry_record(review["feedback_registry"], "review")
+        feedback_status = review["feedback_status"]
+        if feedback_status not in {"identified", "unidentified", "not_applicable"}:
+            raise StateError("Review feedback evidence status is invalid")
+        combined_feedback = (
+            failed_check_ids if reviewer_verdict == "PASS" else reviewer_feedback_ids
+        )
+        registry_ids = {item["id"] for item in registry}
+        expected_status = (
+            "not_applicable"
+            if stop_source == "none"
+            else (
+                "identified"
+                if combined_feedback and all(item in registry_ids for item in combined_feedback)
+                else "unidentified"
+            )
+        )
+        if feedback_status != expected_status:
+            raise StateError("Review feedback evidence is not in the approved registry")
+        result.update(
+            {
+                "feedback_status": feedback_status,
+                "feedback_registry": registry,
+            }
+        )
+    return result
 
 
 def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
@@ -328,6 +591,24 @@ def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
         raise StateError(f"Invalid emitted check IDs for stage {stage}")
     if (entry.get("status") == "passed") != (stop_source == "none"):
         raise StateError(f"Review attempt status is inconsistent for stage {stage}")
+    extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(entry)
+    if extended:
+        if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
+            raise StateError(f"Review feedback evidence metadata is incomplete for stage {stage}")
+        registry = _feedback_registry_record(entry["feedback_registry"], stage)
+        combined_feedback = failed_ids if reviewer_verdict == "PASS" else feedback_ids
+        registry_ids = {item["id"] for item in registry}
+        expected_status = (
+            "not_applicable"
+            if stop_source == "none"
+            else (
+                "identified"
+                if combined_feedback and all(item in registry_ids for item in combined_feedback)
+                else "unidentified"
+            )
+        )
+        if entry.get("feedback_status") != expected_status:
+            raise StateError(f"Review feedback evidence is not in the registry for stage {stage}")
     return True
 
 
@@ -451,6 +732,8 @@ class Store:
                 "checks": {},
                 "reviews": {},
                 "evidence": [],
+                "approval_requirements": [],
+                "operator_approvals": {},
             }
             if scope is not None:
                 state["self_host_scope"] = scope
@@ -548,6 +831,80 @@ class Store:
         self._verify_passed_stage(state, stage)
         return _copy_json(state["stages"][stage]["artifact"])
 
+    def require_operator_approval(self, run_id: str, stage: str) -> dict[str, Any]:
+        """Require an explicit operator action before this passed stage is consumed."""
+        if stage not in STAGES:
+            raise StateError(f"Unknown stage: {stage!r}")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                requirements = state.setdefault("approval_requirements", [])
+                approvals = state.setdefault("operator_approvals", {})
+                if stage not in requirements:
+                    requirements.append(stage)
+                    requirements.sort(key=STAGES.index)
+                    # Existing approval data is retained as stale evidence only;
+                    # the exact current chain is checked at every use.
+                    self._write_state(db, state)
+                db.commit()
+                return state
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def approve_stage(self, run_id: str, stage: str) -> dict[str, Any]:
+        """Record a trusted operator approval for one reviewed artifact chain."""
+        if stage not in STAGES:
+            raise StateError(f"Unknown stage: {stage!r}")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                if stage not in state.get("approval_requirements", []):
+                    raise StateError("Operator approval is not required for this stage")
+                for prior_stage in STAGES[: STAGES.index(stage)]:
+                    self._verify_passed_stage(state, prior_stage)
+                self._verify_passed_stage(state, stage, enforce_approval=False)
+                record = state["stages"][stage]
+                approval = {
+                    "stage": stage,
+                    "artifact_sha256": record["artifact_sha256"],
+                    "review_sha256": record["review_sha256"],
+                    "prerequisites": dict(record["prerequisites"]),
+                    "approved_at_ms": int(time.time() * 1_000),
+                }
+                state.setdefault("operator_approvals", {})[stage] = approval
+                self._write_state(db, state)
+                db.commit()
+                return state
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    @staticmethod
+    def operator_approval_status(state: dict[str, Any], stage: str) -> str:
+        """Return a bounded approval state after comparing the current chain."""
+        if stage not in state.get("approval_requirements", []):
+            return "not_required"
+        approval = state.get("operator_approvals", {}).get(stage)
+        record = state.get("stages", {}).get(stage)
+        if not isinstance(approval, dict) or not isinstance(record, dict):
+            return "pending"
+        expected = {
+            "stage": stage,
+            "artifact_sha256": record.get("artifact_sha256"),
+            "review_sha256": record.get("review_sha256"),
+            "prerequisites": record.get("prerequisites"),
+        }
+        if any(approval.get(key) != value for key, value in expected.items()):
+            return "stale"
+        return "approved"
+
     def run_stage(
         self,
         run_id: str,
@@ -556,99 +913,609 @@ class Store:
         review: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
         *,
         self_host: dict[str, Any] | None = None,
+        runtime_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        event_sink: Callable[[dict[str, Any]], Any] | None = None,
+        retry_reason: str | None = None,
     ) -> dict[str, Any]:
-        """Run one gated stage; same-run workers serialize for the full callback."""
+        """Run one gated stage with a durable attempt record and fenced ownership."""
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
         if not callable(produce) or not callable(review):
             raise StateError("produce and review must be callable")
+        if runtime_provider is not None and not callable(runtime_provider):
+            raise StateError("runtime_provider must be callable")
+        if event_sink is not None and not callable(event_sink):
+            raise StateError("event_sink must be callable")
+        if retry_reason is not None and retry_reason not in RETRY_REASON_CODES:
+            raise StateError("retry_reason must use a fixed operator reason code")
 
         index = STAGES.index(stage)
-        with closing(self._connect(run_id)) as db:
-            # SQLite drops this lock when the process exits, including a hard exit.
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                state = self._read_state(db, run_id)
-                self._validate_state(state, run_id)
-                self._check_self_host_scope(state, self_host)
-                stage_state = state["stages"][stage]
-
-                if stage_state["status"] == "passed":
-                    self._verify_passed_stage(state, stage)
-                    artifact = _copy_json(stage_state["artifact"])
-                    db.commit()
-                    return artifact
-
+        lock_path = self.run_dir(run_id) / "stage.lock"
+        token = uuid.uuid4().hex
+        token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        with _RunFileLock(lock_path):
+            with closing(self._connect(run_id)) as db:
+                db.execute("BEGIN IMMEDIATE")
                 try:
-                    prerequisites = self._prerequisite_digests(state, index)
-                    if index >= STAGES.index("requirements") and state["issue"] is None:
-                        raise StateError("An issue must be bound before requirements")
-                except StateError as exc:
-                    self._record_failure(state, stage, exc)
+                    state = self._read_state(db, run_id)
+                    self._validate_state(state, run_id)
+                    self._check_self_host_scope(state, self_host)
+                    stage_state = state["stages"][stage]
+
+                    if stage_state["status"] == "passed":
+                        self._verify_passed_stage(state, stage)
+                        artifact = _copy_json(stage_state["artifact"])
+                        db.commit()
+                        return artifact
+
+                    if stage_state["status"] == "running":
+                        self._mark_interrupted(state, stage, "orphaned_process")
+
+                    if stage_state["attempts"] >= MAX_STAGE_ATTEMPTS:
+                        if stage_state["status"] == "interrupted":
+                            self._write_state(db, state)
+                            db.commit()
+                        raise StateError(
+                            f"Stage {stage} exhausted its {MAX_STAGE_ATTEMPTS}-attempt budget; start a fresh run"
+                        )
+
+                    try:
+                        prerequisites = self._prerequisite_digests(state, index)
+                        if index >= STAGES.index("requirements") and state["issue"] is None:
+                            raise StateError("An issue must be bound before requirements")
+                    except StateError as exc:
+                        self._record_failure(state, stage, exc)
+                        self._write_state(db, state)
+                        db.commit()
+                        self._emit_event(event_sink, run_id, stage, state["stages"][stage]["attempts"], "failed")
+                        raise
+
+                    callback_state = _copy_json(state)
+                    attempt = self._begin_attempt(
+                        state,
+                        stage,
+                        token,
+                        token_digest,
+                        prerequisites,
+                    )
                     self._write_state(db, state)
                     db.commit()
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
                     raise
 
-                callback_state = _copy_json(state)
+            self._emit_event(event_sink, run_id, stage, attempt, "started")
+            with _LeaseHeartbeat(self, run_id, stage, token):
+                artifact: dict[str, Any] | None = None
+                artifact_digest: str | None = None
+                stable_digest: str | None = None
+                regeneration: dict[str, Any] | None = None
                 try:
                     artifact = self._artifact(produce(_copy_json(callback_state)))
+                    artifact_digest = _digest(artifact)
+                    stable_digest = _stable_artifact_digest(artifact)
+                    blocked_artifacts = self._blocked_artifacts(callback_state, stage)
+                    prior_block = blocked_artifacts[-1] if blocked_artifacts else None
+                    if prior_block is not None:
+                        if any(
+                            item.get("artifact_stable_sha256") == stable_digest
+                            or (
+                                item.get("artifact_stable_sha256") is None
+                                and item.get("artifact_sha256") == artifact_digest
+                            )
+                            for item in blocked_artifacts
+                        ):
+                            raise BlockedArtifactReplayError(artifact_digest, stable_digest)
+                        if retry_reason is None:
+                            raise RetryReasonRequiredError(artifact_digest, stable_digest)
+                        if (
+                            retry_reason == "review_feedback_applied"
+                            and not (
+                                prior_block.get("feedback_ids")
+                                or prior_block.get("failed_check_ids")
+                            )
+                        ):
+                            raise RetryReasonRequiredError(artifact_digest, stable_digest)
+                        regeneration = {
+                            "prior_block_attempt": prior_block["attempt"],
+                            "prior_review_sha256": prior_block["review_sha256"],
+                            "prior_artifact_sha256": prior_block["artifact_sha256"],
+                            "prior_artifact_stable_sha256": prior_block.get("artifact_stable_sha256"),
+                            "artifact_sha256": artifact_digest,
+                            "artifact_stable_sha256": stable_digest,
+                            "reason_code": retry_reason,
+                        }
+                    self._record_candidate_identity(
+                        run_id,
+                        stage,
+                        token,
+                        artifact_digest,
+                        stable_digest,
+                        regeneration,
+                    )
                     review_state = self._review(
                         review(_copy_json(artifact), _copy_json(callback_state)),
                         artifact,
                     )
                     review_attempt = _review_attempt_record(review_state)
-                except Exception as exc:
-                    self._record_failure(state, stage, exc)
-                    self._write_state(db, state)
-                    db.commit()
+                except BaseException as exc:
+                    runtime_records = self._runtime_records(runtime_provider, stage)
+                    interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
+                    self._finalize_failed_attempt(
+                        run_id,
+                        stage,
+                        token,
+                        exc,
+                        runtime_records,
+                        interrupted=interrupted,
+                        artifact_digest=artifact_digest,
+                        stable_digest=stable_digest,
+                        regeneration=regeneration,
+                    )
+                    state = self.load(run_id)
+                    terminal = state["stages"][stage]["status"]
+                    self._emit_event(
+                        event_sink,
+                        run_id,
+                        stage,
+                        attempt,
+                        "failed" if terminal == "interrupted" else terminal,
+                    )
+                    if interrupted:
+                        raise
                     if isinstance(exc, StateError):
                         raise
                     raise StateError(f"Stage {stage} failed: {_cause(exc)['message']}") from exc
 
-                artifact_digest = _digest(artifact)
-                review_digest = _digest(review_state)
-                evidence_record = {
-                    "stage": stage,
-                    "attempt": stage_state["attempts"] + 1,
-                    "session_id": review_state["session_id"],
-                    "items": list(review_state["evidence"]),
-                }
-                if review_state["verdict"] == "BLOCK":
-                    reason = str(review_state.get("reason", "Review blocked this stage"))
-                    blocked = StateError(reason[:_MAX_CAUSE_LENGTH])
-                    self._record_attempt(
-                        state,
-                        stage,
-                        "blocked",
-                        cause=_cause(blocked),
-                        artifact_sha256=artifact_digest,
-                        review_sha256=review_digest,
-                        prerequisites=prerequisites,
-                        review_attempt=review_attempt,
-                    )
-                    state["checks"][stage] = _copy_json(review_state.get("checks", []))
-                    state["reviews"][stage] = review_state
-                    state["evidence"].append(evidence_record)
-                    self._write_state(db, state)
-                    db.commit()
-                    raise StateError(f"Stage {stage} blocked by review: {reason}")
+            runtime_records = self._runtime_records(runtime_provider, stage)
+            assert artifact is not None and artifact_digest is not None and stable_digest is not None
+            review_digest = _digest(review_state)
+            evidence_record = {
+                "stage": stage,
+                "attempt": attempt,
+                "session_id": review_state["session_id"],
+                "items": list(review_state["evidence"]),
+            }
+            blocked = review_state["verdict"] == "BLOCK"
+            self._finalize_reviewed_attempt(
+                run_id,
+                stage,
+                token,
+                artifact,
+                review_state,
+                review_attempt,
+                artifact_digest,
+                stable_digest,
+                review_digest,
+                prerequisites,
+                runtime_records,
+                evidence_record,
+                regeneration,
+            )
+            self._emit_event(
+                event_sink,
+                run_id,
+                stage,
+                attempt,
+                "blocked" if blocked else "passed",
+            )
+            if blocked:
+                raise StateError(f"Stage {stage} blocked by review")
+            return _copy_json(artifact)
 
-                self._record_attempt(
-                    state,
-                    stage,
-                    "passed",
-                    artifact=artifact,
-                    artifact_sha256=artifact_digest,
-                    review_sha256=review_digest,
-                    prerequisites=prerequisites,
-                    review_attempt=review_attempt,
+    @staticmethod
+    def _runtime_records(
+        provider: Callable[[], list[dict[str, Any]]] | None, stage: str
+    ) -> list[dict[str, Any]]:
+        if provider is None:
+            return []
+        try:
+            from .runtime_profile import project_call_records
+
+            value = provider()
+            return project_call_records(value, stage=stage)
+        except Exception:
+            return []
+
+    @staticmethod
+    def _emit_event(
+        sink: Callable[[dict[str, Any]], Any] | None,
+        run_id: str,
+        stage: str,
+        attempt: int,
+        status: str,
+    ) -> None:
+        if sink is None:
+            return
+        try:
+            from .events import make_event
+
+            sink(make_event(run_id, stage, attempt, status))
+        except Exception:
+            # Optional operational output must not change any stage gate.
+            return
+
+    def _begin_attempt(
+        self,
+        state: dict[str, Any],
+        stage: str,
+        token: str,
+        token_digest: str,
+        prerequisites: dict[str, str],
+    ) -> int:
+        record = state["stages"][stage]
+        attempt = record["attempts"] + 1
+        started_at_ms = int(time.time() * 1_000)
+        history = list(record["history"])
+        entry: dict[str, Any] = {
+            "attempt": attempt,
+            "status": "running",
+            "started_at_ms": started_at_ms,
+            "token_sha256": token_digest,
+            "prerequisites": prerequisites,
+        }
+        prior_block = self._latest_block_feedback(state, stage)
+        if prior_block is not None:
+            entry["prior_block"] = prior_block
+        history.append(entry)
+        state["checks"].pop(stage, None)
+        state["reviews"].pop(stage, None)
+        record.clear()
+        record.update(
+            {
+                "status": "running",
+                "attempts": attempt,
+                "history": history,
+                "active_lease": {
+                    "token": token,
+                    "token_sha256": token_digest,
+                    "owner_pid": os.getpid(),
+                    "started_at_ms": started_at_ms,
+                    "expires_at_ms": started_at_ms + _STAGE_LEASE_SECONDS * 1_000,
+                },
+            }
+        )
+        return attempt
+
+    @staticmethod
+    def _latest_block_feedback(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
+        record = state.get("stages", {}).get(stage)
+        history = record.get("history") if isinstance(record, dict) else None
+        if not isinstance(history, list):
+            return None
+        latest = history[-1] if history and isinstance(history[-1], dict) else None
+        review = state.get("reviews", {}).get(stage)
+        if (
+            isinstance(latest, dict)
+            and latest.get("status") == "blocked"
+            and isinstance(review, dict)
+            and review.get("verdict") == "BLOCK"
+            and latest.get("review_sha256") == _digest(review)
+        ):
+            feedback = review.get("feedback_ids", [])
+            failed_ids = [
+                item.get("id")
+                for item in review.get("checks", [])
+                if isinstance(item, dict)
+                and item.get("passed") is False
+                and isinstance(item.get("id"), str)
+                and _REVIEW_CHECK_ID_RE.fullmatch(item["id"])
+            ][:10]
+            return {
+                "attempt": latest["attempt"],
+                "review_sha256": latest["review_sha256"],
+                "reason_code": review.get("reason_code", "other"),
+                "feedback_ids": (
+                    [
+                        item for item in failed_ids
+                    ]
+                    if review.get("reviewer_verdict") == "PASS"
+                    else list(feedback) if isinstance(feedback, list) else []
+                ),
+                "failed_check_ids": [
+                    item for item in failed_ids
+                ],
+                "feedback_status": review.get("feedback_status", "unidentified" if not feedback else "identified"),
+                "feedback_evidence": Store._feedback_evidence(
+                    review.get("feedback_registry", []),
+                    feedback if isinstance(feedback, list) else [],
+                ),
+            }
+        if isinstance(latest, dict) and latest.get("status") == "failed":
+            prior = latest.get("prior_block")
+            if isinstance(prior, dict):
+                return _copy_json(prior)
+        if isinstance(latest, dict) and latest.get("status") == "interrupted":
+            prior = latest.get("prior_block")
+            if isinstance(prior, dict):
+                return _copy_json(prior)
+        return None
+
+    @staticmethod
+    def _latest_block_artifact(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
+        blocked = Store._blocked_artifacts(state, stage)
+        return blocked[-1] if blocked else None
+
+    @staticmethod
+    def _feedback_evidence(registry: Any, feedback_ids: list[str]) -> list[dict[str, str]]:
+        if not isinstance(registry, list):
+            return []
+        by_id: dict[str, str] = {}
+        for item in sorted(
+            (entry for entry in registry if isinstance(entry, dict)),
+            key=lambda entry: (entry.get("id", ""), entry.get("provenance", "")),
+        ):
+            identifier = item.get("id")
+            provenance = item.get("provenance")
+            if (
+                isinstance(identifier, str)
+                and identifier in feedback_ids
+                and identifier not in by_id
+                and isinstance(provenance, str)
+                and provenance in _FEEDBACK_PROVENANCE_CODES
+            ):
+                by_id[identifier] = provenance
+        return [
+            {"id": identifier, "provenance": by_id[identifier]}
+            for identifier in feedback_ids
+            if identifier in by_id
+        ][: _MAX_REVIEW_IDS]
+
+    @staticmethod
+    def _blocked_artifacts(state: dict[str, Any], stage: str) -> list[dict[str, Any]]:
+        record = state.get("stages", {}).get(stage)
+        history = record.get("history") if isinstance(record, dict) else None
+        if not isinstance(history, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for entry in reversed(history):
+            if not isinstance(entry, dict) or entry.get("status") != "blocked":
+                continue
+            artifact_digest = entry.get("artifact_sha256")
+            review_digest = entry.get("review_sha256")
+            if not isinstance(artifact_digest, str) or not isinstance(review_digest, str):
+                continue
+            feedback = entry.get("feedback_ids", [])
+            failed = entry.get("failed_check_ids", [])
+            if entry.get("reviewer_verdict") == "PASS":
+                feedback = failed
+            result.append({
+                "attempt": entry["attempt"],
+                "artifact_sha256": artifact_digest,
+                "artifact_stable_sha256": entry.get("artifact_stable_sha256"),
+                "review_sha256": review_digest,
+                "reason_code": entry.get("reason_code", "other"),
+                "feedback_ids": list(feedback) if isinstance(feedback, list) else [],
+                "failed_check_ids": list(failed) if isinstance(failed, list) else [],
+            })
+        result.reverse()
+        return result
+
+    def _record_candidate_identity(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        artifact_digest: str,
+        stable_digest: str,
+        regeneration: dict[str, Any] | None,
+    ) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                _record, entry, _lease = self._owned_attempt(state, stage, token)
+                entry["candidate_artifact_sha256"] = artifact_digest
+                entry["candidate_stable_sha256"] = stable_digest
+                if regeneration is not None:
+                    entry["regeneration"] = regeneration
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def _renew_attempt(self, run_id: str, stage: str, token: str) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                record = state["stages"].get(stage)
+                lease = record.get("active_lease") if isinstance(record, dict) else None
+                if (
+                    not isinstance(lease, dict)
+                    or record.get("status") != "running"
+                    or lease.get("token") != token
+                ):
+                    raise StateError("Stage ownership lease was lost")
+                lease["expires_at_ms"] = int(time.time() * 1_000) + _STAGE_LEASE_SECONDS * 1_000
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def _mark_interrupted(self, state: dict[str, Any], stage: str, cause_code: str) -> None:
+        record = state["stages"][stage]
+        lease = record.get("active_lease")
+        history = record.get("history")
+        if not isinstance(lease, dict) or not isinstance(history, list) or not history:
+            raise StateError("Active stage lease is incomplete")
+        entry = history[-1]
+        if (
+            not isinstance(entry, dict)
+            or entry.get("status") != "running"
+            or entry.get("token_sha256") != lease.get("token_sha256")
+        ):
+            raise StateError("Active stage lease does not match its attempt")
+        entry.pop("token_sha256", None)
+        entry["status"] = "interrupted"
+        entry["finished_at_ms"] = int(time.time() * 1_000)
+        entry["cause_code"] = cause_code
+        record.pop("active_lease", None)
+        record["status"] = "interrupted"
+        record["cause"] = {
+            "type": "ProcessInterrupted",
+            "message": "The prior stage process ended before saving a result",
+        }
+        entry["cause"] = _copy_json(record["cause"])
+
+    def _finalize_failed_attempt(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        exc: BaseException,
+        runtime_records: list[dict[str, Any]],
+        *,
+        interrupted: bool,
+        artifact_digest: str | None = None,
+        stable_digest: str | None = None,
+        regeneration: dict[str, Any] | None = None,
+    ) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                record, entry, lease = self._owned_attempt(state, stage, token)
+                status = "interrupted" if interrupted else "failed"
+                entry.pop("token_sha256", None)
+                entry["status"] = status
+                entry["finished_at_ms"] = int(time.time() * 1_000)
+                cause = (
+                    {
+                        "type": type(exc).__name__,
+                        "message": "Stage execution was interrupted",
+                    }
+                    if interrupted
+                    else _cause(exc)
                 )
+                entry["cause"] = cause
+                if interrupted:
+                    entry["cause_code"] = (
+                        "keyboard_interrupt" if isinstance(exc, KeyboardInterrupt) else "system_exit"
+                    )
+                else:
+                    failure_class = _failure_class(exc)
+                    entry["failure_class"] = failure_class
+                    refs = _failure_reference_ids(exc, failure_class)
+                    if refs is not None:
+                        entry["reference_ids"] = refs
+                if runtime_records:
+                    entry["runtime"] = runtime_records
+                candidate_digest = artifact_digest or getattr(exc, "factory_artifact_sha256", None)
+                candidate_stable = stable_digest or getattr(
+                    exc, "factory_stable_artifact_sha256", None
+                )
+                if isinstance(candidate_digest, str) and _SHA256_RE.fullmatch(candidate_digest):
+                    entry["candidate_artifact_sha256"] = candidate_digest
+                if isinstance(candidate_stable, str) and _SHA256_RE.fullmatch(candidate_stable):
+                    entry["candidate_stable_sha256"] = candidate_stable
+                if regeneration is not None:
+                    entry["regeneration"] = regeneration
+                record.pop("active_lease", None)
+                record["status"] = status
+                record["cause"] = cause
+                state["checks"].pop(stage, None)
+                state["reviews"].pop(stage, None)
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    @staticmethod
+    def _owned_attempt(
+        state: dict[str, Any], stage: str, token: str
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        record = state["stages"].get(stage)
+        lease = record.get("active_lease") if isinstance(record, dict) else None
+        history = record.get("history") if isinstance(record, dict) else None
+        token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        if (
+            not isinstance(record, dict)
+            or record.get("status") != "running"
+            or not isinstance(lease, dict)
+            or lease.get("token") != token
+            or lease.get("token_sha256") != token_digest
+            or not isinstance(history, list)
+            or not history
+            or not isinstance(history[-1], dict)
+            or history[-1].get("status") != "running"
+            or history[-1].get("token_sha256") != token_digest
+        ):
+            raise StateError("Stage ownership lease was lost")
+        return record, history[-1], lease
+
+    def _finalize_reviewed_attempt(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        artifact: dict[str, Any],
+        review_state: dict[str, Any],
+        review_attempt: dict[str, Any] | None,
+        artifact_digest: str,
+        stable_digest: str,
+        review_digest: str,
+        prerequisites: dict[str, str],
+        runtime_records: list[dict[str, Any]],
+        evidence_record: dict[str, Any],
+        regeneration: dict[str, Any] | None,
+    ) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                record, entry, _lease = self._owned_attempt(state, stage, token)
+                blocked = review_state["verdict"] == "BLOCK"
+                entry.pop("token_sha256", None)
+                entry["status"] = "blocked" if blocked else "passed"
+                entry["finished_at_ms"] = int(time.time() * 1_000)
+                entry["artifact_sha256"] = artifact_digest
+                entry["artifact_stable_sha256"] = stable_digest
+                entry["review_sha256"] = review_digest
+                entry["prerequisites"] = prerequisites
+                entry.pop("candidate_artifact_sha256", None)
+                entry.pop("candidate_stable_sha256", None)
+                if regeneration is not None:
+                    entry["regeneration"] = regeneration
+                if blocked:
+                    entry["cause"] = {
+                        "type": "ReviewBlocked",
+                        "message": "Independent review or deterministic gate blocked this stage",
+                    }
+                if review_attempt is not None:
+                    entry.update(_copy_json(review_attempt))
+                if runtime_records:
+                    entry["runtime"] = runtime_records
+                record.pop("active_lease", None)
+                record["status"] = "blocked" if blocked else "passed"
                 state["checks"][stage] = _copy_json(review_state.get("checks", []))
                 state["reviews"][stage] = review_state
+                if blocked:
+                    record["cause"] = entry["cause"]
+                else:
+                    record.pop("cause", None)
+                    record.update(
+                        {
+                            "artifact": artifact,
+                            "artifact_sha256": artifact_digest,
+                            "review_sha256": review_digest,
+                            "prerequisites": prerequisites,
+                        }
+                    )
                 state["evidence"].append(evidence_record)
                 self._write_state(db, state)
                 db.commit()
-                return _copy_json(artifact)
             except Exception:
                 if db.in_transaction:
                     db.rollback()
@@ -757,6 +1624,14 @@ class Store:
         checks = result.get("checks", [])
         if not isinstance(checks, list):
             raise StateError("Review checks must be a list")
+        failed_checks = []
+        for item in checks:
+            if not isinstance(item, dict) or type(item.get("passed")) is not bool:
+                raise StateError("Review check verdicts must be booleans")
+            if item["passed"] is False:
+                failed_checks.append(item)
+        if verdict == "PASS" and failed_checks:
+            raise StateError("A review with failed deterministic checks cannot PASS")
         if not isinstance(result.get("evidence"), list):
             raise StateError("Review evidence must be a list")
         agent = artifact.get("agent")
@@ -789,8 +1664,44 @@ class Store:
             required.add("self_host_scope")
         if "recovery" in state:
             required.add("recovery")
+        approval_keys = {"approval_requirements", "operator_approvals"}
+        present_approval_keys = approval_keys.intersection(state)
+        if present_approval_keys and present_approval_keys != approval_keys:
+            raise StateError("Operator approval state is incomplete")
+        if present_approval_keys:
+            required.update(approval_keys)
         if set(state) != required:
             raise StateError("Run state schema is invalid")
+        if present_approval_keys:
+            requirements = state["approval_requirements"]
+            approvals = state["operator_approvals"]
+            if (
+                not isinstance(requirements, list)
+                or len(requirements) > len(STAGES)
+                or any(not isinstance(item, str) or item not in STAGES for item in requirements)
+                or requirements != sorted(set(requirements), key=STAGES.index)
+                or not isinstance(approvals, dict)
+                or not set(approvals).issubset(requirements)
+            ):
+                raise StateError("Operator approval requirements are invalid")
+            for stage, approval in approvals.items():
+                if (
+                    not isinstance(approval, dict)
+                    or set(approval) != {
+                        "stage", "artifact_sha256", "review_sha256", "prerequisites", "approved_at_ms"
+                    }
+                    or approval.get("stage") != stage
+                    or not isinstance(approval.get("prerequisites"), dict)
+                ):
+                    raise StateError("Operator approval record is invalid")
+                self._validate_digest(approval.get("artifact_sha256"), stage)
+                self._validate_digest(approval.get("review_sha256"), stage)
+                self._validate_attempt_time(approval.get("approved_at_ms"), stage)
+                prereq = approval["prerequisites"]
+                if list(prereq) != list(STAGES[: STAGES.index(stage)]):
+                    raise StateError("Operator approval prerequisite chain is invalid")
+                for digest in prereq.values():
+                    self._validate_digest(digest, stage)
         if "recovery" in state:
             recovery = _recovery_record(state["recovery"])
             if recovery != state["recovery"] or recovery["from_run"] == expected_run_id:
@@ -855,6 +1766,8 @@ class Store:
                 "passed",
                 "failed",
                 "blocked",
+                "interrupted",
+                "running",
             }:
                 raise StateError(f"Invalid status for stage {stage}")
             if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
@@ -868,19 +1781,55 @@ class Store:
                     or isinstance(entry.get("attempt"), bool)
                     or entry.get("attempt") != number
                     or not isinstance(entry.get("status"), str)
-                    or entry.get("status") not in {"passed", "failed", "blocked"}
+                    or entry.get("status") not in {
+                        "passed",
+                        "failed",
+                        "blocked",
+                        "interrupted",
+                        "running",
+                    }
                 ):
                     raise StateError(f"Invalid attempt history for stage {stage}")
-                if entry["status"] in {"failed", "blocked"}:
+                if entry["status"] in {"failed", "blocked", "interrupted"}:
                     self._validate_cause(entry.get("cause"), stage)
                 if entry["status"] in {"passed", "blocked"}:
                     self._validate_digest(entry.get("artifact_sha256"), stage)
                     self._validate_digest(entry.get("review_sha256"), stage)
+                    if "artifact_stable_sha256" in entry:
+                        self._validate_digest(entry.get("artifact_stable_sha256"), stage)
                     if not isinstance(entry.get("prerequisites"), dict):
                         raise StateError(f"Invalid prerequisite history for stage {stage}")
                 has_review_history = _validate_review_history(entry, stage)
                 if entry["status"] == "failed" and has_review_history:
                     raise StateError(f"Failed attempt unexpectedly has a review for stage {stage}")
+                if entry["status"] == "running":
+                    if number != len(history):
+                        raise StateError(f"Only the latest attempt may be running for stage {stage}")
+                    self._validate_attempt_time(entry.get("started_at_ms"), stage)
+                    self._validate_digest(entry.get("token_sha256"), stage)
+                    if not isinstance(entry.get("prerequisites"), dict):
+                        raise StateError(f"Running attempt prerequisites are invalid for stage {stage}")
+                for digest_key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
+                    if digest_key in entry:
+                        self._validate_digest(entry[digest_key], stage)
+                if entry["status"] in {"failed", "blocked", "passed", "interrupted"} and (
+                    "started_at_ms" in entry or "finished_at_ms" in entry
+                ):
+                    self._validate_attempt_time(entry.get("started_at_ms"), stage)
+                    self._validate_attempt_time(entry.get("finished_at_ms"), stage)
+                    if entry["finished_at_ms"] < entry["started_at_ms"]:
+                        raise StateError(f"Attempt times are inconsistent for stage {stage}")
+                if entry["status"] in {"blocked", "passed"} and "started_at_ms" in entry:
+                    if "artifact_stable_sha256" not in entry:
+                        raise StateError(f"Stable artifact digest is missing for stage {stage}")
+                if ("candidate_artifact_sha256" in entry) != ("candidate_stable_sha256" in entry):
+                    raise StateError(f"Candidate artifact digests are incomplete for stage {stage}")
+                if entry["status"] == "interrupted" and entry.get("cause_code") not in {
+                    "orphaned_process",
+                    "keyboard_interrupt",
+                    "system_exit",
+                }:
+                    raise StateError(f"Invalid interruption reason for stage {stage}")
                 if "failure_class" in entry and (
                     entry["status"] != "failed"
                     or not isinstance(entry["failure_class"], str)
@@ -898,30 +1847,74 @@ class Store:
                         or _bounded_failure_reference_ids(references) != references
                     ):
                         raise StateError(f"Invalid deterministic refusal references for stage {stage}")
-                allowed_history_keys = {
-                    "failed": {"attempt", "status", "cause", "failure_class"}
-                    if "failure_class" in entry
-                    else {"attempt", "status", "cause"},
-                    "blocked": {
-                        "attempt",
-                        "status",
-                        "cause",
-                        "artifact_sha256",
-                        "review_sha256",
-                        "prerequisites",
-                    },
-                    "passed": {
-                        "attempt",
-                        "status",
-                        "artifact_sha256",
-                        "review_sha256",
-                        "prerequisites",
-                    },
-                }[entry["status"]]
+                status = entry["status"]
+                if status == "failed" and "started_at_ms" not in entry:
+                    allowed_history_keys = (
+                        {"attempt", "status", "cause", "failure_class"}
+                        if "failure_class" in entry
+                        else {"attempt", "status", "cause"}
+                    )
+                elif status == "running":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "token_sha256", "prerequisites"
+                    }
+                elif status == "interrupted":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms", "cause_code",
+                        "cause", "prerequisites"
+                    }
+                elif status == "failed":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms", "prerequisites",
+                        "cause", "failure_class"
+                    }
+                elif status in {"blocked", "passed"} and "started_at_ms" not in entry:
+                    allowed_history_keys = (
+                        {
+                            "attempt", "status", "cause", "artifact_sha256", "review_sha256",
+                            "prerequisites"
+                        }
+                        if status == "blocked"
+                        else {
+                            "attempt", "status", "artifact_sha256", "review_sha256", "prerequisites"
+                        }
+                    )
+                elif status == "blocked":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms", "cause",
+                        "artifact_sha256", "review_sha256", "prerequisites"
+                    }
+                else:
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms",
+                        "artifact_sha256", "review_sha256", "prerequisites"
+                    }
                 if "reference_ids" in entry:
                     allowed_history_keys.add("reference_ids")
+                for key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
+                    if key in entry:
+                        allowed_history_keys.add(key)
+                if "artifact_stable_sha256" in entry:
+                    allowed_history_keys.add("artifact_stable_sha256")
                 if has_review_history:
                     allowed_history_keys.update(_REVIEW_HISTORY_FIELDS)
+                    allowed_history_keys.update(
+                        _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(entry)
+                    )
+                if "prior_block" in entry:
+                    self._validate_prior_block(state, stage, number, entry["prior_block"])
+                    allowed_history_keys.add("prior_block")
+                if "regeneration" in entry:
+                    self._validate_regeneration(state, stage, number, entry, entry["regeneration"])
+                    allowed_history_keys.add("regeneration")
+                if "cause_code" in entry and status != "interrupted":
+                    raise StateError(f"Unexpected interruption reason for stage {stage}")
+                if "regeneration" in entry:
+                    self._validate_regeneration(state, stage, number, entry, entry["regeneration"])
+                    allowed_history_keys.add("regeneration")
+                if "runtime" in entry:
+                    self._validate_runtime_history(entry["runtime"], stage)
+                    allowed_history_keys.add("runtime")
                 if set(entry) != allowed_history_keys:
                     raise StateError(f"Invalid attempt history schema for stage {stage}")
             if status == "pending":
@@ -929,6 +1922,28 @@ class Store:
                     raise StateError(f"Invalid pending state for stage {stage}")
             elif not attempts or history[-1]["status"] != status:
                 raise StateError(f"Invalid latest attempt for stage {stage}")
+            if status == "running":
+                if set(record) != {"status", "attempts", "history", "active_lease"}:
+                    raise StateError(f"Invalid running state schema for stage {stage}")
+                lease = record.get("active_lease")
+                if (
+                    not isinstance(lease, dict)
+                    or set(lease) != {
+                        "token", "token_sha256", "owner_pid", "started_at_ms", "expires_at_ms"
+                    }
+                    or not isinstance(lease.get("token"), str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", lease["token"])
+                    or lease.get("token_sha256")
+                    != hashlib.sha256(lease["token"].encode("ascii")).hexdigest()
+                    or type(lease.get("owner_pid")) is not int
+                    or lease["owner_pid"] < 1
+                    or lease.get("token_sha256") != history[-1].get("token_sha256")
+                ):
+                    raise StateError(f"Invalid active lease for stage {stage}")
+                self._validate_attempt_time(lease.get("started_at_ms"), stage)
+                self._validate_attempt_time(lease.get("expires_at_ms"), stage)
+                if lease["started_at_ms"] != history[-1].get("started_at_ms"):
+                    raise StateError(f"Active lease start time differs for stage {stage}")
             if status == "passed":
                 passed_keys = {
                     "status",
@@ -941,8 +1956,8 @@ class Store:
                 }
                 if set(record) != passed_keys:
                     raise StateError(f"Invalid passed state schema for stage {stage}")
-                self._verify_passed_stage(state, stage, index)
-            elif status in {"failed", "blocked"}:
+                self._verify_passed_stage(state, stage, index, enforce_approval=False)
+            elif status in {"failed", "blocked", "interrupted"}:
                 if set(record) != {"status", "attempts", "history", "cause"}:
                     raise StateError(f"Invalid failed state schema for stage {stage}")
                 self._validate_cause(record.get("cause"), stage)
@@ -991,7 +2006,12 @@ class Store:
         return prerequisites
 
     def _verify_passed_stage(
-        self, state: dict[str, Any], stage: str, index: int | None = None
+        self,
+        state: dict[str, Any],
+        stage: str,
+        index: int | None = None,
+        *,
+        enforce_approval: bool = True,
     ) -> None:
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
@@ -1020,6 +2040,9 @@ class Store:
             prior = state["stages"][prior_stage]
             if prior.get("status") != "passed":
                 raise StateError(f"Stage {prior_stage} must pass before {stage}")
+            self._verify_passed_stage(
+                state, prior_stage, enforce_approval=enforce_approval
+            )
             expected[prior_stage] = prior.get("artifact_sha256")
         if record.get("prerequisites") != expected:
             raise StateError(f"Prerequisite digests are invalid for stage {stage}")
@@ -1030,6 +2053,16 @@ class Store:
             or latest.get("prerequisites") != expected
         ):
             raise StateError(f"Passed attempt history is inconsistent for stage {stage}")
+        if latest.get("artifact_stable_sha256") is not None and latest.get(
+            "artifact_stable_sha256"
+        ) != _stable_artifact_digest(artifact):
+            raise StateError(f"Stable artifact digest is invalid for stage {stage}")
+        if enforce_approval:
+            approval_status = self.operator_approval_status(state, stage)
+            if approval_status != "not_required" and approval_status != "approved":
+                raise StateError(
+                    f"Stage {stage} requires current operator approval ({approval_status})"
+                )
 
     @staticmethod
     def _validate_digest(value: Any, stage: str) -> None:
@@ -1047,6 +2080,156 @@ class Store:
             or not value["message"].strip()
         ):
             raise StateError(f"Invalid failure cause for stage {stage}")
+
+    @staticmethod
+    def _validate_attempt_time(value: Any, stage: str) -> None:
+        if type(value) is not int or not 1_500_000_000_000 <= value <= 9_999_999_999_999:
+            raise StateError(f"Invalid attempt timestamp for stage {stage}")
+
+    def _validate_prior_block(
+        self,
+        state: dict[str, Any],
+        stage: str,
+        attempt: int,
+        value: Any,
+    ) -> None:
+        expected_keys = {
+            "attempt",
+            "review_sha256",
+            "reason_code",
+            "feedback_ids",
+            "failed_check_ids",
+            "feedback_status",
+            "feedback_evidence",
+        }
+        if not isinstance(value, dict) or set(value) != expected_keys:
+            raise StateError(f"Invalid preserved BLOCK evidence for stage {stage}")
+        source_attempt = value.get("attempt")
+        if (
+            type(source_attempt) is not int
+            or source_attempt < 1
+            or source_attempt >= attempt
+        ):
+            raise StateError(f"Preserved BLOCK attempt is invalid for stage {stage}")
+        self._validate_digest(value.get("review_sha256"), stage)
+        reason = value.get("reason_code")
+        if not isinstance(reason, str) or reason not in _REVIEW_HISTORY_REASON_CODES:
+            raise StateError(f"Preserved BLOCK reason is invalid for stage {stage}")
+        feedback = _bounded_check_ids(value.get("feedback_ids"), "preserved feedback IDs")
+        failed = _bounded_check_ids(value.get("failed_check_ids"), "preserved failed check IDs")
+        evidence = value.get("feedback_evidence")
+        if not isinstance(evidence, list) or len(evidence) > _MAX_REVIEW_IDS:
+            raise StateError(f"Preserved BLOCK provenance is invalid for stage {stage}")
+        normalized_evidence: list[dict[str, str]] = []
+        for item in evidence:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"id", "provenance"}
+                or not isinstance(item.get("id"), str)
+                or not _REVIEW_CHECK_ID_RE.fullmatch(item["id"])
+                or not isinstance(item.get("provenance"), str)
+                or item["provenance"] not in _FEEDBACK_PROVENANCE_CODES
+                or item["id"] not in feedback
+            ):
+                raise StateError(f"Preserved BLOCK provenance is invalid for stage {stage}")
+            normalized_evidence.append({"id": item["id"], "provenance": item["provenance"]})
+        if len({item["id"] for item in normalized_evidence}) != len(normalized_evidence):
+            raise StateError(f"Preserved BLOCK provenance contains duplicates for stage {stage}")
+        status = value.get("feedback_status")
+        expected_status = "identified" if feedback else "unidentified"
+        if status != expected_status:
+            raise StateError(f"Preserved BLOCK feedback status is invalid for stage {stage}")
+        source_history = state["stages"][stage]["history"]
+        source = source_history[source_attempt - 1]
+        source_feedback = source.get("feedback_ids", [])
+        source_failed = source.get("failed_check_ids", [])
+        if (
+            source.get("status") != "blocked"
+            or source.get("review_sha256") != value.get("review_sha256")
+            or ("reason_code" in source and source.get("reason_code") != reason)
+            or not isinstance(source_feedback, list)
+            or not isinstance(source_failed, list)
+        ):
+            raise StateError(f"Preserved BLOCK evidence is not bound to its source attempt for stage {stage}")
+        if source.get("reviewer_verdict") == "PASS":
+            expected_feedback = list(source_failed)
+        elif source.get("reviewer_verdict") == "BLOCK":
+            expected_feedback = list(source_feedback)
+        else:
+            expected_feedback = feedback
+        if feedback != expected_feedback or failed != source_failed:
+            raise StateError(f"Preserved BLOCK IDs differ from their source attempt for stage {stage}")
+        source_registry = source.get("feedback_registry")
+        if isinstance(source_registry, list):
+            expected_evidence = self._feedback_evidence(source_registry, feedback)
+            if normalized_evidence != expected_evidence:
+                raise StateError(f"Preserved BLOCK provenance differs from its source attempt for stage {stage}")
+        elif normalized_evidence:
+            raise StateError(f"Legacy BLOCK evidence cannot add provenance for stage {stage}")
+
+    def _validate_regeneration(
+        self,
+        state: dict[str, Any],
+        stage: str,
+        attempt: int,
+        current: dict[str, Any],
+        value: Any,
+    ) -> None:
+        expected_keys = {
+            "prior_block_attempt",
+            "prior_review_sha256",
+            "prior_artifact_sha256",
+            "prior_artifact_stable_sha256",
+            "artifact_sha256",
+            "artifact_stable_sha256",
+            "reason_code",
+        }
+        if not isinstance(value, dict) or set(value) != expected_keys:
+            raise StateError(f"Invalid artifact regeneration record for stage {stage}")
+        source_attempt = value.get("prior_block_attempt")
+        if type(source_attempt) is not int or source_attempt < 1 or source_attempt >= attempt:
+            raise StateError(f"Invalid prior BLOCK attempt for stage {stage}")
+        prior = state["stages"][stage]["history"][source_attempt - 1]
+        if (
+            prior.get("status") != "blocked"
+            or prior.get("review_sha256") != value.get("prior_review_sha256")
+            or prior.get("artifact_sha256") != value.get("prior_artifact_sha256")
+            or prior.get("artifact_stable_sha256")
+            != value.get("prior_artifact_stable_sha256")
+        ):
+            raise StateError(f"Artifact regeneration is not bound to its prior BLOCK for stage {stage}")
+        self._validate_digest(value.get("prior_review_sha256"), stage)
+        self._validate_digest(value.get("prior_artifact_sha256"), stage)
+        prior_stable = value.get("prior_artifact_stable_sha256")
+        if prior_stable is not None:
+            self._validate_digest(prior_stable, stage)
+        self._validate_digest(value.get("artifact_sha256"), stage)
+        self._validate_digest(value.get("artifact_stable_sha256"), stage)
+        current_digest = current.get("artifact_sha256", current.get("candidate_artifact_sha256"))
+        current_stable = current.get(
+            "artifact_stable_sha256", current.get("candidate_stable_sha256")
+        )
+        if (
+            current_digest != value.get("artifact_sha256")
+            or current_stable != value.get("artifact_stable_sha256")
+            or (prior_stable is not None and prior_stable == current_stable)
+            or (prior_stable is None and value.get("prior_artifact_sha256") == current_digest)
+            or value.get("reason_code") not in RETRY_REASON_CODES
+        ):
+            raise StateError(f"Artifact regeneration identity is invalid for stage {stage}")
+
+    @staticmethod
+    def _validate_runtime_history(value: Any, stage: str) -> None:
+        try:
+            from .runtime_profile import RuntimeProfileError, validate_call_record
+
+            if not isinstance(value, list) or not 1 <= len(value) <= 16:
+                raise StateError(f"Runtime history is invalid for stage {stage}")
+            normalized = [validate_call_record(item, stage=stage) for item in value]
+            if normalized != value:
+                raise StateError(f"Runtime history is not normalized for stage {stage}")
+        except RuntimeProfileError as exc:
+            raise StateError(f"Runtime history is invalid for stage {stage}") from exc
 
     def _record_failure(
         self, state: dict[str, Any], stage: str, exc: BaseException

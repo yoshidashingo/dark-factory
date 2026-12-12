@@ -1,35 +1,63 @@
-# 注文状態遷移のLean検証パイロット
+# Factory の Lean 検証
 
-受け入れ条件F11に対し、小さな状態遷移モデルで実現可能性を確認する。モデルは注文状態を`pending`、`paid`、`cancelled`、`shipped`、イベントを`pay`、`cancel`、`ship`とし、遷移結果を`rejected`または`accepted nextState`で表す。定理は、`cancelled`に対するすべてのイベントが拒否されることを示す。
+`formal/` は依存取得なしの Lake プロジェクトです。`lake build` の既定 target は `OrderModel`、`OrderInvariant`、`RecipeApproval`、`ReviewVerdicts`、`SelfHostPolicy`、`StageGate` をすべて検証します。バージョンは [`formal/lean-toolchain`](../formal/lean-toolchain) の Lean 4.31.0 に固定しています。Lakefile と既存の Lean pilot を含むため、外部 package は使いません。
 
-Lean 4.31.0とLean標準ライブラリのみを使う。固定バージョンは[`formal/lean-toolchain`](../formal/lean-toolchain)に記録した。モデル、定理、実行可能な代表fixtureは[`formal/OrderModel.lean`](../formal/OrderModel.lean)、[`formal/OrderInvariant.lean`](../formal/OrderInvariant.lean)、[`formal/runtime_order_model.py`](../formal/runtime_order_model.py)にある。
+## 再現
 
-## 再現方法
-
-Lean 4.31.0の実行ファイルを`FACTORY_LEAN`に指定するか、同じバージョンの`lean`を`PATH`に置き、次を実行すると、Leanの証明とmutant検査を含む全テストが動く。
+`FACTORY_LEAN` に Lean 4.31.0 を指定すると、テストは同じ `bin` にある `lake` のバージョンも確認します。テストは Lean project を一時ディレクトリへコピーし、そのコピーで `lake build` を行います。Lean と Lake が見つからない既定の unittest 実行では Lean ケースを skip します。`FACTORY_LEAN` を指定したのに実行できない場合や、版が違う場合は失敗です。
 
 ```sh
-FACTORY_LEAN=/path/to/lean-4.31.0/bin/lean python3 -m unittest discover -s tests -p test_lean.py
+FACTORY_LEAN=/absolute/path/to/lean-4.31.0/bin/lean \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory:tests \
+/opt/homebrew/bin/python3.14 -W error::ResourceWarning -m unittest \
+  tests.test_lean tests.test_recipe_approval.RecipeApprovalLeanTests
 ```
 
-テストはLeanのバージョンが4.31.0であることを確認する。両Leanファイルを`-DwarningAsError=true`付きでコンパイルし、不変条件の`#print axioms`が「does not depend on any axioms」と報告することを確認する。生成物はリポジトリ外の一時ディレクトリに置く。
+固定したローカル版 Lean 4.31.0 の絶対パスを `FACTORY_LEAN` に指定してください。PATH 上の Lean を使う場合は `command -v lean` で場所を確認し、その絶対パスを設定します。
 
-`FACTORY_LEAN`が未指定で、`PATH`にも`lean`がない場合はLean依存の2テストを明示的にskipする。Pythonの代表fixtureとmutantを確認するテストは、Leanの有無にかかわらず実行する。`FACTORY_LEAN`を明示した場合は、実行ファイルが見つからない場合も、バージョンが4.31.0でない場合もテストを失敗させる。
+独立に build 出力を再取得する場合も、リポジトリ内へ `.lake/` を作らず一時コピーを使います。
 
-さらにモデルの一節だけを一時コピー上で変更する。mutantと「キャンセル後に出荷できる」という肯定的な証人はLeanでコンパイルできる一方、変更していない`cancelled_event_is_rejected`定理は`ship`ケースの反例で失敗しなければならない。別の実行時テストではPythonの代表fixtureに全イベントを適用し、同じ一節のmutantが同じ受け入れ条件に違反することを確かめる。ツールチェーン不足や構文エラーを反例の証拠として数えない。
-
-## 対象範囲と対応関係
-
-定理が証明するのは、この有限なLean遷移関数において、キャンセル済み注文に対するモデル内イベントがすべて拒否されることに限られる。factory plugin、顧客アプリケーション、データベース、イベントハンドラー、並行実行、永続化、外部副作用、fixtureに含めていない状態やイベントの性質は証明しない。Pythonテストは、代表的な実行モデルにも同じ性質と反例を適用できることを示すが、実製品コードがこのモデルを実装していることまでは示さない。実製品との対応を強めるには、実際のイベントハンドラーから遷移ケースへの対応表を作り、その実装に対しても性質を実行テストする必要がある。
-
-## 任意のオペレーター検査
-
-Lean 4.31.0とPythonを含む、オペレーターが信頼する不変のローカルイメージがある場合、オペレーター作成のpreview recipeで`checks`の`static`項目として次のargvを実行できる。
-
-```json
-["env", "FACTORY_LEAN=lean", "python3", "-I", "-m", "unittest", "discover", "-s", "/workspace/tests", "-p", "test_lean.py"]
+```sh
+FACTORY_LEAN=/path/to/lean-4.31.0/bin/lean
+FACTORY_LAKE="${FACTORY_LEAN%/lean}/lake"
+FORMAL_TMP="$(mktemp -d)"
+cp formal/*.lean formal/lakefile.toml formal/lean-toolchain "$FORMAL_TMP/"
+(cd "$FORMAL_TMP" && "$FACTORY_LAKE" build)
+rm -rf "$FORMAL_TMP"
 ```
 
-テストはコンパイル成果物を`/tmp`配下に置くため、読み取り専用snapshotには書き込まない。既存のpreview runnerはrecipeに明示されたargvをローカルコンテナ内で実行する。オペレーターがrecipeとイメージのdigestを選ぶ。このパイロットはLean実行をspec stageへ追加しない。spec stageの通常の文章成果物には、検証したい性質や形式化案を記録できるが、モデルが選んだコマンドや任意の生成Leanコードを実行する機能は追加していない。
+## 検証対象と実装境界
 
-Leanの[公式言語リファレンス](https://lean-lang.org/doc/reference/latest/)と、固定した[Lean 4.31.0リリース](https://github.com/leanprover/lean4/releases/tag/v4.31.0)を参照。
+- [`StageGate.lean`](../formal/StageGate.lean) は、`verify` に入るには先行する6段階すべてに PASS 承認があること、3回の stage attempt 予算、過去に BLOCK した digest の再 PASS 拒否をモデル化します。#72 の追加証拠による再考は、最初の `analyze` attempt 内で、終端 BLOCK の保存前に、新しい独立 session で1回だけ認めます。その再考は attempt 数を増やしません。
+- [`SelfHostPolicy.lean`](../formal/SelfHostPolicy.lean) は、完全な固定 scope と exact path の一致、空・unknown・hard-denied path の拒否、`execution` と `verification` を同じ grant に含めないことを検証します。[`self_host_policy_vectors.json`](../formal/self_host_policy_vectors.json) の分類結果と `hard_denied` 値を Python テストが実 `classify_self_host_path`、`hard_denied_path`、`_validate_path` で確認し、同じ path 文字列と判定値を Lean に読み込んで全分類・grant set・単一路の認可をコンパイル時に照合します。NFC/casefold/無視文字/Windows short-name 処理の実装、Git index、ファイルシステムは Lean モデルの外側です。
+- [`RecipeApproval.lean`](../formal/RecipeApproval.lean) は preview が有効な recipe digest と完全一致することを、[`ReviewVerdicts.lean`](../formal/ReviewVerdicts.lean) は deterministic check の veto を reviewer の PASS が上書きできないことを形式化します。
+- `Store` の SQLite、lease とプロセス間競合、digest の実計算、Docker、Git、外部プロセスは形式モデルに含めません。対応する runtime 検査は `tests/test_state.py`、`tests/test_analysis_evidence_retry.py`、`tests/test_workflow.py`、`tests/test_self_host_policy.py` です。Lean 証明だけでこれらの実装が正しいとは判定しません。
+
+`tests/test_lean.py` は正常 project を実際に build し、shared vector 用に生成した Lean theorem 群も同じ Lake 環境でコンパイルします。意味のある一箇所の mutant で、それぞれの元の対象定理が失敗することも確認します。モデルの構文エラー、import error、ツール不足は mutant の証拠に数えません。
+
+## 測定した `#print axioms` 出力
+
+固定ローカル版 Lean 4.31.0 / Lake 5.0.0-src+68218e8 で、一時コピーの既定 `lake build` を実行しました。終了コードは 0、default target は8 job成功でした。選択定理の実測出力は以下です。
+
+| 定理 | Lean の出力 |
+|---|---|
+| `preview_requires_same_valid_digest` | `depends on axioms: [propext]` |
+| `missing_spec_digest_denies_preview` | `depends on axioms: [propext]` |
+| `missing_current_digest_denies_preview` | `depends on axioms: [propext]` |
+| `acceptance_is_conjunction` | `does not depend on any axioms` |
+| `veto_is_disjunction` | `does not depend on any axioms` |
+| `stop_source_classifies_each_case` | `does not depend on any axioms` |
+| `reviewer_only_mutant_counterexample` | `does not depend on any axioms` |
+| `verify_requires_all_predecessor_approvals` | `depends on axioms: [propext]` |
+| `verify_refuses_missing_predecessor_approval` | `does not depend on any axioms` |
+| `exhausted_attempt_budget_refuses_next_attempt` | `does not depend on any axioms` |
+| `blocked_digest_cannot_be_passed` | `does not depend on any axioms` |
+| `issue_72_supplemental_review_is_allowed_in_initial_attempt` | `does not depend on any axioms` |
+| `hard_deny_overrides_a_matching_grant` | `does not depend on any axioms` |
+| `unknown_paths_are_not_grantable` | `does not depend on any axioms` |
+| `execution_and_verification_cannot_share_a_grant` | `does not depend on any axioms` |
+| `authorization_requires_exact_scope_and_path` | `depends on axioms: [propext]` |
+| `changed_pinned_scope_is_denied` | `depends on axioms: [propext]` |
+| `cancelled_event_is_rejected` | `does not depend on any axioms` |
+
+Lean's `propext` dependence on the listed Boolean/digest implication proofs is recorded as output; the project adds no custom axiom or `sorry`. Build and mutant checks are local-only and do not invoke GitHub or a hosted CI service.

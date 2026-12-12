@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from factory import workflow
 from factory import self_host
+from factory import runtime_profile
+from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError
 from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -119,6 +121,7 @@ class FixtureAgents:
         self.sequence = 0
 
     def respond(self, stage, role, instructions, data, schema):
+        source_path = getattr(self, "scoped_source_path", "index.html")
         self.sequence += 1
         session = f"fixture-session-{self.sequence}"
         self.calls.append(
@@ -136,6 +139,27 @@ class FixtureAgents:
             "requested_model": "gpt-6-luna",
             "requested_effort": "max",
         }
+        if stage == "issue_triage":
+            if role == "worker":
+                return (
+                    {
+                        "decision": "adopt",
+                        "rationale": "The fixture issue describes a bounded heading change.",
+                        "reasons": ["fixture acceptance details are actionable"],
+                        "dependencies": [],
+                        "estimate_minutes": 30,
+                        "reconsideration": "Revisit if the issue snapshot changes.",
+                    },
+                    metadata,
+                )
+            return (
+                {
+                    "verdict": "PASS",
+                    "decision": "adopt",
+                    "rationale": "Independently checked the fixture issue and worker decision.",
+                },
+                metadata,
+            )
         if role == "reviewer":
             if stage in self.block_once and stage not in self.blocked:
                 self.blocked.add(stage)
@@ -166,7 +190,7 @@ class FixtureAgents:
                             "id": "REQ-001",
                             "text": "Change the checkout page heading.",
                             "source": "issue",
-                            "evidence_paths": ["index.html"],
+                            "evidence_paths": [source_path],
                         }
                     ],
                     "open_questions": [],
@@ -191,7 +215,7 @@ class FixtureAgents:
                         "decision": "not_applicable",
                         "property": "No nontrivial state invariant is introduced.",
                         "rationale": "This scoped change replaces static page text.",
-                        "scope": "The visible text in index.html.",
+                        "scope": f"The visible text in {source_path}.",
                     },
                 },
                 metadata,
@@ -200,7 +224,7 @@ class FixtureAgents:
             return (
                 {
                     "summary": "Update the checkout page heading.",
-                    "edits": [{"path": "index.html", "content": "<h1>Checkout review</h1>\n"}],
+                    "edits": [{"path": source_path, "content": "<h1>Checkout review</h1>\n"}],
                 },
                 metadata,
             )
@@ -217,9 +241,11 @@ class FakeDeployment:
     checks_pass = True
     instances = []
 
-    def __init__(self, snapshot, recipe_value):
+    def __init__(self, snapshot, recipe_value, *, run_id=None, ttl_seconds=None):
         self.snapshot = Path(snapshot)
         self.recipe = recipe_value
+        self.run_id = run_id
+        self.ttl_seconds = ttl_seconds
         self.health = {
             "status": "healthy",
             "image": recipe_value["image"],
@@ -229,6 +255,7 @@ class FakeDeployment:
         }
         self._proxy_thread = _DeadThread()
         self.proxy_stopped = False
+        self.cleanup_status = {"status": "removed"}
         self.instances.append(self)
 
     def __enter__(self):
@@ -273,6 +300,24 @@ class WorkflowTests(unittest.TestCase):
         self.preview_patch.start()
         self.addCleanup(self.preview_patch.stop)
         self.root = Path(self.temporary.name)
+        self.snapshot_root_patch = patch(
+            "factory.workflow._default_snapshot_root",
+            return_value=self.root / "persistent-snapshots",
+        )
+        self.snapshot_root_patch.start()
+        self.addCleanup(self.snapshot_root_patch.stop)
+        self.auth_patch = patch(
+            "factory.runtime_auth.default_key_path",
+            return_value=self.root / "operator-config" / "runtime-auth.key",
+        )
+        self.auth_patch.start()
+        self.addCleanup(self.auth_patch.stop)
+        self.residue_patch = patch(
+            "factory.workflow.preview.run_residue",
+            return_value={"status": "absent", "active": 0, "expired": 0},
+        )
+        self.residue_patch.start()
+        self.addCleanup(self.residue_patch.stop)
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
@@ -316,9 +361,10 @@ class WorkflowTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def scoped_factory(self, *, paths=("index.html",)):
+    def scoped_factory(self, *, paths=("README.md",)):
         scoped_recipe = recipe()
         scoped_recipe["image"] = _IMAGE_ID
+        self.agent.scoped_source_path = paths[0]
         issue = workflow.sources.read_issue(
             self.repo, "example/project#7", self.fixture
         )
@@ -344,11 +390,110 @@ class WorkflowTests(unittest.TestCase):
         self.factory.run_stage(run_id, "analyze")
         self.factory.run_stage(run_id, "graph")
 
+    def triage_bound_issue(self, factory, run_id):
+        result = factory.triage_issue_intake(run_id)
+        self.assertEqual(result["status"], "reviewed")
+        self.assertEqual(result["decision"], "adopt")
+        self.assertEqual(result["review_verdict"], "PASS")
+        self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
+        return result
+
     def run_through_implementation(self, run_id):
         self.run_before_issue(run_id)
         self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
         for stage in ("requirements", "spec", "implement"):
             self.factory.run_stage(run_id, stage)
+
+    def run_through_preview(self, run_id):
+        self.run_through_implementation(run_id)
+        self.factory.run_stage(run_id, "preview")
+
+    def _runtime_record(self, stage, role, *, outcome="completed"):
+        return runtime_profile.make_call_record(
+            stage=stage,
+            role=role,
+            requested_timeout_seconds=180,
+            effective_timeout_seconds=180,
+            elapsed_ms=25,
+            outcome=outcome,
+        )
+
+    def test_runtime_records_are_persisted_per_attempt_without_retry_bleed(self):
+        class TimeoutOnceAgents(FixtureAgents):
+            failed_once = False
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker" and not inner_self.failed_once:
+                    inner_self.failed_once = True
+                    error = AgentTimeoutError("bounded request timed out")
+                    error.runtime_record = self._runtime_record(
+                        stage, role, outcome="timed_out"
+                    )
+                    raise error
+                response, metadata = super(TimeoutOnceAgents, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+                metadata["runtime_record"] = self._runtime_record(stage, role)
+                return response, metadata
+
+        agents = TimeoutOnceAgents()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        factory.run_stage(run_id, "requirements")
+        history = factory.store.load(run_id)["stages"]["requirements"]["history"]
+        self.assertEqual([entry["status"] for entry in history], ["failed", "passed"])
+        self.assertEqual([item["observed"]["outcome"] for item in history[0]["runtime"]], ["timed_out"])
+        self.assertEqual(
+            [item["role"] for item in history[1]["runtime"]], ["worker", "reviewer"]
+        )
+        status = factory.status(run_id)
+        self.assertEqual(status["stages"]["requirements"]["history"][0]["failure_class"], "model_timeout")
+        self.assertEqual(len(status["stages"]["requirements"]["history"][1]["runtime"]), 2)
+
+    def test_tampered_approved_preview_fails_keyed_auth_before_docker(self):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+        state = self.factory.store.load(run_id)
+        preview_record = state["stages"]["preview"]
+        preview_artifact = preview_record["artifact"]
+        preview_artifact["commit"] = "0" * 40
+        digest = state_module._digest(preview_artifact)
+        stable_digest = state_module._stable_artifact_digest(preview_artifact)
+        preview_record["artifact_sha256"] = digest
+        preview_record["history"][-1]["artifact_sha256"] = digest
+        preview_record["history"][-1]["artifact_stable_sha256"] = stable_digest
+        with closing(self.factory.store._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.factory.store._write_state(db, state)
+            db.commit()
+        self.factory.store.load(run_id)
+        with patch("factory.workflow._PreviewStartupBoundary") as deployment:
+            with self.assertRaisesRegex(StateError, "Preview authorization failed"):
+                self.factory.run_stage(run_id, "verify")
+        deployment.assert_not_called()
+
+    def test_missing_external_recipe_or_auth_key_stops_before_docker(self):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+        state = self.factory.store.load(run_id)
+        no_recipe = Factory(self.repo, FixtureAgents(), None)
+        with patch("factory.workflow._PreviewStartupBoundary") as deployment:
+            with self.assertRaises(WorkflowError):
+                no_recipe._verify(state)
+        deployment.assert_not_called()
+
+        missing_key = self.root / "missing-key-dir" / "runtime-auth.key"
+        with patch("factory.runtime_auth.default_key_path", return_value=missing_key):
+            with patch("factory.workflow._PreviewStartupBoundary") as deployment:
+                with self.assertRaisesRegex(WorkflowError, "authorization key is missing"):
+                    self.factory._verify(state)
+            deployment.assert_not_called()
 
     def test_analyze_review_summary_reports_full_bounded_inventory_and_excerpt_omissions(self):
         analysis = analysis_artifact("a" * 40, omitted=4)
@@ -495,12 +640,19 @@ class WorkflowTests(unittest.TestCase):
         legacy_state = factory.store.load(run_id)
         legacy_graph = legacy_state["stages"]["graph"]["artifact"]
         legacy_graph.pop("schema_version")
+        legacy_graph.pop("symbol_graph")
+        legacy_graph["summary"] = {
+            key: legacy_graph["summary"][key]
+            for key in ("node_count", "edge_count", "omitted_edges")
+        }
         for edge in legacy_graph["edges"]:
             edge["evidence"].pop("provenance")
         legacy_digest = state_module._digest(legacy_graph)
+        legacy_stable_digest = state_module._stable_artifact_digest(legacy_graph)
         graph_record = legacy_state["stages"]["graph"]
         graph_record["artifact_sha256"] = legacy_digest
         graph_record["history"][-1]["artifact_sha256"] = legacy_digest
+        graph_record["history"][-1]["artifact_stable_sha256"] = legacy_stable_digest
         with closing(sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")) as db:
             with db:
                 factory.store._write_state(db, legacy_state)
@@ -552,6 +704,7 @@ class WorkflowTests(unittest.TestCase):
         initial_factory.run_stage(run_id, "analyze")
         initial_factory.run_stage(run_id, "graph")
         initial_factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(initial_factory, run_id)
         pinned_blob = self.git_text("rev-parse", f"{pinned_revision}:README.md")
 
         (self.repo_root / "README.md").write_text(
@@ -669,19 +822,20 @@ class WorkflowTests(unittest.TestCase):
 
     def test_scoped_model_payloads_omit_out_of_scope_source_text(self):
         marker = "OUTSIDE_SCOPE_SENTINEL_7e42a91f"
-        (self.repo_root / "README.md").write_text(
-            marker + "\nThis file is outside the approved scope.\n", encoding="utf-8"
+        (self.repo_root / "index.html").write_text(
+            marker + "\n<h1>Checkout</h1>\n", encoding="utf-8"
         )
-        self.git("add", "README.md")
+        self.git("add", "index.html")
         self.git("commit", "-m", "add distinct out-of-scope source marker")
         self.repo = Repository(self.repo_root)
-        factory, _grant = self.scoped_factory(paths=("index.html",))
+        factory, _grant = self.scoped_factory(paths=("README.md",))
         run_id = factory.new_run()
 
         with patch("factory.workflow.tempfile.gettempdir", return_value=str(self.root)):
             factory.run_stage(run_id, "analyze")
             factory.run_stage(run_id, "graph")
             factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
             for stage in ("requirements", "spec", "implement", "preview", "verify", "report"):
                 factory.run_stage(run_id, stage)
 
@@ -699,7 +853,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             [item["path"] for item in analyze_review["data"]["artifact"]["file_details"]["items"]],
-            ["index.html"],
+            ["README.md"],
         )
 
         graph_review = next(
@@ -709,7 +863,7 @@ class WorkflowTests(unittest.TestCase):
         approved_analysis = graph_review["data"]["prerequisites"]["approved_analysis"]
         self.assertEqual(
             [item["path"] for item in approved_analysis["file_details"]["items"]],
-            ["index.html"],
+            ["README.md"],
         )
 
         requirements_worker = next(
@@ -723,11 +877,13 @@ class WorkflowTests(unittest.TestCase):
         worker_context = requirements_worker["data"]["source_files"]
         reviewer_context = requirements_review["data"]["prerequisites"]["pinned_source_files"]
         self.assertEqual(worker_context, reviewer_context)
-        self.assertEqual([item["path"] for item in worker_context], ["index.html"])
-        self.assertEqual(worker_context[0]["content"], "<h1>Checkout</h1>\n")
+        self.assertEqual([item["path"] for item in worker_context], ["README.md"])
+        self.assertEqual(worker_context[0]["content"], "A checkout page fixture for the workflow.\n")
 
     def test_scoped_requirements_support_approved_new_file_evidence(self):
-        factory, _grant = self.scoped_factory(paths=("index.html", "new_feature.html"))
+        factory, _grant = self.scoped_factory(
+            paths=("README.md", "docs/self-hosting.md")
+        )
         run_id = factory.new_run()
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
@@ -738,13 +894,15 @@ class WorkflowTests(unittest.TestCase):
         def cite_approved_new_path(stage, role, instructions, data, schema):
             response, metadata = original_respond(stage, role, instructions, data, schema)
             if stage == "requirements" and role == "worker":
-                response["requirements"][0]["evidence_paths"] = ["new_feature.html"]
+                response["requirements"][0]["evidence_paths"] = ["docs/self-hosting.md"]
             return response, metadata
 
         with patch.object(self.agent, "respond", side_effect=cite_approved_new_path):
             result = factory.run_stage(run_id, "requirements")
 
-        self.assertEqual(result["requirements"][0]["evidence_paths"], ["new_feature.html"])
+        self.assertEqual(
+            result["requirements"][0]["evidence_paths"], ["docs/self-hosting.md"]
+        )
         worker = next(
             call for call in self.agent.calls
             if call["stage"] == "requirements" and call["role"] == "worker"
@@ -760,11 +918,11 @@ class WorkflowTests(unittest.TestCase):
             worker_context,
             [
                 {
-                    "path": "index.html",
-                    "blob": self.git_text("rev-parse", "HEAD:index.html"),
-                    "content": "<h1>Checkout</h1>\n",
+                    "path": "README.md",
+                    "blob": self.git_text("rev-parse", "HEAD:README.md"),
+                    "content": "A checkout page fixture for the workflow.\n",
                 },
-                {"path": "new_feature.html", "blob": None, "content": None},
+                {"path": "docs/self-hosting.md", "blob": None, "content": None},
             ],
         )
 
@@ -786,6 +944,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "analyze")
             factory.run_stage(run_id, "graph")
             factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
             for stage in ("requirements", "spec", "implement", "preview", "verify"):
                 factory.run_stage(run_id, stage)
             self.assertEqual(scoped_context.call_count, 1)
@@ -803,13 +962,16 @@ class WorkflowTests(unittest.TestCase):
             worker_context = implementation_worker["data"]["source_files"]
             reviewer_context = implementation_review["data"]["prerequisites"]["pinned_source_files"]
             self.assertEqual(worker_context, reviewer_context)
-            self.assertEqual([item["path"] for item in worker_context], ["index.html"])
-            self.assertEqual(worker_context[0]["content"], "<h1>Checkout</h1>\n")
+            self.assertEqual([item["path"] for item in worker_context], ["README.md"])
+            self.assertEqual(
+                worker_context[0]["content"],
+                "A checkout page fixture for the workflow.\n",
+            )
             self.assertRegex(worker_context[0]["blob"], r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-            self.assertNotIn("README.md", json.dumps(worker_context))
+            self.assertNotIn("index.html", json.dumps(worker_context))
             self.assertNotIn("grant_path", json.dumps(implementation_worker["data"]))
             self.assertNotIn("argv", json.dumps(implementation_worker["data"]))
-            scope_digest = workflow._canonical_digest(["index.html"])
+            scope_digest = workflow._canonical_digest(["README.md"])
             self.assertEqual(implementation_worker["data"]["scope_sha256"], scope_digest)
             self.assertEqual(
                 implementation_review["data"]["prerequisites"]["scope_sha256"],
@@ -831,7 +993,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(receipt["image_id"], _IMAGE_ID)
             self.assertTrue(receipt["verify_checks"])
             self.assertTrue(all(item["passed"] for item in receipt["verify_checks"]))
-            self.assertNotIn("index.html", json.dumps(receipt))
+            self.assertNotIn("README.md", json.dumps(receipt))
             self.assertNotIn("snapshot_path", receipt)
             self.assertEqual((factory.store.run_dir(run_id) / "state.sqlite3").read_bytes(), state_bytes_before)
             self.assertEqual(
@@ -868,6 +1030,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         factory.run_stage(run_id, "requirements")
         factory.run_stage(run_id, "spec")
         original_respond = self.agent.respond
@@ -875,7 +1038,7 @@ class WorkflowTests(unittest.TestCase):
         def out_of_scope(stage, role, instructions, data, schema):
             response, metadata = original_respond(stage, role, instructions, data, schema)
             if stage == "implement" and role == "worker":
-                response["edits"][0]["path"] = "README.md"
+                response["edits"][0]["path"] = "index.html"
             return response, metadata
 
         with patch.object(self.agent, "respond", side_effect=out_of_scope):
@@ -894,6 +1057,7 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(StateError, "issue"):
                 self.factory.run_stage(run_id, "requirements")
             self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(self.factory, run_id)
             for stage in STAGES[2:]:
                 self.factory.run_stage(run_id, stage)
 
@@ -1018,8 +1182,28 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(FakeDeployment.instances[0].recipe["image"], _IMAGE_ID)
             self.assertTrue(all(item.proxy_stopped for item in FakeDeployment.instances))
 
-    def test_worker_retry_gets_safe_review_feedback_and_fresh_reviewer(self):
-        agent = FixtureAgents(block_once={"requirements"})
+    def test_worker_retry_preserves_block_feedback_across_failure_and_changed_artifact(self):
+        class FeedbackRetryAgents(FixtureAgents):
+            failed_after_block = False
+            feedback_payloads = []
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                feedback = data.get("prior_attempt_feedback") if isinstance(data, dict) else None
+                if stage == "requirements" and role == "worker" and feedback:
+                    inner_self.feedback_payloads.append(feedback)
+                    if not inner_self.failed_after_block:
+                        inner_self.failed_after_block = True
+                        raise AgentResponseContractError("fixture failure after BLOCK feedback")
+                    response, metadata = super(FeedbackRetryAgents, inner_self).respond(
+                        stage, role, instructions, data, schema
+                    )
+                    response["requirements"][0]["text"] += " New independent evidence was applied."
+                    return response, metadata
+                return super(FeedbackRetryAgents, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agent = FeedbackRetryAgents(block_once={"requirements"})
         factory = Factory(self.repo, agent, recipe())
         run_id = factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -1028,24 +1212,46 @@ class WorkflowTests(unittest.TestCase):
             factory.bind_issue(run_id, "example/project#7", self.fixture)
             with self.assertRaisesRegex(StateError, "blocked by review"):
                 factory.run_stage(run_id, "requirements")
-            result = factory.run_stage(run_id, "requirements")
+            with self.assertRaisesRegex(StateError, "Stage requirements failed"):
+                factory.run_stage(
+                    run_id,
+                    "requirements",
+                    retry_reason="review_feedback_applied",
+                )
+            result = factory.run_stage(
+                run_id,
+                "requirements",
+                retry_reason="review_feedback_applied",
+            )
         self.assertEqual(result["requirements"][0]["id"], "REQ-001")
         worker_calls = [
             call for call in agent.calls
             if call["stage"] == "requirements" and call["role"] == "worker"
         ]
         self.assertIsNone(worker_calls[0]["data"]["prior_attempt_feedback"])
-        self.assertEqual(
-            worker_calls[1]["data"]["prior_attempt_feedback"],
-            {
+        expected_feedback = {
                 "attempt": 1,
                 "reason_code": "requirement_mismatch",
                 "feedback_ids": ["REQ-001"],
                 "failed_check_ids": [],
-            },
-        )
+                "feedback_status": "identified",
+                "feedback_evidence": [
+                    {"id": "REQ-001", "provenance": "candidate_requirement"}
+                ],
+                "review_sha256": factory.store.load(run_id)["stages"]["requirements"]["history"][0]["review_sha256"],
+        }
+        self.assertEqual(worker_calls[1]["data"]["prior_attempt_feedback"], expected_feedback)
+        self.assertEqual(agent.feedback_payloads, [expected_feedback, expected_feedback])
         state = factory.store.load(run_id)
-        self.assertEqual(state["stages"]["requirements"]["attempts"], 2)
+        self.assertEqual(state["stages"]["requirements"]["attempts"], 3)
+        self.assertEqual(
+            [entry["status"] for entry in state["stages"]["requirements"]["history"]],
+            ["blocked", "failed", "passed"],
+        )
+        self.assertEqual(
+            state["stages"]["requirements"]["history"][1]["prior_block"]["feedback_ids"],
+            ["REQ-001"],
+        )
         self.assertEqual(state["reviews"]["requirements"]["reason_code"], "none")
 
     def test_stage_gates_wrong_branch_sha_and_snapshot_orphan_retry(self):
@@ -1053,6 +1259,7 @@ class WorkflowTests(unittest.TestCase):
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
             self.run_before_issue(run_id)
             self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(self.factory, run_id)
             self.factory.run_stage(run_id, "requirements")
             self.factory.run_stage(run_id, "spec")
             with self.assertRaises(StateError):
@@ -1107,7 +1314,9 @@ class WorkflowTests(unittest.TestCase):
                     )
                 finally:
                     FakeDeployment.checks_pass = True
-                self.factory.run_stage(run_id, "verify")
+                self.factory.run_stage(
+                    run_id, "verify", retry_reason="environment_recovered"
+                )
             state = self.factory.store.load(run_id)
             self.assertEqual(state["stages"]["verify"]["status"], "passed")
             self.assertEqual(
@@ -1115,7 +1324,7 @@ class WorkflowTests(unittest.TestCase):
                 f"refs/heads/factory/{run_id}",
             )
 
-    def test_blocked_preview_review_removes_only_its_candidate_and_retry_reuses_branch(self):
+    def test_blocked_preview_review_removes_its_candidate_and_rejects_exact_replay(self):
         agent = FixtureAgents(block_once={"preview"})
         factory = Factory(self.repo, agent, recipe())
         run_id = factory.new_run()
@@ -1123,6 +1332,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "analyze")
             factory.run_stage(run_id, "graph")
             factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
             for stage in ("requirements", "spec", "implement"):
                 factory.run_stage(run_id, stage)
             parent = factory._snapshot_parent(run_id)
@@ -1131,17 +1341,17 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(StateError, "blocked by review"):
                     factory.run_stage(run_id, "preview")
                 self.assertFalse(list(parent.glob("snapshot-*")))
-                passed = factory.run_stage(run_id, "preview")
-        self.assertEqual(passed["branch"], f"factory/{run_id}")
-        self.assertTrue(Path(passed["snapshot_path"]).is_dir())
+                with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
+                    factory.run_stage(run_id, "preview")
+        self.assertFalse(list(parent.glob("snapshot-*")))
         state = factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["preview"]["history"]],
-            ["blocked", "passed"],
+            ["blocked", "failed"],
         )
         self.assertEqual(
             self.git_text("for-each-ref", "--format=%(refname)", f"refs/heads/factory/{run_id}"),
-            f"refs/heads/factory/{run_id}",
+            "",
         )
 
     def test_missing_recipe_category_stops_before_branch_or_deploy(self):
@@ -1151,6 +1361,7 @@ class WorkflowTests(unittest.TestCase):
             incomplete.run_stage(run_id, "analyze")
             incomplete.run_stage(run_id, "graph")
             incomplete.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(incomplete, run_id)
             for stage in ("requirements", "spec", "implement"):
                 incomplete.run_stage(run_id, stage)
             with patch.object(workflow.branch, "create_review_branch") as create_branch:

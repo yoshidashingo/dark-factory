@@ -159,6 +159,117 @@ class BranchTests(unittest.TestCase):
         with self.assertRaises(BranchError):
             validate_edits(self.repo, self.base, [{"path": "readme.md", "content": "case collision"}])
 
+    def test_control_and_sensitive_paths_are_rejected_at_validation_and_branch_creation(self):
+        denied_paths = (
+            ".claude/settings.json",
+            ".claude/agents/helper.md",
+            ".claude/commands/review.md",
+            ".CLAUDE/settings.json",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            ".mcp.json",
+            ".cursor/rules/review.mdc",
+            ".vscode/tasks.json",
+            ".github/copilot-instructions.md",
+            ".github/CODEOWNERS",
+            ".gitattributes",
+            ".gitmodules",
+            ".git/config",
+            "GIT~1/hooks/pre-commit",
+            "CLAUDE~1/settings.json",
+            ".envrc",
+            ".env",
+        )
+        for index, path in enumerate(denied_paths):
+            edit = [{"path": path, "content": "candidate\n"}]
+            with self.subTest(path=path):
+                with self.assertRaises(BranchError):
+                    validate_edits(self.repo, self.base, edit)
+                with self.assertRaises(BranchError):
+                    create_review_branch(self.repo, self.base, f"{index + 1:032x}", edit)
+
+        self.assertEqual(
+            validate_edits(self.repo, self.base, [{"path": ".gitignore", "content": "*.tmp\n"}])[0]["path"],
+            ".gitignore",
+        )
+        self.assertEqual(
+            validate_edits(self.repo, self.base, [{"path": "src/app.py", "content": "value = 1\n"}])[0]["path"],
+            "src/app.py",
+        )
+        for template in (".env.example", ".env.sample", ".env.template"):
+            with self.subTest(template=template):
+                self.assertFalse(branch_module.sources._is_sensitive_path(template))
+                secret_assignment = "TO" + "KEN=" + '"AbC123-_secret_value"'
+                self.assertTrue(
+                    branch_module.sources._contains_obvious_secret(secret_assignment)
+                )
+
+        with self.assertRaises(BranchError):
+            key_name = "API_" + "KEY"
+            secret_value = "AbC123" + "-_secret_value"
+            validate_edits(
+                self.repo,
+                self.base,
+                [{"path": ".env.example", "content": key_name + '="' + secret_value + '"\n'}],
+            )
+
+    def test_git_index_warning_and_silent_tree_drop_fail_before_ref_publication(self):
+        grant = load_grant(self.write_grant(["README.md"], name="tree-check-grant.json"), self.repo)
+        modes = ((None, "a" * 32), (grant, "b" * 32))
+        for self_host, run_id in modes:
+            with self.subTest(mode="scoped" if self_host else "ordinary"):
+                edit_path = "README.md" if self_host is not None else "app.py"
+                base_head = self.git_text("rev-parse", "HEAD")
+                index_tree = self.git_text("write-tree")
+                ref = f"refs/heads/factory/{run_id}"
+                real_git = branch_module._git
+
+                def warn_update(repo, *args, **kwargs):
+                    if args and args[0] == "update-index":
+                        return subprocess.CompletedProcess(args, 0, b"", b"Ignoring path (synthetic warning)")
+                    return real_git(repo, *args, **kwargs)
+
+                with patch.object(branch_module, "_git", side_effect=warn_update):
+                    with self.assertRaises(BranchError) as caught:
+                        create_review_branch(
+                            self.repo,
+                            self.base,
+                            run_id,
+                            [{"path": edit_path, "content": "value = 'changed'\n"}],
+                            self_host=self_host,
+                        )
+                self.assertEqual(caught.exception.reason_code, "git_index_rejected")
+                self.assertEqual(self.git_text("rev-parse", "HEAD"), base_head)
+                self.assertEqual(self.git_text("write-tree"), index_tree)
+                self.assertNotEqual(self.git("show-ref", "--verify", "--hash", ref, check=False).returncode, 0)
+
+                real_entries = branch_module._tree_entries
+                calls = 0
+
+                def drop_written_path(repo, revision):
+                    nonlocal calls
+                    entries = real_entries(repo, revision)
+                    calls += 1
+                    if calls == 2:
+                        entries.pop(edit_path, None)
+                    return entries
+
+                run_id = ("c" if self_host is None else "d") * 32
+                ref = f"refs/heads/factory/{run_id}"
+                with patch.object(branch_module, "_tree_entries", side_effect=drop_written_path):
+                    with self.assertRaises(BranchError) as caught:
+                        create_review_branch(
+                            self.repo,
+                            self.base,
+                            run_id,
+                            [{"path": edit_path, "content": "value = 'changed again'\n"}],
+                            self_host=self_host,
+                        )
+                self.assertEqual(caught.exception.reason_code, "git_tree_mismatch")
+                self.assertEqual(self.git_text("rev-parse", "HEAD"), base_head)
+                self.assertEqual(self.git_text("write-tree"), index_tree)
+                self.assertNotEqual(self.git("show-ref", "--verify", "--hash", ref, check=False).returncode, 0)
+
     def test_edit_target_must_be_regular_and_delete_must_exist(self):
         self.write("link.txt", "target\n")
         (self.root / "symlink.txt").symlink_to("link.txt")
@@ -195,8 +306,9 @@ class BranchTests(unittest.TestCase):
         self.git("update-ref", f"refs/heads/Factory/{case_id}", self.base)
         # On a case-insensitive filesystem Git exposes the variant under the
         # canonical ref spelling; fail closed if that ref has the wrong tree.
-        with self.assertRaisesRegex(BranchError, "different parent or tree"):
+        with self.assertRaises(BranchError):
             create_review_branch(self.repo, self.base, case_id, [])
+        self.assertEqual(self.git_text("rev-parse", f"refs/heads/Factory/{case_id}"), self.base)
 
     def test_retry_reuses_branch_with_matching_parent_and_tree(self):
         run_id = "d" * 32
@@ -288,24 +400,19 @@ class BranchTests(unittest.TestCase):
         for relative in tracked_paths:
             self.assertEqual((exported / relative).read_bytes(), (fixture_root / relative).read_bytes())
 
-    def test_export_rejects_secret_content_on_arbitrary_paths(self):
+    def test_branch_validation_rejects_secret_content_on_arbitrary_paths(self):
         positive_contents = (
             "-----BEGIN " "PRIVATE KEY-----\n",
             "pass" "word = " '"synthetic-secret-value"\n',
         )
         for index, content in enumerate(positive_contents):
             with self.subTest(index=index):
-                result = create_review_branch(
-                    self.repo,
-                    self.base,
-                    f"{index + 1:032x}",
-                    [{"path": f"docs/example-{index}.txt", "content": content}],
-                )
                 with self.assertRaisesRegex(BranchError, "secret pattern"):
-                    export_snapshot(
+                    create_review_branch(
                         self.repo,
-                        result,
-                        self.temp_root / f"secret-export-{index}",
+                        self.base,
+                        f"{index + 1:032x}",
+                        [{"path": f"docs/example-{index}.txt", "content": content}],
                     )
 
     def test_oversized_snapshot_is_rejected_before_blob_contents_are_read(self):
@@ -333,10 +440,10 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(blob_reads, [])
 
     def test_external_grant_is_pinned_and_rejects_stale_paths_and_unsafe_files(self):
-        grant_path = self.write_grant(["app.py"])
+        grant_path = self.write_grant(["README.md"])
         grant = load_grant(grant_path, self.repo)
         self.assertEqual(grant.base_revision, self.base)
-        self.assertEqual(grant.paths, ("app.py",))
+        self.assertEqual(grant.paths, ("README.md",))
         self.assertEqual(set(grant.record()), {
             "schema_version", "repo_sha256", "grant_sha256", "base_revision", "issue",
             "issue_sha256", "paths", "runner_sha256", "recipe_sha256", "image_id",
@@ -349,16 +456,19 @@ class BranchTests(unittest.TestCase):
         with self.assertRaisesRegex(SelfHostError, "hard-denied"):
             load_grant(denied_path, self.repo)
 
-        for index, paths in enumerate(
+        for index, (paths, message) in enumerate(
             (
-                ["README.md", "readme.md"],
-                ["caf\u00e9.md", "cafe\u0301.md"],
-                ["docs", "docs/child.md"],
+                (["README.md", "readme.md"], "case or Unicode-normalization collision"),
+                (["docs/caf\u00e9.md", "docs/cafe\u0301.md"], "case or Unicode-normalization collision"),
+                (["docs/self-hosting.md", "docs/self-hosting.md/child.md"], "file/directory collision"),
             )
         ):
-            bad_paths = self.write_grant(paths, name=f"path-collision-{index}.json")
-            with self.subTest(paths=paths), self.assertRaises(SelfHostError):
-                load_grant(bad_paths, self.repo)
+            with (
+                self.subTest(paths=paths),
+                patch.object(self_host_module, "_validate_path", side_effect=lambda path: path),
+                self.assertRaisesRegex(SelfHostError, message),
+            ):
+                self_host_module._paths(paths)
 
         for name, overrides in (
             ("stale.json", {"base_revision": "f" * 40}),
@@ -366,11 +476,11 @@ class BranchTests(unittest.TestCase):
             ("wrong-runner.json", {"runner_sha256": "9" * 64}),
             ("float-version.json", {"schema_version": 1.0}),
         ):
-            bad_path = self.write_grant(["app.py"], name=name, **overrides)
+            bad_path = self.write_grant(["README.md"], name=name, **overrides)
             with self.subTest(name=name), self.assertRaises(SelfHostError):
                 load_grant(bad_path, self.repo)
 
-        writable = self.write_grant(["app.py"], name="writable.json")
+        writable = self.write_grant(["README.md"], name="writable.json")
         os.chmod(writable, 0o666)
         with self.assertRaisesRegex(SelfHostError, "caller-owned"):
             load_grant(writable, self.repo)
@@ -380,8 +490,8 @@ class BranchTests(unittest.TestCase):
         with self.assertRaises(SelfHostError):
             load_grant(symlink, self.repo)
 
-        race = self.write_grant(["app.py"], name="race.json")
-        replacement = self.write_grant(["app.py"], name="replacement.json")
+        race = self.write_grant(["README.md"], name="race.json")
+        replacement = self.write_grant(["README.md"], name="replacement.json")
         real_open = os.open
 
         def replace_before_open(path, flags, *args, **kwargs):
@@ -443,15 +553,15 @@ class BranchTests(unittest.TestCase):
         self.base = self.repo.revision
         grant = load_grant(
             self.write_grant(
-                ["app.py", "docs/new.md", "plugins/factory/factory/state.py"],
+                ["README.md", "docs/self-hosting.md", "plugins/factory/factory/state.py"],
                 name="scoped.json",
             ),
             self.repo,
         )
         edits = [
-            {"path": "app.py", "content": "value = 'scoped approved'\n"},
+            {"path": "README.md", "content": "scoped approved\n"},
             {"path": "plugins/factory/factory/state.py", "content": "scoped module = True\n"},
-            {"path": "docs/new.md", "content": "ordinary exact new file\n"},
+            {"path": "docs/self-hosting.md", "content": "ordinary exact new file\n"},
         ]
         normalized = validate_edits(self.repo, self.base, edits, self_host=grant)
         digest = branch_module.scoped_delta_digest(normalized)
@@ -466,7 +576,7 @@ class BranchTests(unittest.TestCase):
             self.repo, self.base, grant, max_bytes=100_000
         )
         self.assertEqual([item["path"] for item in context], list(grant.paths))
-        absent = next(item for item in context if item["path"] == "docs/new.md")
+        absent = next(item for item in context if item["path"] == "docs/self-hosting.md")
         self.assertEqual((absent["blob"], absent["content"]), (None, None))
         with self.assertRaisesRegex(BranchError, "max_bytes"):
             branch_module.scoped_source_context(self.repo, self.base, grant, max_bytes=1)
@@ -480,7 +590,10 @@ class BranchTests(unittest.TestCase):
             self_host=grant,
             expected_edits=edits,
         )
-        self.assertEqual((exported / "docs/new.md").read_text(encoding="utf-8"), "ordinary exact new file\n")
+        self.assertEqual(
+            (exported / "docs/self-hosting.md").read_text(encoding="utf-8"),
+            "ordinary exact new file\n",
+        )
 
         tampered = dict(result, delta_sha256="0" * 64)
         with self.assertRaisesRegex(BranchError, "delta digest"):
@@ -507,7 +620,7 @@ class BranchTests(unittest.TestCase):
             validate_edits(
                 self.repo,
                 self.base,
-                [{"path": "app.py", "content": "value = 'base'\n"}],
+                [{"path": "README.md", "content": "base README\n"}],
                 self_host=grant,
             )
         with self.assertRaisesRegex(BranchError, "no-op"):
@@ -515,8 +628,8 @@ class BranchTests(unittest.TestCase):
                 self.repo,
                 self.base,
                 [
-                    {"path": "app.py", "content": "value = 'base'\n"},
-                    {"path": "docs/new.md", "content": "effective change\n"},
+                    {"path": "README.md", "content": "base README\n"},
+                    {"path": "docs/self-hosting.md", "content": "effective change\n"},
                 ],
                 self_host=grant,
             )

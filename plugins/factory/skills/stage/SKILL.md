@@ -9,7 +9,7 @@ Use the factory CLI to request exactly one stage. The CLI enforces the stage ord
 
 ## Run the CLI
 
-Resolve the absolute path of this loaded `SKILL.md`. Set the plugin root to `Path(skill_md).resolve().parents[2]`, the directory containing `plugin.json`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
+For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
 
 The target repository and a known run ID are required except that `analyze` can create a run when `--run` is omitted. The command requires `--allow-model-data`, which permits bounded stage data to be sent to the configured Codex model. Check whether the user has already explicitly authorized that data transfer; ask only if authorization is absent, and do not ask twice.
 

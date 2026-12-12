@@ -31,26 +31,23 @@ MAX_PATH_DEPTH = 64
 _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _BRANCH_RE = re.compile(r"factory/[0-9a-f]{32}\Z")
-_AGENT_CONTROL_NAMES = {
-    "agent.md",
-    "agents.md",
-    "claude.md",
-    "codex.md",
-    "gemini.md",
-}
-_AGENT_CONTROL_DIRS = {".agents", ".codex", ".omc"}
-_SELF_HOST_MODULE_PATHS = {
-    f"plugins/factory/factory/{name}.py"
-    for name in ("agents", "branch", "cli", "preview", "sources", "state", "workflow")
-}
+_SELF_HOST_MODULE_PATHS = set(self_host_policy._EXECUTION_MODULE_PATHS)
 
 
 class BranchError(ValueError):
     """Raised when an edit or snapshot cannot be represented safely."""
 
+    def __init__(self, message: str, *, reason_code: str = "branch_error"):
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 class EditValidationError(BranchError):
     """Raised when proposed edit data violates an explicit edit policy."""
+
+    def __init__(self, message: str, *, reason_code: str = "unsafe_edit"):
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 def _git(
@@ -152,13 +149,9 @@ def _path_violations(path: str) -> list[str]:
 
 
 def _is_control_path(path: str) -> bool:
-    components = [part.casefold() for part in path.split("/")]
-    if ".git" in components or any(part in _AGENT_CONTROL_DIRS for part in components):
+    if sources.edit_control_path_reason(path) is not None:
         return True
-    if any(part in _AGENT_CONTROL_NAMES for part in components):
-        return True
-    if components[0] == ".github" and len(components) > 1 and components[1] == "workflows":
-        return True
+    components = [unicodedata.normalize("NFC", part).casefold() for part in path.split("/")]
     # This plugin is the code that enforces the edit boundary for its agents.
     return len(components) >= 2 and components[:2] == ["plugins", "factory"]
 
@@ -249,10 +242,24 @@ def _normalized_edits(
         reasons = _path_violations(path)
         if reasons:
             raise EditValidationError(f"Unsafe edit path {path!r}: {reasons[0]}")
+        if sources._is_sensitive_path(path):
+            raise EditValidationError(
+                "Edit path is classified as sensitive", reason_code="sensitive_path"
+            )
+        control_reason = sources.edit_control_path_reason(path)
+        scoped_module_exception = self_host is not None and path in _SELF_HOST_MODULE_PATHS
+        if control_reason is not None and not scoped_module_exception:
+            raise EditValidationError(
+                f"Edit path is reserved for agent or workflow control: {path!r}",
+                reason_code="control_path",
+            )
         if _is_control_path(path) and not (
-            self_host is not None and path in _SELF_HOST_MODULE_PATHS
+            scoped_module_exception
         ):
-            raise EditValidationError(f"Edit path is reserved for agent or workflow control: {path!r}")
+            raise EditValidationError(
+                f"Edit path is reserved for agent or workflow control: {path!r}",
+                reason_code="control_path",
+            )
         if path in touched:
             raise EditValidationError(f"Duplicate edit path: {path!r}")
         touched.add(path)
@@ -278,6 +285,11 @@ def _normalized_edits(
             content_bytes = content.encode("utf-8", "strict")
         except UnicodeEncodeError as exc:
             raise EditValidationError("Edit content is not valid UTF-8 text") from exc
+        if sources._contains_obvious_secret(content):
+            raise EditValidationError(
+                f"Edit content contains material matching a secret pattern: {path!r}",
+                reason_code="sensitive_path",
+            )
         if len(content_bytes) > MAX_EDIT_BLOB_BYTES:
             raise EditValidationError(f"Edit exceeds the per-file byte limit: {path!r}")
         total_bytes += len(content_bytes)
@@ -445,6 +457,29 @@ def _branch_ref(repo: Repository, branch: str) -> str:
         if normalized == target_full_key or parts == target_parts[: len(parts)] or target_parts == parts[: len(target_parts)]:
             if existing != target_ref:
                 raise BranchError("A case-insensitive or namespace-colliding branch already exists")
+    # On a case-insensitive filesystem Git may report a differently cased
+    # loose ref using the requested spelling. Inspect directory entries too,
+    # which preserve the on-disk spelling on supported filesystems.
+    ref_dir = repo.state_dir.parent / "refs" / "heads"
+    try:
+        expected_parts = branch.split("/")
+        current = ref_dir
+        for expected in expected_parts:
+            if not current.is_dir():
+                break
+            matches = [
+                entry.name for entry in current.iterdir()
+                if unicodedata.normalize("NFC", entry.name.casefold())
+                == unicodedata.normalize("NFC", expected.casefold())
+            ]
+            if any(name != expected for name in matches):
+                raise BranchError("A case-insensitive or namespace-colliding branch already exists")
+            exact = current / expected
+            if not exact.is_dir():
+                break
+            current = exact
+    except OSError as exc:
+        raise BranchError("Unable to inspect review branch ref names") from exc
     return target_ref
 
 
@@ -552,8 +587,41 @@ def create_review_branch(
                 + b"\0"
             )
         if edit_records:
-            _git(repo, "update-index", "-z", "--index-info", input_bytes=bytes(edit_records), index_file=index_file)
+            updated_index = _git(
+                repo,
+                "update-index",
+                "-z",
+                "--index-info",
+                input_bytes=bytes(edit_records),
+                index_file=index_file,
+                check=False,
+            )
+            if updated_index.returncode != 0 or updated_index.stderr.strip():
+                raise BranchError(
+                    "Git rejected or warned about an edit path while updating the index",
+                    reason_code="git_index_rejected",
+                )
         tree = _decode_oid(_git(repo, "write-tree", index_file=index_file), "tree identifier")
+
+        expected_entries = dict(base_entries)
+        for edit in normalized:
+            if edit["content"] is None:
+                expected_entries.pop(edit["path"], None)
+                continue
+            content_bytes = edit["content"].encode("utf-8", "strict")
+            blob_id = _decode_oid(
+                _git(repo, "hash-object", "--no-filters", "--stdin", input_bytes=content_bytes),
+                "blob identifier",
+            )
+            expected_entries[edit["path"]] = (
+                edit["mode"], "blob", blob_id, len(content_bytes)
+            )
+        written_entries = _tree_entries(repo, tree)
+        if written_entries != expected_entries:
+            raise BranchError(
+                "Git index tree differs from the exact requested path, mode, and blob set",
+                reason_code="git_tree_mismatch",
+            )
 
         existing = _ref_oid(repo, ref)
         if existing is not None:

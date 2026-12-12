@@ -244,6 +244,10 @@ class AcceptanceContractWorkflowTests(unittest.TestCase):
     def run_model_consumers(self, *, include_contract=True, agents=None):
         agent = agents or _CapturingAgents()
         factory = Factory(self.repo, agent, recipe(contract=include_contract))
+        # This unit test exercises the public contract projection independently
+        # of the issue-intake gate, which has dedicated end-to-end coverage.
+        factory._require_issue_adopted = lambda _run_id, _state: {}
+        factory._issue_intake_context = lambda _run_id, _issue: None
         state = self.make_state()
         spec = factory._spec(state)
         state["stages"]["spec"]["artifact"] = spec

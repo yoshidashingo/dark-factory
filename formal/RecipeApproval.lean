@@ -37,3 +37,5 @@ theorem missing_current_digest_denies_preview (approvedDigest : Option RecipeDig
   cases approvedDigest <;> rfl
 
 #print axioms preview_requires_same_valid_digest
+#print axioms missing_spec_digest_denies_preview
+#print axioms missing_current_digest_denies_preview

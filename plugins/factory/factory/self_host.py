@@ -13,6 +13,7 @@ import json
 import os
 import re
 import stat
+import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,10 +62,227 @@ _RECORD_KEYS = {
     "image_id",
 }
 _AGENT_CONTROL_NAMES = {"agent.md", "agents.md", "claude.md", "codex.md", "gemini.md"}
-_PROTECTED_MODULE_PATHS = {
-    f"plugins/factory/factory/{name}.py"
-    for name in ("agents", "branch", "cli", "preview", "sources", "state", "workflow")
+SELF_HOST_POLICY_VERSION = 1
+_EXECUTION_MODULE_NAMES = (
+    "agents",
+    "branch",
+    "cli",
+    "delivery",
+    "events",
+    "issue_intake",
+    "knowledge",
+    "preview",
+    "retry_policy",
+    "runtime_auth",
+    "runtime_profile",
+    "sources",
+    "state",
+    "workflow",
+)
+_EXECUTION_MODULE_PATHS = {
+    f"plugins/factory/factory/{name}.py" for name in _EXECUTION_MODULE_NAMES
 }
+_PROTECTED_MODULE_PATHS = _EXECUTION_MODULE_PATHS
+_RUNTIME_SOURCE_FILES = frozenset(
+    {
+        "factory/__init__.py",
+        "factory/__main__.py",
+        "factory/agents.py",
+        "factory/branch.py",
+        "factory/cli.py",
+        "factory/delivery.py",
+        "factory/events.py",
+        "factory/issue_intake.py",
+        "factory/knowledge.py",
+        "factory/preview.py",
+        "factory/retry_policy.py",
+        "factory/runtime_auth.py",
+        "factory/runtime_profile.py",
+        "factory/self_host.py",
+        "factory/sources.py",
+        "factory/state.py",
+        "factory/workflow.py",
+    }
+)
+_RUNTIME_EXECUTABLE_FILES = frozenset({"bin/factory", "plugin.json"})
+_ORDINARY_PATHS = frozenset(
+    {
+        "README.md",
+        "docs/acceptance.md",
+        "docs/delivery.md",
+        "docs/issue-intake.md",
+        "docs/operator-tools.md",
+        "docs/packaging.md",
+        "docs/release-versioning.md",
+        "docs/runtime-controls.md",
+        "docs/self-host-migration.md",
+        "docs/self-hosting.md",
+        "docs/source-tools.md",
+        "docs/verification.md",
+    }
+)
+_VERIFICATION_PATHS = frozenset(
+    {
+        "docs/evaluation.md",
+        "docs/issue-coverage.md",
+        "docs/lean.md",
+        "docs/local-ci-contract.md",
+        "formal/OrderInvariant.lean",
+        "formal/OrderModel.lean",
+        "formal/RecipeApproval.lean",
+        "formal/ReviewVerdicts.lean",
+        "formal/StageGate.lean",
+        "formal/SelfHostPolicy.lean",
+        "formal/runtime_order_model.py",
+        "formal/self_host_policy_vectors.json",
+        "tests/fixtures/factory_evaluation_cases.json",
+        "tests/fixtures/factory_issue_template_cases.json",
+        "tests/fixtures/factory_skill_cases.json",
+        "tests/test_acceptance_contract.py",
+        "tests/test_agents.py",
+        "tests/test_analysis_evidence_retry.py",
+        "tests/test_analysis_full_source.py",
+        "tests/test_baseline_comparison.py",
+        "tests/test_branch.py",
+        "tests/test_cli.py",
+        "tests/test_delivery.py",
+        "tests/test_end_to_end.py",
+        "tests/test_events.py",
+        "tests/test_factory_eval.py",
+        "tests/test_factory_issue_template.py",
+        "tests/test_local_ci_contract.py",
+        "tests/test_factory_package_smoke.py",
+        "tests/test_factory_skill_cases.py",
+        "tests/test_failure_classification.py",
+        "tests/test_issue_contract.py",
+        "tests/test_issue_intake.py",
+        "tests/test_lean.py",
+        "tests/test_operator_scripts.py",
+        "tests/test_parallel_review_runs.py",
+        "tests/test_package_factory.py",
+        "tests/test_preview.py",
+        "tests/test_recipe_approval.py",
+        "tests/test_recovery_cli.py",
+        "tests/test_retry_policy.py",
+        "tests/test_review_attempt_history.py",
+        "tests/test_review_reasons.py",
+        "tests/test_runtime_auth.py",
+        "tests/test_runtime_controls.py",
+        "tests/test_runtime_operator_cli.py",
+        "tests/test_runtime_profile.py",
+        "tests/test_self_host_policy.py",
+        "tests/test_self_host_runner.py",
+        "tests/test_source_knowledge.py",
+        "tests/test_source_workflow.py",
+        "tests/test_sources.py",
+        "tests/test_state.py",
+        "tests/test_verification_recovery.py",
+        "tests/test_verify_diagnostics.py",
+        "tests/test_worker_refusal.py",
+        "tests/test_workflow.py",
+        "tests/test_workflow_definition.py",
+    }
+)
+_SELF_HOST_PATH_CLASSES = {
+    **{path: "execution" for path in _EXECUTION_MODULE_PATHS},
+    **{path: "ordinary" for path in _ORDINARY_PATHS},
+    **{path: "verification" for path in _VERIFICATION_PATHS},
+}
+_IGNORABLE_CONTROL_CHARACTERS = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"}
+_DENIED_COMPONENT_NAMES = {
+    ".agents",
+    ".buildkite",
+    ".claude",
+    ".claude-plugin",
+    ".codex",
+    ".circleci",
+    ".cursor",
+    ".dockerignore",
+    ".devcontainer",
+    ".fleet",
+    ".gitlab",
+    ".gitconfig",
+    ".gitattributes",
+    ".github",
+    ".gitmodules",
+    ".husky",
+    ".idea",
+    ".jenkins",
+    ".mcp.json",
+    ".omc",
+    ".pre-commit-config.yaml",
+    ".teamcity",
+    ".vscode",
+    ".zed",
+    "agent.md",
+    "agents.md",
+    "azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    "buildkite.yml",
+    "build.gradle",
+    "build.gradle.kts",
+    "build",
+    "build.xml",
+    "claude.md",
+    "claude.local.md",
+    "ci",
+    "cmakelists.txt",
+    "conftest.py",
+    "containerfile",
+    "copilot-instructions.md",
+    "cargo.toml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "dockerfile",
+    "devcontainer.json",
+    "gradle.properties",
+    "gemini.md",
+    "jenkinsfile",
+    "lakefile.lean",
+    "lakefile.toml",
+    "lean-toolchain",
+    "makefile",
+    "marketplace.json",
+    "marketplace.yaml",
+    "marketplace.yml",
+    "mypy.ini",
+    "noxfile.py",
+    "package-lock.json",
+    "package.json",
+    "package_factory.py",
+    "pipfile",
+    "pipfile.lock",
+    "pom.xml",
+    "plugin.json",
+    "pyproject.toml",
+    "pytest.ini",
+    "requirements-dev.txt",
+    "requirements.txt",
+    "ruff.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    "self_host.py",
+    "setup.cfg",
+    "setup.py",
+    "sitecustomize.py",
+    "tasks.json",
+    "tox.ini",
+    "uv.lock",
+    "usercustomize.py",
+}
+_DENIED_AGENT_DIRS = {
+    ".agents",
+    ".claude",
+    ".claude-plugin",
+    ".codex",
+    ".cursor",
+    ".omc",
+    ".vscode",
+    ".idea",
+    ".devcontainer",
+    ".husky",
+}
+_SHORT_NAME_ALIAS_RE = re.compile(r"(?i)\.?[A-Z0-9_-]{1,6}~[1-9][0-9]*(?:\.[A-Z0-9_-]{1,3})?\Z")
 _DENIED_PATH_NAMES = {
     ".gitattributes",
     ".gitconfig",
@@ -159,26 +377,94 @@ def _canonical_issue(value: Any) -> str:
     return value
 
 
+def _control_component_key(component: str) -> str:
+    visible = "".join(char for char in component if char not in _IGNORABLE_CONTROL_CHARACTERS)
+    normalized = unicodedata.normalize("NFC", visible)
+    return unicodedata.normalize("NFC", normalized.casefold())
+
+
 def _path_key(component: str) -> str:
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", component).casefold())
+    return _control_component_key(component)
+
+
+def _hard_deny_reason(path: str) -> str | None:
+    if not isinstance(path, str) or not sources._safe_relative_path(path):
+        return "invalid_relative_path"
+    if sources.edit_control_path_reason(path) is not None:
+        return "agent_or_integration_control_path"
+    if sources._is_sensitive_path(path):
+        return "sensitive_path"
+    components = [_control_component_key(part) for part in path.split("/")]
+    if any(_SHORT_NAME_ALIAS_RE.fullmatch(part) for part in components):
+        return "windows_short_name_alias"
+    if any(part == "__pycache__" for part in components) or components[-1].endswith((".pyc", ".pyo")):
+        return "python_bytecode"
+    for index, part in enumerate(components):
+        if part == ".git" or (part.startswith(".git") and part != ".gitignore"):
+            return "git_control_path"
+        if part in _DENIED_AGENT_DIRS or part in _AGENT_CONTROL_NAMES:
+            return "agent_control_path"
+        if part in _DENIED_COMPONENT_NAMES or part in _DENIED_PATH_NAMES:
+            return "build_or_distribution_control_path"
+        if part in {".travis.yml", ".gitlab-ci.yml", ".drone.yml", "appveyor.yml", "jenkinsfile"}:
+            return "ci_control_path"
+        if part == ".gitignore" and index != len(components) - 1:
+            return "git_control_path"
+    plugin_prefix = components[:2] == ["plugins", "factory"]
+    if plugin_prefix and path in {
+        "plugins/factory/bin/factory",
+        "plugins/factory/factory/__init__.py",
+        "plugins/factory/factory/__main__.py",
+    }:
+        return "factory_entrypoint_or_launcher"
+    if plugin_prefix and len(components) >= 3 and components[2] == "skills":
+        return "factory_agent_instruction"
+    if components[0] in {"scripts", "examples"}:
+        return "developer_or_executable_support_file"
+    return None
+
+
+def classify_self_host_path(path: str) -> str:
+    """Return the versioned positive classification used by self-host grants.
+
+    The path is never rewritten. Exact, case-sensitive allow entries are
+    compared after hard-deny checks; unknown paths remain ungrantable.
+    """
+    if _hard_deny_reason(path) is not None:
+        return "hard_deny"
+    classification = _SELF_HOST_PATH_CLASSES.get(path)
+    if classification is not None:
+        return classification
+    components = path.split("/") if isinstance(path, str) else []
+    if len(components) >= 2 and [_control_component_key(part) for part in components[:2]] == [
+        "plugins",
+        "factory",
+    ]:
+        return "unknown"
+    return "unknown"
+
+
+def self_host_scope_allowed(paths: Any) -> bool:
+    """Return whether classified paths may share one self-host grant."""
+    if not isinstance(paths, list) or not paths:
+        return False
+    classifications = [classify_self_host_path(path) for path in paths]
+    allowed = {"ordinary", "execution", "verification"}
+    if any(item not in allowed for item in classifications):
+        return False
+    return not ("execution" in classifications and "verification" in classifications)
 
 
 def hard_denied_path(path: str) -> bool:
-    """Apply deny rules before any explicit path grant can allow a path."""
-    components = [part.casefold() for part in path.split("/")]
-    if sources._is_sensitive_path(path):
+    """Apply explicit control-path and active-plugin denials before grants."""
+    if _hard_deny_reason(path) is not None:
         return True
-    if any(
-        part in {".git", ".agents", ".codex", ".omc"}
-        or part in _AGENT_CONTROL_NAMES
-        or part in _DENIED_PATH_NAMES
-        for part in components
-    ):
+    if classify_self_host_path(path) == "hard_deny":
         return True
-    if ".github" in components:
-        return True
-    if components[:2] == ["plugins", "factory"]:
-        return path not in _PROTECTED_MODULE_PATHS
+    if isinstance(path, str):
+        components = [_control_component_key(part) for part in path.split("/")]
+        if components[:2] == ["plugins", "factory"]:
+            return classify_self_host_path(path) != "execution"
     return False
 
 
@@ -199,8 +485,11 @@ def _validate_path(path: Any) -> str:
         raise SelfHostError("Grant path is not Windows-compatible")
     if sources._is_sensitive_path(path):
         raise SelfHostError("Grant path is sensitive or credential-like")
-    if hard_denied_path(path):
+    classification = classify_self_host_path(path)
+    if classification == "hard_deny" or hard_denied_path(path):
         raise SelfHostError("Grant path targets a hard-denied control path")
+    if classification == "unknown":
+        raise SelfHostError("Grant path is not in the versioned self-host path policy")
     return path
 
 
@@ -226,6 +515,11 @@ def _paths(value: Any) -> list[str]:
         for index in range(1, len(components)):
             if "/".join(components[:index]) in path_set:
                 raise SelfHostError("Grant paths contain a file/directory collision")
+    if not self_host_scope_allowed(paths):
+        classes = {classify_self_host_path(path) for path in paths}
+        if "execution" in classes and "verification" in classes:
+            raise SelfHostError("Execution and independent verification paths cannot share one grant")
+        raise SelfHostError("Grant paths are not allowed by the versioned self-host policy")
     return sorted(paths)
 
 
@@ -283,44 +577,177 @@ def _runtime_root() -> Path:
     return plugin_root
 
 
+def _runner_runtime_files(root: Path, *, isolated: bool) -> dict[str, bytes]:
+    """Read the exact runtime inventory without accepting importable extras."""
+    try:
+        if root.is_symlink() or not root.is_dir():
+            raise SelfHostError("Active factory package root must be a regular directory")
+        for child in root.iterdir():
+            if child.is_symlink():
+                raise SelfHostError("Active factory package cannot contain symlinks")
+            if child.is_file() and child.suffix.casefold() == ".py":
+                raise SelfHostError("Active factory package root contains an unregistered Python shadow")
+
+        module_dir = root / "factory"
+        bin_dir = root / "bin"
+        if module_dir.is_symlink() or bin_dir.is_symlink():
+            raise SelfHostError("Active factory runtime directories cannot be symlinks")
+        if not module_dir.is_dir() or not bin_dir.is_dir():
+            raise SelfHostError("Active factory package has an incomplete runtime layout")
+        expected_module_names = {Path(item).name for item in _RUNTIME_SOURCE_FILES}
+        actual_module_names: set[str] = set()
+        for child in module_dir.iterdir():
+            if child.is_symlink():
+                raise SelfHostError("Active factory runtime cannot contain symlinks")
+            if child.is_dir() and child.name == "__pycache__" and not isolated:
+                continue
+            if not child.is_file() or child.name not in expected_module_names:
+                raise SelfHostError("Active factory runtime contains an unregistered module or subpackage")
+            actual_module_names.add(child.name)
+        if actual_module_names != expected_module_names:
+            raise SelfHostError("Active factory runtime module inventory is incomplete")
+        bin_names = set()
+        for child in bin_dir.iterdir():
+            if child.is_symlink() or not child.is_file() or child.name != "factory":
+                raise SelfHostError("Active factory launcher directory contains an unexpected file")
+            bin_names.add(child.name)
+        if bin_names != {"factory"}:
+            raise SelfHostError("Active factory launcher is missing")
+
+        files: dict[str, bytes] = {}
+        relative_files = sorted(_RUNTIME_EXECUTABLE_FILES | _RUNTIME_SOURCE_FILES)
+        total = 0
+        for relative in relative_files:
+            path = root / relative
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(root)
+                before = resolved.stat()
+                if path.is_symlink() or not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_RUNNER_FILE_BYTES:
+                    raise SelfHostError("Active factory package contains a non-regular or oversized file")
+                data = resolved.read_bytes()
+                after = resolved.stat()
+            except SelfHostError:
+                raise
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise SelfHostError("Cannot read active factory package files") from exc
+            if (
+                (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or len(data) != before.st_size
+            ):
+                raise SelfHostError("Active factory package changed while fingerprinting")
+            total += len(data)
+            if total > _MAX_RUNNER_BYTES:
+                raise SelfHostError("Active factory package exceeds fingerprint byte limits")
+            files[relative] = data
+        return files
+    except SelfHostError:
+        raise
+    except OSError as exc:
+        raise SelfHostError("Cannot enumerate active factory runtime files") from exc
+
+
+def runner_environment() -> dict[str, Any]:
+    """Describe the operator-managed interpreter and isolation flags."""
+    try:
+        executable = str(Path(sys.executable).resolve(strict=True))
+        root = _runtime_root()
+        excluded = {root.resolve(strict=True), (root / "bin").resolve(strict=True)}
+        import_paths = []
+        for entry in sys.path:
+            resolved = Path(entry or ".").resolve(strict=False)
+            if resolved not in excluded:
+                import_paths.append(str(resolved))
+    except (OSError, RuntimeError) as exc:
+        raise SelfHostError("Cannot resolve the active Python interpreter or import path") from exc
+    return {
+        "executable": executable,
+        "implementation": sys.implementation.name,
+        "version": sys.version,
+        "isolated": bool(sys.flags.isolated),
+        "no_site": bool(sys.flags.no_site),
+        "dont_write_bytecode": bool(sys.dont_write_bytecode),
+        "sys_path": import_paths,
+    }
+
+
+def is_isolated_runner() -> bool:
+    """Return whether the launcher installed its source-only isolated loader."""
+    return bool(
+        sys.flags.isolated
+        and sys.flags.no_site
+        and sys.flags.dont_write_bytecode
+        and sys.dont_write_bytecode
+        and getattr(sys, "_factory_trusted_runner_strict", False) is True
+        and getattr(sys, "_factory_trusted_source_loader", None) is not None
+        and isinstance(getattr(sys, "_factory_trusted_runner_files", None), dict)
+    )
+
+
+def runner_environment_summary() -> dict[str, Any]:
+    """Return a safe identity record without emitting installation paths."""
+    environment = runner_environment()
+    return {
+        "python_implementation": environment["implementation"],
+        "python_version": environment["version"].split()[0],
+        "isolated": environment["isolated"],
+        "no_site": environment["no_site"],
+        "dont_write_bytecode": environment["dont_write_bytecode"],
+        "import_path_sha256": hashlib.sha256(_canonical_bytes(environment["sys_path"])).hexdigest(),
+    }
+
+
+def _validate_loaded_runner_modules(root: Path, files: dict[str, bytes], *, isolated: bool) -> None:
+    expected_loader = getattr(sys, "_factory_trusted_source_loader", None)
+    for name, module in tuple(sys.modules.items()):
+        if name != "factory" and not name.startswith("factory."):
+            continue
+        if name == "factory":
+            relative = "factory/__init__.py"
+        else:
+            module_name = name.removeprefix("factory.")
+            if "." in module_name:
+                raise SelfHostError("Active factory runtime loaded an unregistered subpackage")
+            relative = f"factory/{module_name}.py"
+        expected = root / relative
+        expected_text = str(expected.resolve(strict=False))
+        spec = getattr(module, "__spec__", None)
+        if (
+            relative not in files
+            or getattr(module, "__file__", None) != expected_text
+            or getattr(spec, "origin", None) != expected_text
+        ):
+            raise SelfHostError("Active factory module origin differs from the fingerprinted source")
+        if isolated and (
+            expected_loader is None
+            or getattr(module, "__loader__", None) is not expected_loader
+            or getattr(module, "__cached__", None) is not None
+        ):
+            raise SelfHostError("Active factory module did not load from the isolated source loader")
+
+
 def runner_sha256() -> str:
     """Fingerprint active package metadata, launcher, and Python runtime bytes."""
     root = _runtime_root()
-    manifest = root / "plugin.json"
-    launcher = root / "bin" / "factory"
-    module_dir = root / "factory"
-    try:
-        modules = sorted(module_dir.glob("*.py"), key=lambda item: item.name)
-    except OSError as exc:
-        raise SelfHostError("Cannot enumerate active factory runtime modules") from exc
-    files = [manifest, launcher, *modules]
-    if not modules or any(path.is_symlink() for path in files):
-        raise SelfHostError("Active factory package files must be regular, non-symlink files")
+    isolated = bool(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+    strict_scope = getattr(sys, "_factory_trusted_runner_strict", False) is True
+    if isolated != strict_scope:
+        raise SelfHostError("Runner fingerprint requires the isolated self-host boot context")
+    files = _runner_runtime_files(root, isolated=strict_scope)
+    _validate_loaded_runner_modules(root, files, isolated=isolated)
+    if strict_scope:
+        boot_files = getattr(sys, "_factory_trusted_runner_files", None)
+        if not isinstance(boot_files, dict) or boot_files != files:
+            raise SelfHostError("Active factory runtime differs from the isolated boot snapshot")
+        expected_python = getattr(sys, "_factory_trusted_python", None)
+        if expected_python != runner_environment():
+            raise SelfHostError("Active Python runtime differs from the isolated boot snapshot")
     digest = hashlib.sha256()
-    total = 0
-    for path in files:
-        try:
-            resolved = path.resolve(strict=True)
-            resolved.relative_to(root)
-            before = resolved.stat()
-            if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_RUNNER_FILE_BYTES:
-                raise SelfHostError("Active factory package contains a non-regular or oversized file")
-            data = resolved.read_bytes()
-            after = resolved.stat()
-        except (OSError, RuntimeError, ValueError) as exc:
-            if isinstance(exc, SelfHostError):
-                raise
-            raise SelfHostError("Cannot read active factory package files") from exc
-        if (
-            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-            or len(data) != before.st_size
-        ):
-            raise SelfHostError("Active factory package changed while fingerprinting")
-        total += len(data)
-        if total > _MAX_RUNNER_BYTES:
-            raise SelfHostError("Active factory package exceeds fingerprint byte limits")
-        relative = path.relative_to(root).as_posix().encode("utf-8", "strict")
+    digest.update(b"dark-factory-self-host-runner-v2\0")
+    digest.update(_canonical_bytes(runner_environment()))
+    for relative_name, data in sorted(files.items()):
+        relative = relative_name.encode("utf-8", "strict")
         digest.update(len(relative).to_bytes(4, "big"))
         digest.update(relative)
         digest.update(len(data).to_bytes(8, "big"))
@@ -462,6 +889,12 @@ class Grant:
 
     def check(self, repo: Any, revision: str) -> None:
         """Recheck checkout identity, base HEAD, scope, and active runner bytes."""
+        try:
+            validated_paths = _paths(list(self.paths))
+        except (TypeError, SelfHostError) as exc:
+            raise SelfHostError("Self-host grant path policy is invalid") from exc
+        if tuple(validated_paths) != self.paths:
+            raise SelfHostError("Self-host grant paths differ from the current exact path policy")
         root, common, identity = _repository_identity(repo)
         if root != self._repo_root or common != self._common_dir or identity != self._repo_sha256:
             raise SelfHostError("Target repository identity differs from the granted checkout")

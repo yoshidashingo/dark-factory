@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import sources, workflow
+from factory import issue_intake, sources, workflow
 from factory.sources import Repository
 from factory.state import StateError
 
@@ -78,6 +78,28 @@ class _QueueAgents:
         if isinstance(response, BaseException):
             raise response
         return response, metadata
+
+
+class _IssueAdoptionAgents:
+    def respond(self, _stage, role, _instructions, _data, _schema):
+        if role == "worker":
+            response = {
+                "decision": "adopt",
+                "rationale": "The fixture issue has an actionable bounded scope.",
+                "reasons": ["The requested change is testable."],
+                "dependencies": [],
+                "estimate_minutes": 30,
+                "reconsideration": "Revisit if the approved scope changes.",
+            }
+            session_id = "worker-refusal-issue-worker"
+        else:
+            response = {
+                "verdict": "PASS",
+                "decision": "adopt",
+                "rationale": "The independent issue decision matches the worker.",
+            }
+            session_id = "worker-refusal-issue-reviewer"
+        return response, {"session_id": session_id}
 
 
 class WorkerRefusalTests(unittest.TestCase):
@@ -180,6 +202,12 @@ class WorkerRefusalTests(unittest.TestCase):
                     "checks": [],
                 },
             )
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(self.repo.state_dir),
+            run_id,
+            self.issue,
+            _IssueAdoptionAgents(),
+        )
         return factory, run_id
 
     def assert_refusal_feedback(self, call, failure_class, forbidden=()):
@@ -336,7 +364,7 @@ class WorkerRefusalTests(unittest.TestCase):
         failed = factory.store.load(run_id)["stages"]["implement"]["history"][0]
         self.assertEqual(failed["failure_class"], "unknown")
         self.assertNotIn("reference_ids", failed)
-        self.assertEqual(failed["cause"]["message"], "Git command could not be completed")
+        self.assertEqual(failed["cause"]["message"], "Pinned source could not be read safely")
 
         factory.run_stage(run_id, "implement")
         implement_calls = [
@@ -376,17 +404,18 @@ class WorkerRefusalTests(unittest.TestCase):
                 self.spec_response(),
             ]
         )
-        with self.assertRaises(StateError):
-            timeout_factory.run_stage(timeout_run, "spec")
-        timeout_failure = timeout_factory.store.load(timeout_run)["stages"]["spec"]["history"][0]
+        timeout_factory.run_stage(timeout_run, "spec")
+        timeout_history = timeout_factory.store.load(timeout_run)["stages"]["spec"]["history"]
+        timeout_failure = timeout_history[0]
         self.assertEqual(timeout_failure["failure_class"], "model_timeout")
         self.assertNotIn("reference_ids", timeout_failure)
-        timeout_factory.run_stage(timeout_run, "spec")
+        self.assertEqual(timeout_history[1]["status"], "passed")
         timeout_calls = [
             call
             for call in timeout_factory.agents.calls
             if call["stage"] == "spec" and call["role"] == "worker"
         ]
+        self.assertEqual(len(timeout_calls), 2)
         self.assertIsNone(timeout_calls[1]["data"]["prior_attempt_feedback"])
 
 

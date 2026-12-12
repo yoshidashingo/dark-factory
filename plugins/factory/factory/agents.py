@@ -18,13 +18,23 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
+
+from .runtime_profile import (
+    RuntimeProfileError,
+    make_call_record,
+    validate_timeout_overrides,
+)
 
 
 MODEL = "gpt-6-luna"
 EFFORT = "max"
 DEFAULT_TIMEOUT = 180.0
+MIN_TIMEOUT = 30
+MAX_TIMEOUT = 1_800
+SUPPORTED_CODEX_VERSION = "0.162.1"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -54,24 +64,48 @@ _SCHEMA_KEYWORDS = {
     "title",
     "type",
 }
-_FORBIDDEN_EVENT_MARKERS = (
-    "tool",
-    "function_call",
-    "command",
-    "shell",
-    "file_change",
-    "web_search",
-    "browser",
-    "plugin",
-    "mcp",
-    "computer",
-    "agent_spawn",
-    "spawn_agent",
+_SAFE_EVENT_TYPES = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+    }
+)
+_SAFE_ITEM_TYPES = frozenset(
+    {"agent_message", "reasoning", "plan_update", "turn_summary", "context_compaction"}
+)
+_DISABLED_FEATURES = (
+    "shell_tool",
+    "plugins",
+    "apps",
+    "memories",
+    "request_permissions_tool",
+    "multi_agent",
+)
+_DISABLED_FEATURE_ARGS = tuple(
+    argument
+    for feature in _DISABLED_FEATURES
+    for argument in ("--disable", feature)
+)
+_REQUIRED_EXEC_HELP_OPTIONS = (
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--output-schema",
+    "--json",
+    "--disable",
+    "--skip-git-repo-check",
 )
 
 
 class AgentError(ValueError):
     """Raised when a Codex request or its response cannot be trusted."""
+
+    runtime_record: dict[str, Any] | None = None
 
 
 class AgentTimeoutError(AgentError):
@@ -359,6 +393,107 @@ def _minimal_environment() -> tuple[str, dict[str, str]]:
     return executable_path, environment
 
 
+def _isolated_probe_environment(environment: dict[str, str], directory: Path) -> dict[str, str]:
+    """Use an empty disposable Codex home for local, model-free capability probes."""
+
+    home = directory / "probe-home"
+    codex_home = home / ".codex"
+    try:
+        home.mkdir(mode=0o700)
+        codex_home.mkdir(mode=0o700)
+    except OSError as exc:
+        raise AgentError("Codex runtime verification could not be prepared") from exc
+    result = {"PATH": environment["PATH"], "HOME": str(home), "CODEX_HOME": str(codex_home)}
+    userprofile = environment.get("USERPROFILE")
+    if userprofile:
+        result["USERPROFILE"] = userprofile
+    return result
+
+
+def _parse_codex_version(raw: bytes) -> str:
+    try:
+        value = raw.decode("utf-8", "strict").strip()
+    except UnicodeError as exc:
+        raise AgentError("Codex CLI version could not be verified") from exc
+    match = re.fullmatch(r"codex-cli ([0-9]+\.[0-9]+\.[0-9]+)", value)
+    if match is None or match.group(1) != SUPPORTED_CODEX_VERSION:
+        raise AgentError("Codex CLI version is not verified")
+    return match.group(1)
+
+
+def _parse_disabled_features(raw: bytes) -> None:
+    try:
+        lines = raw.decode("utf-8", "strict").splitlines()
+    except UnicodeError as exc:
+        raise AgentError("Codex CLI feature capabilities could not be verified") from exc
+    found: dict[str, str] = {}
+    required = set(_DISABLED_FEATURES)
+    for line in lines:
+        columns = line.split()
+        if columns and columns[0] in required:
+            feature = columns[0]
+            if feature in found or len(columns) < 3 or columns[-1] not in {"true", "false"}:
+                raise AgentError("Codex CLI feature capabilities could not be verified")
+            found[feature] = columns[-1]
+    if set(found) != required or any(found[feature] != "false" for feature in required):
+        raise AgentError("Codex CLI required tools are not confirmed disabled")
+
+
+def _probe_codex_runtime(
+    executable: str,
+    environment: dict[str, str],
+    directory: Path,
+) -> dict[str, str]:
+    """Verify the pinned CLI and exposed tool-feature switches before data transfer."""
+
+    probe_env = _isolated_probe_environment(environment, directory)
+    try:
+        _version_code, version_bytes, _version_stderr = _run_bounded(
+            [executable, "--version"],
+            cwd=directory,
+            environment=probe_env,
+            request=b"",
+            timeout_seconds=5,
+        )
+        version = _parse_codex_version(version_bytes)
+        feature_argv = [
+            executable,
+            *_DISABLED_FEATURE_ARGS,
+            "-c",
+            "agents.enabled=false",
+            "-c",
+            "mcp_servers={}",
+            "features",
+            "list",
+        ]
+        _features_code, feature_bytes, _feature_stderr = _run_bounded(
+            feature_argv,
+            cwd=directory,
+            environment=probe_env,
+            request=b"",
+            timeout_seconds=5,
+        )
+        _parse_disabled_features(feature_bytes)
+
+        _help_code, help_bytes, _help_stderr = _run_bounded(
+            [executable, "exec", "--help"],
+            cwd=directory,
+            environment=probe_env,
+            request=b"",
+            timeout_seconds=5,
+        )
+        try:
+            help_text = help_bytes.decode("utf-8", "strict")
+        except UnicodeError as exc:
+            raise AgentError("Codex CLI execution options could not be verified") from exc
+        if any(option not in help_text for option in _REQUIRED_EXEC_HELP_OPTIONS):
+            raise AgentError("Codex CLI execution options are not verified")
+    except AgentError as exc:
+        # Probe diagnostics are intentionally fixed and never include CLI output.
+        raise AgentError("Codex runtime verification failed") from exc
+    return {"version": version, "version_source": "codex --version"}
+
+
 def _neutral_temp_dir() -> tempfile.TemporaryDirectory[str]:
     try:
         cwd = Path.cwd().resolve()
@@ -380,25 +515,23 @@ def _neutral_temp_dir() -> tempfile.TemporaryDirectory[str]:
 
 
 def _forbidden_event(event: dict[str, Any]) -> bool:
-    values: list[str] = []
     event_type = event.get("type")
-    if isinstance(event_type, str):
-        values.append(event_type)
-        if "fallback" in event_type.lower():
-            return True
+    if not isinstance(event_type, str) or event_type not in _SAFE_EVENT_TYPES:
+        return True
     item = event.get("item")
-    if isinstance(item, dict):
+    if event_type.startswith("item."):
+        if not isinstance(item, dict):
+            return True
         item_type = item.get("type")
-        if isinstance(item_type, str):
-            values.append(item_type)
+        if not isinstance(item_type, str) or item_type not in _SAFE_ITEM_TYPES:
+            return True
+    elif item is not None:
+        return True
     for key in ("model", "resolved_model", "fallback_model"):
-        reported_model = event.get(key)
-        if isinstance(reported_model, str) and reported_model != MODEL:
-            return True
-    for value in values:
-        normalized = value.lower().replace("-", "_").replace(".", "_")
-        if any(marker in normalized for marker in _FORBIDDEN_EVENT_MARKERS):
-            return True
+        if key in event:
+            reported_model = event[key]
+            if not isinstance(reported_model, str) or reported_model != MODEL:
+                return True
     return False
 
 
@@ -411,6 +544,8 @@ def _read_events(raw: bytes) -> dict[str, Any]:
 
     session_id: str | None = None
     completed_turns = 0
+    provider_model: str | None = None
+    provider_effort: str | None = None
     for line in lines:
         if not line:
             raise AgentError("Codex returned invalid session events")
@@ -420,6 +555,17 @@ def _read_events(raw: bytes) -> dict[str, Any]:
         if _forbidden_event(event):
             raise AgentError("Codex attempted a forbidden tool or model fallback")
         event_type = event["type"]
+        for model_key in ("model", "resolved_model"):
+            if model_key in event:
+                provider_model = event[model_key]
+        for effort_key in ("reasoning_effort", "effort"):
+            if effort_key in event:
+                reported_effort = event[effort_key]
+                if not isinstance(reported_effort, str) or reported_effort not in {
+                    "minimal", "low", "medium", "high", "xhigh", "max"
+                }:
+                    raise AgentError("Codex returned invalid runtime setting observations")
+                provider_effort = reported_effort
         if event_type == "thread.started":
             current = event.get("thread_id")
             if (
@@ -445,11 +591,18 @@ def _read_events(raw: bytes) -> dict[str, Any]:
         raise AgentError("Codex did not return one valid session identity")
     if completed_turns != 1:
         raise AgentError("Codex did not complete a valid session")
-    return {
+    result = {
         "session_id": session_id,
         "requested_model": MODEL,
         "requested_effort": EFFORT,
     }
+    result["provider_model_status"] = "observed" if provider_model is not None else "unobserved"
+    result["provider_model"] = provider_model
+    result["provider_model_source"] = "codex JSONL events" if provider_model is not None else None
+    result["provider_effort_status"] = "observed" if provider_effort is not None else "unobserved"
+    result["provider_effort"] = provider_effort
+    result["provider_effort_source"] = "codex JSONL events" if provider_effort is not None else None
+    return result
 
 
 def _run_bounded(
@@ -458,7 +611,17 @@ def _run_bounded(
     cwd: Path,
     environment: dict[str, str],
     request: bytes,
+    timeout_seconds: float | None = None,
 ) -> tuple[int, bytes, bytes]:
+    if timeout_seconds is None:
+        timeout_seconds = DEFAULT_TIMEOUT
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or not 0.1 <= timeout_seconds <= MAX_TIMEOUT
+    ):
+        raise AgentError("Codex timeout is outside the configured limit")
     try:
         process = subprocess.Popen(
             argv,
@@ -535,7 +698,7 @@ def _run_bounded(
         thread.start()
     timed_out = False
     try:
-        returncode = process.wait(timeout=DEFAULT_TIMEOUT)
+        returncode = process.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
         kill()
@@ -566,9 +729,18 @@ def _run_bounded(
 class CodexAgents:
     """Invoke isolated worker/reviewer requests only after explicit opt-in."""
 
-    def __init__(self, allow_model_data: bool):
+    def __init__(
+        self,
+        allow_model_data: bool,
+        *,
+        timeout_overrides: dict[tuple[str, str], int] | None = None,
+    ):
         if type(allow_model_data) is not bool:
             raise AgentError("allow_model_data must be an explicit boolean")
+        try:
+            self.timeout_overrides = validate_timeout_overrides(timeout_overrides)
+        except RuntimeProfileError as exc:
+            raise AgentError("Runtime timeout overrides are invalid") from exc
         self.allow_model_data = allow_model_data
 
     def respond(
@@ -621,86 +793,145 @@ class CodexAgents:
         if len(request) > MAX_REQUEST_BYTES:
             raise AgentError("Stage request exceeds the configured limit")
 
-        executable, environment = _minimal_environment()
-        temp = _neutral_temp_dir()
-        with temp as temp_name:
-            directory = Path(temp_name).resolve()
-            schema_path = directory / "response-schema.json"
-            output_path = directory / "response.json"
-            try:
-                descriptor = os.open(schema_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(schema_bytes)
-            except (OSError, ValueError) as exc:
-                raise AgentError("Codex request could not be prepared") from exc
+        return self._execute(stage, role, request, schema_bytes, schema)
 
-            argv = [
-                executable,
-                "exec",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--disable",
-                "shell_tool",
-                "--disable",
-                "plugins",
-                "--disable",
-                "apps",
-                "--disable",
-                "memories",
-                "--disable",
-                "request_permissions_tool",
-                "--json",
-                "--skip-git-repo-check",
-                "-s",
-                "read-only",
-                "-C",
-                str(directory),
-                "-m",
-                MODEL,
-                "-c",
-                'model_reasoning_effort="max"',
-                "-c",
-                'approval_policy="never"',
-                "-c",
-                "agents.enabled=false",
-                "-c",
-                "mcp_servers={}",
-                "--output-schema",
-                str(schema_path),
-                "-o",
-                str(output_path),
-                "-",
-            ]
-            _returncode, event_bytes, _stderr = _run_bounded(
-                argv,
-                cwd=directory,
-                environment=environment,
-                request=request,
-            )
-            metadata = _read_events(event_bytes)
+    def _execute(
+        self,
+        stage: str,
+        role: str,
+        request: bytes,
+        schema_bytes: bytes,
+        schema: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        timeout_seconds = self.timeout_overrides.get((stage, role), int(DEFAULT_TIMEOUT))
+        adapter_started = time.monotonic()
+        call_started: float | None = None
+        executor_version: str | None = None
+        try:
+            executable, environment = _minimal_environment()
+            temp = _neutral_temp_dir()
+            with temp as temp_name:
+                directory = Path(temp_name).resolve()
+                try:
+                    runtime = _probe_codex_runtime(executable, environment, directory)
+                except AgentError as exc:
+                    raise AgentError("Codex runtime verification failed") from exc
+                executor_version = runtime["version"]
+                schema_path = directory / "response-schema.json"
+                output_path = directory / "response.json"
+                try:
+                    descriptor = os.open(schema_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(descriptor, "wb") as handle:
+                        handle.write(schema_bytes)
+                except (OSError, ValueError) as exc:
+                    raise AgentError("Codex request could not be prepared") from exc
 
-            try:
-                if output_path.is_symlink() or not output_path.is_file():
-                    raise AgentError("Codex did not produce a response file")
-                if output_path.stat().st_size > MAX_RESPONSE_BYTES:
-                    raise AgentError("Codex response exceeded the configured limit")
-                with output_path.open("rb") as handle:
-                    response_bytes = handle.read(MAX_RESPONSE_BYTES + 1)
-            except AgentError:
-                raise
-            except (OSError, RuntimeError) as exc:
-                raise AgentError("Codex response could not be read safely") from exc
-            if len(response_bytes) > MAX_RESPONSE_BYTES:
-                raise AgentError("Codex response exceeded the configured limit")
-            try:
-                response = _decode_json(response_bytes)
-            except AgentError as exc:
-                raise AgentResponseContractError(
-                    "Codex response was not valid JSON"
-                ) from exc
-            if not isinstance(response, dict) or not _matches_schema(response, schema):
-                raise AgentResponseContractError(
-                    "Codex response did not match the response schema"
+                argv = [
+                    executable,
+                    "exec",
+                    "--ephemeral",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    *_DISABLED_FEATURE_ARGS,
+                    "--json",
+                    "--skip-git-repo-check",
+                    "-s",
+                    "read-only",
+                    "-C",
+                    str(directory),
+                    "-m",
+                    MODEL,
+                    "-c",
+                    'model_reasoning_effort="max"',
+                    "-c",
+                    'approval_policy="never"',
+                    "-c",
+                    "agents.enabled=false",
+                    "-c",
+                    "mcp_servers={}",
+                    "--output-schema",
+                    str(schema_path),
+                    "-o",
+                    str(output_path),
+                    "-",
+                ]
+                call_started = time.monotonic()
+                _returncode, event_bytes, _stderr = _run_bounded(
+                    argv,
+                    cwd=directory,
+                    environment=environment,
+                    request=request,
+                    timeout_seconds=float(timeout_seconds),
                 )
-        return response, metadata
+                metadata = _read_events(event_bytes)
+
+                try:
+                    if output_path.is_symlink() or not output_path.is_file():
+                        raise AgentError("Codex did not produce a response file")
+                    if output_path.stat().st_size > MAX_RESPONSE_BYTES:
+                        raise AgentError("Codex response exceeded the configured limit")
+                    with output_path.open("rb") as handle:
+                        response_bytes = handle.read(MAX_RESPONSE_BYTES + 1)
+                except AgentError:
+                    raise
+                except (OSError, RuntimeError) as exc:
+                    raise AgentError("Codex response could not be read safely") from exc
+                if len(response_bytes) > MAX_RESPONSE_BYTES:
+                    raise AgentError("Codex response exceeded the configured limit")
+                try:
+                    response = _decode_json(response_bytes)
+                except AgentError as exc:
+                    raise AgentResponseContractError(
+                        "Codex response was not valid JSON"
+                    ) from exc
+                if not isinstance(response, dict) or not _matches_schema(response, schema):
+                    raise AgentResponseContractError(
+                        "Codex response did not match the response schema"
+                    )
+
+                metadata["runtime_record"] = make_call_record(
+                    stage=stage,
+                    role=role,
+                    requested_timeout_seconds=timeout_seconds,
+                    effective_timeout_seconds=timeout_seconds,
+                    elapsed_ms=_elapsed_ms(call_started),
+                    outcome="completed",
+                    executor_version=executor_version,
+                    executor_version_source="codex --version",
+                    provider_model_status=metadata["provider_model_status"],
+                    provider_model=metadata["provider_model"],
+                    provider_model_source=metadata["provider_model_source"],
+                    provider_effort_status=metadata["provider_effort_status"],
+                    provider_effort=metadata["provider_effort"],
+                    provider_effort_source=metadata["provider_effort_source"],
+                )
+            return response, metadata
+        except AgentError as exc:
+            if exc.runtime_record is None:
+                timed_out = isinstance(exc, AgentTimeoutError) and call_started is not None
+                elapsed_start = call_started if call_started is not None else adapter_started
+                try:
+                    exc.runtime_record = make_call_record(
+                        stage=stage,
+                        role=role,
+                        requested_timeout_seconds=timeout_seconds,
+                        effective_timeout_seconds=timeout_seconds,
+                        elapsed_ms=_elapsed_ms(elapsed_start),
+                        outcome=(
+                            "timed_out" if timed_out else "failed" if call_started is not None else "preflight_failed"
+                        ),
+                        executor_version=executor_version,
+                        executor_version_source=(
+                            "codex --version" if executor_version is not None else None
+                        ),
+                    )
+                except RuntimeProfileError:
+                    exc.runtime_record = None
+            raise
+
+
+def _elapsed_ms(started: float) -> int:
+    elapsed = time.monotonic() - started
+    if not math.isfinite(elapsed) or elapsed < 0:
+        return 0
+    return min(86_400_000, int(elapsed * 1_000))

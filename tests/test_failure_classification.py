@@ -9,7 +9,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory import agents, branch, cli, preview, workflow
-from factory.state import FAILURE_CLASS_CODES, StateError, Store
+from factory.state import (
+    FAILURE_CLASS_CODES,
+    BlockedArtifactReplayError,
+    RetryReasonRequiredError,
+    StateError,
+    Store,
+)
 
 
 REVISION = "a" * 40
@@ -49,8 +55,14 @@ class FailureClassificationTests(unittest.TestCase):
             (agents.AgentTimeoutError, "model_timeout"),
             (agents.AgentResponseContractError, "response_contract"),
             (workflow.EditRejectedError, "edit_rejected"),
+            (workflow.EditRejectedError, "control_path"),
+            (workflow.EditRejectedError, "git_index_rejected"),
+            (workflow.EditRejectedError, "git_tree_mismatch"),
+            (workflow.SensitiveSourcePreflightError, "sensitive_path"),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
+            (BlockedArtifactReplayError, "blocked_artifact_replay"),
+            (RetryReasonRequiredError, "retry_reason_required"),
             (agents.AgentError, "unknown"),
             (branch.BranchError, "unknown"),
             (preview.PreviewError, "unknown"),
@@ -63,11 +75,17 @@ class FailureClassificationTests(unittest.TestCase):
         for number, (error_type, expected) in enumerate(cases):
             with self.subTest(error=error_type.__name__):
                 run_id = self.store.create(f"{number + 1:040x}")
-                error = (
-                    error_type(["REQ-001"])
-                    if error_type is workflow.UnknownCheckIdError
-                    else error_type(RAW)
-                )
+                if error_type is workflow.UnknownCheckIdError:
+                    error = error_type(["REQ-001"])
+                elif error_type is workflow.EditRejectedError:
+                    error = error_type(
+                        RAW,
+                        reason_code=expected,
+                    )
+                elif error_type in {BlockedArtifactReplayError, RetryReasonRequiredError}:
+                    error = error_type("a" * 64, "b" * 64)
+                else:
+                    error = error_type(RAW)
                 self.fail_attempt(run_id, error)
                 state = self.store.load(run_id)
                 attempt = state["stages"]["analyze"]["history"][-1]
@@ -80,7 +98,7 @@ class FailureClassificationTests(unittest.TestCase):
                 self.assertNotIn(RAW, json.dumps([status, safe]))
 
     def test_actual_adapter_timeout_uses_typed_timeout_error(self):
-        with patch.object(agents, "DEFAULT_TIMEOUT", 0.05):
+        with patch.object(agents, "DEFAULT_TIMEOUT", 0.1):
             with self.assertRaises(agents.AgentTimeoutError):
                 agents._run_bounded(
                     [sys.executable, "-c", "import time; time.sleep(1)"],
@@ -107,10 +125,14 @@ class FailureClassificationTests(unittest.TestCase):
                 Path(argv[argv.index("-o") + 1]).write_bytes(response)
                 return 0, event_bytes, b""
 
-            with patch.object(agents, "_minimal_environment", return_value=("codex", {})), patch.object(
+            with patch.object(agents, "_minimal_environment", return_value=("codex", {"PATH": "/fixture"})), patch.object(
                 agents,
                 "_neutral_temp_dir",
                 side_effect=lambda: tempfile.TemporaryDirectory(dir=self.temporary.name),
+            ), patch.object(
+                agents,
+                "_probe_codex_runtime",
+                return_value={"version": agents.SUPPORTED_CODEX_VERSION},
             ), patch.object(agents, "_run_bounded", side_effect=run_bounded):
                 return agent.respond("analyze", "worker", "fixture", {}, schema)
 
@@ -140,10 +162,14 @@ class FailureClassificationTests(unittest.TestCase):
                 Path(argv[argv.index("-o") + 1]).write_bytes(response)
                 return 0, event_bytes, b""
 
-            with patch.object(agents, "_minimal_environment", return_value=("codex", {})), patch.object(
+            with patch.object(agents, "_minimal_environment", return_value=("codex", {"PATH": "/fixture"})), patch.object(
                 agents,
                 "_neutral_temp_dir",
                 side_effect=lambda: tempfile.TemporaryDirectory(dir=self.temporary.name),
+            ), patch.object(
+                agents,
+                "_probe_codex_runtime",
+                return_value={"version": agents.SUPPORTED_CODEX_VERSION},
             ), patch.object(agents, "_run_bounded", side_effect=run_bounded):
                 return agents.CodexAgents(True).respond("analyze", "worker", "fixture", {}, schema)
 
@@ -178,6 +204,8 @@ class FailureClassificationTests(unittest.TestCase):
         factory.recipe = None
         factory._self_host_grant = None
         factory._scoped_context_cache = {}
+        factory._require_issue_adopted = lambda _run_id, _state: {}
+        factory._issue_intake_context = lambda _run_id, _issue: None
         factory._worker = lambda *_args: (
             {"summary": "fixture", "edits": [{"path": "../outside.py", "content": RAW}]},
             {"session_id": "worker-fixture"},

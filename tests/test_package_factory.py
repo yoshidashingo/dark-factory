@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts import package_factory
+
+
+def create_fixture_repository(root: Path) -> str:
+    """Create a tiny clean source tree with every required committed input."""
+    files = {
+        ".agents/plugins/marketplace.json": json.dumps({
+            "name": "dark-factory",
+            "plugins": [{"name": "factory", "source": {"source": "local", "path": "./plugins/factory"}}],
+        }),
+        ".claude-plugin/marketplace.json": json.dumps({
+            "name": "dark-factory",
+            "owner": {"name": "Test Maintainers"},
+            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.12.0"}],
+        }),
+        "plugins/factory/plugin.json": json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "factory",
+            "version": "0.12.0",
+            "description": "Test Factory plugin.",
+        }),
+        "plugins/factory/.claude-plugin/plugin.json": json.dumps({
+            "name": "factory", "version": "0.12.0", "description": "Test Factory plugin."
+        }),
+        "plugins/factory/bin/factory": "#!/usr/bin/env python3\nprint('factory')\n",
+        "README.md": "README\n",
+        "docs/acceptance.md": "Acceptance\n",
+        "docs/delivery.md": "Delivery\n",
+        "docs/verification.md": "Verification\n",
+        "docs/lean.md": "Lean\n",
+        "formal/OrderInvariant.lean": "theorem t : True := by trivial\n",
+        "formal/OrderModel.lean": "theorem t : True := by trivial\n",
+        "formal/lean-toolchain": "leanprover/lean4:v4.12.0\n",
+        "formal/runtime_order_model.py": "VALUE = True\n",
+        "tests/test_lean.py": "import unittest\n",
+        "plugins/factory/factory/__init__.py": "\n",
+        "plugins/factory/factory/__main__.py": "\n",
+        "plugins/factory/factory/cli.py": "VALUE = 12\n",
+    }
+    for skill in package_factory.SKILLS:
+        files[f"plugins/factory/skills/{skill}/SKILL.md"] = (
+            f"---\nname: {skill}\ndescription: Test skill.\n---\n\nTest.\n"
+        )
+    for relative, body in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        if relative == "plugins/factory/bin/factory":
+            path.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Factory Tests"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "factory-tests@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "test source"], check=True)
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class PackageFactoryTests(unittest.TestCase):
+    def test_builds_reproducible_target_zips_from_committed_blobs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            root.mkdir()
+            commit = create_fixture_repository(root)
+            output_dir = Path(temporary) / "output"
+            output_dir.mkdir()
+
+            codex = package_factory.build(
+                output_dir / "factory-codex.zip",
+                target="codex",
+                source_commit=commit,
+                repo_root=root,
+            )
+            codex_again = package_factory.build(
+                output_dir / "factory-codex-again.zip",
+                target="codex",
+                source_commit=commit,
+                repo_root=root,
+            )
+            claude = package_factory.build(
+                output_dir / "factory-claude.zip",
+                target="claude-code",
+                source_commit=commit,
+                repo_root=root,
+            )
+
+            self.assertEqual(codex.output.read_bytes(), codex_again.output.read_bytes())
+            self.assertEqual(codex.provenance.read_bytes(), codex_again.provenance.read_bytes())
+            self.assertEqual(codex.source_commit, commit)
+            self.assertEqual(claude.source_commit, commit)
+            self.assertEqual(codex.target, "codex")
+            self.assertEqual(claude.target, "claude-code")
+            self.assertEqual(codex.version, "0.12.0")
+            with __import__("zipfile").ZipFile(codex.output) as archive:
+                codex_names = set(archive.namelist())
+                self.assertIn(package_factory.CODEX_PLUGIN, codex_names)
+                self.assertNotIn(package_factory.CLAUDE_PLUGIN, codex_names)
+            with __import__("zipfile").ZipFile(claude.output) as archive:
+                claude_names = set(archive.namelist())
+                self.assertIn(package_factory.CLAUDE_PLUGIN, claude_names)
+                self.assertIn(package_factory.CODEX_PLUGIN, claude_names)
+            self.assertEqual(
+                {name for name in codex_names if name.startswith("plugins/factory/factory/")},
+                {name for name in claude_names if name.startswith("plugins/factory/factory/")},
+            )
+
+    def test_rejects_worktree_only_package_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            root.mkdir()
+            commit = create_fixture_repository(root)
+            (root / "plugins/factory/factory/cli.py").write_text("VALUE = 99\n", encoding="utf-8")
+            with self.assertRaisesRegex(package_factory.PackageError, "differ from HEAD"):
+                package_factory.build(
+                    Path(temporary) / "factory.zip",
+                    target="codex",
+                    source_commit=commit,
+                    repo_root=root,
+                )
+
+    def test_rejects_non_full_or_non_head_source_commit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            root.mkdir()
+            commit = create_fixture_repository(root)
+            with self.assertRaisesRegex(package_factory.PackageError, "full 40- or 64-character"):
+                package_factory.build(
+                    Path(temporary) / "factory.zip", target="codex", source_commit="HEAD", repo_root=root
+                )
+            (root / "README.md").write_text("later commit\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "advance source"], check=True)
+            with self.assertRaisesRegex(package_factory.PackageError, "must equal HEAD"):
+                package_factory.build(
+                    Path(temporary) / "factory.zip",
+                    target="codex",
+                    source_commit=commit,
+                    repo_root=root,
+                )
+
+    def test_rejects_manifest_version_drift_and_unsafe_member_paths(self):
+        with self.assertRaises(package_factory.PackageError):
+            package_factory._check_paths(["plugins/factory/skills/Status/SKILL.md", "plugins/factory/skills/status/SKILL.md"])
+        with self.assertRaises(package_factory.PackageError):
+            package_factory._check_paths(["plugins/factory/skills/NUL.txt"])
+        with self.assertRaises(package_factory.PackageError):
+            package_factory._check_paths(["plugins/factory/../outside.py"])
+
+        contents = {
+            package_factory.CODEX_MARKETPLACE: json.dumps({
+                "name": "dark-factory",
+                "plugins": [{"name": "factory", "source": {"source": "local", "path": "./plugins/factory"}}],
+            }).encode(),
+            package_factory.CODEX_PLUGIN: json.dumps({
+                "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+                "name": "factory", "version": "0.11.0", "description": "old version",
+            }).encode(),
+            package_factory.CLAUDE_MARKETPLACE: json.dumps({
+                "name": "dark-factory", "owner": {"name": "Test"},
+                "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.12.0"}],
+            }).encode(),
+            package_factory.CLAUDE_PLUGIN: json.dumps({
+                "name": "factory", "version": "0.12.0", "description": "test",
+            }).encode(),
+        }
+        for skill in package_factory.SKILLS:
+            contents[f"plugins/factory/skills/{skill}/SKILL.md"] = (
+                f"---\nname: {skill}\ndescription: Test.\n---\n"
+            ).encode()
+        with self.assertRaisesRegex(package_factory.PackageError, "version is invalid"):
+            package_factory._validate_manifests(contents)
+
+
+if __name__ == "__main__":
+    unittest.main()

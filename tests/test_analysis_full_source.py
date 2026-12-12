@@ -214,31 +214,39 @@ class AnalysisFullSourceTests(unittest.TestCase):
         repo = _make_repo(
             self.root / "scoped-repo",
             {
-                "index.html": "<h1>PINNED_ALLOWED_CONTENT</h1>\n",
+                "docs/self-host-migration.md": "<h1>PINNED_ALLOWED_CONTENT</h1>\n",
                 "README.md": "OUT_OF_SCOPE_CONTENT_SENTINEL\n",
             },
         )
-        (repo.root / "index.html").write_text(
+        (repo.root / "docs/self-host-migration.md").write_text(
             "WORKTREE_CHANGED_CONTENT_SENTINEL\n", encoding="utf-8"
         )
         (repo.root / "local-only.txt").write_text(
             "UNTRACKED_LOCAL_CONTENT_SENTINEL\n", encoding="utf-8"
         )
         factory, _grant = _scoped_factory(
-            self.root / "scoped-meta", repo, ("index.html", "new_page.html")
+            self.root / "scoped-meta",
+            repo,
+            ("docs/self-host-migration.md", "docs/self-hosting.md"),
         )
 
         _run_id, call = self._run_analyze(factory)
         context = call["data"]["prerequisites"]["pinned_source_files"]
-        self.assertEqual([item["path"] for item in context], ["index.html", "new_page.html"])
+        self.assertEqual(
+            [item["path"] for item in context],
+            ["docs/self-host-migration.md", "docs/self-hosting.md"],
+        )
         self.assertEqual(context[0]["content"], "<h1>PINNED_ALLOWED_CONTENT</h1>\n")
-        self.assertEqual(context[1], {"path": "new_page.html", "blob": None, "content": None})
+        self.assertEqual(
+            context[1],
+            {"path": "docs/self-hosting.md", "blob": None, "content": None},
+        )
         serialized = json.dumps(call["data"], ensure_ascii=False)
         self.assertNotIn("OUT_OF_SCOPE_CONTENT_SENTINEL", serialized)
         self.assertNotIn("WORKTREE_CHANGED_CONTENT_SENTINEL", serialized)
         self.assertNotIn("UNTRACKED_LOCAL_CONTENT_SENTINEL", serialized)
         details = call["data"]["artifact"]["file_details"]["items"]
-        self.assertEqual([item["path"] for item in details], ["index.html"])
+        self.assertEqual([item["path"] for item in details], ["docs/self-host-migration.md"])
         self.assertEqual(details[0]["excerpt"], "")
 
     def test_scoped_metadata_is_reserved_before_near_budget_blobs(self):
@@ -272,17 +280,23 @@ class AnalysisFullSourceTests(unittest.TestCase):
         )
         repo = _make_repo(
             self.root / "escaped-scoped-repo",
-            {"00-large.txt": escaped_first, "01-small.txt": later},
+            {
+                "docs/self-host-migration.md": escaped_first,
+                "docs/self-hosting.md": later,
+            },
         )
         factory, _grant = _scoped_factory(
             self.root / "escaped-scoped-meta",
             repo,
-            ("00-large.txt", "01-small.txt"),
+            ("docs/self-host-migration.md", "docs/self-hosting.md"),
         )
 
         _run_id, call = self._run_analyze(factory)
         context = call["data"]["prerequisites"]["pinned_source_files"]
-        self.assertEqual([item["path"] for item in context], ["00-large.txt", "01-small.txt"])
+        self.assertEqual(
+            [item["path"] for item in context],
+            ["docs/self-host-migration.md", "docs/self-hosting.md"],
+        )
         self.assertIsNone(context[0]["content"])
         self.assertEqual(
             context[0]["omission_reason"], "serialized_source_context_byte_limit"
@@ -297,10 +311,12 @@ class AnalysisFullSourceTests(unittest.TestCase):
     def test_scoped_context_omissions_keep_default_failures_and_reject_secret_or_binary(self):
         large_repo = _make_repo(
             self.root / "large-repo",
-            {"large.txt": "L" * (workflow.MAX_SOURCE_CONTEXT_JSON_BYTES + 100)},
+            {
+                "docs/self-hosting.md": "L" * (workflow.MAX_SOURCE_CONTEXT_JSON_BYTES + 100)
+            },
         )
         _large_factory, large_grant = _scoped_factory(
-            self.root / "large-meta", large_repo, ("large.txt",)
+            self.root / "large-meta", large_repo, ("docs/self-hosting.md",)
         )
         with self.assertRaisesRegex(branch.BranchError, "exceeds max_bytes"):
             branch.scoped_source_context(
@@ -320,8 +336,12 @@ class AnalysisFullSourceTests(unittest.TestCase):
             omitted,
             [
                 {
-                    "path": "large.txt",
-                    "blob": _git(large_repo.root, "rev-parse", f"{large_repo.revision}:large.txt"),
+                    "path": "docs/self-hosting.md",
+                    "blob": _git(
+                        large_repo.root,
+                        "rev-parse",
+                        f"{large_repo.revision}:docs/self-hosting.md",
+                    ),
                     "content": None,
                     "omission_reason": "serialized_source_context_byte_limit",
                 }
@@ -334,9 +354,10 @@ class AnalysisFullSourceTests(unittest.TestCase):
             ("secret", secret_content, "secret pattern"),
         ):
             with self.subTest(kind=label):
-                repo = _make_repo(self.root / f"{label}-repo", {"data.txt": content})
+                path = "docs/self-hosting.md"
+                repo = _make_repo(self.root / f"{label}-repo", {path: content})
                 _factory, grant = _scoped_factory(
-                    self.root / f"{label}-meta", repo, ("data.txt",)
+                    self.root / f"{label}-meta", repo, (path,)
                 )
                 with self.assertRaisesRegex(branch.BranchError, expected):
                     branch.scoped_source_context(

@@ -53,6 +53,7 @@ class _FakeProcess:
         self.returncode = returncode
         self.timeout = timeout
         self.wait_calls = 0
+        self.wait_timeouts = []
         self.killed = False
         schema_path = Path(argv[argv.index("--output-schema") + 1])
         self.schema_bytes = schema_path.read_bytes()
@@ -62,6 +63,7 @@ class _FakeProcess:
 
     def wait(self, timeout=None):
         self.wait_calls += 1
+        self.wait_timeouts.append(timeout)
         if self.timeout and self.wait_calls == 1:
             raise subprocess.TimeoutExpired("codex", timeout)
         return self.returncode
@@ -104,6 +106,13 @@ class CodexAgentsTests(unittest.TestCase):
         )
         self.which_patch.start()
         self.addCleanup(self.which_patch.stop)
+        self.runtime_patch = patch.object(
+            agents,
+            "_probe_codex_runtime",
+            return_value={"version": "0.162.1", "version_source": "codex --version"},
+        )
+        self.runtime_patch.start()
+        self.addCleanup(self.runtime_patch.stop)
 
     def invoke(self, process, *, allowed=True):
         with patch.object(agents.subprocess, "Popen", return_value=process) as popen:
@@ -147,6 +156,34 @@ class CodexAgentsTests(unittest.TestCase):
                 "session_id": "session-123",
                 "requested_model": "gpt-6-luna",
                 "requested_effort": "max",
+                "provider_model_status": "unobserved",
+                "provider_model": None,
+                "provider_model_source": None,
+                "provider_effort_status": "unobserved",
+                "provider_effort": None,
+                "provider_effort_source": None,
+                "runtime_record": {
+                    "stage": "analyze",
+                    "role": "reviewer",
+                    "requested": {
+                        "model": "gpt-6-luna",
+                        "effort": "max",
+                        "timeout_seconds": 180,
+                    },
+                    "effective": {"timeout_seconds": 180},
+                    "observed": {
+                        "elapsed_ms": metadata["runtime_record"]["observed"]["elapsed_ms"],
+                        "outcome": "completed",
+                        "executor": {
+                            "kind": "codex-cli",
+                            "version": "0.162.1",
+                            "status": "observed",
+                            "source": "codex --version",
+                        },
+                        "provider_model": {"status": "unobserved", "value": None, "source": None},
+                        "provider_effort": {"status": "unobserved", "value": None, "source": None},
+                    },
+                },
             },
         )
         self.assertEqual(argv[0], str(self.codex_path.resolve()))
@@ -158,12 +195,13 @@ class CodexAgentsTests(unittest.TestCase):
             "--skip-git-repo-check",
         ):
             self.assertIn(option, argv)
-        self.assertEqual(argv.count("--disable"), 5)
+        self.assertEqual(argv.count("--disable"), 6)
         self.assertIn("shell_tool", argv)
         self.assertIn("plugins", argv)
         self.assertIn("apps", argv)
         self.assertIn("memories", argv)
         self.assertIn("request_permissions_tool", argv)
+        self.assertIn("multi_agent", argv)
         self.assertIn("read-only", argv)
         self.assertIn("gpt-6-luna", argv)
         self.assertIn('model_reasoning_effort="max"', argv)
@@ -232,6 +270,8 @@ class CodexAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentError, "timed out") as raised:
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
         self.assertNotIn("secret source fragment", str(raised.exception))
+        self.assertEqual(raised.exception.runtime_record["observed"]["outcome"], "timed_out")
+        self.assertEqual(raised.exception.runtime_record["requested"]["timeout_seconds"], 180)
 
     def test_nonzero_exit_does_not_echo_cli_diagnostics(self):
         factory, _instances = self.fake_process(returncode=9, stderr=b"token=secret-value")
@@ -281,6 +321,108 @@ class CodexAgentsTests(unittest.TestCase):
                     AgentError, "forbidden tool or model fallback"
                 ):
                     CodexAgents(True).respond("analyze", "reviewer", "Review.", {}, self.schema)
+
+    def test_event_type_allowlist_accepts_known_safe_types_and_fails_unknown_activity_closed(self):
+        safe = event_stream(
+            {"type": "thread.started", "thread_id": "session-1"},
+            {"type": "turn.started", "turn_id": "turn-1"},
+            {"type": "item.started", "item": {"type": "reasoning"}},
+            {"type": "item.updated", "item": {"type": "plan_update"}},
+            {"type": "item.completed", "item": {"type": "agent_message"}},
+            {"type": "turn.completed", "turn_id": "turn-1"},
+        )
+        self.assertEqual(agents._read_events(safe)["session_id"], "session-1")
+
+        for event in (
+            {"type": "item.completed", "item": {"type": "command_execution"}},
+            {"type": "item.completed", "item": {"type": "new_unknown_tool_call"}},
+            {"type": "new.unknown.event"},
+        ):
+            with self.subTest(event=event), self.assertRaisesRegex(
+                AgentError, "forbidden tool or model fallback"
+            ):
+                agents._read_events(
+                    event_stream(
+                        {"type": "thread.started", "thread_id": "session-1"},
+                        event,
+                        {"type": "turn.completed"},
+                    )
+                )
+
+    def test_preflight_must_finish_before_model_input_and_unverified_version_stops(self):
+        with patch.object(agents, "_probe_codex_runtime", side_effect=AgentError("unverified")), patch.object(
+            agents.subprocess, "Popen"
+        ) as popen:
+            with self.assertRaisesRegex(AgentError, "runtime verification failed") as raised:
+                CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
+        popen.assert_not_called()
+        self.assertEqual(raised.exception.runtime_record["observed"]["outcome"], "preflight_failed")
+
+    def test_codex_runtime_probe_requires_exact_version_features_and_exec_flags(self):
+        calls = []
+        outputs = [
+            b"codex-cli 0.162.1\n",
+            b"apps stable false\nmemories stable false\nplugins stable false\n"
+            b"request_permissions_tool under development false\nshell_tool stable false\n"
+            b"multi_agent stable false\n",
+            b"--ephemeral --ignore-user-config --ignore-rules --output-schema --json "
+            b"--disable --skip-git-repo-check",
+        ]
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return 0, outputs[len(calls) - 1], b""
+
+        self.runtime_patch.stop()
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            agents, "_run_bounded", side_effect=run
+        ):
+            result = agents._probe_codex_runtime("/tmp/codex", {"PATH": "/bin"}, Path(temporary))
+        self.runtime_patch.start()
+        self.assertEqual(result, {"version": "0.162.1", "version_source": "codex --version"})
+        self.assertEqual(calls[0], ["/tmp/codex", "--version"])
+        self.assertIn("--disable", calls[1])
+        self.assertIn("agents.enabled=false", calls[1])
+        self.assertIn("mcp_servers={}", calls[1])
+        self.assertIn("multi_agent", calls[1])
+        self.assertEqual(calls[2], ["/tmp/codex", "exec", "--help"])
+
+        with self.assertRaisesRegex(AgentError, "not confirmed disabled"):
+            agents._parse_disabled_features(
+                outputs[1].replace(b"multi_agent stable false", b"multi_agent stable true")
+            )
+
+        self.runtime_patch.stop()
+        try:
+            with patch.object(agents, "_run_bounded", side_effect=[(0, b"codex-cli 0.162.2", b"")]):
+                with tempfile.TemporaryDirectory() as temporary, self.assertRaisesRegex(
+                    AgentError, "Codex runtime verification failed"
+                ):
+                    agents._probe_codex_runtime("/tmp/codex", {"PATH": "/bin"}, Path(temporary))
+        finally:
+            self.runtime_patch.start()
+
+    def test_stage_role_timeout_override_is_bounded_and_recorded(self):
+        factory, instances = self.fake_process()
+        with patch.object(agents.subprocess, "Popen", side_effect=factory):
+            _response, metadata = CodexAgents(
+                True, timeout_overrides={("verify", "reviewer"): 600}
+            ).respond("verify", "reviewer", "Review.", {}, self.schema)
+        self.assertEqual(instances[0].wait_calls, 1)
+        self.assertEqual(instances[0].wait_timeouts, [600.0])
+        self.assertEqual(instances[0].argv[0], str(self.codex_path.resolve()))
+        self.assertEqual(metadata["runtime_record"]["requested"]["timeout_seconds"], 600)
+        self.assertEqual(metadata["runtime_record"]["effective"]["timeout_seconds"], 600)
+
+    def test_timeout_overrides_reject_unsafe_ranges_and_noninteger_values(self):
+        for overrides in (
+            {("verify", "reviewer"): 29},
+            {("verify", "reviewer"): 1_801},
+            {("verify", "reviewer"): 30.0},
+            {("unknown", "worker"): 60},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(AgentError):
+                CodexAgents(True, timeout_overrides=overrides)
 
     def test_response_must_match_required_and_closed_object_schema(self):
         for response in (

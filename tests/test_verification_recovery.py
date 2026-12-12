@@ -96,6 +96,12 @@ class VerificationRecoveryTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        self.snapshot_root = self.root / "snapshots"
+        snapshot_root_patch = patch(
+            "factory.workflow._default_snapshot_root", return_value=self.snapshot_root
+        )
+        snapshot_root_patch.start()
+        self.addCleanup(snapshot_root_patch.stop)
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "-q")
@@ -106,9 +112,12 @@ class VerificationRecoveryTests(unittest.TestCase):
         self.git("commit", "-qm", "synthetic recovery base")
         self.repo = Repository(self.repo_root)
         self.factory = Factory(self.repo, _Agents(), RECIPE)
+        # Recovery classification is exercised after verification execution;
+        # authorization details have independent runtime-auth coverage.
+        self.factory._preview_authentication = lambda *_args, **_kwargs: True
         self.run_id = self.factory.new_run()
         self.factory.store.bind_issue(self.run_id, ISSUE)
-        self.snapshot = self.root / "snapshot"
+        self.snapshot = self.factory._snapshot_parent(self.run_id) / "snapshot"
         self.snapshot.mkdir()
         (self.snapshot / "README.md").write_text("pinned preview bytes\n", encoding="utf-8")
         tree = self.git("rev-parse", "HEAD^{tree}")
@@ -142,7 +151,16 @@ class VerificationRecoveryTests(unittest.TestCase):
         if self_host_record is not None:
             self.factory.store.bind_issue(self.run_id, ISSUE, self_host=self_host_record)
         for stage in ("analyze", "graph", "requirements", "spec", "implement", "preview"):
-            artifact = self.preview_artifact if stage == "preview" else {"stage": stage}
+            if stage == "preview":
+                artifact = self.preview_artifact
+            elif stage == "spec":
+                artifact = {
+                    "stage": stage,
+                    "recipe_digest": self.factory.recipe_digest,
+                    "acceptance_mapping_status": "evaluated",
+                }
+            else:
+                artifact = {"stage": stage}
             self.factory.store.run_stage(
                 self.run_id,
                 stage,

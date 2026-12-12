@@ -88,7 +88,13 @@ def make_factory(rows: list[tuple[str, str, list[str]]]):
     return temporary, factory, run_id
 
 
-def review_analyze(factory: workflow.Factory, run_id: str, *, fail_paths: bool = False):
+def review_analyze(
+    factory: workflow.Factory,
+    run_id: str,
+    *,
+    fail_paths: bool = False,
+    retry_reason: str | None = None,
+):
     before = factory.store.load(run_id)
     artifact = factory._produce(run_id, "analyze", before)
     if fail_paths:
@@ -102,6 +108,7 @@ def review_analyze(factory: workflow.Factory, run_id: str, *, fail_paths: bool =
             "analyze",
             lambda _state: artifact,
             lambda value, saved: factory._review("analyze", value, saved, run_id),
+            retry_reason=retry_reason,
         )
     except StateError as exc:
         if "blocked by review" not in str(exc):
@@ -150,13 +157,13 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
     def test_real_review_store_and_status_distinguish_each_stop_source(self):
         cases = (
             (
-                ("BLOCK", "insufficient_context", ["REV-001"]),
+                ("BLOCK", "insufficient_context", ["windows_paths"]),
                 False,
                 "BLOCK",
                 "PASS",
                 "reviewer_only",
                 "insufficient_context",
-                ["REV-001"],
+                ["windows_paths"],
                 [],
             ),
             (
@@ -170,13 +177,13 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
                 ["windows_paths"],
             ),
             (
-                ("BLOCK", "other", ["REV-003"]),
+                ("BLOCK", "other", ["windows_paths"]),
                 True,
                 "BLOCK",
                 "BLOCK",
                 "both",
                 "other",
-                ["REV-003"],
+                ["windows_paths"],
                 ["windows_paths"],
             ),
         )
@@ -220,8 +227,8 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
     def test_two_blocks_keep_immutable_ordinal_rows_and_latest_review(self):
         temporary, factory, run_id = make_factory(
             [
-                ("BLOCK", "insufficient_context", ["REV-001"]),
-                ("BLOCK", "other", ["REV-002"]),
+                ("BLOCK", "insufficient_context", ["windows_paths"]),
+                ("BLOCK", "other", ["windows_paths"]),
             ]
         )
         try:
@@ -231,7 +238,10 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
                 factory.store.load(run_id)["stages"]["analyze"]["history"][0]
             )
             second_status, state_after_second = review_analyze(
-                factory, run_id, fail_paths=True
+                factory,
+                run_id,
+                fail_paths=True,
+                retry_reason="review_feedback_applied",
             )
             rows = second_status["stages"]["analyze"]["history"]
             self.assertEqual([row["attempt"] for row in rows], [1, 2])
@@ -242,7 +252,7 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             )
             self.assertEqual(
                 (rows[0]["reason_code"], rows[0]["feedback_ids"], rows[0]["failed_check_ids"]),
-                ("insufficient_context", ["REV-001"], []),
+                ("insufficient_context", ["windows_paths"], []),
             )
             self.assertEqual(
                 (
@@ -253,12 +263,12 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
                     rows[1]["feedback_ids"],
                     rows[1]["failed_check_ids"],
                 ),
-                ("BLOCK", "BLOCK", "both", "other", ["REV-002"], ["windows_paths"]),
+                ("BLOCK", "BLOCK", "both", "other", ["windows_paths"], ["windows_paths"]),
             )
             latest = second_status["stages"]["analyze"]["review"]
             self.assertEqual(
                 (latest["verdict"], latest["reason_code"], latest["feedback_ids"]),
-                ("BLOCK", "other", ["REV-002"]),
+                ("BLOCK", "other", ["windows_paths"]),
             )
             self.assertEqual(
                 cli._safe_status(second_status)["stages"]["analyze"]["history"], rows

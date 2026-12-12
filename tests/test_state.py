@@ -10,7 +10,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory.state import STAGES, StateError, Store
+from factory.state import (
+    BlockedArtifactReplayError,
+    RetryReasonRequiredError,
+    MAX_STAGE_ATTEMPTS,
+    STAGES,
+    StateError,
+    Store,
+)
 from factory.self_host import issue_digest
 
 
@@ -243,6 +250,47 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(StateError):
             self.store.bind_issue(self.run_id, issue_record(13))
 
+    def test_operator_approval_is_optional_and_binds_exact_passed_chain(self):
+        self.run_fixture_stage("analyze")
+        self.assertEqual(
+            self.store.operator_approval_status(self.store.load(self.run_id), "analyze"),
+            "not_required",
+        )
+        self.assertEqual(self.store.get_artifact(self.run_id, "analyze")["stage"], "analyze")
+
+        self.store.require_operator_approval(self.run_id, "analyze")
+        pending = self.store.load(self.run_id)
+        self.assertEqual(
+            self.store.operator_approval_status(pending, "analyze"), "pending"
+        )
+        with self.assertRaisesRegex(StateError, "requires current operator approval"):
+            self.store.get_artifact(self.run_id, "analyze")
+
+        approved = self.store.approve_stage(self.run_id, "analyze")
+        self.assertEqual(
+            self.store.operator_approval_status(approved, "analyze"), "approved"
+        )
+        self.assertEqual(self.store.get_artifact(self.run_id, "analyze")["stage"], "analyze")
+
+        approval = approved["operator_approvals"]["analyze"]
+        approval["artifact_sha256"] = "f" * 64
+        with contextlib.closing(self.store._connect(self.run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.store._write_state(db, approved)
+            db.commit()
+        self.assertEqual(
+            self.store.operator_approval_status(self.store.load(self.run_id), "analyze"),
+            "stale",
+        )
+        with self.assertRaisesRegex(StateError, "stale"):
+            self.store.get_artifact(self.run_id, "analyze")
+
+    def test_legacy_state_without_optional_approval_fields_remains_readable(self):
+        state = self.store.load(self.run_id)
+        state.pop("approval_requirements")
+        state.pop("operator_approvals")
+        self.store._validate_state(state, self.run_id)
+
     def test_missing_prerequisites_and_issue_gate_fail_closed_then_retry(self):
         called = []
         with self.assertRaises(StateError):
@@ -271,20 +319,180 @@ class StoreTests(unittest.TestCase):
         attempts = self.store.load(self.run_id)["stages"]["requirements"]["history"]
         self.assertEqual([entry["status"] for entry in attempts], ["failed", "passed"])
 
-    def test_review_veto_is_persisted_and_retryable(self):
+    def test_review_veto_is_persisted_and_identical_artifact_cannot_pass(self):
         with self.assertRaisesRegex(StateError, "blocked by review"):
             self.run_fixture_stage("analyze", "BLOCK")
         state = self.store.load(self.run_id)
         self.assertEqual(state["stages"]["analyze"]["status"], "blocked")
         self.assertEqual(state["reviews"]["analyze"]["verdict"], "BLOCK")
         self.assertEqual(state["evidence"][0]["items"], ["reviewed analyze"])
-        with self.assertRaises(StateError):
-            self.run_fixture_stage("graph")
-
-        self.run_fixture_stage("analyze")
-        self.assertEqual(self.store.get_artifact(self.run_id, "analyze")["stage"], "analyze")
+        with self.assertRaises(BlockedArtifactReplayError):
+            self.run_fixture_stage("analyze")
         history = self.store.load(self.run_id)["stages"]["analyze"]["history"]
-        self.assertEqual([entry["status"] for entry in history], ["blocked", "passed"])
+        self.assertEqual([entry["status"] for entry in history], ["blocked", "failed"])
+
+    def test_block_retry_requires_changed_artifact_and_records_regeneration(self):
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self.run_fixture_stage("analyze", "BLOCK")
+
+        def changed_artifact(_state):
+            return {"stage": "analyze", "summary": "new evidence", "evidence_revision": 2}
+
+        with self.assertRaises(RetryReasonRequiredError):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                changed_artifact,
+                lambda _artifact, _state: review_for("analyze"),
+            )
+        self.store.run_stage(
+            self.run_id,
+            "analyze",
+            changed_artifact,
+            lambda _artifact, _state: review_for("analyze"),
+            retry_reason="independent_evidence_added",
+        )
+        history = self.store.load(self.run_id)["stages"]["analyze"]["history"]
+        self.assertEqual([entry["status"] for entry in history], ["blocked", "failed", "passed"])
+        self.assertEqual(history[-1]["regeneration"]["reason_code"], "independent_evidence_added")
+        self.assertEqual(history[-1]["regeneration"]["prior_block_attempt"], 1)
+
+    def test_reopened_store_refuses_fourth_attempt_before_callbacks(self):
+        self.assertEqual(MAX_STAGE_ATTEMPTS, 3)
+        for attempt in range(1, MAX_STAGE_ATTEMPTS + 1):
+            artifact = {
+                "stage": "analyze",
+                "summary": f"reviewed candidate {attempt}",
+                "evidence_revision": attempt,
+            }
+            kwargs = (
+                {"retry_reason": "independent_evidence_added"}
+                if attempt > 1
+                else {}
+            )
+            with self.subTest(attempt=attempt), self.assertRaisesRegex(
+                StateError, "blocked by review"
+            ):
+                self.store.run_stage(
+                    self.run_id,
+                    "analyze",
+                    lambda _state, value=artifact: value,
+                    lambda _value, _state, number=attempt: review_for(
+                        "analyze", "BLOCK", f"reviewer-attempt-{number}"
+                    ),
+                    **kwargs,
+                )
+
+        reopened = Store(self.store.state_dir)
+        before = reopened.load(self.run_id)
+        saved_stage = before["stages"]["analyze"]
+        self.assertEqual(saved_stage["status"], "blocked")
+        self.assertEqual(saved_stage["attempts"], MAX_STAGE_ATTEMPTS)
+        self.assertEqual(
+            [entry["status"] for entry in saved_stage["history"]],
+            ["blocked"] * MAX_STAGE_ATTEMPTS,
+        )
+        self.assertEqual(
+            [entry["attempt"] for entry in saved_stage["history"]],
+            list(range(1, MAX_STAGE_ATTEMPTS + 1)),
+        )
+
+        callbacks = []
+        with self.assertRaisesRegex(StateError, "exhausted its 3-attempt budget"):
+            reopened.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: callbacks.append("producer") or artifact_for("analyze"),
+                lambda _artifact, _state: callbacks.append("reviewer")
+                or review_for("analyze"),
+                retry_reason="independent_evidence_added",
+            )
+
+        after = reopened.load(self.run_id)
+        self.assertEqual(callbacks, [])
+        self.assertEqual(after["stages"]["analyze"], saved_stage)
+        self.assertEqual(after["stages"]["analyze"]["attempts"], MAX_STAGE_ATTEMPTS)
+
+    def test_block_replay_ignores_only_volatile_artifact_fields_and_checks_all_prior_blocks(self):
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: {"stage": "analyze", "summary": "A", "session_id": "first"},
+                lambda _artifact, _state: review_for("analyze", "BLOCK"),
+            )
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: {"stage": "analyze", "summary": "B"},
+                lambda _artifact, _state: review_for("analyze", "BLOCK"),
+                retry_reason="independent_evidence_added",
+            )
+        with self.assertRaises(BlockedArtifactReplayError):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: {"stage": "analyze", "summary": "A", "session_id": "new"},
+                lambda _artifact, _state: review_for("analyze"),
+                retry_reason="review_feedback_applied",
+            )
+
+    def test_review_pass_with_failed_check_is_rejected_without_review_metadata(self):
+        with self.assertRaisesRegex(StateError, "failed deterministic checks"):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: artifact_for("analyze"),
+                lambda _artifact, _state: {
+                    "verdict": "PASS",
+                    "evidence": ["reviewed"],
+                    "session_id": "reviewer",
+                    "checks": [{"passed": False}],
+                },
+            )
+
+    def test_keyboard_interrupt_is_durably_recorded_then_resumed(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: (_ for _ in ()).throw(KeyboardInterrupt()),
+                lambda _artifact, _state: review_for("analyze"),
+            )
+        interrupted = self.store.load(self.run_id)["stages"]["analyze"]
+        self.assertEqual(interrupted["status"], "interrupted")
+        self.assertEqual(interrupted["history"][-1]["cause_code"], "keyboard_interrupt")
+        self.run_fixture_stage("analyze")
+        self.assertEqual(
+            [item["status"] for item in self.store.load(self.run_id)["stages"]["analyze"]["history"]],
+            ["interrupted", "passed"],
+        )
+
+    def test_hard_worker_exit_leaves_durable_attempt_and_resume_records_interruption(self):
+        run_dir = self.store.run_dir(self.run_id)
+        script = (
+            "import os, sys; from pathlib import Path; "
+            "from factory.state import Store; "
+            "store=Store(Path(sys.argv[1])); "
+            "store.run_stage(sys.argv[2], 'analyze', "
+            "lambda state: os._exit(23), "
+            "lambda artifact,state: {'verdict':'PASS','evidence':['ok'],'session_id':'reviewer','checks':[]})"
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", script, str(self.store.state_dir), self.run_id],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 23)
+        running = self.store.load(self.run_id)["stages"]["analyze"]
+        self.assertEqual(running["status"], "running")
+        self.run_fixture_stage("analyze")
+        history = self.store.load(self.run_id)["stages"]["analyze"]["history"]
+        self.assertEqual([item["status"] for item in history], ["interrupted", "passed"])
+        self.assertEqual(history[0]["cause_code"], "orphaned_process")
 
     def test_tampered_artifact_is_rejected_on_load_and_direct_entry(self):
         self.run_fixture_stage("analyze")
