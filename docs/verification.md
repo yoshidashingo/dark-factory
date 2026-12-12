@@ -2,6 +2,10 @@
 
 この文書では、変更前baseline、以前の0.1.0検証、0.12.0の後続検証と先行統合snapshotを分けます。Issueごとの現行ファイル、参照test ID、制限は[Issue別の実装・検査対応](issue-coverage.md)を参照してください。ファイル名やtest IDが載っていることだけでは、test実行・PASS・Issue closeを示しません。
 
+## 0.12.0 起動処理の最終検証（2026-12-12 JST）
+
+対象はcommit `2086fe7b256ed5377dc6870a90af2f5c81dc8a85`（tree `45271b3b80b213e6e7f8d4766c6d73c294cebb65`）です。通常の直接コマンドは`status`を含めPython 3.11以上を選び、self-hostは隔離されていない起動を拒否します。後述の検証と同じDocker/LeanコマンドをPython 3.11.14、3.12.12、3.13.14、3.14.6で実行し、各環境348件すべてPASS、skip 0件でした。承認済みrecipeの5項目もすべてPASSしました。
+
 ## 0.12.0後続検証（2026-12-12 JST）
 
 | 項目 | 結果 |
