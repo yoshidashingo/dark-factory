@@ -10,6 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory import self_host
+from factory.sources import Repository
+from factory.state import Store
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -145,6 +147,55 @@ class SelfHostRunnerTests(unittest.TestCase):
         self.assertTrue(identity["python"]["dont_write_bytecode"])
         self.assertNotIn(str(root), result.stdout.decode("utf-8", "replace"))
         self.assertFalse((root / "factory" / "__pycache__").exists())
+
+    def test_direct_ordinary_status_uses_a_supported_interpreter_from_the_existing_path(self):
+        runner_root = self.copy_runner("status-runner")
+        repo_root = self.temp_root / "status-repository"
+        repo_root.mkdir()
+        (repo_root / "README.md").write_text("temporary runner status fixture\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+        subprocess.run(["git", "-C", str(repo_root), "add", "README.md"], check=True)
+        git_environment = os.environ.copy()
+        git_environment.update(
+            {
+                "GIT_AUTHOR_NAME": "Factory Test",
+                "GIT_AUTHOR_EMAIL": "factory-test@example.invalid",
+                "GIT_COMMITTER_NAME": "Factory Test",
+                "GIT_COMMITTER_EMAIL": "factory-test@example.invalid",
+            }
+        )
+        subprocess.run(
+            [
+                "git", "-C", str(repo_root), "-c", "user.name=Factory Test",
+                "-c", "user.email=factory-test@example.invalid", "commit", "-q", "-m", "test fixture",
+            ],
+            env=git_environment,
+            check=True,
+        )
+        repository = Repository(repo_root)
+        run_id = Store(repository.state_dir).create(repository.revision)
+
+        environment = os.environ.copy()
+        environment.pop("PYTHONHOME", None)
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        if not self.has_supported_interpreter_on_path(environment):
+            self.skipTest("no supported Python interpreter is available on the existing PATH")
+
+        result = self.run_executable(
+            runner_root,
+            "status",
+            "--repo",
+            str(repo_root),
+            "--run",
+            run_id,
+            environment=environment,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        status = json.loads(result.stdout.decode("utf-8", "strict"))
+        self.assertEqual(status["run_id"], run_id)
+        self.assertEqual(status["status"]["run_id"], run_id)
+        self.assertFalse((runner_root / "factory" / "__pycache__").exists())
 
     def test_same_runner_and_interpreter_have_stable_fingerprint_across_install_paths(self):
         first = self.copy_runner("extracted")

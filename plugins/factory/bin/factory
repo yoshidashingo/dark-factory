@@ -344,12 +344,16 @@ def main() -> int:
         arguments = arguments[1:]
         if not _trusted_flags():
             raise _RunnerRefused("isolated Python re-execution requires Python -I -S -B")
-    if sys.version_info < (3, 11) and _is_scoped_invocation(arguments):
-        if not _trusted_flags():
-            raise _RunnerRefused("self-host commands require Python -I -S -B at process start")
+    if sys.version_info < (3, 11):
         if reexecuted:
-            raise _RunnerRefused("self-host runner requires Python 3.11 or later")
-        _reexec_with_supported_interpreter(script, plugin_root, arguments)
+            raise _RunnerRefused("dark-factory requires Python 3.11 or later")
+        if _trusted_flags():
+            _reexec_with_supported_interpreter(script, plugin_root, arguments)
+        if _is_scoped_invocation(arguments):
+            raise _RunnerRefused("self-host commands require Python -I -S -B at process start")
+        raise _RunnerRefused(
+            "dark-factory requires Python 3.11 or later; use a supported Python interpreter"
+        )
     if _trusted_flags():
         return _isolated_main(plugin_root, arguments)
     if _is_scoped_invocation(arguments):
