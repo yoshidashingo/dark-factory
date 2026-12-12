@@ -1,4 +1,4 @@
-"""Lean proofs and runtime checks for workflow and business-rule invariants."""
+"""Lean proofs and runtime checks for workflow, risk, and business invariants."""
 
 from __future__ import annotations
 
@@ -476,6 +476,21 @@ class LeanFormalProjectTests(unittest.TestCase):
                 "Factory.BusinessRules.maximum_above_signed_32bit_is_rejected_and_unchanged": "does not depend on any axioms",
                 "Factory.BusinessRules.acceptance_iff_nonnegative_and_at_most_limit": "depends on axioms: [propext]",
                 "Factory.BusinessRules.rejection_preserves_ledger_and_total": "depends on axioms: [propext]",
+                "Factory.ChangeRisk.pending_clarification_blocks_spec": "does not depend on any axioms",
+                "Factory.ChangeRisk.pending_clarification_blocks_progress": "does not depend on any axioms",
+                "Factory.ChangeRisk.prior_gates_remain_required_for_spec": "does not depend on any axioms",
+                "Factory.ChangeRisk.answer_alone_does_not_approve_high_risk": "does not depend on any axioms",
+                "Factory.ChangeRisk.medium_requires_mapped_regression_pass": "does not depend on any axioms",
+                "Factory.ChangeRisk.medium_requires_a_complete_regression_mapping": "does not depend on any axioms",
+                "Factory.ChangeRisk.high_requires_two_independent_passes": "does not depend on any axioms",
+                "Factory.ChangeRisk.high_requires_both_risk_reviews_to_pass": "does not depend on any axioms",
+                "Factory.ChangeRisk.high_requires_distinct_risk_reviewers": "does not depend on any axioms",
+                "Factory.ChangeRisk.unknown_requires_two_independent_passes": "does not depend on any axioms",
+                "Factory.ChangeRisk.high_requires_human_approval": "does not depend on any axioms",
+                "Factory.ChangeRisk.high_requires_a_rollback_plan": "does not depend on any axioms",
+                "Factory.ChangeRisk.unresolved_coverage_blocks_even_approved_unknown_risk": "does not depend on any axioms",
+                "Factory.ChangeRisk.unresolved_coverage_always_blocks_progress": "depends on axioms: [propext]",
+                "Factory.ChangeRisk.prior_gates_remain_required_for_progress": "depends on axioms: [propext]",
             }
             for theorem, axiom_status in axiom_reports.items():
                 self.assertIn(f"'{theorem}' {axiom_status}", output)
@@ -554,6 +569,78 @@ class LeanFormalProjectTests(unittest.TestCase):
                 "  false &&\n  context.newIndependentSession",
                 "issue_72_supplemental_review_is_allowed_in_initial_attempt",
             ),
+                (
+                    "ChangeRisk.lean",
+                    "  input.priorGatesPass && !input.clarificationPending",
+                    "  input.priorGatesPass && true",
+                    "Factory.ChangeRisk.pending_clarification_blocks_spec",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "  input.priorGatesPass && !input.clarificationPending",
+                    "  !input.clarificationPending",
+                    "Factory.ChangeRisk.prior_gates_remain_required_for_spec",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "  !input.clarificationPending &&\n  input.coverageResolved &&",
+                    "  true &&\n  input.coverageResolved &&",
+                    "Factory.ChangeRisk.pending_clarification_blocks_progress",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.regressionMappingComplete && input.mappedRegressionPassed",
+                    "      input.regressionMappingComplete",
+                    "Factory.ChangeRisk.medium_requires_mapped_regression_pass",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "  input.coverageResolved &&",
+                    "  true &&",
+                    "Factory.ChangeRisk.unresolved_coverage_blocks_even_approved_unknown_risk",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "  input.priorGatesPass &&\n  !input.clarificationPending &&\n  input.coverageResolved &&",
+                    "  true &&\n  !input.clarificationPending &&\n  input.coverageResolved &&",
+                    "Factory.ChangeRisk.prior_gates_remain_required_for_progress",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.regressionMappingComplete && input.mappedRegressionPassed",
+                    "      input.mappedRegressionPassed",
+                    "Factory.ChangeRisk.medium_requires_a_complete_regression_mapping",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.firstRiskReviewPassed &&\n      input.secondRiskReviewPassed &&",
+                    "      input.secondRiskReviewPassed &&",
+                    "Factory.ChangeRisk.high_requires_both_risk_reviews_to_pass",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.riskReviewersIndependent &&\n      input.humanApproved &&",
+                    "      true &&\n      input.humanApproved &&",
+                    "Factory.ChangeRisk.high_requires_distinct_risk_reviewers",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.firstRiskReviewPassed &&\n      input.secondRiskReviewPassed &&\n      input.riskReviewersIndependent &&\n      input.humanApproved &&\n      input.rollbackPlanPresent",
+                    "      input.firstRiskReviewPassed &&\n      input.riskReviewersIndependent &&\n      input.humanApproved &&\n      input.rollbackPlanPresent",
+                    "Factory.ChangeRisk.high_requires_two_independent_passes",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.riskReviewersIndependent &&\n      input.humanApproved &&\n      input.rollbackPlanPresent",
+                    "      input.riskReviewersIndependent &&\n      input.rollbackPlanPresent",
+                    "Factory.ChangeRisk.answer_alone_does_not_approve_high_risk",
+                ),
+                (
+                    "ChangeRisk.lean",
+                    "      input.humanApproved &&\n      input.rollbackPlanPresent",
+                    "      input.humanApproved &&\n      true",
+                    "Factory.ChangeRisk.high_requires_a_rollback_plan",
+                ),
         )
         for filename, original, mutant, theorem in cases:
             with self.subTest(mutant=theorem), tempfile.TemporaryDirectory(

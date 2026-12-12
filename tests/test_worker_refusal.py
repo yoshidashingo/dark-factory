@@ -171,9 +171,14 @@ class WorkerRefusalTests(unittest.TestCase):
         run_id = factory.new_run()
         factory.store.bind_issue(run_id, self.issue)
         analysis = sources.analyze(self.repo, self.revision)
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
         stages = (
             ("analyze", analysis),
-            ("graph", {"summary": "fixture", "nodes": [], "edges": []}),
+            ("graph", graph),
             (
                 "requirements",
                 {

@@ -20,7 +20,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 TARGETS = ("codex", "claude-code")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
@@ -31,6 +31,8 @@ COMMON_STATIC_PATHS = (
     "README.md",
     "docs/acceptance.md",
     "docs/business-rules.md",
+    "docs/change-risk.md",
+    "docs/clarification.md",
     "docs/delivery.md",
     "docs/evidence-learning.md",
     "docs/verification.md",
@@ -38,6 +40,8 @@ COMMON_STATIC_PATHS = (
     "formal/OrderInvariant.lean",
     "formal/OrderModel.lean",
     "formal/BusinessRules.lean",
+    "formal/ChangeRisk.lean",
+    "formal/lakefile.toml",
     "formal/lean-toolchain",
     "formal/runtime_order_model.py",
     "tests/test_lean.py",

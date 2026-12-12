@@ -1,6 +1,6 @@
 # dark-factory
 
-dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.13.0** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
+dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.0** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
 
 外部サービスへのpull request作成やレビュー環境へのdeployは行いません。GitHub連携は指定Issueなどの読み取りに限り、IssueやPRの作成・更新・コメント・closeは行いません。配布用ZIPの作成、検証、tag付け、公開はそれぞれ別の操作です。
 
@@ -9,6 +9,8 @@ dark-factoryは、固定したGitコミットを入力に、要件整理、仕�
 Factoryには `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階があります。各段階は固定した先行成果物、workerのartifact、独立review、決定的checkを検査します。実行前の構成は読み取り専用の `factory workflow` でJSON表示できます。
 
 - **レビュー拒否後の再試行:** 1段階の試行上限は、再開をまたいで合計3回です。自動再試行は保存済みの一時的なモデルtimeoutに限ります。#72では、analyzeの独立レビューが不足資料を示す有効なIDを返した場合だけ、固定commitの追加資料を使って新しいレビューを1回実行します。#76では、以前BLOCKされた成果物と同じ安定digestを再レビューしてPASSにできません。変更成果物の再試行には固定reason codeが必要で、試行予算はリセットされません。
+- **段階的な変更リスクgate:** pinned baseと候補の両方から影響pathを調べ、`low`〜`unknown`を判定します。`high`と`unknown`は独立review 2件とrollback承認を要し、未解決のcoverage欠落は承認で免除できません。すべての非`low`変更はacceptance check mappingを要します。[変更リスク運用](docs/change-risk.md)を参照してください。
+- **要件の確認:** 重要な曖昧さや矛盾があれば一度に1問を保存して同じrunを止め、根拠・推奨案付きの選択肢を運用者に示します。軽微な曖昧さは仮定として残します。[質問への回答方法](docs/clarification.md)を参照してください。
 - **固定ソースの調査:** Git commitからソースグラフを作り、Python import・定義・参照、Markdown相対link、限定したWiki linkを根拠付きで記録します。検索/export、行範囲・symbol取得、reverse dependency impact、型付き範囲編集、任意のparser cache、systemごとの承認済みfacts/rulesを使えます。これらは選択したcommitから読み、dirty worktreeの本文を証拠として使いません。
 - **型付き業務ルール:** 運用者がreviewed fact/rule、exact GitHub Issue、依存path、minor-unit predicate、recipe内acceptance checkを明示承認すると、固定caseをpreview内で実行してhost側の期待結果と状態を照合します。境界caseに加え、拒否時に既存ledgerが保たれることも確認します。実アプリ向けのbindingは自動作成・有効化されません。[運用手順](docs/business-rules.md)にCLI、境界値、recipe observer形式、freshnessと再承認条件があります。
 - **review evidence prefetchの提案:** 有効なanalyze retry evidenceからprivate policyを提案し、別operatorがdigestを確認して承認した場合だけ通常runで使えます。prefetch policyはdefault offで、scoped self-host runには適用しません。実アプリ向けpolicyは有効化していません。[説明](docs/evidence-learning.md)を参照してください。
@@ -158,24 +160,24 @@ python3 -I -S -B plugins/factory/bin/factory self-host receipt \
 
 Scoped runのgrantはcaller-owned regular JSON fileで、対象repositoryとGit common directoryの外に置きます。runner、issue、base、recipe、image、許可pathのdigestを照合します。execution pathと独立verification pathは同じgrantに含められません。詳細は[self-hosting guide](docs/self-hosting.md)と[self-host migration design](docs/self-host-migration.md)を参照してください。
 
-## 0.13.0配布物の作成と検査
+## 0.14.0配布物の作成と検査
 
-`0.13.0` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
+`0.14.0` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.13.0-codex.zip
+  --output dist/factory-0.14.0-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.13.0-claude-code.zip
+  --output dist/factory-0.14.0-claude-code.zip
 
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.13.0-codex.zip --target codex \
+  --zip dist/factory-0.14.0-codex.zip --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.13.0-claude-code.zip --target claude-code \
+  --zip dist/factory-0.14.0-claude-code.zip --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 ```
 
@@ -183,6 +185,8 @@ ZIPを作成してもtag付けや公開は行われません。再現可能な�
 
 ## ドキュメントと検証記録
 
+- [変更リスクの判定、追加gate、regression mapping](docs/change-risk.md)
+- [要件確認の質問、stdin回答、同一run再開](docs/clarification.md)
 - [ソースgraph、knowledge、型付き編集](docs/source-tools.md)
 - [Issue受付、triage、queue](docs/issue-intake.md)
 - [recipe、doctor、timeout、retry、event](docs/operator-tools.md)

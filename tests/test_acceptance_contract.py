@@ -232,6 +232,12 @@ class AcceptanceContractWorkflowTests(unittest.TestCase):
     def make_state(self):
         stages = {stage: {"artifact": None, "attempts": 1} for stage in STAGES}
         stages["analyze"]["artifact"] = self.analysis
+        graph = sources.build_graph(self.analysis)
+        graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        stages["graph"]["artifact"] = graph
         stages["requirements"]["artifact"] = self.requirements
         return {
             "revision": self.repo.revision,

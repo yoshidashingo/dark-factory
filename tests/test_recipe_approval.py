@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, workflow
+from factory import cli, risk, workflow
 from factory.preview import normalize_recipe
 from factory.sources import Repository
 from factory.state import STAGES
@@ -39,6 +39,7 @@ def recipe(*, health_path="/ready", explicit_default=False):
                 "expected_format": "HTML fragment with one heading",
                 "properties": ["heading-visible"],
             },
+            "regression_paths": ["index.html"],
         },
         {
             "id": "private-input-red-team",
@@ -194,18 +195,63 @@ class RecipeApprovalTests(unittest.TestCase):
         return artifact, review
 
     def preview_state(self, spec_artifact):
+        graph = {"revision": self.repo.revision, "nodes": [], "edges": []}
+        edits = [{"path": "index.html", "content": "<h1>Updated</h1>\n"}]
+        spec_recipe_digest = spec_artifact.get("recipe_digest")
+        recipe_digest = (
+            spec_recipe_digest
+            if isinstance(spec_recipe_digest, str)
+            else workflow._canonical_digest(None)
+        )
+        graph_digest = workflow._canonical_digest(graph)
+        edit_digest = workflow._canonical_digest(edits)
+        change_risk = {
+            "schema_version": 1,
+            "band": "medium",
+            "reasons": ["business_logic_change"],
+            "base_revision": self.repo.revision,
+            "graph_digest": graph_digest,
+            "edit_digest": edit_digest,
+            "recipe_digest": recipe_digest,
+            "changed_paths": ["index.html"],
+            "affected_paths": ["index.html"],
+            "omissions": [],
+            "investigation": {
+                "initial_reasons": [],
+                "final_reasons": [],
+                "reread_paths": [],
+            },
+        }
+        self.assertTrue(
+            risk.validate_change_risk(
+                change_risk,
+                base_revision=self.repo.revision,
+                graph_digest=graph_digest,
+                edit_digest=edit_digest,
+                recipe_digest=recipe_digest,
+                changed_paths=["index.html"],
+            )
+        )
         return {
             "run_id": "b" * 32,
             "revision": self.repo.revision,
             "issue": copy.deepcopy(self.issue),
             "self_host_scope": None,
             "stages": {
+                "graph": {
+                    "status": "passed",
+                    "artifact": graph,
+                },
                 "spec": {"status": "passed", "artifact": copy.deepcopy(spec_artifact)},
                 "implement": {
                     "status": "passed",
                     "artifact": {
                         "base_revision": self.repo.revision,
-                        "edits": [{"path": "index.html", "content": "<h1>Updated</h1>\n"}],
+                        "edits": edits,
+                        "graph_digest": graph_digest,
+                        "edit_digest": edit_digest,
+                        "recipe_digest": recipe_digest,
+                        "change_risk": change_risk,
                     },
                 },
                 "preview": {"status": "pending", "attempts": 0},

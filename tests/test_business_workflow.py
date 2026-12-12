@@ -61,6 +61,7 @@ def _recipe() -> dict[str, object]:
                 "category": "acceptance",
                 "description": "Run the frozen refund observer over structured cases.",
                 "argv": ["python3", "-I", "-c", _observer_script()],
+                "regression_paths": ["business.py"],
             },
             {
                 "id": "red-team-clean",
@@ -104,6 +105,20 @@ class _Worker:
                     metadata,
                 )
         if role == "reviewer":
+            if stage == "requirements" and "question_review_required" in data:
+                return (
+                    {
+                        "verdict": "PASS",
+                        "materiality": "not_applicable",
+                        "necessity_after_evidence": "not_applicable",
+                        "evidence_accuracy": "not_applicable",
+                        "conflict_accuracy": "not_applicable",
+                        "recommendation": "not_applicable",
+                        "typed_rule_consistency": "consistent",
+                        "evidence": ["Every candidate field preserves the typed refund limit."],
+                    },
+                    metadata,
+                )
             return (
                 {
                     "verdict": "PASS",
@@ -119,10 +134,9 @@ class _Worker:
             return (
                 {
                     "summary": "Enforce one refund against its reviewed integer limit.",
-                    # A model collision with the reserved range is deliberately
-                    # normalized before the artifact is saved.
+                    # Ordinary requirements use IDs outside the typed rule reservation.
                     "requirements": [{
-                        "id": "REQ-990",
+                        "id": "REQ-001",
                         "text": "Keep the refund operation bounded.",
                         "source": "repository",
                         "evidence_paths": ["business.py"],
@@ -287,10 +301,19 @@ class BusinessWorkflowTests(unittest.TestCase):
         self.state = {
             "run_id": "a" * 32,
             "revision": self.revision,
+            "issue_sha256": workflow.issue_intake.canonical_sha256(_ISSUE),
             "issue": dict(_ISSUE),
             "stages": {
-                "analyze": {"artifact": self.analysis},
-                "graph": {"artifact": self.graph},
+                "analyze": {
+                    "status": "passed",
+                    "artifact_sha256": workflow._canonical_digest(self.analysis),
+                    "artifact": self.analysis,
+                },
+                "graph": {
+                    "status": "passed",
+                    "artifact_sha256": workflow._canonical_digest(self.graph),
+                    "artifact": self.graph,
+                },
                 "requirements": {"status": "passed", "artifact": {}},
                 "spec": {"artifact": {}},
                 "implement": {"artifact": {}},
@@ -315,7 +338,8 @@ class BusinessWorkflowTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
 
     def make_requirements_and_spec(self):
-        with patch.object(Factory, "_issue_intake_context", return_value=None):
+        intake = {"intake_input_sha256": "c" * 64}
+        with patch.object(Factory, "_issue_intake_context", return_value=intake):
             requirements = self.factory._requirements(self.state, self.state["run_id"])
         self.state["stages"]["requirements"]["artifact"] = requirements
         with patch.object(Factory, "_issue_intake_context", return_value=None):
@@ -354,7 +378,7 @@ class BusinessWorkflowTests(unittest.TestCase):
         self.assertTrue(requirement_check["passed"])
         self.assertTrue(spec_check["passed"])
         self.assertIn("business_rule_plans", self.agent.calls[0][1])
-        self.assertIn("business_rule_plans", self.agent.calls[1][1])
+        self.assertIn("typed_business_rules", self.agent.calls[1][1])
 
     def test_missing_requirement_or_miswired_rule_criterion_fails_coverage(self) -> None:
         requirements, spec = self.make_requirements_and_spec()
@@ -660,8 +684,12 @@ class BusinessWorkflowTests(unittest.TestCase):
         }
         state = json.loads(json.dumps(self.state))
         state["issue"] = issue
+        state["issue_sha256"] = workflow.issue_intake.canonical_sha256(issue)
         state["stages"]["requirements"]["artifact"] = {}
-        with patch.object(Factory, "_issue_intake_context", return_value=None):
+        with patch.object(
+            Factory, "_issue_intake_context",
+            return_value={"intake_input_sha256": "c" * 64},
+        ):
             legacy_requirements = self.factory._requirements(state, state["run_id"])
         self.assertNotIn("business_rule_bundle", legacy_requirements)
         state["stages"]["requirements"]["artifact"] = legacy_requirements
@@ -718,6 +746,15 @@ class BusinessWorkflowTests(unittest.TestCase):
             triage = self.factory.triage_issue_intake(run_id)
             self.assertEqual(triage["decision"], "adopt")
             for stage in STAGES[2:]:
+                if stage == "preview":
+                    self.factory.approve_stage(
+                        run_id,
+                        "implement",
+                        rollback_plan=(
+                            "Revert the candidate commit to restore the prior release. "
+                            "Verify the prior release with the mapped acceptance check."
+                        ),
+                    )
                 self.factory.run_stage(run_id, stage)
 
             state = self.factory.store.load(run_id)
@@ -726,6 +763,18 @@ class BusinessWorkflowTests(unittest.TestCase):
                 {stage: "passed" for stage in STAGES},
             )
             requirements = state["stages"]["requirements"]["artifact"]
+            implementation = state["stages"]["implement"]["artifact"]
+            self.assertEqual(implementation["change_risk"]["band"], "high")
+            change_risk_reviews = state["reviews"]["implement"]["change_risk_reviews"]
+            self.assertEqual([item["verdict"] for item in change_risk_reviews], ["PASS", "PASS"])
+            self.assertEqual(
+                len({item["session_sha256"] for item in change_risk_reviews}), 2
+            )
+            for item in change_risk_reviews:
+                self.assertIn(
+                    "change_risk_review_evidence_sha256:" + item["evidence_sha256"],
+                    state["reviews"]["implement"]["evidence"],
+                )
             verification = state["stages"]["verify"]["artifact"]["business_rule_verification"]
             self.assertEqual(requirements["business_rule_bundle"]["plans"][0]["binding_id"], self.binding["id"])
             self.assertEqual(

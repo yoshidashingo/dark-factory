@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
-from factory import cli, workflow
+from factory import cli, risk, workflow
 from factory.sources import Repository
 from factory.state import STAGES, StateError
 
@@ -170,11 +171,37 @@ def _seeded_artifact(
     if stage == "spec":
         return _spec()
     if stage == "implement":
+        edits = [{"path": "README.md", "content": "# Updated fixture\n"}]
+        state = factory.store.load(run_id)
+        graph = state["stages"]["graph"]["artifact"]
+        analysis = state["stages"]["analyze"]["artifact"]
+        graph_digest = workflow._canonical_digest(graph)
+        edit_digest = workflow._canonical_digest(edits)
+        recipe_digest = state["stages"]["spec"]["artifact"]["recipe_digest"]
+        change_risk = risk.assess_change_risk(
+            graph,
+            analysis,
+            edits,
+            repo=factory.repo,
+            base_revision=revision,
+            graph_digest=graph_digest,
+            edit_digest=edit_digest,
+            recipe_digest=recipe_digest,
+        )
         return {
             "summary": "Fixture implementation",
             "base_revision": revision,
-            "edits": [{"path": "README.md", "content": "# Updated fixture\n"}],
-            "validation": [],
+            "graph_digest": graph_digest,
+            "edit_digest": edit_digest,
+            "recipe_digest": recipe_digest,
+            "change_risk": change_risk,
+            "edits": edits,
+            "validation": [{
+                "path": "README.md",
+                "mode": "100644",
+                "size": len(edits[0]["content"].encode("utf-8")),
+                "sha256": hashlib.sha256(edits[0]["content"].encode("utf-8")).hexdigest(),
+            }],
         }
     if stage == "preview":
         return {

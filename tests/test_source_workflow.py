@@ -287,12 +287,18 @@ class SourceWorkflowTests(unittest.TestCase):
 
         factory = workflow.Factory(repo, TypedAgent(), recipe)
         analysis = sources.analyze(repo, repo.revision)
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
         state = {
             "revision": repo.revision,
             "issue": {"number": 1, "title": "Update app heading", "body": "Edit app.py",
                       "url": "https://github.com/example/project/issues/1", "state": "open"},
             "stages": {
                 "analyze": {"artifact": analysis},
+                "graph": {"artifact": graph},
                 "requirements": {"artifact": {"summary": "Update heading.", "requirements": [
                     {"id": "REQ-001", "text": "Update heading.", "source": "issue", "evidence_paths": ["app.py"]}
                 ]}},

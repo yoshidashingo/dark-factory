@@ -22,3 +22,13 @@ python3 <plugin-root>/bin/factory stage <stage> --repo <target-repository> --run
 `<stage>` must be one of `analyze`, `graph`, `requirements`, `spec`, `implement`, `preview`, `verify`, or `report`. Omit `--run` only for `analyze`. For `preview`, pass the user's operator-authored recipe using `--recipe <path>`; do not invent a recipe.
 
 Report the stage result, review verdict, checks, and any stop reason from the CLI. If a gate is blocked or pending, stop and report it; do not retry by changing run state or moving to a later stage.
+
+If the status includes `stop_gate.next_action`, use its bounded guidance. A rollback approval requires the user's explicit authorization and a concrete plan supplied on stdin. Unresolved change-risk coverage cannot be waived by approval; resolve the listed omissions and regenerate the bound report and reviews.
+
+When `requirements` returns `waiting_for_clarification`, do not retry or start a downstream stage. Run `python3 <plugin-root>/bin/factory clarify show --repo <target-repository> --run <run-id>` and present the single material question. The recommended option appears first; show the rationale and, for conflicts, both source labels and opposing claims. Accept an option ID or free text, then pass the user's answer through stdin, never as an argument:
+
+```text
+cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --repo <target-repository> --run <run-id> --question <question-id>
+```
+
+For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on clarification commands. Answering is local and does not grant permissions. Resume this stage with `--allow-model-data`; the requirements worker reconsiders the answer and either asks one next question or creates requirements for independent review. If this was a `start` or `issue` run through a later target, resume with the same `start --run --through <original-target> --allow-model-data` flags instead; after requirements review passes, continue automatically through that target without rebinding or triaging the issue. An unanswered question gates every stage without consuming an attempt.

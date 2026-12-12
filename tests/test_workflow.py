@@ -35,6 +35,7 @@ def recipe(*, include_red_team=True):
             "category": "acceptance",
             "description": "Check the approved heading change.",
             "argv": ["python3", "-I", "-c", "pass"],
+            "regression_paths": ["index.html"],
         },
     ]
     if include_red_team:
@@ -271,6 +272,13 @@ class FakeDeployment:
         self.proxy_stopped = True
 
     def run_checks(self):
+        return self._run_checks(self.recipe["checks"])
+
+    def run_regression_checks(self, check_ids):
+        by_id = {item["id"]: item for item in self.recipe["checks"]}
+        return self._run_checks([by_id[identifier] for identifier in check_ids])
+
+    def _run_checks(self, checks):
         return [
             {
                 "id": item["id"],
@@ -286,7 +294,7 @@ class FakeDeployment:
                 "stdout_truncated": False,
                 "stderr_truncated": False,
             }
-            for item in self.recipe["checks"]
+            for item in checks
         ]
 
 

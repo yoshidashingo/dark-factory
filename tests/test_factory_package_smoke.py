@@ -33,18 +33,18 @@ def write_test_zip(
         else {
             "name": "dark-factory",
             "owner": {"name": "Test Maintainers"},
-            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.13.0"}],
+            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.14.0"}],
         }
     )
     plugin = (
-        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "factory", "version": "0.13.0", "description": "Test Factory."}
+        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "factory", "version": "0.14.0", "description": "Test Factory."}
         if target == "codex"
-        else {"name": "factory", "version": "0.13.0", "description": "Test Factory."}
+        else {"name": "factory", "version": "0.14.0", "description": "Test Factory."}
     )
     runtime_plugin = {
         "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
         "name": "factory",
-        "version": "0.13.0",
+        "version": "0.14.0",
         "description": "Test Factory.",
     }
     members: dict[str, tuple[bytes, str]] = {
@@ -52,14 +52,23 @@ def write_test_zip(
         plugin_path: (json.dumps(plugin).encode(), "100644"),
         "README.md": (
             b"[Business rules](docs/business-rules.md)\n"
+            b"[Change risk](docs/change-risk.md)\n"
+            b"[Clarification](docs/clarification.md)\n"
             b"[Evidence learning](docs/evidence-learning.md)\n",
             "100644",
         ),
         "docs/business-rules.md": (b"# Business rules\n", "100644"),
+        "docs/change-risk.md": (b"# Change risk\n", "100644"),
+        "docs/clarification.md": (b"# Clarification\n", "100644"),
         "docs/evidence-learning.md": (b"# Evidence learning\n", "100644"),
+        "docs/lean.md": (b"# Lean\n", "100644"),
+        "formal/ChangeRisk.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/lakefile.toml": (b'name = "FactoryFormal"\n', "100644"),
         "plugins/factory/bin/factory": (b"#!/usr/bin/env python3\nprint('factory')\n", "100755"),
         "plugins/factory/factory/__init__.py": (b"\n", "100644"),
         "plugins/factory/factory/__main__.py": (b"\n", "100644"),
+        "plugins/factory/factory/clarification.py": (b"VALUE = 'clarification'\n", "100644"),
+        "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
     }
     members[package_factory.CODEX_PLUGIN] = (json.dumps(runtime_plugin).encode(), "100644")
     for skill in package_factory.SKILLS:
@@ -102,7 +111,7 @@ def write_test_zip(
     metadata: dict[str, object] = {
         "schema_version": 1,
         "target": target,
-        "version": "0.13.0",
+        "version": "0.14.0",
         "source_commit": TEST_COMMIT,
         "zip_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "members": records,
@@ -119,14 +128,14 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 "pluginId": "factory@dark-factory",
                 "name": "factory",
                 "marketplaceName": "dark-factory",
-                "version": "0.13.0",
+                "version": "0.14.0",
                 "enabled": True,
             }],
             "available": [],
         }
         claude_listing = [{
             "id": "factory@dark-factory",
-            "version": "0.13.0",
+            "version": "0.14.0",
             "enabled": True,
             "installPath": "/tmp/claude/factory",
         }]
@@ -146,13 +155,27 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             package = smoke_module.inspect_package(archive, target="codex")
             members = {member["path"] for member in package["members"]}
             self.assertIn("docs/business-rules.md", members)
+            self.assertIn("docs/change-risk.md", members)
+            self.assertIn("docs/clarification.md", members)
+            self.assertIn("docs/lean.md", members)
+            self.assertIn("formal/ChangeRisk.lean", members)
+            self.assertIn("formal/lakefile.toml", members)
+            self.assertIn("plugins/factory/factory/clarification.py", members)
+            self.assertIn("plugins/factory/factory/risk.py", members)
             self.assertIn("docs/evidence-learning.md", members)
             self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/change-risk.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/clarification.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
             destination = Path(temporary) / "extract"
             smoke_module.extract_validated(package, destination)
             self.assertTrue((destination / "plugins/factory/bin/factory").exists())
             self.assertTrue((destination / "docs/business-rules.md").is_file())
+            self.assertTrue((destination / "docs/change-risk.md").is_file())
+            self.assertTrue((destination / "docs/clarification.md").is_file())
+            self.assertTrue((destination / "formal/ChangeRisk.lean").is_file())
+            self.assertTrue((destination / "plugins/factory/factory/clarification.py").is_file())
+            self.assertTrue((destination / "plugins/factory/factory/risk.py").is_file())
             self.assertTrue((destination / "docs/evidence-learning.md").is_file())
             self.assertEqual(
                 sorted(path.parent.name for path in (destination / "plugins/factory/skills").glob("*/SKILL.md")),
@@ -171,8 +194,17 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn(package_factory.CODEX_PLUGIN, names)
             self.assertIn(package_factory.CLAUDE_PLUGIN, names)
             self.assertIn("docs/business-rules.md", names)
+            self.assertIn("docs/change-risk.md", names)
+            self.assertIn("docs/clarification.md", names)
+            self.assertIn("docs/lean.md", names)
+            self.assertIn("formal/ChangeRisk.lean", names)
+            self.assertIn("formal/lakefile.toml", names)
+            self.assertIn("plugins/factory/factory/clarification.py", names)
+            self.assertIn("plugins/factory/factory/risk.py", names)
             self.assertIn("docs/evidence-learning.md", names)
             self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/change-risk.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/clarification.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
 
     def test_rejects_unsafe_and_collision_paths_before_extraction(self):
@@ -211,7 +243,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 smoke_module.inspect_package(missing, target="codex")
 
             missing_guide = write_test_zip(
-                root / "missing-guide.zip", omit={"docs/business-rules.md"}
+                root / "missing-guide.zip", omit={"docs/change-risk.md"}
             )
             with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
                 smoke_module.inspect_package(missing_guide, target="codex")

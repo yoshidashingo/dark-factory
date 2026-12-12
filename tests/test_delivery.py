@@ -30,7 +30,15 @@ RECIPE = {
     ],
     "port": 8765,
     "health_path": "/",
-    "checks": [],
+    "checks": [
+        {
+            "id": "index_regression",
+            "category": "acceptance",
+            "description": "Check the pinned index page.",
+            "argv": ["python3", "-I", "-c", "pass"],
+            "regression_paths": ["index.html"],
+        }
+    ],
 }
 
 
@@ -89,10 +97,64 @@ class DeliveryTests(unittest.TestCase):
         self.snapshot.mkdir(mode=0o700)
         (self.snapshot / "index.html").write_text("candidate\n", encoding="utf-8")
         manifest = workflow._snapshot_manifest(self.snapshot)
+        graph_artifact = {"revision": self.base_sha, "nodes": [], "edges": []}
+        edits = [{"path": "index.html", "content": "candidate\n"}]
+        normalized_recipe = preview.normalize_recipe(RECIPE)
+        recipe_digest = delivery.canonical_sha256(normalized_recipe)
+        change_risk = {
+            "schema_version": 1,
+            "band": "medium",
+            "reasons": ["business_logic_change"],
+            "base_revision": self.base_sha,
+            "graph_digest": delivery.canonical_sha256(graph_artifact),
+            "edit_digest": delivery.canonical_sha256(edits),
+            "recipe_digest": recipe_digest,
+            "changed_paths": ["index.html"],
+            "affected_paths": ["index.html"],
+            "omissions": [],
+            "investigation": {
+                "initial_reasons": [],
+                "final_reasons": [],
+                "reread_paths": [],
+            },
+        }
+        change_risk_digest = delivery.canonical_sha256(change_risk)
+        snapshot_digest = delivery.canonical_sha256(manifest)
+        image_id = "sha256:" + "b" * 64
+        regression_evidence = {
+            "schema_version": 1,
+            "candidate_snapshot_digest": snapshot_digest,
+            "image_id": image_id,
+            "recipe_digest": recipe_digest,
+            "change_risk_digest": change_risk_digest,
+            "check_ids": ["index_regression"],
+            "results": [
+                {
+                    "id": "index_regression",
+                    "passed": True,
+                    "exit_code": 0,
+                    "timed_out": False,
+                }
+            ],
+        }
         self.run_dir = root / "state" / "runs" / RUN_ID
         self.run_dir.mkdir(parents=True)
         self.artifacts = {
-            "spec": {"operator_scenario_sha256": None},
+            "graph": graph_artifact,
+            "spec": {
+                "operator_scenario_sha256": None,
+                "recipe_digest": recipe_digest,
+                "acceptance_mapping_status": "evaluated",
+            },
+            "implement": {
+                "base_revision": self.base_sha,
+                "edits": edits,
+                "agent": {"session_id": "worker-implement"},
+                "graph_digest": change_risk["graph_digest"],
+                "edit_digest": change_risk["edit_digest"],
+                "recipe_digest": recipe_digest,
+                "change_risk": change_risk,
+            },
             "preview": {
                 "revision": self.base_sha,
                 "commit": self.candidate_sha,
@@ -100,19 +162,24 @@ class DeliveryTests(unittest.TestCase):
                 "branch": f"factory/{RUN_ID}",
                 "snapshot_path": str(self.snapshot),
                 "snapshot_manifest": manifest,
-                "snapshot_digest": delivery.canonical_sha256(manifest),
-                "recipe": RECIPE,
-                "recipe_digest": delivery.canonical_sha256(RECIPE),
-                "health": {"image_id": "sha256:" + "b" * 64},
+                "snapshot_digest": snapshot_digest,
+                "recipe": normalized_recipe,
+                "recipe_digest": recipe_digest,
+                "health": {"image_id": image_id},
+                "change_risk_digest": change_risk_digest,
+                "regression_check_ids": ["index_regression"],
                 "operator_scenario_sha256": None,
             },
             "verify": {
-                "recipe_digest": delivery.canonical_sha256(RECIPE),
-                "snapshot_digest": delivery.canonical_sha256(manifest),
-                "checks": [{"id": "static-check", "category": "static", "passed": True}],
+                "recipe_digest": recipe_digest,
+                "snapshot_digest": snapshot_digest,
+                "checks": [{"id": "index_regression", "category": "acceptance", "passed": True}],
                 "deterministic_checks": [{"id": "same_snapshot", "passed": True}],
                 "operator_scenario_sha256": None,
                 "operator_scenario_checks": [],
+                "change_risk": change_risk,
+                "change_risk_digest": change_risk_digest,
+                "regression_evidence": regression_evidence,
             },
         }
         self.state = {
@@ -124,21 +191,37 @@ class DeliveryTests(unittest.TestCase):
                     "artifact_sha256": f"{index:064x}",
                     "review_sha256": f"{index + 10:064x}",
                     "prerequisites": {},
+                    "artifact": self.artifacts[stage],
                 }
-                for index, stage in ((1, "spec"), (2, "preview"), (3, "verify"))
+                for index, stage in (
+                    (1, "graph"),
+                    (2, "spec"),
+                    (3, "implement"),
+                    (4, "preview"),
+                    (5, "verify"),
+                )
             },
             "checks": {"verify": [{"id": "chain", "passed": True}]},
-            "reviews": {"verify": {"verdict": "PASS"}},
+            "reviews": {
+                "implement": {"verdict": "PASS", "session_id": "reviewer-implement"},
+                "verify": {"verdict": "PASS"},
+            },
             "approval_requirements": ["verify"],
             "operator_approvals": {
                 "verify": {
                     "stage": "verify",
-                    "artifact_sha256": f"{3:064x}",
-                    "review_sha256": f"{13:064x}",
+                    "artifact_sha256": f"{5:064x}",
+                    "review_sha256": f"{15:064x}",
                     "prerequisites": {},
                 }
             },
         }
+        self.state["stages"]["graph"]["artifact_sha256"] = delivery.canonical_sha256(
+            graph_artifact
+        )
+        self.state["stages"]["implement"]["artifact_sha256"] = delivery.canonical_sha256(
+            self.artifacts["implement"]
+        )
         self.store = FakeStore(self.state, self.artifacts, self.run_dir)
 
     def _git(self, *args):
@@ -167,6 +250,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_receipt_round_trip_detects_tampering_and_unsupported_versions(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        self.assertEqual(receipt["schema_version"], 2)
         self.assertEqual(delivery.verify_receipt(receipt), receipt)
         self.assertEqual(
             delivery.verify_receipt_against_run(receipt, self.repo, self.store), receipt
@@ -178,6 +262,20 @@ class DeliveryTests(unittest.TestCase):
         unsupported = dict(receipt, schema_version=999)
         with self.assertRaisesRegex(delivery.DeliveryError, "version"):
             delivery.verify_receipt(unsupported)
+
+    def test_v1_receipt_remains_readable_but_cannot_prove_current_run(self):
+        receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        legacy = json.loads(json.dumps(receipt))
+        legacy["schema_version"] = 1
+        legacy["verification"].pop("change_risk")
+        for stage in ("graph", "implement"):
+            for field in ("artifact_sha256", "review_sha256"):
+                legacy["provenance"].pop(f"{stage}_{field}")
+        legacy.pop("receipt_sha256")
+        legacy["receipt_sha256"] = delivery.canonical_sha256(legacy)
+        self.assertEqual(delivery.verify_receipt(legacy), legacy)
+        with self.assertRaisesRegex(delivery.DeliveryError, "Version 1 receipts"):
+            delivery.verify_receipt_against_run(legacy, self.repo, self.store)
 
     def test_receipt_rejects_a_candidate_ref_that_moved_after_review(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from factory import cli, issue_intake
 from factory.sources import Repository
-from factory.state import STAGES
+from factory.state import STAGES, Store
 from factory.workflow import Factory
 
 
@@ -19,7 +19,9 @@ RUN_ID = "0123456789abcdef0123456789abcdef"
 
 
 class FixtureFactory:
-    def __init__(self):
+    def __init__(self, state_dir):
+        self.store = Store(state_dir)
+        self.run_id = None
         self.calls = []
         self.issue = None
         self.issue_body = "untrusted issue body"
@@ -36,7 +38,8 @@ class FixtureFactory:
 
     def new_run(self):
         self.calls.append(("new_run",))
-        return RUN_ID
+        self.run_id = self.store.create("a" * 40)
+        return self.run_id
 
     def bind_issue(self, run_id, reference, fixture=None):
         self.calls.append(("bind_issue", run_id, reference, fixture))
@@ -48,6 +51,8 @@ class FixtureFactory:
             "state": "open",
             "repository": "example/repo",
         }
+        if run_id == self.run_id:
+            self.store.bind_issue(run_id, self.issue)
         return self.issue
 
     def run_stage(self, run_id, stage):
@@ -272,7 +277,10 @@ class FixtureReviewAgents:
 
 class CliTests(unittest.TestCase):
     def setUp(self):
-        self.factory = FixtureFactory()
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.state_dir = Path(self.temporary.name).resolve() / "state"
+        self.factory = FixtureFactory(self.state_dir)
         self.builder_calls = []
 
         def builder(repo, agents, recipe=None):
@@ -285,7 +293,10 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            patch("factory.cli.Repository", return_value=SimpleNamespace(root=Path("."))),
+            patch(
+                "factory.cli.Repository",
+                return_value=SimpleNamespace(root=Path("."), state_dir=self.state_dir),
+            ),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -299,7 +310,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
         output = json.loads(stdout)
-        self.assertEqual(output["run_id"], RUN_ID)
+        self.assertEqual(output["run_id"], self.factory.run_id)
         self.assertEqual(output["state"], "paused_for_issue")
         self.assertEqual(output["completed_through"], "graph")
         self.assertEqual(output["paused_at"], "requirements")
@@ -431,7 +442,7 @@ class CliTests(unittest.TestCase):
     def test_start_with_issue_defaults_through_report(self):
         stdout = io.StringIO()
         stderr = io.StringIO()
-        repo = SimpleNamespace(root=Path("/target/repo"))
+        repo = SimpleNamespace(root=Path("/target/repo"), state_dir=self.state_dir)
         with (
             patch("factory.cli.Repository", return_value=repo),
             patch("factory.cli.load_recipe", return_value={"version": 1}),
@@ -480,7 +491,7 @@ class CliTests(unittest.TestCase):
             ["stage", "analyze", "--repo", ".", "--allow-model-data"]
         )
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(stdout)["run_id"], RUN_ID)
+        self.assertEqual(json.loads(stdout)["run_id"], self.factory.run_id)
 
         self.factory.calls.clear()
         with patch("factory.cli.Repository") as repository:

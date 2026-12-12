@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import preview, self_host, workflow
+from factory import preview, risk, self_host, sources, workflow
 from factory.agents import AgentTimeoutError
 from factory.sources import Repository
 from factory.state import StateError, Store
@@ -132,15 +133,70 @@ class VerificationRecoveryTests(unittest.TestCase):
             text=True,
         ).strip()
 
+    def _risk_seed(self):
+        analysis = sources.analyze(self.repo, self.repo.revision)
+        analysis.update(
+            {
+                "path_validation": sources.validate_committed_paths(
+                    self.repo, self.repo.revision
+                ),
+                "producer": {"kind": "deterministic_source", "operation": "analyze"},
+            }
+        )
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        edits = [{"path": "README.md", "content": "synthetic candidate\n"}]
+        graph_digest = workflow._canonical_digest(graph)
+        edit_digest = workflow._canonical_digest(edits)
+        change_risk = risk.assess_change_risk(
+            graph,
+            analysis,
+            edits,
+            repo=self.repo,
+            base_revision=self.repo.revision,
+            graph_digest=graph_digest,
+            edit_digest=edit_digest,
+            recipe_digest=self.factory.recipe_digest,
+        )
+        implementation = {
+            "summary": "Synthetic documentation-only implementation.",
+            "base_revision": self.repo.revision,
+            "graph_digest": graph_digest,
+            "edit_digest": edit_digest,
+            "recipe_digest": self.factory.recipe_digest,
+            "change_risk": change_risk,
+            "edits": edits,
+            "validation": [
+                {
+                    "path": "README.md",
+                    "mode": "100644",
+                    "size": len(edits[0]["content"].encode("utf-8")),
+                    "sha256": hashlib.sha256(
+                        edits[0]["content"].encode("utf-8")
+                    ).hexdigest(),
+                }
+            ],
+        }
+        return analysis, graph, implementation
+
     def _preview_artifact(self, *, recipe=None, image_id=IMAGE_ID):
         manifest = workflow._snapshot_manifest(self.snapshot)
         configured = preview.normalize_recipe(recipe or RECIPE)
+        _analysis, _graph, implementation = self._risk_seed()
+        change_risk = implementation["change_risk"]
         return {
             "revision": self.repo.revision,
             "branch": f"factory/{self.run_id}",
             "commit": self.candidate_commit,
             "recipe": configured,
             "recipe_digest": workflow._canonical_digest(configured),
+            "change_risk_digest": risk.change_risk_digest(change_risk),
+            "regression_check_ids": risk.required_regression_check_ids(
+                configured, change_risk
+            ),
             "snapshot_path": str(self.snapshot),
             "snapshot_manifest": manifest,
             "snapshot_digest": workflow._canonical_digest(manifest),
@@ -150,17 +206,31 @@ class VerificationRecoveryTests(unittest.TestCase):
     def _seed_through_preview(self, *, self_host_record=None):
         if self_host_record is not None:
             self.factory.store.bind_issue(self.run_id, ISSUE, self_host=self_host_record)
-        for stage in ("analyze", "graph", "requirements", "spec", "implement", "preview"):
-            if stage == "preview":
-                artifact = self.preview_artifact
-            elif stage == "spec":
-                artifact = {
-                    "stage": stage,
-                    "recipe_digest": self.factory.recipe_digest,
-                    "acceptance_mapping_status": "evaluated",
-                }
-            else:
-                artifact = {"stage": stage}
+        analysis, graph, implementation = self._risk_seed()
+        artifacts = {
+            "analyze": analysis,
+            "graph": graph,
+            "requirements": {
+                "summary": "Synthetic recovery fixture requirements.",
+                "requirements": [
+                    {
+                        "id": "REQ-001",
+                        "text": "Preserve the synthetic recovery fixture.",
+                        "source": "issue",
+                        "evidence_paths": ["README.md"],
+                    }
+                ],
+                "open_questions": [],
+            },
+            "spec": {
+                "stage": "spec",
+                "recipe_digest": self.factory.recipe_digest,
+                "acceptance_mapping_status": "evaluated",
+            },
+            "implement": implementation,
+            "preview": self.preview_artifact,
+        }
+        for stage, artifact in artifacts.items():
             self.factory.store.run_stage(
                 self.run_id,
                 stage,

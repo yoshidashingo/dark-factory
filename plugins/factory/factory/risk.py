@@ -1,0 +1,1193 @@
+"""Deterministic change-risk assessment for pinned Factory edits.
+
+The assessment consumes the reviewed base graph and a bounded candidate-file
+overlay. It never imports or executes repository source. Python dependency
+edges are rebuilt from pinned analysis excerpts plus complete changed-file
+text. Since other runtime languages are not parsed, every pinned non-document
+file is conservatively treated as a possible dependent of a runtime edit.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import ast
+from collections import deque
+from typing import Any
+
+from . import sources
+
+
+MAX_CHANGED_PATHS = 12
+MAX_AFFECTED_PATHS = 512
+MAX_GRAPH_EDGES = 50_000
+MAX_OMISSIONS = 32
+MAX_OMISSION_PATHS = 12
+MAX_INVESTIGATION_READS = 64
+MAX_INVESTIGATION_BYTES = 16 * 1024 * 1024
+_REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_BANDS = frozenset({"low", "medium", "high", "unknown"})
+_REASONS = frozenset(
+    {
+        "inert_document_only",
+        "business_logic_change",
+        "dependency_impact",
+        "conservative_runtime_scope",
+        "payment_or_refund_signal",
+        "authentication_signal",
+        "database_signal",
+        "typed_business_rule",
+        "graph_coverage_incomplete",
+        "analysis_coverage_incomplete",
+        "prospective_parse_incomplete",
+        "module_resolution_ambiguous",
+        "affected_path_limit",
+        "analysis_investigation_resolved",
+        "relative_import_unresolved",
+    }
+)
+_OMISSION_REASONS = frozenset(
+    {
+        "analysis_coverage_incomplete",
+        "prospective_parse_incomplete",
+        "module_resolution_ambiguous",
+        "affected_path_limit",
+        "relative_import_unresolved",
+    }
+)
+_DOC_SUFFIXES = frozenset({".adoc", ".md", ".markdown", ".rst", ".txt"})
+_DOC_TEXT_NAMES = frozenset(
+    {"readme.txt", "changelog.txt", "contributing.txt", "license.txt", "notice.txt"}
+)
+_PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
+_STATIC_DATA_SUFFIXES = frozenset(
+    {".cfg", ".conf", ".csv", ".ini", ".json", ".lock", ".properties", ".toml", ".tsv", ".txt", ".yaml", ".yml"}
+)
+_STATIC_METADATA_NAMES = frozenset(
+    {".editorconfig", ".gitattributes", ".gitignore", ".gitmodules", ".coveragerc", "authors", "license", "makefile", "notice"}
+)
+_SENSITIVE_SIGNALS = {
+    "payment_or_refund_signal": re.compile(
+        r"(?i)(?<![a-z0-9])(?:payments?|refunds?|billing|charges?|payouts?|"
+        r"settlement|ledger|invoices?|subscriptions?)(?![a-z0-9])|"
+        r"支払い|決済|返金|請求|課金|精算|台帳|振込|送金|売上|定期購入"
+    ),
+    "authentication_signal": re.compile(
+        r"(?i)(?<![a-z0-9])(?:auth(?:entication|orization)?|credentials?|sessions?|"
+        r"tokens?|identity|login|passwords?)(?![a-z0-9])|"
+        r"認証|認可|資格情報|セッション|トークン|本人確認|ログイン|パスワード|アクセス制御"
+    ),
+    "database_signal": re.compile(
+        r"(?i)(?<![a-z0-9])(?:database|db|sql|migration|schema|sqlite|postgres(?:ql)?|"
+        r"mysql|redis|orm)(?![a-z0-9])|"
+        r"データベース|データ保存|DB移行|マイグレーション|スキーマ|永続化|SQL"
+    ),
+}
+_SENSITIVE_PATH_ONLY = re.compile(r"(?i)(?<![a-z0-9])checkout(?:_|-)?(?:flow|session|payment)(?![a-z0-9])")
+
+
+def _canonical_digest(value: Any) -> str | None:
+    try:
+        encoded = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8", "strict")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _valid_path(path: Any) -> bool:
+    if not isinstance(path, str) or not sources._safe_relative_path(path):
+        return False
+    if len(path) > 1_024 or len(path.split("/")) > 32:
+        return False
+    return not any(
+        len(component) > 255 or sources._windows_component_violations(component)
+        for component in path.split("/")
+    )
+
+
+def _ordered_paths(value: Any, limit: int) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) <= limit
+        and all(_valid_path(path) for path in value)
+        and value == sorted(set(value))
+    )
+
+
+def _valid_omissions(value: Any) -> bool:
+    if not isinstance(value, list) or len(value) > MAX_OMISSIONS:
+        return False
+    keys = {"reason", "count", "paths", "paths_truncated"}
+    previous = ""
+    for omission in value:
+        if not isinstance(omission, dict) or set(omission) != keys:
+            return False
+        reason = omission.get("reason")
+        count = omission.get("count")
+        paths = omission.get("paths")
+        truncated = omission.get("paths_truncated")
+        if (
+            not isinstance(reason, str)
+            or reason not in _OMISSION_REASONS
+            or reason <= previous
+            or type(count) is not int
+            or not 1 <= count <= 2_147_483_647
+            or not _ordered_paths(paths, MAX_OMISSION_PATHS)
+            or type(truncated) is not bool
+            or count < len(paths)
+            or (not truncated and count != len(paths))
+        ):
+            return False
+        previous = reason
+    return True
+
+
+def _valid_investigation(value: Any, omissions: list[dict[str, Any]]) -> bool:
+    if not isinstance(value, dict) or set(value) != {
+        "initial_reasons", "final_reasons", "reread_paths"
+    }:
+        return False
+    initial = value.get("initial_reasons")
+    final = value.get("final_reasons")
+    reread = value.get("reread_paths")
+    allowed = _OMISSION_REASONS | {"graph_coverage_incomplete"}
+    if (
+        not isinstance(initial, list)
+        or initial != sorted(set(initial))
+        or any(not isinstance(item, str) or item not in allowed for item in initial)
+        or not isinstance(final, list)
+        or final != sorted(set(final))
+        or any(not isinstance(item, str) or item not in _OMISSION_REASONS for item in final)
+        or not _ordered_paths(reread, MAX_INVESTIGATION_READS)
+        or final != sorted({item["reason"] for item in omissions})
+    ):
+        return False
+    return True
+
+
+def validate_change_risk(
+    report: Any,
+    *,
+    base_revision: str,
+    graph_digest: str,
+    edit_digest: str,
+    recipe_digest: str,
+    changed_paths: list[str] | None = None,
+) -> bool:
+    """Validate the host-generated report and its pinned input bindings."""
+    expected_keys = {
+        "schema_version", "band", "reasons", "base_revision", "graph_digest",
+        "edit_digest", "recipe_digest", "changed_paths", "affected_paths", "omissions",
+        "investigation",
+    }
+    if not isinstance(report, dict) or set(report) != expected_keys:
+        return False
+    if (
+        type(report.get("schema_version")) is not int
+        or report["schema_version"] != 1
+        or report.get("band") not in _BANDS
+        or report.get("base_revision") != base_revision
+        or not isinstance(base_revision, str)
+        or not _REVISION_RE.fullmatch(base_revision)
+        or report.get("graph_digest") != graph_digest
+        or report.get("edit_digest") != edit_digest
+        or report.get("recipe_digest") != recipe_digest
+        or not all(
+            isinstance(value, str) and _SHA256_RE.fullmatch(value)
+            for value in (graph_digest, edit_digest, recipe_digest)
+        )
+        or not _ordered_paths(report.get("changed_paths"), MAX_CHANGED_PATHS)
+        or not _ordered_paths(report.get("affected_paths"), MAX_AFFECTED_PATHS)
+        or not _valid_omissions(report.get("omissions"))
+        or not _valid_investigation(report.get("investigation"), report.get("omissions"))
+    ):
+        return False
+    reasons = report.get("reasons")
+    if (
+        not isinstance(reasons, list)
+        or not reasons
+        or len(reasons) > len(_REASONS)
+        or any(not isinstance(reason, str) or reason not in _REASONS for reason in reasons)
+        or reasons != sorted(set(reasons))
+    ):
+        return False
+    if changed_paths is not None:
+        try:
+            expected_paths = sorted(set(changed_paths))
+        except (TypeError, ValueError):
+            return False
+        if not _ordered_paths(expected_paths, MAX_CHANGED_PATHS) or report["changed_paths"] != expected_paths:
+            return False
+    if bool(report["omissions"]) != (report["band"] == "unknown"):
+        return False
+    if report["band"] == "low" and reasons != ["inert_document_only"]:
+        return False
+    if report["band"] == "unknown" and not any(
+        reason in _OMISSION_REASONS for reason in reasons
+    ):
+        return False
+    return True
+
+
+def change_risk_digest(report: Any) -> str | None:
+    """Return the canonical report digest when its host shape is valid."""
+    if not isinstance(report, dict):
+        return None
+    base_revision = report.get("base_revision")
+    graph_digest = report.get("graph_digest")
+    edit_digest = report.get("edit_digest")
+    recipe_digest = report.get("recipe_digest")
+    if not validate_change_risk(
+        report,
+        base_revision=base_revision,
+        graph_digest=graph_digest,
+        edit_digest=edit_digest,
+        recipe_digest=recipe_digest,
+        changed_paths=report.get("changed_paths"),
+    ):
+        return None
+    return _canonical_digest(report)
+
+
+def regression_evidence_matches(
+    evidence: Any,
+    *,
+    candidate_snapshot_digest: str,
+    image_id: str,
+    recipe_digest: str,
+    change_risk_digest: str,
+    check_ids: list[str],
+    require_pass: bool = True,
+) -> bool:
+    """Require every selected frozen regression check to pass its exact binding."""
+    expected_keys = {
+        "schema_version", "candidate_snapshot_digest", "image_id", "recipe_digest",
+        "change_risk_digest", "check_ids", "results",
+    }
+    if not isinstance(evidence, dict) or set(evidence) != expected_keys:
+        return False
+    if (
+        type(evidence.get("schema_version")) is not int
+        or evidence["schema_version"] != 1
+        or evidence.get("candidate_snapshot_digest") != candidate_snapshot_digest
+        or evidence.get("image_id") != image_id
+        or evidence.get("recipe_digest") != recipe_digest
+        or evidence.get("change_risk_digest") != change_risk_digest
+        or not isinstance(check_ids, list)
+        or len(check_ids) > 100
+        or any(not isinstance(item, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", item) for item in check_ids)
+        or len(set(check_ids)) != len(check_ids)
+        or evidence.get("check_ids") != check_ids
+        or type(require_pass) is not bool
+        or not isinstance(candidate_snapshot_digest, str)
+        or not _SHA256_RE.fullmatch(candidate_snapshot_digest)
+        or not isinstance(image_id, str)
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)
+        or not isinstance(recipe_digest, str)
+        or not _SHA256_RE.fullmatch(recipe_digest)
+        or not isinstance(change_risk_digest, str)
+        or not _SHA256_RE.fullmatch(change_risk_digest)
+    ):
+        return False
+    results = evidence.get("results")
+    if not isinstance(results, list) or len(results) != len(check_ids):
+        return False
+    for check_id, result in zip(check_ids, results):
+        exit_code = result.get("exit_code") if isinstance(result, dict) else None
+        timed_out = result.get("timed_out") if isinstance(result, dict) else None
+        if (
+            not isinstance(result, dict)
+            or set(result)
+            - {
+                "id", "passed", "exit_code", "timed_out", "duration_seconds",
+                "stdout_bytes", "stderr_bytes", "stdout_truncated", "stderr_truncated",
+                "diagnostic_status", "diagnostic_id",
+            }
+            or result.get("id") != check_id
+            or type(result.get("passed")) is not bool
+            or (exit_code is not None and type(exit_code) is not int)
+            or type(timed_out) is not bool
+            or (exit_code is None and timed_out is False)
+            or result["passed"] is not (type(exit_code) is int and exit_code == 0 and timed_out is False)
+            or (
+                require_pass
+                and (
+                    result["passed"] is not True
+                    or type(exit_code) is not int
+                    or exit_code != 0
+                    or timed_out is not False
+                )
+            )
+        ):
+            return False
+        duration = result.get("duration_seconds")
+        if duration is not None and (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not 0 <= duration <= 3_600
+        ):
+            return False
+        for field in ("stdout_bytes", "stderr_bytes"):
+            count = result.get(field)
+            if count is not None and (
+                type(count) is not int or not 0 <= count <= 2_147_483_647
+            ):
+                return False
+        for field in ("stdout_truncated", "stderr_truncated"):
+            if field in result and type(result[field]) is not bool:
+                return False
+        if "diagnostic_status" in result or "diagnostic_id" in result:
+            pair = (result.get("diagnostic_status"), result.get("diagnostic_id"))
+            if pair not in {
+                ("reported", "exit_nonzero"),
+                ("reported", "timeout"),
+                ("reported", "format_mismatch"),
+                ("reported", "missing_expected_field"),
+                ("suppressed", "diagnostic_suppressed"),
+                ("absent", "no_diagnostic"),
+            }:
+                return False
+    return True
+
+
+def runtime_paths(report: dict[str, Any]) -> list[str]:
+    """Return changed paths plus every pinned non-document dependent."""
+    changed = report.get("changed_paths", [])
+    affected = report.get("affected_paths", [])
+    return sorted(
+        {
+            path
+            for path in changed
+            if not _is_inert_document(path)
+        }
+        | {
+            path
+            for path in affected
+            if not _is_inert_document(path)
+        }
+    )
+
+
+def mapped_regression_check_ids(recipe: dict[str, Any], required_paths: list[str]) -> list[str] | None:
+    """Return frozen acceptance check IDs covering each required path."""
+    if not isinstance(recipe, dict) or not isinstance(recipe.get("checks"), list):
+        return None
+    by_path: dict[str, list[str]] = {}
+    selected: list[str] = []
+    for check in recipe["checks"]:
+        if not isinstance(check, dict) or check.get("category") != "acceptance":
+            continue
+        paths = check.get("regression_paths", [])
+        if not isinstance(paths, list) or not paths:
+            continue
+        check_id = check.get("id")
+        if not isinstance(check_id, str):
+            return None
+        if any(path in required_paths for path in paths):
+            selected.append(check_id)
+            for path in paths:
+                by_path.setdefault(path, []).append(check_id)
+    if any(path not in by_path for path in required_paths):
+        return None
+    return selected or None
+
+
+def required_regression_check_ids(
+    recipe: dict[str, Any], report: dict[str, Any]
+) -> list[str] | None:
+    """Derive regression IDs from the pinned risk paths and operator recipe."""
+    if not isinstance(report, dict) or report.get("band") not in _BANDS:
+        return None
+    if report["band"] == "unknown":
+        return None
+    paths = runtime_paths(report)
+    if report["band"] == "low":
+        return [] if not paths else None
+    if not paths:
+        return None
+    return mapped_regression_check_ids(recipe, paths)
+
+
+def assess_change_risk(
+    graph: dict[str, Any],
+    analysis: dict[str, Any],
+    edits: list[dict[str, Any]],
+    *,
+    repo: sources.Repository | None = None,
+    base_revision: str,
+    graph_digest: str,
+    edit_digest: str,
+    recipe_digest: str,
+    business_rule_bundle: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify bounded validated edits against the reviewed graph and overlay."""
+    normalized_edits = _normalize_edits(edits)
+    if (
+        not isinstance(graph, dict)
+        or graph.get("revision") != base_revision
+        or not isinstance(analysis, dict)
+        or analysis.get("revision") != base_revision
+        or not all(
+            isinstance(value, str) and _SHA256_RE.fullmatch(value)
+            for value in (graph_digest, edit_digest, recipe_digest)
+        )
+        or _canonical_digest(graph) != graph_digest
+        or _canonical_digest(normalized_edits) != edit_digest
+        or len(normalized_edits) > MAX_CHANGED_PATHS
+    ):
+        raise ValueError("Change risk inputs do not match their pinned identities")
+
+    changed_paths = sorted(item["path"] for item in normalized_edits)
+    overlay = {item["path"]: item["content"] for item in normalized_edits}
+    omissions: dict[str, set[str]] = {}
+    reasons: set[str] = set()
+    base_adjacency = _validated_base_adjacency(graph)
+    reread_paths: list[str] = []
+    pinned_contents: dict[str, str] = {}
+    expanded_contents: dict[str, str] = {}
+    investigation_bytes = 0
+    initial_investigation_reasons: set[str] = set()
+    needs_runtime_investigation = any(not _is_inert_document(path) for path in changed_paths)
+    has_unparsed_runtime = _has_unparsed_runtime_sources(graph, analysis, overlay)
+    if needs_runtime_investigation:
+        graph_summary = graph.get("summary")
+        if isinstance(graph_summary, dict):
+            omitted_edges = graph_summary.get("omitted_edges")
+            if type(omitted_edges) is int and omitted_edges > 0:
+                initial_investigation_reasons.add("graph_coverage_incomplete")
+            python_omissions = graph_summary.get("python_omissions")
+            if isinstance(python_omissions, dict) and type(python_omissions.get("total")) is int and python_omissions["total"] > 0:
+                initial_investigation_reasons.add("analysis_coverage_incomplete")
+        initial_omissions: dict[str, set[str]] = {}
+        _prospective_adjacency(analysis, overlay, initial_omissions)
+        initial_investigation_reasons.update(
+            reason for reason in initial_omissions if reason in _OMISSION_REASONS
+        )
+        if initial_omissions:
+            initial_investigation_reasons.add("analysis_coverage_incomplete")
+        (
+            expanded_contents,
+            pinned_contents,
+            reread_paths,
+            investigation_bytes,
+        ) = _investigate_pinned_inputs(
+            repo,
+            base_revision,
+            analysis,
+            changed_paths,
+            overlay,
+            omissions,
+            include_all_runtime=has_unparsed_runtime,
+        )
+        _has_analysis_coverage_gap(analysis, omissions)
+        candidate_adjacency, candidate_paths = _prospective_adjacency(
+            analysis, overlay, omissions, expanded_contents=expanded_contents
+        )
+        dynamic_imports = not has_unparsed_runtime and _has_dynamic_imports(
+            analysis, overlay, pinned_contents
+        )
+        if dynamic_imports:
+            additional_expanded, additional_contents, reread_paths, investigation_bytes = (
+                _investigate_pinned_inputs(
+                    repo,
+                    base_revision,
+                    analysis,
+                    changed_paths,
+                    overlay,
+                    omissions,
+                    include_all_runtime=True,
+                    existing_contents=pinned_contents,
+                    already_reread_paths=reread_paths,
+                    bytes_already_read=investigation_bytes,
+                )
+            )
+            expanded_contents.update(additional_expanded)
+            pinned_contents.update(additional_contents)
+            _has_analysis_coverage_gap(analysis, omissions)
+        if initial_investigation_reasons and not omissions:
+            reasons.add("analysis_investigation_resolved")
+        reasons.update(reason for reason in omissions if reason in _REASONS)
+    else:
+        # Documentation edges are deliberately excluded from executable risk.
+        # No source-graph gap can change an inert-document-only classification.
+        candidate_adjacency = {}
+
+    affected = _reverse_closure(changed_paths, base_adjacency, candidate_adjacency)
+    if needs_runtime_investigation:
+        if has_unparsed_runtime or dynamic_imports:
+            affected = sorted(
+                set(affected)
+                | _conservative_runtime_scope(graph, analysis, overlay, candidate_paths)
+            )
+            reasons.add("conservative_runtime_scope")
+    if len(affected) > MAX_AFFECTED_PATHS:
+        full_affected = affected
+        affected = full_affected[:MAX_AFFECTED_PATHS]
+        _add_omission(
+            omissions,
+            "affected_path_limit",
+            *full_affected[MAX_AFFECTED_PATHS:],
+            count=len(full_affected) - MAX_AFFECTED_PATHS,
+        )
+        reasons.add("affected_path_limit")
+
+    if any(not _is_inert_document(path) for path in changed_paths):
+        reasons.add("business_logic_change")
+    else:
+        reasons.add("inert_document_only")
+    if len(affected) > len(changed_paths):
+        reasons.add("dependency_impact")
+    signals = _sensitive_signals(
+        changed_paths, affected, overlay, graph, analysis, pinned_contents
+    )
+    reasons.update(signals)
+    if business_rule_bundle is not None:
+        reasons.add("typed_business_rule")
+
+    if omissions:
+        band = "unknown"
+        for reason in omissions:
+            if reason in _REASONS:
+                reasons.add(reason)
+    elif signals or business_rule_bundle is not None:
+        band = "high"
+    elif reasons == {"inert_document_only"}:
+        band = "low"
+    else:
+        band = "medium"
+
+    report = {
+        "schema_version": 1,
+        "band": band,
+        "reasons": sorted(reasons),
+        "base_revision": base_revision,
+        "graph_digest": graph_digest,
+        "edit_digest": edit_digest,
+        "recipe_digest": recipe_digest,
+        "changed_paths": changed_paths,
+        "affected_paths": sorted(affected),
+        "omissions": _project_omissions(omissions),
+        "investigation": {
+            "initial_reasons": sorted(initial_investigation_reasons),
+            "final_reasons": sorted(key for key in omissions if "#count" not in key),
+            "reread_paths": sorted(reread_paths),
+        },
+    }
+    if not validate_change_risk(
+        report,
+        base_revision=base_revision,
+        graph_digest=graph_digest,
+        edit_digest=edit_digest,
+        recipe_digest=recipe_digest,
+        changed_paths=changed_paths,
+    ):
+        raise ValueError("Deterministic change-risk assessment produced an invalid report")
+    return report
+
+
+def _normalize_edits(edits: Any) -> list[dict[str, Any]]:
+    if not isinstance(edits, list) or not edits or len(edits) > MAX_CHANGED_PATHS:
+        raise ValueError("Change risk requires a bounded nonempty edit list")
+    normalized = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for item in edits:
+        if not isinstance(item, dict) or set(item) != {"path", "content"}:
+            raise ValueError("Change risk edit has an invalid shape")
+        path, content = item.get("path"), item.get("content")
+        if not _valid_path(path) or path in seen or (content is not None and not isinstance(content, str)):
+            raise ValueError("Change risk edit has an invalid path or content")
+        if isinstance(content, str):
+            try:
+                content_bytes = len(content.encode("utf-8", "strict"))
+            except UnicodeEncodeError as exc:
+                raise ValueError("Change risk edit content must be valid UTF-8 text") from exc
+            total_bytes += content_bytes
+            if content_bytes > sources.MAX_BLOB_BYTES or total_bytes > sources.MAX_TOTAL_BYTES:
+                raise ValueError("Change risk edit content exceeds the bounded analysis size")
+        seen.add(path)
+        normalized.append({"path": path, "content": content})
+    return normalized
+
+
+def _has_analysis_coverage_gap(
+    analysis: dict[str, Any], omissions: dict[str, set[str]]
+) -> bool:
+    summary = analysis.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError("Pinned analysis summary is invalid")
+    omitted = summary.get("omitted_files")
+    details = summary.get("omission_details")
+    truncated = summary.get("omission_details_truncated", 0)
+    if type(omitted) is not int or omitted < 0 or not isinstance(details, list):
+        raise ValueError("Pinned analysis omission evidence is invalid")
+    if type(truncated) is not int or truncated < 0:
+        raise ValueError("Pinned analysis omission detail bound is invalid")
+    if omitted != len(details) + truncated:
+        raise ValueError("Pinned analysis omission details do not match their count")
+    has_gap = False
+    unknown_count = 0
+    for item in details:
+        if not isinstance(item, dict):
+            raise ValueError("Pinned analysis omission detail is invalid")
+        path = item.get("path")
+        if not isinstance(path, str) or not _valid_path(path):
+            has_gap = True
+            unknown_count += 1
+        elif _is_potential_runtime_source(path):
+            has_gap = True
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+    if truncated:
+        has_gap = True
+        unknown_count += truncated
+    if unknown_count:
+        _add_omission(
+            omissions,
+            "analysis_coverage_incomplete",
+            count=max(unknown_count, 1),
+        )
+    if omitted == 0 and (details or truncated):
+        raise ValueError("Pinned analysis omission details do not match their count")
+    return has_gap
+
+
+def _investigate_pinned_inputs(
+    repo: sources.Repository | None,
+    base_revision: str,
+    analysis: dict[str, Any],
+    changed_paths: list[str],
+    overlay: dict[str, str | None],
+    omissions: dict[str, set[str]],
+    *,
+    include_all_runtime: bool = False,
+    existing_contents: dict[str, str] | None = None,
+    already_reread_paths: list[str] | None = None,
+    bytes_already_read: int = 0,
+) -> tuple[dict[str, str], dict[str, str], list[str], int]:
+    entries = analysis.get("files")
+    assert isinstance(entries, list)
+    by_path = {
+        item["path"]: item
+        for item in entries
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
+    changed_existing = [
+        by_path[path]
+        for path in changed_paths
+        if path in by_path and not _is_inert_document(path)
+    ]
+    changed_existing_paths = {item["path"] for item in changed_existing}
+    complete_contents = dict(existing_contents or {})
+    complete_contents.update({
+        item["path"]: item["excerpt"]
+        for item in changed_existing
+        if item.get("excerpt_truncated", False) is False and isinstance(item.get("excerpt"), str)
+    })
+    changed_existing_to_read = [
+        item
+        for item in changed_existing
+        if item.get("excerpt_truncated") is True
+    ]
+    truncated_python = [
+        item
+        for item in entries
+        if isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and item["path"].casefold().endswith(tuple(_PYTHON_SUFFIXES))
+        and item.get("excerpt_truncated") is True
+        and item["path"] not in overlay
+        and item not in changed_existing
+    ]
+    truncated_runtime = [
+        item
+        for item in entries
+        if isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and _is_runtime_path(item["path"])
+        and item.get("excerpt_truncated") is True
+    ] if include_all_runtime else []
+    requested: dict[str, dict[str, Any]] = {}
+    for entry in [*changed_existing_to_read, *truncated_python, *truncated_runtime]:
+        requested[entry["path"]] = entry
+    reread = set(already_reread_paths or [])
+    requested_paths = sorted(set(requested) - reread)
+    expanded = {
+        path: content
+        for path, content in complete_contents.items()
+        if path in by_path
+        and by_path[path].get("excerpt_truncated") is True
+        and path not in overlay
+    }
+    bytes_read = bytes_already_read
+    for path in requested_paths:
+        entry = requested[path]
+        if repo is None:
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        if len(reread) >= MAX_INVESTIGATION_READS:
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        size = entry.get("size")
+        if type(size) is not int or size < 0 or bytes_read + size > MAX_INVESTIGATION_BYTES:
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        blob = entry.get("blob")
+        try:
+            read = sources.read_pinned_blob(
+                repo,
+                base_revision,
+                path,
+                expected_blob=blob if isinstance(blob, str) else None,
+                max_bytes=sources.MAX_BLOB_BYTES,
+            )
+        except sources.SourceError:
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        content = read.get("content")
+        if not isinstance(content, str) or read.get("revision") != base_revision or read.get("path") != path:
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        bytes_read += len(content.encode("utf-8", "strict"))
+        complete_contents[path] = content
+        if entry.get("excerpt_truncated") is True and path not in overlay:
+            expanded[path] = content
+        reread.add(path)
+    return expanded, complete_contents, sorted(reread), bytes_read
+
+
+def _validated_base_adjacency(graph: dict[str, Any]) -> dict[str, set[str]]:
+    nodes, edges = graph.get("nodes"), graph.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        raise ValueError("Reviewed graph is incomplete")
+    path_by_id: dict[str, str] = {}
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not _valid_path(node.get("path")):
+            raise ValueError("Reviewed graph contains an invalid node")
+        if node["id"] != "file:" + node["path"] or node["id"] in path_by_id:
+            raise ValueError("Reviewed graph node identity is invalid")
+        path_by_id[node["id"]] = node["path"]
+    adjacency: dict[str, set[str]] = {}
+    for edge in edges:
+        if not isinstance(edge, dict):
+            raise ValueError("Reviewed graph contains an invalid edge")
+        kind, source_id, target_id = edge.get("kind"), edge.get("source"), edge.get("target")
+        if kind not in {"imports", "tests", "documents"} or source_id not in path_by_id or target_id not in path_by_id:
+            raise ValueError("Reviewed graph edge endpoint is invalid")
+        if kind in {"imports", "tests"}:
+            adjacency.setdefault(path_by_id[target_id], set()).add(path_by_id[source_id])
+    return adjacency
+
+
+def _prospective_adjacency(
+    analysis: dict[str, Any],
+    overlay: dict[str, str | None],
+    omissions: dict[str, set[str]],
+    *,
+    expanded_contents: dict[str, str] | None = None,
+) -> tuple[dict[str, set[str]], set[str]]:
+    entries = analysis.get("files")
+    if not isinstance(entries, list) or len(entries) > sources.MAX_SOURCE_FILES:
+        raise ValueError("Pinned analysis is incomplete")
+    files: dict[str, dict[str, Any]] = {}
+    for item in entries:
+        if not isinstance(item, dict) or not _valid_path(item.get("path")) or item["path"] in files:
+            raise ValueError("Pinned analysis contains invalid file metadata")
+        files[item["path"]] = item
+    for path, content in (expanded_contents or {}).items():
+        entry = files.get(path)
+        if entry is None or not isinstance(content, str):
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        files[path] = {
+            **entry,
+            "excerpt": content,
+            "excerpt_truncated": False,
+            "excerpt_lines": content.count("\n") + (1 if content else 0),
+        }
+    for path, content in overlay.items():
+        if content is None:
+            files.pop(path, None)
+        else:
+            prior = files.get(path, {})
+            files[path] = {
+                "path": path,
+                "excerpt": content,
+                "excerpt_truncated": False,
+                "excerpt_lines": content.count("\n") + (1 if content else 0),
+                "blob": prior.get("blob", "0" * 40),
+                "size": len(content.encode("utf-8", "strict")),
+            }
+    all_paths = set(files)
+    module_index = sources._module_index(files)
+    adjacency: dict[str, set[str]] = {}
+    edge_count = 0
+    for path, entry in sorted(files.items()):
+        if not path.endswith((".py", ".pyi")):
+            continue
+        text = entry.get("excerpt")
+        truncated = entry.get("excerpt_truncated", False)
+        if not isinstance(text, str) or truncated is not False:
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        imports, omission = sources._extract_imports(text, path)
+        if omission is not None or imports is None:
+            _add_omission(omissions, "prospective_parse_incomplete", path)
+            continue
+        for fact in imports:
+            targets: list[str] = []
+            if fact.get("kind") == "import":
+                module = fact.get("module")
+                target = sources._resolve_module(module, module_index) if isinstance(module, str) else None
+                if target is None and isinstance(module, str) and len(module_index.get(module, set())) > 1:
+                    _add_omission(omissions, "module_resolution_ambiguous", path)
+                if target:
+                    targets.append(target)
+            elif fact.get("kind") == "from":
+                level = fact.get("level", 0)
+                base = sources._relative_import_base(path, fact.get("module"), level, files)
+                if base:
+                    target = sources._resolve_module(base, module_index)
+                    if target:
+                        targets.append(target)
+                    elif len(module_index.get(base, set())) > 1:
+                        _add_omission(omissions, "module_resolution_ambiguous", path)
+                    elif level > 0 and not any(
+                        module.startswith(base + ".") for module in module_index
+                    ):
+                        _add_omission(omissions, "relative_import_unresolved", path)
+                    for imported_name in fact.get("names", []):
+                        if imported_name == "*":
+                            continue
+                        child = sources._resolve_module(f"{base}.{imported_name}", module_index)
+                        if child and child not in targets:
+                            targets.append(child)
+                        elif len(module_index.get(f"{base}.{imported_name}", set())) > 1:
+                            _add_omission(omissions, "module_resolution_ambiguous", path)
+            for target in targets:
+                edge_count += 1
+                if edge_count > MAX_GRAPH_EDGES:
+                    _add_omission(omissions, "analysis_coverage_incomplete", path)
+                    break
+                adjacency.setdefault(target, set()).add(path)
+            if edge_count > MAX_GRAPH_EDGES:
+                break
+        if edge_count > MAX_GRAPH_EDGES:
+            break
+
+    return adjacency, all_paths
+
+
+def _reverse_closure(
+    changed_paths: list[str], *adjacencies: dict[str, set[str]]
+) -> list[str]:
+    reverse: dict[str, set[str]] = {}
+    for adjacency in adjacencies:
+        for target, sources_for_target in adjacency.items():
+            reverse.setdefault(target, set()).update(sources_for_target)
+    found = set(changed_paths)
+    pending = deque(changed_paths)
+    while pending:
+        target = pending.popleft()
+        for source in sorted(reverse.get(target, ())):
+            if source not in found:
+                found.add(source)
+                pending.append(source)
+                if len(found) > MAX_AFFECTED_PATHS:
+                    return sorted(found)
+    return sorted(found)
+
+
+def _sensitive_signals(
+    changed_paths: list[str],
+    affected_paths: list[str],
+    overlay: dict[str, str | None],
+    graph: dict[str, Any],
+    analysis: dict[str, Any],
+    prior_contents: dict[str, str],
+) -> set[str]:
+    texts: list[str] = []
+    sensitive_paths = [
+        path
+        for path in set(changed_paths) | set(affected_paths)
+        if not _is_inert_document(path)
+    ]
+    for path, content in overlay.items():
+        if isinstance(content, str) and not _is_inert_document(path):
+            texts.append(path)
+            texts.append(content)
+    for path, content in prior_contents.items():
+        if path in affected_paths and not _is_inert_document(path):
+            texts.extend((path, content))
+    affected = set(affected_paths)
+    for node in graph.get("nodes", []):
+        if (
+            isinstance(node, dict)
+            and node.get("path") in affected
+            and isinstance(node.get("path"), str)
+            and not _is_inert_document(node["path"])
+        ):
+            text = node.get("excerpt")
+            if isinstance(text, str):
+                texts.extend((node["path"], text))
+    for entry in analysis.get("files", []):
+        if (
+            isinstance(entry, dict)
+            and entry.get("path") in affected
+            and isinstance(entry.get("path"), str)
+            and not _is_inert_document(entry["path"])
+        ):
+            excerpt = entry.get("excerpt")
+            if isinstance(excerpt, str):
+                texts.extend((entry["path"], excerpt))
+    joined = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", "\n".join(texts))
+    signals = {
+        reason for reason, pattern in _SENSITIVE_SIGNALS.items() if pattern.search(joined)
+    }
+    if any(_SENSITIVE_PATH_ONLY.search(path) for path in sensitive_paths):
+        signals.add("payment_or_refund_signal")
+    return signals
+
+
+def _is_inert_document(path: str) -> bool:
+    basename = path.rsplit("/", 1)[-1].casefold()
+    if basename.endswith(".mdx"):
+        return False
+    if basename.endswith(".txt"):
+        return (
+            basename in _DOC_TEXT_NAMES
+            or not basename.startswith("requirements")
+            and basename != "cmakelists.txt"
+        )
+    return basename.endswith(tuple(_DOC_SUFFIXES - {".txt"}))
+
+
+def _is_runtime_path(path: str) -> bool:
+    """Treat unknown non-document files as runtime paths for check coverage."""
+    return not _is_inert_document(path)
+
+
+def _is_python_path(path: str) -> bool:
+    return path.casefold().endswith(tuple(_PYTHON_SUFFIXES))
+
+
+def _is_unparsed_runtime_path(path: str) -> bool:
+    if not _is_runtime_path(path) or _is_python_path(path):
+        return False
+    basename = path.rsplit("/", 1)[-1].casefold()
+    suffix = basename[basename.rfind(".") :] if "." in basename else ""
+    return basename not in _STATIC_METADATA_NAMES and suffix not in _STATIC_DATA_SUFFIXES
+
+
+def _has_unparsed_runtime_sources(
+    graph: dict[str, Any],
+    analysis: dict[str, Any],
+    overlay: dict[str, str | None],
+) -> bool:
+    paths = set(overlay)
+    entries = analysis.get("files")
+    nodes = graph.get("nodes")
+    if isinstance(entries, list):
+        paths.update(
+            item["path"]
+            for item in entries
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        )
+    if isinstance(nodes, list):
+        paths.update(
+            node["path"]
+            for node in nodes
+            if isinstance(node, dict) and isinstance(node.get("path"), str)
+        )
+    if any(_is_unparsed_runtime_path(path) for path in paths):
+        return True
+    return any(
+        content is not None and _is_runtime_path(path) and not _is_python_path(path)
+        for path, content in overlay.items()
+    )
+
+
+def _has_dynamic_imports(
+    analysis: dict[str, Any],
+    overlay: dict[str, str | None],
+    pinned_contents: dict[str, str],
+) -> bool:
+    entries = analysis.get("files")
+    if not isinstance(entries, list):
+        return True
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return True
+        path = entry.get("path")
+        if not isinstance(path, str) or not _is_python_path(path):
+            continue
+        text = pinned_contents.get(path, entry.get("excerpt"))
+        if entry.get("excerpt_truncated") is True and path not in pinned_contents:
+            return True
+        if not isinstance(text, str) or _has_dynamic_import(text, path):
+            return True
+    for path, text in overlay.items():
+        if text is not None and _is_python_path(path) and _has_dynamic_import(text, path):
+            return True
+    return False
+
+
+def _has_dynamic_import(text: str, path: str) -> bool:
+    _tree, nodes, omission = sources.parse_python_ast(text, path)
+    if omission is not None or nodes is None:
+        return True
+    dynamic_names = {"__import__", "import_module"}
+    importlib_aliases: set[str] = set()
+    builtins_aliases: set[str] = set()
+    dynamic_attributes = {
+        "import_module",
+        "__import__",
+        "module_from_spec",
+        "exec_module",
+        "load_module",
+    }
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib" or alias.name.startswith("importlib."):
+                    importlib_aliases.add(alias.asname or alias.name.split(".", 1)[0])
+                if alias.name == "builtins":
+                    builtins_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            dynamic_names.update(
+                alias.asname or alias.name
+                for alias in node.names
+                if alias.name == "import_module"
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "builtins":
+            dynamic_names.update(
+                alias.asname or alias.name
+                for alias in node.names
+                if alias.name == "__import__"
+            )
+    for _ in range(len(nodes)):
+        added = False
+        for node in nodes:
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            dynamic_value = (
+                isinstance(value, ast.Name) and value.id in dynamic_names
+            ) or (
+                isinstance(value, ast.Attribute) and value.attr in dynamic_attributes
+            )
+            if dynamic_value:
+                for target in targets:
+                    if isinstance(target, ast.Name) and target.id not in dynamic_names:
+                        dynamic_names.add(target.id)
+                        added = True
+        if not added:
+            break
+    for node in nodes:
+        if isinstance(node, ast.Subscript):
+            base = node.value
+            if isinstance(base, ast.Name) and (
+                base.id in builtins_aliases or base.id == "__builtins__"
+            ):
+                return True
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if isinstance(function, ast.Name) and function.id in dynamic_names | {"exec", "eval"}:
+            return True
+        if isinstance(function, ast.Attribute) and function.attr in dynamic_attributes:
+            return True
+        if isinstance(function, ast.Name) and function.id == "getattr" and node.args:
+            base = node.args[0]
+            attribute = node.args[1] if len(node.args) >= 2 else None
+            if isinstance(base, ast.Name) and base.id in importlib_aliases:
+                if not isinstance(attribute, ast.Constant) or not isinstance(attribute.value, str):
+                    return True
+                if attribute.value in dynamic_attributes:
+                    return True
+            if isinstance(base, ast.Name) and (
+                base.id in builtins_aliases or base.id == "__builtins__"
+            ):
+                if not isinstance(attribute, ast.Constant) or not isinstance(attribute.value, str):
+                    return True
+                if attribute.value == "__import__":
+                    return True
+            if isinstance(base, ast.Name) and base.id in dynamic_names:
+                return True
+    return False
+
+
+def _is_potential_runtime_source(path: str) -> bool:
+    return _is_runtime_path(path)
+
+
+def _conservative_runtime_scope(
+    graph: dict[str, Any],
+    analysis: dict[str, Any],
+    overlay: dict[str, str | None],
+    candidate_paths: set[str],
+) -> set[str]:
+    """Return every pinned non-document path that could depend on a runtime edit.
+
+    The Python graph is useful evidence but cannot establish cross-language or
+    dynamic-import absence. Keep the exact dependency closure as a subset and
+    add all other files seen in either pinned view. Discovery omissions are
+    handled separately as unresolved coverage.
+    """
+    paths = set(candidate_paths) | set(overlay)
+    entries = analysis.get("files")
+    nodes = graph.get("nodes")
+    if isinstance(entries, list):
+        paths.update(
+            item["path"]
+            for item in entries
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        )
+    if isinstance(nodes, list):
+        paths.update(
+            node["path"]
+            for node in nodes
+            if isinstance(node, dict) and isinstance(node.get("path"), str)
+        )
+    return {path for path in paths if not _is_inert_document(path)}
+
+
+def _add_omission(
+    omissions: dict[str, set[str]], reason: str, *paths: str, count: int | None = None
+) -> None:
+    bucket = omissions.setdefault(reason, set())
+    for path in paths:
+        if _valid_path(path):
+            bucket.add(path)
+    if count is not None and count > len(bucket):
+        omissions.setdefault(reason + "#count", set()).add(str(count))
+
+
+def _project_omissions(omissions: dict[str, set[str]]) -> list[dict[str, Any]]:
+    projected = []
+    for reason in sorted(key for key in omissions if "#count" not in key):
+        paths = sorted(omissions[reason])
+        count_values = omissions.get(reason + "#count", set())
+        reported_count = max([len(paths), *(int(value) for value in count_values)])
+        projected_paths = paths[:MAX_OMISSION_PATHS]
+        projected.append(
+            {
+                "reason": reason,
+                "count": reported_count,
+                "paths": projected_paths,
+                "paths_truncated": reported_count > len(projected_paths),
+            }
+        )
+    return projected[:MAX_OMISSIONS]

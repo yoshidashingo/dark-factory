@@ -19,11 +19,11 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
-from . import preview, sources
+from . import preview, risk, sources
 from .state import StateError, Store
 
 
-RECEIPT_VERSION = 1
+RECEIPT_VERSION = 2
 SCENARIO_VERSION = 1
 MAX_RECEIPT_BYTES = 1_048_576
 MAX_SCENARIO_BYTES = 4_194_304
@@ -552,9 +552,10 @@ def create_receipt(
     *,
     scenario_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Build the canonical versioned receipt from a currently approved run."""
+    """Build a versioned integrity receipt from a currently approved run."""
     try:
         state = store.load(run_id)
+        change_risk_approval = Store.require_current_change_risk_approval(state)
         spec = store.get_artifact(run_id, "spec")
         pinned = store.get_artifact(run_id, "preview")
         verified = store.get_artifact(run_id, "verify")
@@ -568,8 +569,8 @@ def create_receipt(
         requirements = {}
     try:
         implementation = store.get_artifact(run_id, "implement")
-    except (StateError, KeyError):
-        implementation = {}
+    except (StateError, KeyError) as exc:
+        raise DeliveryError("Implementation is missing its current change-risk approval") from exc
     if state.get("run_id") != run_id or state.get("revision") != pinned.get("revision"):
         raise DeliveryError("Run and preview source identity do not match")
     if any(state["stages"][stage]["status"] != "passed" for stage in ("spec", "preview", "verify")):
@@ -647,6 +648,45 @@ def create_receipt(
         or verified.get("snapshot_digest") != pinned.get("snapshot_digest")
     ):
         raise DeliveryError("Approved recipe or verification identity differs from the reviewed preview")
+    assessment = Store.change_risk_assessment(state)
+    if assessment.get("status") != "valid":
+        raise DeliveryError("Implementation change-risk assessment is missing or invalid")
+    risk_report = implementation.get("change_risk")
+    required_check_ids = risk.required_regression_check_ids(normalized_recipe, risk_report)
+    health = pinned.get("health")
+    image_id = health.get("image_id") if isinstance(health, dict) else None
+    if required_check_ids is None:
+        raise DeliveryError("Pinned recipe does not cover all required change-risk regression paths")
+    regression_evidence = verified.get("regression_evidence")
+    if not risk.regression_evidence_matches(
+        regression_evidence,
+        candidate_snapshot_digest=pinned.get("snapshot_digest"),
+        image_id=image_id,
+        recipe_digest=pinned.get("recipe_digest"),
+        change_risk_digest=assessment["sha256"],
+        check_ids=required_check_ids,
+    ):
+        raise DeliveryError("Regression evidence is missing, failed, or stale for the approved change risk")
+    rollback_plan_sha256 = None
+    if change_risk_approval == "approved":
+        risk_approval_record = state.get("risk_approvals", {}).get("implement")
+        rollback_plan_sha256 = (
+            risk_approval_record.get("rollback_plan_sha256")
+            if isinstance(risk_approval_record, dict)
+            else None
+        )
+        if not isinstance(rollback_plan_sha256, str) or not _SHA256_RE.fullmatch(rollback_plan_sha256):
+            raise DeliveryError("Change-risk approval is missing its rollback-plan digest")
+    elif change_risk_approval != "not_required":
+        raise DeliveryError("Implementation change-risk approval is not current")
+    change_risk_data = {
+        "report": risk_report,
+        "report_sha256": assessment["sha256"],
+        "approval": change_risk_approval,
+        "rollback_plan_sha256": rollback_plan_sha256,
+        "required_check_ids": required_check_ids,
+        "regression_evidence": regression_evidence,
+    }
     try:
         from .workflow import _snapshot_manifest
 
@@ -676,15 +716,13 @@ def create_receipt(
             raise DeliveryError("Operator scenario verification evidence is invalid")
         check_rows.append({"kind": "operator_scenario", "id": item["id"], "passed": item["passed"]})
     artifact_rows = {}
-    for stage in ("spec", "preview", "verify"):
+    for stage in ("graph", "spec", "implement", "preview", "verify"):
         record = state["stages"][stage]
         for field in ("artifact_sha256", "review_sha256"):
             digest = record.get(field)
             if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
                 raise DeliveryError("Reviewed stage provenance is incomplete")
             artifact_rows[f"{stage}_{field}"] = digest
-    health = pinned.get("health")
-    image_id = health.get("image_id") if isinstance(health, dict) else None
     if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise DeliveryError("Pinned preview image identity is invalid")
     payload = {
@@ -706,13 +744,80 @@ def create_receipt(
             "verdict": "PASS",
             "operator_approval": approval,
             "checks": check_rows,
+            "change_risk": change_risk_data,
         },
         "provenance": artifact_rows,
     }
     if business_rule_data is not None:
         payload["business_rules"] = business_rule_data
     payload["receipt_sha256"] = canonical_sha256(payload)
+    try:
+        receipt_bytes = json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8", "strict")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise DeliveryError("Receipt evidence cannot be serialized") from exc
+    if len(receipt_bytes) > MAX_RECEIPT_BYTES:
+        raise DeliveryError("Receipt evidence exceeds the size limit")
     return payload
+
+
+def _verify_receipt_change_risk(
+    value: Any,
+    identity: dict[str, Any],
+    provenance: dict[str, Any],
+) -> None:
+    expected = {
+        "report",
+        "report_sha256",
+        "approval",
+        "rollback_plan_sha256",
+        "required_check_ids",
+        "regression_evidence",
+    }
+    if not isinstance(value, dict) or set(value) != expected:
+        raise DeliveryError("Receipt change-risk evidence is malformed")
+    report = value.get("report")
+    report_digest = value.get("report_sha256")
+    band = report.get("band") if isinstance(report, dict) else None
+    approval = value.get("approval")
+    rollback_digest = value.get("rollback_plan_sha256")
+    if (
+        not isinstance(report, dict)
+        or not isinstance(report_digest, str)
+        or not _SHA256_RE.fullmatch(report_digest)
+        or risk.change_risk_digest(report) != report_digest
+        or report.get("base_revision") != identity.get("base_revision")
+        or report.get("recipe_digest") != identity.get("recipe_sha256")
+        or report.get("graph_digest") != provenance.get("graph_artifact_sha256")
+        or band not in {"low", "medium", "high", "unknown"}
+        or approval not in {"approved", "not_required"}
+        or ((band in {"high", "unknown"}) != (approval == "approved"))
+        or (
+            approval == "approved"
+            and (not isinstance(rollback_digest, str) or not _SHA256_RE.fullmatch(rollback_digest))
+        )
+        or (approval == "not_required" and rollback_digest is not None)
+    ):
+        raise DeliveryError("Receipt change-risk binding or approval is invalid")
+    check_ids = value.get("required_check_ids")
+    if (
+        not isinstance(check_ids, list)
+        or len(check_ids) > 100
+        or any(not isinstance(item, str) or not _CHECK_ID_RE.fullmatch(item) for item in check_ids)
+        or len(set(check_ids)) != len(check_ids)
+        or (band == "low" and check_ids)
+        or (band != "low" and not check_ids)
+        or not risk.regression_evidence_matches(
+            value.get("regression_evidence"),
+            candidate_snapshot_digest=identity.get("snapshot_sha256"),
+            image_id=identity.get("image_id"),
+            recipe_digest=identity.get("recipe_sha256"),
+            change_risk_digest=report_digest,
+            check_ids=check_ids,
+        )
+    ):
+        raise DeliveryError("Receipt regression evidence is incomplete or invalid")
 
 
 def verify_receipt(value: Any) -> dict[str, Any]:
@@ -724,7 +829,7 @@ def verify_receipt(value: Any) -> dict[str, Any]:
         frozenset(required_fields), frozenset(required_fields | {"business_rules"})
     }:
         raise DeliveryError("Receipt has an unsupported shape")
-    if type(value.get("schema_version")) is not int or value["schema_version"] != RECEIPT_VERSION:
+    if type(value.get("schema_version")) is not int or value["schema_version"] not in {1, RECEIPT_VERSION}:
         raise DeliveryError("Receipt version is unsupported")
     if value.get("kind") != "dark-factory-verification-receipt":
         raise DeliveryError("Receipt kind is unsupported")
@@ -754,9 +859,12 @@ def verify_receipt(value: Any) -> dict[str, Any]:
         or (identity.get("operator_scenario_sha256") is not None and (not isinstance(identity["operator_scenario_sha256"], str) or not _SHA256_RE.fullmatch(identity["operator_scenario_sha256"])) )
     ):
         raise DeliveryError("Receipt identity fields are invalid")
+    verification_fields = {"verdict", "operator_approval", "checks"}
+    if value["schema_version"] == 2:
+        verification_fields.add("change_risk")
     if (
         not isinstance(verification, dict)
-        or set(verification) != {"verdict", "operator_approval", "checks"}
+        or set(verification) != verification_fields
         or verification.get("verdict") != "PASS"
         or not isinstance(verification.get("operator_approval"), str)
         or verification.get("operator_approval") not in {"approved", "not_required"}
@@ -784,10 +892,19 @@ def verify_receipt(value: Any) -> dict[str, Any]:
         raise DeliveryError("Receipt contains an invalid or failed check")
     if len({(item["kind"], item["id"]) for item in checks}) != len(checks):
         raise DeliveryError("Receipt check identities are duplicated")
+    provenance_stages = (
+        ("spec", "preview", "verify")
+        if value["schema_version"] == 1
+        else ("graph", "spec", "implement", "preview", "verify")
+    )
     if not isinstance(provenance, dict) or set(provenance) != {
-        f"{stage}_{field}" for stage in ("spec", "preview", "verify") for field in ("artifact_sha256", "review_sha256")
+        f"{stage}_{field}" for stage in provenance_stages for field in ("artifact_sha256", "review_sha256")
     } or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in provenance.values()):
         raise DeliveryError("Receipt provenance is malformed")
+    if value["schema_version"] == 2:
+        _verify_receipt_change_risk(
+            verification.get("change_risk"), identity, provenance
+        )
     if "business_rules" in value:
         business = value.get("business_rules")
         if (
@@ -892,6 +1009,8 @@ def verify_receipt_against_run(
     scenario_sha256: str | None = None,
 ) -> dict[str, Any]:
     verified = verify_receipt(value)
+    if verified.get("schema_version") != RECEIPT_VERSION:
+        raise DeliveryError("Version 1 receipts are readable but cannot prove a current run")
     expected = create_receipt(
         repo,
         store,

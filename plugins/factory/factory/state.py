@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
-from . import self_host as _self_host
+from . import clarification, self_host as _self_host
 
 
 STAGES = (
@@ -52,6 +52,7 @@ FAILURE_CLASS_CODES = frozenset(
 DETERMINISTIC_REFUSAL_CODES = frozenset({"edit_rejected", "unknown_check_id"})
 MAX_FAILURE_REFERENCE_IDS = 10
 _MAX_FAILURE_REFERENCE_BYTES = 1_536
+MAX_RISK_ROLLBACK_PLAN_BYTES = 8_192
 _FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -292,6 +293,29 @@ def _json_bytes(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
+def _rollback_plan_digest(value: Any) -> str:
+    """Validate an operator-supplied rollback plan without persisting its text."""
+    if not isinstance(value, str):
+        raise StateError("An operator rollback plan is required for this change risk")
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    try:
+        raw = normalized.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise StateError("Rollback plan must be valid bounded text") from exc
+    if not raw or len(raw) > MAX_RISK_ROLLBACK_PLAN_BYTES:
+        raise StateError("Rollback plan must be nonempty and within the size limit")
+    if any(ord(char) < 32 and char not in "\n\t" for char in normalized):
+        raise StateError("Rollback plan contains unsafe control characters")
+    clauses = [
+        part.strip()
+        for part in re.split(r"[\n;.!?。！？]+", normalized)
+        if len(part.strip()) >= 8
+    ]
+    if len(raw) < 32 or len(clauses) < 2:
+        raise StateError("Rollback plan must describe a recovery action and a verification step")
+    return hashlib.sha256(raw).hexdigest()
 
 
 _VOLATILE_ARTIFACT_KEYS = frozenset(
@@ -819,6 +843,7 @@ class Store:
                 "evidence": [],
                 "approval_requirements": [],
                 "operator_approvals": {},
+                "risk_approvals": {},
             }
             if scope is not None:
                 state["self_host_scope"] = scope
@@ -947,8 +972,14 @@ class Store:
                     db.rollback()
                 raise
 
-    def approve_stage(self, run_id: str, stage: str) -> dict[str, Any]:
-        """Record a trusted operator approval for one reviewed artifact chain."""
+    def approve_stage(
+        self,
+        run_id: str,
+        stage: str,
+        *,
+        rollback_plan: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve a current optional gate and, when required, change-risk gate."""
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
         with closing(self._connect(run_id)) as db:
@@ -956,20 +987,62 @@ class Store:
             try:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
-                if stage not in state.get("approval_requirements", []):
+                risk_status = self.risk_approval_status(state)
+                risk_gate_active = risk_status not in {"not_required", "not_ready"}
+                risk_required = risk_status in {
+                    "not_assessed", "invalid", "review_required", "pending", "stale"
+                }
+                if risk_required and stage != "implement":
+                    raise StateError("Change-risk approval is bound to the implement stage")
+                if risk_status == "review_required":
+                    raise StateError(
+                        "Two independent passing change-risk reviews are required before approval"
+                    )
+                if rollback_plan is not None and risk_status not in {"pending", "stale"}:
+                    raise StateError("A rollback plan is accepted only for a required change-risk approval")
+                if (
+                    stage not in state.get("approval_requirements", [])
+                    and not (stage == "implement" and risk_gate_active)
+                ):
                     raise StateError("Operator approval is not required for this stage")
+                if risk_gate_active and risk_status != "approved" and stage != "implement":
+                    raise StateError("Change-risk approval is bound to the implement stage")
                 for prior_stage in STAGES[: STAGES.index(stage)]:
                     self._verify_passed_stage(state, prior_stage)
                 self._verify_passed_stage(state, stage, enforce_approval=False)
                 record = state["stages"][stage]
-                approval = {
-                    "stage": stage,
-                    "artifact_sha256": record["artifact_sha256"],
-                    "review_sha256": record["review_sha256"],
-                    "prerequisites": dict(record["prerequisites"]),
-                    "approved_at_ms": int(time.time() * 1_000),
-                }
-                state.setdefault("operator_approvals", {})[stage] = approval
+                if risk_status in {"pending", "stale"}:
+                    plan_digest = _rollback_plan_digest(rollback_plan)
+                    assessment = self.change_risk_assessment(state)
+                    if assessment.get("status") != "valid" or assessment.get("band") not in {
+                        "high", "unknown"
+                    }:
+                        raise StateError("A validated high or unknown change-risk report is required")
+                    if not self._change_risk_reviews_valid(
+                        state.get("reviews", {}).get("implement"),
+                        state.get("stages", {}).get("implement", {}).get("artifact"),
+                    ):
+                        raise StateError("Two independent passing change-risk reviews are required")
+                    state.setdefault("risk_approvals", {})["implement"] = {
+                        "stage": "implement",
+                        "artifact_sha256": record["artifact_sha256"],
+                        "review_sha256": record["review_sha256"],
+                        "prerequisites": dict(record["prerequisites"]),
+                        "change_risk_sha256": assessment["sha256"],
+                        "rollback_plan_sha256": plan_digest,
+                        "approved_at_ms": int(time.time() * 1_000),
+                    }
+                elif risk_required:
+                    raise StateError(f"Change-risk approval is not current ({risk_status})")
+                if stage in state.get("approval_requirements", []):
+                    approval = {
+                        "stage": stage,
+                        "artifact_sha256": record["artifact_sha256"],
+                        "review_sha256": record["review_sha256"],
+                        "prerequisites": dict(record["prerequisites"]),
+                        "approved_at_ms": int(time.time() * 1_000),
+                    }
+                    state.setdefault("operator_approvals", {})[stage] = approval
                 self._write_state(db, state)
                 db.commit()
                 return state
@@ -996,6 +1069,364 @@ class Store:
         if any(approval.get(key) != value for key, value in expected.items()):
             return "stale"
         return "approved"
+
+    @staticmethod
+    def _change_risk_reviews_valid(review: Any, artifact: Any = None) -> bool:
+        records = review.get("change_risk_reviews") if isinstance(review, dict) else None
+        evidence_items = review.get("evidence") if isinstance(review, dict) else None
+        if (
+            not isinstance(records, list)
+            or len(records) != 2
+            or not isinstance(evidence_items, list)
+        ):
+            return False
+        sessions: list[str] = []
+        for item in records:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"verdict", "session_sha256", "evidence_sha256"}
+                or item.get("verdict") != "PASS"
+                or not isinstance(item.get("session_sha256"), str)
+                or not _SHA256_RE.fullmatch(item["session_sha256"])
+                or not isinstance(item.get("evidence_sha256"), str)
+                or not _SHA256_RE.fullmatch(item["evidence_sha256"])
+                or f"change_risk_review_evidence_sha256:{item.get('evidence_sha256')}"
+                not in evidence_items
+            ):
+                return False
+            sessions.append(item["session_sha256"])
+        worker = artifact.get("agent") if isinstance(artifact, dict) else None
+        worker_session = worker.get("session_id") if isinstance(worker, dict) else None
+        if not isinstance(worker_session, str):
+            return False
+        worker_digest = (
+            hashlib.sha256(worker_session.encode("utf-8")).hexdigest()
+        )
+        return (
+            len(set(sessions)) == 2
+            and worker_digest not in sessions
+        )
+
+    @staticmethod
+    def change_risk_assessment(state: dict[str, Any]) -> dict[str, Any]:
+        """Return bounded validated risk metadata for status and approval checks."""
+        record = state.get("stages", {}).get("implement")
+        if not isinstance(record, dict) or record.get("status") != "passed":
+            return {"status": "not_ready"}
+        artifact = record.get("artifact")
+        report = artifact.get("change_risk") if isinstance(artifact, dict) else None
+        if report is None:
+            return {"status": "not_assessed"}
+        if not isinstance(artifact, dict) or not isinstance(report, dict):
+            return {"status": "invalid"}
+        graph_record = state.get("stages", {}).get("graph")
+        spec_record = state.get("stages", {}).get("spec")
+        graph_artifact = (
+            graph_record.get("artifact") if isinstance(graph_record, dict) else None
+        )
+        spec_artifact = spec_record.get("artifact") if isinstance(spec_record, dict) else None
+        if (
+            not isinstance(graph_record, dict)
+            or graph_record.get("status") != "passed"
+            or not isinstance(graph_artifact, dict)
+            or not isinstance(spec_record, dict)
+            or spec_record.get("status") != "passed"
+            or not isinstance(spec_artifact, dict)
+        ):
+            return {"status": "invalid"}
+        edits = artifact.get("edits")
+        if not isinstance(edits, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("path"), str)
+            for item in edits
+        ):
+            return {"status": "invalid"}
+        changed_paths = sorted(item["path"] for item in edits)
+        graph_digest = _digest(graph_artifact)
+        edit_digest = _digest(edits)
+        spec_recipe_digest = spec_artifact.get("recipe_digest")
+        if spec_recipe_digest is None:
+            if spec_artifact.get("acceptance_mapping_status") != "unevaluated":
+                return {"status": "invalid"}
+            recipe_digest = _digest(None)
+        elif isinstance(spec_recipe_digest, str) and _SHA256_RE.fullmatch(spec_recipe_digest):
+            recipe_digest = spec_recipe_digest
+        else:
+            return {"status": "invalid"}
+        if (
+            artifact.get("graph_digest") != graph_digest
+            or artifact.get("edit_digest") != edit_digest
+            or artifact.get("recipe_digest") != recipe_digest
+        ):
+            return {"status": "invalid"}
+        try:
+            from . import risk
+
+            valid = risk.validate_change_risk(
+                report,
+                base_revision=state.get("revision"),
+                graph_digest=graph_digest,
+                edit_digest=edit_digest,
+                recipe_digest=recipe_digest,
+                changed_paths=changed_paths,
+            )
+            digest = risk.change_risk_digest(report)
+        except Exception:
+            return {"status": "invalid"}
+        if (
+            valid is not True
+            or not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest)
+            or report.get("band") not in {"low", "medium", "high", "unknown"}
+        ):
+            return {"status": "invalid"}
+        reasons = report.get("reasons")
+        affected = report.get("affected_paths")
+        omissions = report.get("omissions")
+        if (
+            not isinstance(reasons, list)
+            or len(reasons) > 20
+            or any(not isinstance(item, str) or len(item) > 80 for item in reasons)
+            or not isinstance(affected, list)
+            or len(affected) > 512
+            or any(not isinstance(item, str) or len(item) > 1_024 for item in affected)
+            or not isinstance(omissions, list)
+            or len(omissions) > 32
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"reason", "count", "paths", "paths_truncated"}
+                or not isinstance(item.get("reason"), str)
+                or len(item["reason"]) > 80
+                or type(item.get("count")) is not int
+                or item["count"] < 1
+                or not isinstance(item.get("paths"), list)
+                or len(item["paths"]) > 12
+                or type(item.get("paths_truncated")) is not bool
+                for item in omissions
+            )
+        ):
+            return {"status": "invalid"}
+        investigation = report.get("investigation")
+        if not isinstance(investigation, dict):
+            return {"status": "invalid"}
+        return {
+            "status": "valid",
+            "band": report["band"],
+            "reasons": list(reasons),
+            "affected_paths": list(affected),
+            "omissions": [
+                {"reason": item["reason"], "count": item["count"]}
+                for item in omissions
+            ],
+            "investigation": {
+                "initial_reasons": list(investigation["initial_reasons"]),
+                "final_reasons": list(investigation["final_reasons"]),
+                "reread_paths": list(investigation["reread_paths"]),
+            },
+            "sha256": digest,
+        }
+
+    @staticmethod
+    def risk_approval_status(state: dict[str, Any]) -> str:
+        """Derive mandatory approval from the validated risk report, not optional settings."""
+        assessment = Store.change_risk_assessment(state)
+        if assessment["status"] != "valid":
+            return assessment["status"]
+        if assessment["band"] not in {"high", "unknown"}:
+            return "not_required"
+        artifact = state.get("stages", {}).get("implement", {}).get("artifact")
+        review = state.get("reviews", {}).get("implement")
+        if not Store._change_risk_reviews_valid(review, artifact):
+            return "review_required"
+        approval = state.get("risk_approvals", {}).get("implement")
+        if not isinstance(approval, dict):
+            return "pending"
+        record = state.get("stages", {}).get("implement", {})
+        expected = {
+            "stage": "implement",
+            "artifact_sha256": record.get("artifact_sha256"),
+            "review_sha256": record.get("review_sha256"),
+            "prerequisites": record.get("prerequisites"),
+            "change_risk_sha256": assessment["sha256"],
+        }
+        if any(approval.get(key) != value for key, value in expected.items()):
+            return "stale"
+        return "approved"
+
+    @staticmethod
+    def require_current_change_risk_approval(state: dict[str, Any]) -> str:
+        """Fail closed for consumers that require an assessed, current implementation."""
+        status = Store.risk_approval_status(state)
+        if status not in {"not_required", "approved"}:
+            raise StateError(f"Implementation change-risk approval is not current ({status})")
+        assessment = Store.change_risk_assessment(state)
+        if assessment.get("status") == "valid" and assessment.get("omissions"):
+            raise StateError(
+                "Change-risk coverage is unresolved; operator approval cannot waive it"
+            )
+        return status
+
+    def _validate_clarification_state(
+        self, state: dict[str, Any], expected_run_id: str
+    ) -> None:
+        """Validate clarification data and its pinned requirements inputs."""
+        try:
+            record = clarification.validate_record(
+                state.get("clarification"), expected_run_id
+            )
+        except clarification.ClarificationError as exc:
+            raise StateError("Clarification state is invalid") from exc
+        if (
+            record["binding"]["revision"] != state.get("revision")
+            or record["binding"]["issue_sha256"] != state.get("issue_sha256")
+            or state.get("issue") is None
+        ):
+            raise StateError("Clarification binding differs from the pinned run inputs")
+        stages = state.get("stages")
+        if not isinstance(stages, dict):
+            raise StateError("Clarification prerequisites are unavailable")
+        expected_prerequisites: dict[str, str] = {}
+        for prior_stage in STAGES[: STAGES.index("requirements")]:
+            prior = stages.get(prior_stage)
+            digest = prior.get("artifact_sha256") if isinstance(prior, dict) else None
+            if (
+                not isinstance(prior, dict)
+                or prior.get("status") != "passed"
+                or not isinstance(digest, str)
+                or not _SHA256_RE.fullmatch(digest)
+            ):
+                raise StateError("Clarification requires passed analyze and graph stages")
+            expected_prerequisites[prior_stage] = digest
+        if record["binding"]["prerequisites"] != expected_prerequisites:
+            raise StateError("Clarification prerequisites are stale")
+        if record != state.get("clarification"):
+            raise StateError("Clarification state is not normalized")
+
+    def record_clarification_answer(
+        self,
+        run_id: str,
+        question_id: str,
+        answer: str,
+        binding: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically save one answer for the exact current question and binding."""
+        try:
+            safe_answer = clarification.validate_answer(answer)
+        except clarification.ClarificationError as exc:
+            raise StateError(str(exc)) from exc
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                current = state.get("clarification")
+                if not isinstance(current, dict):
+                    raise StateError("There is no pending clarification question")
+                self._validate_clarification_state(state, run_id)
+                if current.get("status") != "pending":
+                    raise StateError("The clarification question is already answered")
+                try:
+                    supplied = clarification.make_binding(
+                        binding.get("run_id"),
+                        binding.get("revision"),
+                        binding.get("issue_sha256"),
+                        binding.get("intake_sha256"),
+                        binding.get("prerequisites"),
+                    )
+                except (AttributeError, TypeError, clarification.ClarificationError) as exc:
+                    raise StateError("Clarification binding is invalid") from exc
+                if supplied != current.get("binding"):
+                    raise StateError("Clarification binding is stale or belongs to another run")
+                try:
+                    updated = clarification.answer_record(current, question_id, safe_answer)
+                except clarification.ClarificationError as exc:
+                    raise StateError(str(exc)) from exc
+                state["clarification"] = updated
+                self._validate_state(state, run_id)
+                self._write_state(db, state)
+                db.commit()
+                return {
+                    "run_id": run_id,
+                    "status": "answered",
+                    "question_id": updated["question"]["id"],
+                    "round": updated["round"],
+                }
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    @staticmethod
+    def _clarification_binding_matches_state(
+        record: dict[str, Any], state: dict[str, Any]
+    ) -> bool:
+        binding = record.get("binding") if isinstance(record, dict) else None
+        if not isinstance(binding, dict):
+            return False
+        expected = {
+            "run_id": state.get("run_id"),
+            "revision": state.get("revision"),
+            "issue_sha256": state.get("issue_sha256"),
+            "prerequisites": {
+                stage: state.get("stages", {}).get(stage, {}).get("artifact_sha256")
+                for stage in STAGES[: STAGES.index("requirements")]
+            },
+        }
+        return all(binding.get(key) == value for key, value in expected.items())
+
+    def _pause_for_clarification(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        request: clarification.ClarificationRequest,
+        pre_attempt_state: dict[str, Any],
+    ) -> str:
+        if stage != "requirements":
+            raise StateError("Only requirements may request operator clarification")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                self._owned_attempt(state, stage, token)
+                if not self._clarification_binding_matches_state(
+                    {"binding": request.binding}, state
+                ):
+                    raise StateError("Clarification request is stale for this run")
+                existing = pre_attempt_state.get("clarification")
+                if isinstance(existing, dict) and existing.get("binding") != request.binding:
+                    raise StateError("Clarification request changed its pinned binding")
+                try:
+                    pending = clarification.make_pending_record(
+                        existing=existing,
+                        binding=request.binding,
+                        evidence=request.evidence,
+                        candidate=request.candidate,
+                        question=request.question,
+                    )
+                except clarification.ClarificationError as exc:
+                    raise StateError("Clarification request failed host validation") from exc
+
+                # Undo this unreviewed attempt exactly. A clarification pause
+                # consumes no retry budget and retains prior checks/reviews.
+                state["stages"][stage] = _copy_json(
+                    pre_attempt_state["stages"][stage]
+                )
+                for key in ("checks", "reviews"):
+                    before = pre_attempt_state.get(key, {})
+                    if stage in before:
+                        state[key][stage] = _copy_json(before[stage])
+                    else:
+                        state[key].pop(stage, None)
+                state["clarification"] = pending
+                self._validate_state(state, run_id)
+                self._write_state(db, state)
+                db.commit()
+                return pending["question"]["id"]
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
 
     def run_stage(
         self,
@@ -1032,6 +1463,25 @@ class Store:
                     state = self._read_state(db, run_id)
                     self._validate_state(state, run_id)
                     self._check_self_host_scope(state, self_host)
+                    if (
+                        index > STAGES.index("implement")
+                        and state["stages"]["implement"].get("status") == "passed"
+                    ):
+                        self.require_current_change_risk_approval(state)
+                    clarification_state = state.get("clarification")
+                    if isinstance(clarification_state, dict):
+                        status = clarification_state.get("status")
+                        already_passed_prerequisite = (
+                            status == "answered"
+                            and stage in STAGES[: STAGES.index("requirements")]
+                            and state["stages"][stage].get("status") == "passed"
+                        )
+                        if not already_passed_prerequisite and not (
+                            stage == "requirements" and status == "answered"
+                        ):
+                            raise clarification.ClarificationWait(
+                                "Requirements clarification must be answered and resumed first"
+                            )
                     stage_state = state["stages"][stage]
 
                     if stage_state["status"] == "passed":
@@ -1131,6 +1581,40 @@ class Store:
                         artifact,
                     )
                     review_attempt = _review_attempt_record(review_state)
+                except clarification.ClarificationRequest as exc:
+                    try:
+                        question_id_value = self._pause_for_clarification(
+                            run_id,
+                            stage,
+                            token,
+                            exc,
+                            callback_state,
+                        )
+                    except BaseException as pause_error:
+                        self._finalize_failed_attempt(
+                            run_id,
+                            stage,
+                            token,
+                            pause_error,
+                            [],
+                            interrupted=isinstance(pause_error, (KeyboardInterrupt, SystemExit)),
+                            artifact_digest=None,
+                            stable_digest=None,
+                            regeneration=None,
+                        )
+                        state = self.load(run_id)
+                        self._emit_event(
+                            event_sink,
+                            run_id,
+                            stage,
+                            attempt,
+                            "failed",
+                        )
+                        if isinstance(pause_error, StateError):
+                            raise pause_error
+                        raise StateError("Clarification pause could not be persisted") from pause_error
+                    self._emit_event(event_sink, run_id, stage, attempt, "waiting")
+                    raise clarification.ClarificationPaused(question_id_value)
                 except BaseException as exc:
                     runtime_records = self._runtime_records(runtime_provider, stage)
                     interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
@@ -1605,6 +2089,8 @@ class Store:
                             "prerequisites": prerequisites,
                         }
                     )
+                    if stage == "requirements":
+                        state.pop("clarification", None)
                 state["evidence"].append(evidence_record)
                 self._write_state(db, state)
                 db.commit()
@@ -1763,6 +2249,11 @@ class Store:
             required.add("self_host_scope")
         if "recovery" in state:
             required.add("recovery")
+        if "clarification" in state:
+            required.add("clarification")
+            self._validate_clarification_state(state, expected_run_id)
+        if "risk_approvals" in state:
+            required.add("risk_approvals")
         approval_keys = {"approval_requirements", "operator_approvals"}
         present_approval_keys = approval_keys.intersection(state)
         if present_approval_keys and present_approval_keys != approval_keys:
@@ -1799,6 +2290,43 @@ class Store:
                 prereq = approval["prerequisites"]
                 if list(prereq) != list(STAGES[: STAGES.index(stage)]):
                     raise StateError("Operator approval prerequisite chain is invalid")
+                for digest in prereq.values():
+                    self._validate_digest(digest, stage)
+        if "risk_approvals" in state:
+            risk_approvals = state["risk_approvals"]
+            if (
+                not isinstance(risk_approvals, dict)
+                or not set(risk_approvals).issubset({"implement"})
+            ):
+                raise StateError("Change-risk approval state is invalid")
+            for stage, approval in risk_approvals.items():
+                if (
+                    not isinstance(approval, dict)
+                    or set(approval) != {
+                        "stage",
+                        "artifact_sha256",
+                        "review_sha256",
+                        "prerequisites",
+                        "change_risk_sha256",
+                        "rollback_plan_sha256",
+                        "approved_at_ms",
+                    }
+                    or stage != "implement"
+                    or approval.get("stage") != stage
+                    or not isinstance(approval.get("prerequisites"), dict)
+                ):
+                    raise StateError("Change-risk approval record is invalid")
+                for field in (
+                    "artifact_sha256",
+                    "review_sha256",
+                    "change_risk_sha256",
+                    "rollback_plan_sha256",
+                ):
+                    self._validate_digest(approval.get(field), stage)
+                self._validate_attempt_time(approval.get("approved_at_ms"), stage)
+                prereq = approval["prerequisites"]
+                if list(prereq) != list(STAGES[: STAGES.index(stage)]):
+                    raise StateError("Change-risk approval prerequisite chain is invalid")
                 for digest in prereq.values():
                     self._validate_digest(digest, stage)
         if "recovery" in state:
@@ -2224,6 +2752,12 @@ class Store:
                 raise StateError(
                     f"Stage {stage} requires current operator approval ({approval_status})"
                 )
+            if stage == "implement":
+                risk_status = self.risk_approval_status(state)
+                if risk_status not in {"not_required", "approved"}:
+                    raise StateError(
+                        f"Stage implement requires current change-risk approval ({risk_status})"
+                    )
 
     @staticmethod
     def _validate_digest(value: Any, stage: str) -> None:

@@ -1,0 +1,749 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from factory import preview, risk, sources, workflow
+from factory.sources import Repository
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8", "strict")
+    ).hexdigest()
+
+
+def _acceptance_recipe(*paths: str) -> dict:
+    return {
+        "version": 1,
+        "image": "python:3.12-slim",
+        "argv": ["python3", "-I", "-m", "http.server", "8080"],
+        "port": 8080,
+        "health_path": "/",
+        "checks": [
+            {
+                "id": "mapped-regression",
+                "category": "acceptance",
+                "description": "Run the pinned regression check.",
+                "argv": ["python3", "-I", "-c", "pass"],
+                "regression_paths": list(paths),
+            }
+        ],
+    }
+
+
+class ChangeRiskTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "repo"
+        self.root.mkdir()
+        self.git("init", "--initial-branch=main")
+        self.git("config", "user.email", "risk-test@example.invalid")
+        self.git("config", "user.name", "Risk Test")
+        self.write(
+            "src/payments.py",
+            "def refund(amount_minor):\n"
+            "    return amount_minor\n",
+        )
+        self.write(
+            "tests/test_payments.py",
+            "from src.payments import refund\n"
+            "assert refund(1) == 1\n",
+        )
+        self.write("README.md", "Checkout review notes.\n")
+        self.git("add", "--", "src/payments.py", "tests/test_payments.py", "README.md")
+        self.git("commit", "-m", "create risk fixture")
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        self.recipe_digest = "b" * 64
+
+    def git(self, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def write(self, relative: str, content: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def refresh(self) -> None:
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+
+    def assess(self, edits: list[dict], *, repo=None, business_rule_bundle=None) -> dict:
+        return risk.assess_change_risk(
+            self.graph,
+            self.analysis,
+            edits,
+            repo=repo,
+            base_revision=self.revision,
+            graph_digest=_digest(self.graph),
+            edit_digest=_digest(edits),
+            recipe_digest=self.recipe_digest,
+            business_rule_bundle=business_rule_bundle,
+        )
+
+    def test_sensitive_change_uses_base_and_candidate_reverse_import_union(self) -> None:
+        edits = [
+            {
+                "path": "src/payments.py",
+                "content": "def refund(amount_minor):\n    return max(0, amount_minor)\n",
+            }
+        ]
+        report = self.assess(edits, repo=self.repo)
+
+        self.assertEqual(report["band"], "high")
+        self.assertIn("payment_or_refund_signal", report["reasons"])
+        self.assertEqual(
+            report["affected_paths"],
+            ["src/payments.py", "tests/test_payments.py"],
+        )
+        self.assertEqual(
+            risk.required_regression_check_ids(
+                _acceptance_recipe("src/payments.py", "tests/test_payments.py"),
+                report,
+            ),
+            ["mapped-regression"],
+        )
+        self.assertTrue(
+            risk.validate_change_risk(
+                report,
+                base_revision=self.revision,
+                graph_digest=_digest(self.graph),
+                edit_digest=_digest(edits),
+                recipe_digest=self.recipe_digest,
+                changed_paths=["src/payments.py"],
+            )
+        )
+        self.assertIsNotNone(risk.change_risk_digest(report))
+        self.assertFalse(
+            risk.validate_change_risk(
+                report,
+                base_revision=self.revision,
+                graph_digest=_digest(self.graph),
+                edit_digest="c" * 64,
+                recipe_digest=self.recipe_digest,
+                changed_paths=["src/payments.py"],
+            )
+        )
+
+    def test_deleted_source_keeps_old_dependents_and_sensitive_cues(self) -> None:
+        edits = [{"path": "src/payments.py", "content": None}]
+        report = self.assess(edits, repo=self.repo)
+
+        self.assertEqual(report["band"], "high")
+        self.assertIn("tests/test_payments.py", report["affected_paths"])
+        self.assertIn("payment_or_refund_signal", report["reasons"])
+        self.assertIsNotNone(
+            risk.required_regression_check_ids(
+                _acceptance_recipe("src/payments.py", "tests/test_payments.py"),
+                report,
+            )
+        )
+
+    def test_docs_only_checkout_prose_stays_low_despite_unrelated_graph_gaps(self) -> None:
+        self.write("src/very_long.py", "from src.payments import refund\n" + "#x" * 3_000 + "\n")
+        self.git("add", "--", "src/very_long.py")
+        self.git("commit", "-m", "add truncated unrelated module")
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        edits = [{"path": "README.md", "content": "Checkout notes for reviewers.\n"}]
+
+        report = self.assess(edits)
+
+        self.assertEqual(report["band"], "low")
+        self.assertEqual(report["reasons"], ["inert_document_only"])
+        self.assertEqual(report["investigation"]["reread_paths"], [])
+        self.assertEqual(report["omissions"], [])
+        self.assertEqual(risk.required_regression_check_ids(_acceptance_recipe(), report), [])
+
+    def test_bounded_pinned_reread_resolves_truncated_python_dependency(self) -> None:
+        self.write(
+            "src/long_consumer.py",
+            "from src.payments import refund\n" + "# padding " + ("x" * 6_000) + "\n",
+        )
+        self.git("add", "--", "src/long_consumer.py")
+        self.git("commit", "-m", "add truncated import consumer")
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        edits = [
+            {
+                "path": "src/payments.py",
+                "content": "def refund(amount_minor):\n    return amount_minor + 1\n",
+            }
+        ]
+
+        report = self.assess(edits, repo=self.repo)
+
+        self.assertEqual(report["band"], "high")
+        self.assertIn("src/long_consumer.py", report["affected_paths"])
+        self.assertIn("src/long_consumer.py", report["investigation"]["reread_paths"])
+        self.assertEqual(report["investigation"]["final_reasons"], [])
+        self.assertEqual(report["omissions"], [])
+
+    def test_truncated_python_dependency_tail_triggers_sensitive_signal(self) -> None:
+        self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")
+        self.write(
+            "src/consumer.py",
+            "from src.lib import normalize\n"
+            + ("# filler xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" * 100)
+            + "# payments are settled here\n",
+        )
+        self.git("add", "--", "src/lib.py", "src/consumer.py")
+        self.git("commit", "-m", "add truncated Python consumer")
+        self.refresh()
+        edits = [
+            {
+                "path": "src/lib.py",
+                "content": "def normalize(value):\n    return value.strip().lower()\n",
+            }
+        ]
+
+        report = self.assess(edits, repo=self.repo)
+
+        self.assertEqual(report["band"], "high")
+        self.assertIn("payment_or_refund_signal", report["reasons"])
+        self.assertIn("src/consumer.py", report["affected_paths"])
+        self.assertIn("src/consumer.py", report["investigation"]["reread_paths"])
+
+    def test_static_python_scope_excludes_unrelated_sensitive_source(self) -> None:
+        self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")
+        self.write("src/consumer.py", "from src.lib import normalize\n")
+        self.write(
+            "src/unrelated.py",
+            "# importlib.import_module('payments') is only an example\n"
+            "label = 'payments are settled here'\n",
+        )
+        self.git("add", "--", "src/lib.py", "src/consumer.py", "src/unrelated.py")
+        self.git("commit", "-m", "add unrelated Python source")
+        self.refresh()
+        edits = [
+            {
+                "path": "src/lib.py",
+                "content": "def normalize(value):\n    return value.strip().lower()\n",
+            }
+        ]
+
+        report = self.assess(edits, repo=self.repo)
+
+        self.assertEqual(report["band"], "medium")
+        self.assertNotIn("conservative_runtime_scope", report["reasons"])
+        self.assertNotIn("payment_or_refund_signal", report["reasons"])
+        self.assertEqual(report["affected_paths"], ["src/consumer.py", "src/lib.py"])
+        self.assertEqual(
+            risk.required_regression_check_ids(
+                _acceptance_recipe("src/consumer.py", "src/lib.py"), report
+            ),
+            ["mapped-regression"],
+        )
+
+    def test_active_python_dynamic_import_uses_conservative_runtime_scope(self) -> None:
+        self.write("src/feature.py", "def enabled():\n    return True\n")
+        self.write(
+            "src/plugins.py",
+            "import importlib\n"
+            "load_plugin = importlib.import_module\n"
+            "plugin = load_plugin('runtime_plugin')\n",
+        )
+        self.write("src/unrelated.py", "def unrelated():\n    return 1\n")
+        self.git("add", "--", "src/feature.py", "src/plugins.py", "src/unrelated.py")
+        self.git("commit", "-m", "add dynamic Python import")
+        self.refresh()
+        edits = [
+            {
+                "path": "src/feature.py",
+                "content": "def enabled():\n    return False\n",
+            }
+        ]
+
+        report = self.assess(edits, repo=self.repo)
+
+        self.assertIn("conservative_runtime_scope", report["reasons"])
+        self.assertIn("src/plugins.py", report["affected_paths"])
+        self.assertIn("src/unrelated.py", report["affected_paths"])
+
+    def test_dynamic_loader_detection_covers_computed_getattr_without_code_evaluation(self) -> None:
+        cases = {
+            "importlib alias and computed name": (
+                "import importlib as runtime\n"
+                "name = 'import' + '_module'\n"
+                "loader = getattr(runtime, name)\n"
+                "loader('plugin')\n"
+            ),
+            "builtins alias and computed name": (
+                "import builtins as runtime\n"
+                "name = '__import' + '__'\n"
+                "loader = getattr(runtime, name)\n"
+                "loader('plugin')\n"
+            ),
+            "imported loader alias": (
+                "from importlib import import_module as load_plugin\n"
+                "load_plugin('plugin')\n"
+            ),
+        }
+        for label, source in cases.items():
+            with self.subTest(label=label):
+                self.assertTrue(risk._has_dynamic_import(source, "src/loader.py"))
+
+        self.assertFalse(
+            risk._has_dynamic_import(
+                "import os\nfrom pathlib import Path\n"
+                "def path_for(name):\n    return Path(name).resolve()\n",
+                "src/static.py",
+            )
+        )
+        static_importlib_cases = (
+            "import importlib.metadata\n"
+            "version = importlib.metadata.version('pkg')\n",
+            "from importlib import metadata\n"
+            "version = metadata.version('pkg')\n",
+        )
+        for source in static_importlib_cases:
+            with self.subTest(source=source):
+                self.assertFalse(risk._has_dynamic_import(source, "src/metadata.py"))
+
+    def test_unresolved_bounded_source_gap_is_recorded_as_unknown(self) -> None:
+        self.write("src/long_consumer.py", "from src.payments import refund\n" + "#x" * 3_000 + "\n")
+        self.git("add", "--", "src/long_consumer.py")
+        self.git("commit", "-m", "add unresolved consumer")
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        edits = [
+            {
+                "path": "src/payments.py",
+                "content": "def refund(amount_minor):\n    return amount_minor + 1\n",
+            }
+        ]
+
+        report = self.assess(edits, repo=None)
+
+        self.assertEqual(report["band"], "unknown")
+        self.assertEqual(report["investigation"]["final_reasons"], ["analysis_coverage_incomplete"])
+        self.assertEqual(report["omissions"][0]["paths"], ["src/long_consumer.py"])
+        self.assertTrue(
+            risk.validate_change_risk(
+                report,
+                base_revision=self.revision,
+                graph_digest=_digest(self.graph),
+                edit_digest=_digest(edits),
+                recipe_digest=self.recipe_digest,
+                changed_paths=["src/payments.py"],
+            )
+        )
+        self.assertIsNone(risk.required_regression_check_ids(_acceptance_recipe("src/payments.py"), report))
+
+    def test_affected_path_limit_keeps_report_unknown_and_unmappable(self) -> None:
+        edits = [
+            {
+                "path": "src/payments.py",
+                "content": "def refund(amount_minor):\n    return amount_minor + 1\n",
+            }
+        ]
+
+        with patch.object(risk, "MAX_AFFECTED_PATHS", 1):
+            report = self.assess(edits, repo=self.repo)
+            self.assertEqual(report["band"], "unknown")
+            self.assertIn("affected_path_limit", report["reasons"])
+            self.assertEqual(
+                report["omissions"][0]["reason"], "affected_path_limit"
+            )
+            self.assertEqual(report["omissions"][0]["count"], 1)
+            self.assertIsNone(
+                risk.required_regression_check_ids(
+                    _acceptance_recipe("src/payments.py"), report
+                )
+            )
+
+
+class JavaScriptRiskCoverageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "repo"
+        self.root.mkdir()
+        self.git("init", "--initial-branch=main")
+        self.git("config", "user.email", "risk-test@example.invalid")
+        self.git("config", "user.name", "Risk Test")
+        self.write("src/lib.js", "export const normalize = (value) => value.trim();\n")
+        self.write(
+            "src/app.js",
+            'import { normalize } from "./lib.js";\nconsole.log(normalize(" ok "));\n',
+        )
+        self.write("tests/app.test.tsx", 'import { normalize } from "../src/lib.js";\n')
+        self.write("scripts/legacy.pl", "print \"runtime consumer\\n\";\n")
+        self.write("README.md", "Fixture documentation.\n")
+        self.git(
+            "add", "--", "src/lib.js", "src/app.js", "tests/app.test.tsx",
+            "scripts/legacy.pl", "README.md",
+        )
+        self.git("commit", "-m", "create JavaScript risk fixture")
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+
+    def git(self, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(self.root), *args],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def write(self, relative: str, content: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def refresh(self) -> None:
+        self.repo = Repository(self.root)
+        self.revision = self.repo.revision
+        self.analysis = sources.analyze(self.repo, self.revision)
+        self.graph = sources.build_graph(self.analysis)
+        self.graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+
+    def test_javascript_partial_mapping_is_rejected_and_full_mapping_passes(self) -> None:
+        edits = [
+            {
+                "path": "src/lib.js",
+                "content": "export const normalize = (value) => value.trim().toLowerCase();\n",
+            }
+        ]
+        report = risk.assess_change_risk(
+            self.graph,
+            self.analysis,
+            edits,
+            repo=self.repo,
+            base_revision=self.revision,
+            graph_digest=_digest(self.graph),
+            edit_digest=_digest(edits),
+            recipe_digest="b" * 64,
+        )
+
+        self.assertEqual(report["band"], "medium")
+        self.assertIn("conservative_runtime_scope", report["reasons"])
+        self.assertTrue(
+            {
+                "src/lib.js",
+                "src/app.js",
+                "tests/app.test.tsx",
+                "scripts/legacy.pl",
+            }.issubset(set(report["affected_paths"]))
+        )
+        self.assertIsNone(
+            risk.required_regression_check_ids(
+                _acceptance_recipe("src/lib.js"), report
+            )
+        )
+
+        required_paths = risk.runtime_paths(report)
+        self.assertEqual(
+            risk.required_regression_check_ids(
+                _acceptance_recipe(*required_paths), report
+            ),
+            ["mapped-regression"],
+        )
+
+    def test_truncated_javascript_consumer_tail_triggers_sensitive_signal(self) -> None:
+        self.write(
+            "src/app-tail.js",
+            'import { normalize } from "./lib.js";\n'
+            + ("// filler xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" * 100)
+            + "// payments are settled here\n",
+        )
+        self.git("add", "--", "src/app-tail.js")
+        self.git("commit", "-m", "add truncated JavaScript consumer")
+        self.refresh()
+        edits = [
+            {
+                "path": "src/lib.js",
+                "content": "export const normalize = (value) => value.trim().toLowerCase();\n",
+            }
+        ]
+        report = risk.assess_change_risk(
+            self.graph,
+            self.analysis,
+            edits,
+            repo=self.repo,
+            base_revision=self.revision,
+            graph_digest=_digest(self.graph),
+            edit_digest=_digest(edits),
+            recipe_digest="b" * 64,
+        )
+
+        self.assertEqual(report["band"], "high")
+        self.assertIn("payment_or_refund_signal", report["reasons"])
+        self.assertIn("src/app-tail.js", report["affected_paths"])
+        self.assertIn("src/app-tail.js", report["investigation"]["reread_paths"])
+
+    def test_unreadable_truncated_javascript_scope_is_unknown(self) -> None:
+        self.write(
+            "src/app-tail.js",
+            'import { normalize } from "./lib.js";\n'
+            + ("// filler xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" * 100)
+            + "// consumer tail\n",
+        )
+        self.git("add", "--", "src/app-tail.js")
+        self.git("commit", "-m", "add truncated JavaScript consumer")
+        self.refresh()
+        edits = [
+            {
+                "path": "src/lib.js",
+                "content": "export const normalize = (value) => value.trim().toLowerCase();\n",
+            }
+        ]
+
+        with patch.object(risk, "MAX_INVESTIGATION_READS", 0):
+            report = risk.assess_change_risk(
+                self.graph,
+                self.analysis,
+                edits,
+                repo=self.repo,
+                base_revision=self.revision,
+                graph_digest=_digest(self.graph),
+                edit_digest=_digest(edits),
+                recipe_digest="b" * 64,
+            )
+
+        self.assertEqual(report["band"], "unknown")
+        self.assertEqual(
+            report["omissions"][0]["reason"], "analysis_coverage_incomplete"
+        )
+        self.assertIn("src/app-tail.js", report["omissions"][0]["paths"])
+        self.assertIsNone(
+            risk.required_regression_check_ids(
+                _acceptance_recipe("src/lib.js"), report
+            )
+        )
+
+
+class RegressionRecipeTests(unittest.TestCase):
+    def test_old_recipe_output_is_unchanged_and_paths_normalize_sorted(self) -> None:
+        original = _acceptance_recipe()
+        old = dict(original)
+        old["checks"] = [{key: value for key, value in original["checks"][0].items() if key != "regression_paths"}]
+        self.assertNotIn("regression_paths", preview.normalize_recipe(old)["checks"][0])
+
+        normalized = preview.normalize_recipe(_acceptance_recipe("src/z.py", "src/a.py"))
+        self.assertEqual(
+            normalized["checks"][0]["regression_paths"], ["src/a.py", "src/z.py"]
+        )
+
+    def test_regression_paths_reject_globs_and_non_acceptance_checks(self) -> None:
+        recipe_value = _acceptance_recipe("src/*.py")
+        with self.assertRaises(preview.PreviewError):
+            preview.normalize_recipe(recipe_value)
+
+        recipe_value = _acceptance_recipe("src/app.py")
+        recipe_value["checks"][0]["category"] = "static"
+        with self.assertRaises(preview.PreviewError):
+            preview.normalize_recipe(recipe_value)
+
+    def test_regression_runner_executes_only_selected_frozen_acceptance_check(self) -> None:
+        recipe_value = preview.normalize_recipe(
+            {
+                **_acceptance_recipe("src/app.py"),
+                "checks": [
+                    {
+                        "id": "static-check",
+                        "category": "static",
+                        "description": "Static check.",
+                        "argv": ["python3", "-I", "-c", "pass"],
+                    },
+                    {
+                        "id": "mapped-regression",
+                        "category": "acceptance",
+                        "description": "Pinned regression check.",
+                        "argv": ["python3", "-I", "-c", "pass"],
+                        "regression_paths": ["src/app.py"],
+                    },
+                ],
+            }
+        )
+        deployment = object.__new__(preview.PreviewDeployment)
+        deployment.recipe = recipe_value
+        deployment._closed = False
+        deployment.container_id = "container-id"
+        calls: list[tuple] = []
+
+        def fake_docker(*args, **kwargs):
+            calls.append(args)
+            return {
+                "returncode": 0,
+                "timed_out": False,
+                "stdout": "",
+                "stderr": "",
+                "stdout_bytes": 0,
+                "stderr_bytes": 0,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "duration_seconds": 0.01,
+            }
+
+        deployment._docker = fake_docker
+        results = deployment.run_regression_checks(["mapped-regression"])
+
+        self.assertEqual([item["id"] for item in results], ["mapped-regression"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][-4:], ("python3", "-I", "-c", "pass"))
+
+    def test_regression_evidence_requires_exact_complete_binding_and_pass(self) -> None:
+        binding = {
+            "candidate_snapshot_digest": "a" * 64,
+            "image_id": "sha256:" + "1" * 64,
+            "recipe_digest": "b" * 64,
+            "change_risk_digest": "c" * 64,
+            "check_ids": ["mapped-regression"],
+        }
+        evidence = {
+            "schema_version": 1,
+            **binding,
+            "results": [
+                {
+                    "id": "mapped-regression",
+                    "passed": True,
+                    "exit_code": 0,
+                    "timed_out": False,
+                }
+            ],
+        }
+        self.assertTrue(
+            risk.regression_evidence_matches(evidence, **binding)
+        )
+
+        failed = json.loads(json.dumps(evidence))
+        failed["results"][0].update(
+            {"passed": False, "exit_code": 2, "timed_out": False}
+        )
+        self.assertFalse(risk.regression_evidence_matches(failed, **binding))
+        self.assertTrue(
+            risk.regression_evidence_matches(
+                failed, **binding, require_pass=False
+            )
+        )
+
+        skipped = json.loads(json.dumps(evidence))
+        skipped["results"][0].update(
+            {"passed": False, "exit_code": None, "timed_out": False}
+        )
+        self.assertFalse(risk.regression_evidence_matches(skipped, **binding))
+        self.assertFalse(
+            risk.regression_evidence_matches(
+                skipped, **binding, require_pass=False
+            )
+        )
+
+        missing = json.loads(json.dumps(evidence))
+        missing["results"] = []
+        self.assertFalse(
+            risk.regression_evidence_matches(
+                missing, **binding, require_pass=False
+            )
+        )
+        self.assertFalse(
+            risk.regression_evidence_matches(
+                evidence,
+                **{**binding, "change_risk_digest": "d" * 64},
+            )
+        )
+
+    def test_high_change_risk_runs_fresh_second_reviewer_and_preserves_block(self) -> None:
+        class UnusedAgent:
+            def respond(self, *_args, **_kwargs):
+                raise AssertionError("review_once is patched in this focused test")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "--initial-branch=main", str(root)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "risk-test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Risk Test"], check=True)
+            (root / "README.md").write_text("Fixture.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "fixture"], check=True, capture_output=True)
+            factory = workflow.Factory(Repository(root), UnusedAgent(), _acceptance_recipe("index.html"))
+            calls: list[tuple[str, ...]] = []
+
+            def review_once(_stage, _artifact, _state, _run_id=None, *, excluded_session_ids=()):
+                calls.append(tuple(excluded_session_ids))
+                is_first = len(calls) == 1
+                verdict = "PASS" if is_first else "BLOCK"
+                session_id = "reviewer-one" if is_first else "reviewer-two"
+                evidence_sha = "1" * 64 if is_first else "2" * 64
+                return (
+                    {
+                        "verdict": verdict,
+                        "reviewer_verdict": verdict,
+                        "session_id": session_id,
+                        "evidence": ["reviewer_evidence_sha256:" + evidence_sha],
+                    },
+                    [],
+                    [],
+                )
+
+            artifact = {"change_risk": {"band": "high"}}
+            with patch.object(factory, "_review_once", side_effect=review_once):
+                review = factory._review("implement", artifact, {"evidence": [], "stages": {}})
+
+            self.assertEqual(calls, [(), ("reviewer-one",)])
+            self.assertEqual(review["verdict"], "BLOCK")
+            self.assertEqual(
+                [item["verdict"] for item in review["change_risk_reviews"]],
+                ["PASS", "BLOCK"],
+            )
+            self.assertEqual(
+                len({item["session_sha256"] for item in review["change_risk_reviews"]}),
+                2,
+            )

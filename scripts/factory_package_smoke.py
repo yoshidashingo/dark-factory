@@ -237,7 +237,14 @@ def inspect_package(
         plugin_path,
         "README.md",
         "docs/business-rules.md",
+        "docs/change-risk.md",
+        "docs/clarification.md",
         "docs/evidence-learning.md",
+        "docs/lean.md",
+        "formal/ChangeRisk.lean",
+        "formal/lakefile.toml",
+        "plugins/factory/factory/clarification.py",
+        "plugins/factory/factory/risk.py",
         "plugins/factory/bin/factory",
         "plugins/factory/factory/__init__.py",
         "plugins/factory/factory/__main__.py",
@@ -250,7 +257,12 @@ def inspect_package(
         readme_text = contents["README.md"].decode("utf-8", "strict")
     except UnicodeDecodeError as exc:
         raise SmokeError("README is not valid UTF-8") from exc
-    for guide in ("docs/business-rules.md", "docs/evidence-learning.md"):
+    for guide in (
+        "docs/business-rules.md",
+        "docs/change-risk.md",
+        "docs/clarification.md",
+        "docs/evidence-learning.md",
+    ):
         if f"({guide})" not in readme_text:
             raise SmokeError(f"README links to missing packaged guide: {guide}")
     python_modules = sorted(

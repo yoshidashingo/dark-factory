@@ -1,0 +1,87 @@
+# 変更リスクの扱い
+
+`implement`中にFactoryは、固定したbase commitとレビュー済みgraphに変更候補を重ねてリスクを判定します。
+Pythonだけで静的importを使うプロジェクトでは、base側と候補側の両方の依存関係をたどります。
+ほかの言語のソースやPythonの動的importを検出した場合は依存を正確にたどれないため、固定済み解析に含まれる文書以外の全ファイルを影響範囲に含めます。
+変更数や影響範囲が上限を超える場合、または解析から除外された実行候補がある場合は`unknown`となり、previewに進めません。
+
+この判定は決定的なヒューリスティックで、ソースを実行しません。
+リスクの確率や完全なセキュリティ評価を示すものではなく、このrunで確認できた範囲をまとめます。
+影響範囲に含まれるソースの解析抜粋が途中で切れている場合、Factoryは固定したrevisionから全文を読み直して高リスクの兆候を判定します。
+ファイル数または合計サイズの上限内で全文を読めない場合は、`unknown`で停止します。
+
+## リスク帯と追加条件
+
+| 帯 | 意味 | 追加条件 |
+| --- | --- | --- |
+| `low` | 動作に影響しない文書だけの変更 | リスク専用の承認は不要。既存のstage gateは続く |
+| `medium` | 実行対象を含み、上限内の調査で未解決の欠落や高リスクの兆候が見つからない | 影響する全ファイルに対応付けた受け入れ確認が必要 |
+| `high` | 支払い、認証、DBに関する兆候、または型付き業務ルールなどを検出 | 影響範囲のcheck、`implement`の通常reviewを1件目に含む独立review合計2件のPASS、運用者のrollback承認がpreview前に必要 |
+| `unknown` | 調査上限を超えた、またはgraphや解析範囲の欠落が残る | `high`と同じreview・rollback承認が必要。欠落は承認で免除できず、解消するまでpreviewできない |
+
+判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
+`unknown`は欠落を隠さずに停止する状態です。
+`status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。
+`stop_gate.next_action`にも次の手順を示します。
+
+## 受け入れ確認と影響範囲
+
+`low`以外では、recipeの`category: "acceptance"` checkに`regression_paths`を指定します。
+変更された実行対象と、影響する実行可能な依存ファイルをすべて覆います。
+静的なPythonだけのプロジェクトではbase側と候補側からたどった依存ファイルを対象にします。
+別言語のソースや動的importがある場合は、固定済み解析に含まれる文書以外のファイルすべてを対象にします。
+ファイルパスは完全一致で指定し、globは使えません。
+Factoryは不足や不正な対応付けがあるとpreviewを止めます。
+
+次の例はrecipeのcheck配列に加えるfragmentです。
+実際のコマンドとpathは運用者が対象repository向けに定めます。
+
+```json
+{
+  "id": "checkout-regression",
+  "category": "acceptance",
+  "description": "Checkout acceptance check.",
+  "argv": ["python3", "-I", "tests/test_checkout.py"],
+  "regression_paths": ["src/checkout.py", "src/payments.py"]
+}
+```
+
+たとえば変更が`src/payments.py`にあり、影響範囲に`src/checkout.py`が含まれるなら、両方を対応付けて関連する振る舞いを確かめます。
+`regression_paths`はcheckを選ぶ対応表で、テストの十分性は保証しません。
+recipeが必要なファイルを覆わない場合は、受け入れ確認と正確なパスを見直し、既存のrecipe bindingとstage gateに従って新しいrunでやり直します。
+recipeをrun途中で黙って差し替えることはできません。
+
+previewは対応check IDを固定します。
+`verify`では同じ候補snapshot、image、recipe、risk reportに結び付けて回帰checkを実行します。
+失敗やtimeoutはPASSになりません。
+対象の期待動作をcheckとpath mappingで確認できるよう修正し、候補やrecipeが変わった場合は新しいrunでrisk report、レビュー、承認を取り直します。
+
+## `high`と`unknown`の運用者承認
+
+`implement`の通常reviewを1件目として数え、workerとは別sessionによる独立reviewを合計2件行います。
+両方がrisk reportを確認してPASSした後、運用者が具体的なrollback手順を標準入力から渡して承認します。
+承認とrollback planがそろうまでcandidate branchの作成へ進みません。
+rollback承認は、運用者が明示的に許可した後にだけ実行してください。
+
+```sh
+cat /private/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
+  --repo /path/to/application --run RUN_ID --stage implement --rollback-plan -
+```
+
+rollback planには、戻す対象と操作、復旧後に確かめるhealth/acceptance条件、失敗時の連絡と停止手順を書きます。
+CLIは空欄や短すぎる文、復旧と確認の手順が分かれていない文を拒否しますが、計画の実効性までは判定しません。
+本文は最大8 KiBで、run stateやreceiptに保存せず、digestだけを記録します。
+self-hostのscoped runでは、同じ`--recipe <path> --self-host-grant <absolute-path>`をapproval commandにも付けます。
+
+`unknown`のときはrollback承認をしてもpreviewの停止は解除されません。
+まず`change_risk.omissions`に示された欠落を直し、新しいrunでrisk reportとレビューを作り直してください。
+
+既存のstage順、各stageの独立review、model-data consent、recipe binding、previewとverifyの分離はそのままです。
+Docker previewのnetwork無効、read-only snapshot、non-root制御も変わりません。
+risk reportと承認は現在のimplementation、review、先行stage、report digestに結び付きます。
+根拠が変われば承認はstaleになり、履歴を上書きせず新しいレビューと承認が必要です。
+risk assessmentがない旧implementationは引き続き読めますが、現在のrunとしてpreviewには進めません。
+新しいreceiptはrisk report、regression evidence、承認結果、rollback plan digestを記録します。
+既存のversion 1 receiptは従来のschema/digestとして読めますが、current runのverify/serve証明には使えません。
+risk承認は外部PRやdeployを行わず、任意の既存gateも免除しません。
+詳細は[delivery guide](delivery.md)を参照してください。

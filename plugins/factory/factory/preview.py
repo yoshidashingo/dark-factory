@@ -40,6 +40,8 @@ MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH = 1_024
 MAX_ACCEPTANCE_FORMAT_LENGTH = 128
 MAX_ACCEPTANCE_PROPERTIES = 32
 MAX_ACCEPTANCE_PROPERTY_ID_LENGTH = 64
+MAX_REGRESSION_PATHS_PER_CHECK = 64
+MAX_REGRESSION_PATHS_TOTAL = 512
 MAX_HEALTH_PATH_LENGTH = 2_048
 MAX_REQUEST_PATH_LENGTH = 4_096
 MAX_EVIDENCE_BYTES = 4_096
@@ -102,6 +104,7 @@ _CHECK_KEYS = {
     "acceptance_contract",
     "diagnostic_ids",
     "baseline_mode",
+    "regression_paths",
 }
 _CONTRACT_SHELL_META = frozenset(";&|`$(){}[]!#'\"~%")
 _PRIVATE_KEY_RE = re.compile(
@@ -502,6 +505,44 @@ def _acceptance_contract(value: Any, label: str) -> dict[str, Any]:
     }
 
 
+def _regression_paths(value: Any, label: str) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not 1 <= len(value) <= MAX_REGRESSION_PATHS_PER_CHECK
+    ):
+        raise PreviewError(
+            f"{label} must contain 1 to {MAX_REGRESSION_PATHS_PER_CHECK} exact repository paths"
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    collision_keys: set[str] = set()
+    for index, raw_path in enumerate(value):
+        path = _contract_text(
+            raw_path, f"{label}[{index}]", max_length=MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH
+        )
+        components = path.split("/")
+        collision_key = unicodedata.normalize("NFC", path).casefold()
+        if (
+            not sources._safe_relative_path(path)
+            or sources._is_sensitive_path(path)
+            or path.rsplit("/", 1)[-1].casefold() in {".env.example", ".env.sample", ".env.template"}
+            or len(components) > 32
+            or any(len(component) > 255 for component in components)
+            or any(sources._windows_component_violations(component) for component in components)
+            or any(component.startswith("-") for component in components)
+            or any(char in path for char in "*?[]")
+            or path in seen
+            or collision_key in collision_keys
+        ):
+            raise PreviewError(
+                f"{label}[{index}] must be a unique, safe exact repository path without a glob"
+            )
+        seen.add(path)
+        collision_keys.add(collision_key)
+        normalized.append(path)
+    return sorted(normalized)
+
+
 def normalize_recipe(recipe: Any) -> dict[str, Any]:
     """Validate a recipe and return a stable JSON-ready normalized copy."""
     if not isinstance(recipe, dict) or set(recipe) != _RECIPE_KEYS:
@@ -519,6 +560,7 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         raise PreviewError(f"checks must be a list of at most {MAX_CHECKS} items")
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    regression_path_total = 0
     for index, check in enumerate(raw_checks):
         if not isinstance(check, dict):
             raise PreviewError(f"checks[{index}] must be an object")
@@ -531,6 +573,18 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         category = check["category"]
         if not isinstance(category, str) or category not in _CATEGORIES:
             raise PreviewError(f"checks[{index}].category must be static, acceptance, or red_team")
+        regression_paths = None
+        if "regression_paths" in check:
+            if category != "acceptance":
+                raise PreviewError(
+                    f"checks[{index}].regression_paths is only valid for acceptance checks"
+                )
+            regression_paths = _regression_paths(
+                check["regression_paths"], f"checks[{index}].regression_paths"
+            )
+            regression_path_total += len(regression_paths)
+            if regression_path_total > MAX_REGRESSION_PATHS_TOTAL:
+                raise PreviewError("recipe regression path mappings exceed the total path limit")
         description = _safe_text(
             check["description"], f"checks[{index}].description", max_length=MAX_DESCRIPTION_LENGTH
         )
@@ -598,6 +652,8 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
             normalized_check["diagnostic_ids"] = diagnostic_ids
         if baseline_mode is not None:
             normalized_check["baseline_mode"] = baseline_mode
+        if regression_paths is not None:
+            normalized_check["regression_paths"] = regression_paths
         checks.append(normalized_check)
     return {
         "version": 1,
@@ -1307,10 +1363,41 @@ class PreviewDeployment:
 
     def run_checks(self) -> list[dict[str, Any]]:
         """Run recipe checks in order and return bounded evidence for every check."""
+        return self._run_checks(self.recipe["checks"])
+
+    def run_regression_checks(self, check_ids: list[str]) -> list[dict[str, Any]]:
+        """Rerun only frozen operator acceptance checks selected by their IDs."""
+        if (
+            not isinstance(check_ids, list)
+            or len(check_ids) > MAX_CHECKS
+            or any(
+                not isinstance(identifier, str)
+                or not _CHECK_ID_RE.fullmatch(identifier)
+                for identifier in check_ids
+            )
+            or len(check_ids) != len(set(check_ids))
+        ):
+            raise PreviewError("regression check IDs are invalid")
+        by_id = {item["id"]: item for item in self.recipe["checks"]}
+        selected: list[dict[str, Any]] = []
+        for identifier in check_ids:
+            check = by_id.get(identifier)
+            if (
+                check is None
+                or check.get("category") != "acceptance"
+                or not isinstance(check.get("regression_paths"), list)
+                or not check["regression_paths"]
+            ):
+                raise PreviewError("regression check ID is not mapped by the pinned acceptance recipe")
+            selected.append(check)
+        return self._run_checks(selected)
+
+    def _run_checks(self, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Run an explicit selection of checks from the normalized operator recipe."""
         if self._closed or self.container_id is None:
             raise PreviewError("preview deployment is not running")
         evidence: list[dict[str, Any]] = []
-        for check in self.recipe["checks"]:
+        for check in checks:
             command = [
                 "exec",
                 "--workdir",

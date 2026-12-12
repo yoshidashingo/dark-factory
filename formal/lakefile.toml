@@ -11,4 +11,5 @@ roots = [
   "SelfHostPolicy",
   "StageGate",
   "BusinessRules",
+  "ChangeRisk",
 ]

@@ -159,6 +159,7 @@ def _recipe() -> dict[str, object]:
                 "id": "visible-message",
                 "category": "acceptance",
                 "description": "Check that the requested review message is visible in the page.",
+                "regression_paths": ["index.html"],
                 "argv": [
                     "python3",
                     "-I",

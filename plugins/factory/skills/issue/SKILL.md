@@ -20,3 +20,12 @@ python3 <plugin-root>/bin/factory issue --repo <target-repository> --run <run-id
 Add `--issue-fixture <path>` only for a user-supplied local fixture. To resume, add `--through <stage>`; this executes stages and requires explicit authorization to send bounded stage data to the configured Codex model. Check whether the user has already authorized that transfer; ask only if authorization is absent, and do not ask twice. The first resumable stage is `graph`; preview or later also requires an approved operator-authored `--recipe <path>`. You may draft a recipe only when the user explicitly asks, and must get approval before executing it.
 
 Do not infer or search for a replacement issue if lookup fails. Report whether the issue was bound or the run resumed, the completed stage, and any recorded stop gate. Stop on lookup failure or a blocked gate.
+
+If resuming through requirements pauses for a material clarification, stop the stage loop and present one question with its options and recommendation; the recommended option is listed first. For a conflict, show both cited sources and opposing claims. Accept an option ID or free text. Use the full run-bound commands:
+
+```text
+python3 <plugin-root>/bin/factory clarify show --repo <target-repository> --run <run-id>
+cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --repo <target-repository> --run <run-id> --question <question-id>
+```
+
+The answer command reads stdin, makes no model call, and grants no permissions. For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on both commands. Resume the original target automatically with `python3 <plugin-root>/bin/factory start --repo <target-repository> --run <run-id> --through <original-target> --allow-model-data`, retaining the same recipe and grant flags when applicable and omitting `--issue` because the issue is already bound. After requirements passes independent review, the CLI continues through that authorized target. Minor uncertainties are recorded as assumptions.

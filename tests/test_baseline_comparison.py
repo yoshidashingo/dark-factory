@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import branch, preview, workflow
+from factory import branch, preview, risk, sources, workflow
 from factory.cli import _safe_status
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -75,6 +75,14 @@ def _recipe():
                 "argv": ["python3", "-I", "-B", "-c", "pass"],
                 "baseline_mode": "not_applicable",
             },
+            {
+                "id": "mapped-regression",
+                "category": "acceptance",
+                "description": "Rerun both candidate HTML paths as a regression check.",
+                "argv": ["python3", "-I", "-B", "-c", "pass"],
+                "baseline_mode": "compare",
+                "regression_paths": ["added.html", "index.html"],
+            },
         ],
     }
 
@@ -142,6 +150,18 @@ class _Deployment:
             for item in self.recipe["checks"]
         ]
 
+    def run_regression_checks(self, check_ids):
+        outcomes = self.candidate_results
+        return [
+            {
+                "id": check_id,
+                "passed": outcomes[check_id],
+                "exit_code": 0 if outcomes[check_id] else 1,
+                "timed_out": False,
+            }
+            for check_id in check_ids
+        ]
+
 
 class BaselineComparisonTests(unittest.TestCase):
     def setUp(self):
@@ -173,12 +193,14 @@ class BaselineComparisonTests(unittest.TestCase):
             "candidate-only-pass": True,
             "comparison-absent": False,
             "not-applicable": False,
+            "mapped-regression": True,
         }
         self.baseline_outcomes = {
             "both-pass": True,
             "both-fail": False,
             "baseline-only-pass": True,
             "candidate-only-pass": False,
+            "mapped-regression": True,
         }
         _Deployment.instances = []
         _Deployment.candidate_results = self.candidate_outcomes
@@ -234,16 +256,61 @@ class BaselineComparisonTests(unittest.TestCase):
             "health": {"status": "healthy", "image_id": IMAGE_ID},
             "host_proxy": {"status": "loopback_bind_checked"},
         }
+        _analysis, _graph, implementation = self._risk_chain(
+            edits, pinned["recipe_digest"]
+        )
+        change_risk = implementation["change_risk"]
+        pinned["change_risk_digest"] = risk.change_risk_digest(change_risk)
+        pinned["regression_check_ids"] = risk.required_regression_check_ids(
+            recipe, change_risk
+        )
         return run_id, edits, branch_result, candidate_snapshot, pinned
 
-    def _verify_state(self, run_id, pinned):
+    def _risk_chain(self, edits, recipe_digest):
+        analysis = sources.analyze(self.repo, self.base)
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {
+            "kind": "deterministic_source",
+            "operation": "build_graph",
+        }
+        graph_digest = workflow._canonical_digest(graph)
+        edit_digest = workflow._canonical_digest(edits)
+        change_risk = risk.assess_change_risk(
+            graph,
+            analysis,
+            edits,
+            repo=self.repo,
+            base_revision=self.base,
+            graph_digest=graph_digest,
+            edit_digest=edit_digest,
+            recipe_digest=recipe_digest,
+        )
+        implementation = {
+            "summary": "Synthetic candidate for baseline comparison.",
+            "base_revision": self.base,
+            "graph_digest": graph_digest,
+            "edit_digest": edit_digest,
+            "recipe_digest": recipe_digest,
+            "change_risk": change_risk,
+            "edits": edits,
+            "validation": [],
+        }
+        return analysis, graph, implementation
+
+    def _verify_state(self, run_id, pinned, edits):
+        analysis, graph, implementation = self._risk_chain(
+            edits, pinned["recipe_digest"]
+        )
         return {
             "run_id": run_id,
             "revision": self.base,
             "stages": {
+                "analyze": {"artifact": analysis},
+                "graph": {"artifact": graph},
                 # Verification always follows requirements; this fixture is a
                 # legacy no-business-rule chain, so the artifact is empty.
                 "requirements": {"artifact": {}},
+                "implement": {"artifact": implementation},
                 "preview": {"artifact": pinned},
                 "spec": {"artifact": self._approved_spec()},
             },
@@ -283,7 +350,7 @@ class BaselineComparisonTests(unittest.TestCase):
         )
 
     def test_verify_compares_exact_git_snapshots_and_reports_all_outcomes(self):
-        run_id, _edits, branch_result, candidate_snapshot, pinned = self._candidate()
+        run_id, edits, branch_result, candidate_snapshot, pinned = self._candidate()
         self.assertEqual(branch_result["revision"], self.base)
         candidate_commit = branch_result["commit"]
 
@@ -296,7 +363,7 @@ class BaselineComparisonTests(unittest.TestCase):
         worktree_before = self.git("status", "--porcelain=v1", "-z").stdout
 
         with patch("factory.workflow.preview.deployment", _Deployment):
-            artifact = self.factory._verify(self._verify_state(run_id, pinned))
+            artifact = self.factory._verify(self._verify_state(run_id, pinned, edits))
 
         comparison = artifact["baseline_comparison"]
         by_id = {item["id"]: item for item in comparison["checks"]}
@@ -347,6 +414,7 @@ class BaselineComparisonTests(unittest.TestCase):
         self.assertEqual((self.repo_root / "index.html").read_text(), "dirty-worktree-index\n")
         self.assertEqual((self.repo_root / "README.md").read_text(), "dirty-worktree-readme\n")
 
+        verification_state = self._verify_state(run_id, pinned, edits)
         checks, _coverage = self.factory._check_coverage(
             {"criteria": []},
             self.factory.recipe,
@@ -354,7 +422,7 @@ class BaselineComparisonTests(unittest.TestCase):
             baseline_comparison=comparison,
         )
         passed = self.factory._stage_checks(
-            "verify", {**artifact, "deterministic_checks": checks}, self._verify_state(run_id, pinned)
+            "verify", {**artifact, "deterministic_checks": checks}, verification_state
         )
         self.assertTrue(
             self.factory._valid_baseline_comparison(
@@ -377,10 +445,10 @@ class BaselineComparisonTests(unittest.TestCase):
         self.assertNotIn("stdout", json.dumps(safe_status))
 
     def test_baseline_startup_error_is_unknown_and_does_not_veto_candidate(self):
-        run_id, _edits, _branch_result, _snapshot, pinned = self._candidate()
+        run_id, edits, _branch_result, _snapshot, pinned = self._candidate()
         _Deployment.fail_baseline_startup = True
         with patch("factory.workflow.preview.deployment", _Deployment):
-            artifact = self.factory._verify(self._verify_state(run_id, pinned))
+            artifact = self.factory._verify(self._verify_state(run_id, pinned, edits))
         comparison = artifact["baseline_comparison"]
         self.assertEqual(comparison["status"], "unavailable")
         self.assertEqual(comparison["unavailable_reason"], "startup_unavailable")
@@ -391,6 +459,7 @@ class BaselineComparisonTests(unittest.TestCase):
         )
         self.assertTrue(all(item["status"] == "comparison_unknown" for item in comparison["checks"] if item["mode"] == "compare"))
         self.assertTrue(all(item["passed"] is True for item in artifact["checks"] if item["id"] == "both-pass"))
+        verification_state = self._verify_state(run_id, pinned, edits)
         checks, _coverage = self.factory._check_coverage(
             {"criteria": []}, self.factory.recipe, artifact["checks"], comparison
         )
@@ -419,13 +488,16 @@ class BaselineComparisonTests(unittest.TestCase):
             "repository": "example/repo",
         }
         self.factory.store.bind_issue(run_id, issue)
-        _actual_run_id, _edits, _branch_result, _snapshot, pinned = self._candidate(run_id)
+        _actual_run_id, edits, _branch_result, _snapshot, pinned = self._candidate(run_id)
+        analysis, graph, implementation = self._risk_chain(
+            edits, pinned["recipe_digest"]
+        )
         seed_artifacts = {
-            "analyze": {"fixture": "analysis"},
-            "graph": {"fixture": "graph"},
+            "analyze": analysis,
+            "graph": graph,
             "requirements": {"fixture": "requirements"},
             "spec": self._approved_spec(),
-            "implement": {"fixture": "implementation"},
+            "implement": implementation,
             "preview": pinned,
         }
         for stage in STAGES[:6]:

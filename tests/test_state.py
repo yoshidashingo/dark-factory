@@ -17,7 +17,9 @@ from factory.state import (
     STAGES,
     StateError,
     Store,
+    _digest,
 )
+from factory import risk
 from factory.self_host import issue_digest
 
 
@@ -73,10 +75,60 @@ class StoreTests(unittest.TestCase):
 
     def run_fixture_stage(self, stage, verdict="PASS"):
         worker = f"worker-{stage}"
+
+        def produce(state):
+            artifact = artifact_for(stage, worker)
+            if stage == "spec":
+                artifact.update(
+                    {"recipe_digest": None, "acceptance_mapping_status": "unevaluated"}
+                )
+            elif stage == "implement":
+                graph = state["stages"]["graph"]["artifact"]
+                edits = [{"path": "README.md", "content": "Document the behavior.\n"}]
+                recipe_digest = _digest(None)
+                report = {
+                    "schema_version": 1,
+                    "band": "low",
+                    "reasons": ["inert_document_only"],
+                    "base_revision": state["revision"],
+                    "graph_digest": _digest(graph),
+                    "edit_digest": _digest(edits),
+                    "recipe_digest": recipe_digest,
+                    "changed_paths": ["README.md"],
+                    "affected_paths": ["README.md"],
+                    "omissions": [],
+                    "investigation": {
+                        "initial_reasons": [],
+                        "final_reasons": [],
+                        "reread_paths": [],
+                    },
+                }
+                self.assertTrue(
+                    risk.validate_change_risk(
+                        report,
+                        base_revision=state["revision"],
+                        graph_digest=_digest(graph),
+                        edit_digest=_digest(edits),
+                        recipe_digest=recipe_digest,
+                        changed_paths=["README.md"],
+                    )
+                )
+                artifact.update(
+                    {
+                        "base_revision": state["revision"],
+                        "edits": edits,
+                        "graph_digest": _digest(graph),
+                        "edit_digest": _digest(edits),
+                        "recipe_digest": recipe_digest,
+                        "change_risk": report,
+                    }
+                )
+            return artifact
+
         return self.store.run_stage(
             self.run_id,
             stage,
-            lambda _state: artifact_for(stage, worker),
+            produce,
             lambda _artifact, _state: review_for(stage, verdict, f"reviewer-{stage}"),
         )
 
