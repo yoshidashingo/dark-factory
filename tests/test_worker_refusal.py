@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import issue_intake, sources, workflow
+from factory import cli, issue_intake, sources, workflow
 from factory.sources import Repository
 from factory.state import StateError
 
@@ -335,6 +335,37 @@ class WorkerRefusalTests(unittest.TestCase):
         ]
         self.assertEqual(len(implement_calls), 2)
         self.assert_refusal_feedback(implement_calls[1], "edit_rejected", ("readme.md",))
+
+    def test_control_and_sensitive_edit_refusals_keep_typed_safe_status(self):
+        cases = (
+            (".claude/settings.json", "control_path"),
+            (".agents/skills/helper.md", "control_path"),
+            (".envrc", "sensitive_path"),
+            (".env", "sensitive_path"),
+        )
+        for path, expected_failure in cases:
+            with self.subTest(path=path):
+                factory, run_id = self.factory(
+                    [
+                        self.spec_response(),
+                        self.edit_response(path, content="synthetic local fixture\n"),
+                    ]
+                )
+                factory.run_stage(run_id, "spec")
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "implement")
+
+                status = factory.status(run_id)
+                self.assertEqual(status["stages"]["implement"]["status"], "failed")
+                self.assertEqual(
+                    status["stages"]["implement"]["failure_class"],
+                    expected_failure,
+                )
+                safe = cli._safe_status(status)
+                self.assertEqual(
+                    safe["stages"]["implement"]["failure_class"],
+                    expected_failure,
+                )
 
     def test_git_timeout_during_edit_validation_is_generic_and_has_no_refusal_feedback(self):
         factory, run_id = self.factory(

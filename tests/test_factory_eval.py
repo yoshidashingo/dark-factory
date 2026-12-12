@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "factory_evaluation_cases.json"
 SCRIPT = ROOT / "scripts" / "factory_eval.py"
+CORPUS_RELPATH = Path("tests/fixtures/factory_evaluation_cases.json")
 
 
 def load_evaluator():
@@ -98,6 +103,78 @@ class FactoryEvaluationTests(unittest.TestCase):
         self.assertEqual(report["fixture_baseline"]["score"]["percent"], 100.0)
         self.assertEqual(report["model_observation"]["status"], "not_supplied")
         self.assertIsNone(report["model_observation"]["score"])
+        self.assertEqual(report["corpus_identity"]["pinned"], False)
+        self.assertIsNone(report["corpus_identity"]["source_commit"])
+
+    def test_source_commit_pins_the_exact_default_corpus_blob(self):
+        fixture_bytes = FIXTURE.read_bytes()
+        commit = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = self.evaluator.main(["--source-commit", commit])
+
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            report["corpus_identity"],
+            {
+                "pinned": True,
+                "source_commit": commit,
+                "fixture_path": CORPUS_RELPATH.as_posix(),
+                "fixture_sha256": hashlib.sha256(fixture_bytes).hexdigest(),
+            },
+        )
+        self.assertEqual(report["fixture_baseline"]["score"]["percent"], 100.0)
+
+    def test_custom_cases_are_explicitly_unpinned(self):
+        fixture_bytes = FIXTURE.read_bytes()
+        with tempfile.TemporaryDirectory(prefix="factory-eval-custom-") as temporary:
+            cases_path = Path(temporary) / "custom-cases.json"
+            cases_path.write_bytes(fixture_bytes)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = self.evaluator.main(["--cases", str(cases_path)])
+
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            report["corpus_identity"],
+            {
+                "pinned": False,
+                "source_commit": None,
+                "fixture_path": "custom --cases input",
+                "fixture_sha256": hashlib.sha256(fixture_bytes).hexdigest(),
+            },
+        )
+
+    def test_source_commit_rejects_bad_revision_and_changed_fixture_bytes(self):
+        fixture_bytes = FIXTURE.read_bytes()
+        with tempfile.TemporaryDirectory(prefix="factory-eval-pinned-") as temporary:
+            changed_fixture = Path(temporary) / "factory_evaluation_cases.json"
+            changed_fixture.write_bytes(fixture_bytes + b" ")
+            commit = subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            with patch.object(self.evaluator, "DEFAULT_CASES", changed_fixture):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    bad_revision_result = self.evaluator.main(["--source-commit", "not-a-full-sha"])
+                self.assertEqual(bad_revision_result, 2)
+                self.assertIn("full 40- or 64-character", stderr.getvalue())
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    changed_fixture_result = self.evaluator.main(["--source-commit", commit])
+                self.assertEqual(changed_fixture_result, 2)
+                self.assertIn("does not match the pinned commit blob", stderr.getvalue())
 
     def test_case_path_collisions_and_missing_check_ids_are_rejected(self):
         invalid = copy.deepcopy(self.corpus_document)

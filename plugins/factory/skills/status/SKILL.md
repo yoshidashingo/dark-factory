@@ -7,6 +7,8 @@ description: Show safe status and gate information for a factory run.
 
 Use the status command for a read-only summary of a known run. It reports the run state, stages, attempts, reviews, checks, branch or commit metadata, and a stop gate when present; it does not expose stage artifacts or issue bodies.
 
+When `acceptance_mapping` is present, report its approval and mapping status together with the bounded requirement ID, criterion ID, and configured acceptance check ID rows. A `proposed` mapping from a blocked specification is not approved. An `unavailable` mapping means the saved evidence did not support a validated ID projection.
+
 When `stop_gate.next_action` is present, report that fixed, bounded instruction and the associated risk status. For `change_risk_coverage_unresolved`, review the listed omission paths and resolve the analysis gap; rollback approval cannot waive missing coverage. For a pending rollback approval, use the stdin command only after the user explicitly authorizes that approval. Never expose freeform state text as a next action.
 
 ## Run the CLI

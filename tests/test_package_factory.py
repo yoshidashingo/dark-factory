@@ -19,16 +19,16 @@ def create_fixture_repository(root: Path) -> str:
         ".claude-plugin/marketplace.json": json.dumps({
             "name": "dark-factory",
             "owner": {"name": "Test Maintainers"},
-            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.14.0"}],
+            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": package_factory.VERSION}],
         }),
         "plugins/factory/plugin.json": json.dumps({
             "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
             "name": "factory",
-            "version": "0.14.0",
+            "version": package_factory.VERSION,
             "description": "Test Factory plugin.",
         }),
         "plugins/factory/.claude-plugin/plugin.json": json.dumps({
-            "name": "factory", "version": "0.14.0", "description": "Test Factory plugin."
+            "name": "factory", "version": package_factory.VERSION, "description": "Test Factory plugin."
         }),
         "plugins/factory/bin/factory": "#!/usr/bin/env python3\nprint('factory')\n",
         "README.md": (
@@ -36,6 +36,8 @@ def create_fixture_repository(root: Path) -> str:
             "[Change risk](docs/change-risk.md)\n"
             "[Clarification](docs/clarification.md)\n"
             "[Evidence learning](docs/evidence-learning.md)\n"
+            "[Self-hosting](docs/self-hosting.md)\n"
+            "[Self-host migration](docs/self-host-migration.md)\n"
         ),
         "docs/acceptance.md": "Acceptance\n",
         "docs/business-rules.md": "# Business rules\n",
@@ -45,13 +47,26 @@ def create_fixture_repository(root: Path) -> str:
         "docs/evidence-learning.md": "# Evidence learning\n",
         "docs/verification.md": "Verification\n",
         "docs/lean.md": "Lean\n",
+        "docs/self-hosting.md": "Self-hosting\n",
+        "docs/self-host-migration.md": "Self-host migration\n",
         "formal/OrderInvariant.lean": "theorem t : True := by trivial\n",
         "formal/OrderModel.lean": "theorem t : True := by trivial\n",
         "formal/BusinessRules.lean": "theorem t : True := by trivial\n",
         "formal/ChangeRisk.lean": "theorem t : True := by trivial\n",
-        "formal/lakefile.toml": 'name = "FactoryFormal"\n',
+        "formal/RecipeApproval.lean": "theorem t : True := by trivial\n",
+        "formal/ReviewVerdicts.lean": "theorem t : True := by trivial\n",
+        "formal/SelfHostPolicy.lean": "theorem t : True := by trivial\n",
+        "formal/lakefile.toml": (
+            'name = "FactoryFormal"\n'
+            '[[lean_lib]]\nname = "FactoryFormal"\nroots = [\n'
+            '  "OrderModel", "OrderInvariant", "RecipeApproval", "ReviewVerdicts",\n'
+            '  "SelfHostPolicy", "StageGate", "BusinessRules", "ChangeRisk", "FutureRoot"\n]\n'
+        ),
         "formal/lean-toolchain": "leanprover/lean4:v4.12.0\n",
         "formal/runtime_order_model.py": "VALUE = True\n",
+        "formal/self_host_policy_vectors.json": '{"schema_version": 1}\n',
+        "formal/StageGate.lean": "theorem t : True := by trivial\n",
+        "formal/FutureRoot.lean": "theorem t : True := by trivial\n",
         "tests/test_lean.py": "import unittest\n",
         "plugins/factory/factory/__init__.py": "\n",
         "plugins/factory/factory/__main__.py": "\n",
@@ -82,6 +97,15 @@ def create_fixture_repository(root: Path) -> str:
 
 
 class PackageFactoryTests(unittest.TestCase):
+    def test_rejects_formal_lakefile_that_omits_a_required_root(self):
+        lakefile = (
+            b'[[lean_lib]]\nname = "FactoryFormal"\nroots = ['
+            b'"OrderModel", "OrderInvariant", "RecipeApproval", "ReviewVerdicts", '
+            b'"SelfHostPolicy", "BusinessRules", "ChangeRisk"]\n'
+        )
+        with self.assertRaisesRegex(package_factory.PackageError, "omits mandatory Lean roots.*StageGate"):
+            package_factory._formal_library_paths(lakefile)
+
     def test_builds_reproducible_target_zips_from_committed_blobs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "repo"
@@ -115,7 +139,7 @@ class PackageFactoryTests(unittest.TestCase):
             self.assertEqual(claude.source_commit, commit)
             self.assertEqual(codex.target, "codex")
             self.assertEqual(claude.target, "claude-code")
-            self.assertEqual(codex.version, "0.14.0")
+            self.assertEqual(codex.version, package_factory.VERSION)
             with __import__("zipfile").ZipFile(codex.output) as archive:
                 codex_names = set(archive.namelist())
                 self.assertIn(package_factory.CODEX_PLUGIN, codex_names)
@@ -131,11 +155,18 @@ class PackageFactoryTests(unittest.TestCase):
                 self.assertIn("docs/change-risk.md", codex_names)
                 self.assertIn("docs/clarification.md", codex_names)
                 self.assertIn("docs/evidence-learning.md", codex_names)
+                self.assertIn("docs/self-hosting.md", codex_names)
+                self.assertIn("docs/self-host-migration.md", codex_names)
+                self.assertIn("formal/StageGate.lean", codex_names)
+                self.assertIn("formal/FutureRoot.lean", codex_names)
+                self.assertIn("formal/self_host_policy_vectors.json", codex_names)
                 codex_readme = archive.read("README.md").decode("utf-8")
                 self.assertIn("(docs/business-rules.md)", codex_readme)
                 self.assertIn("(docs/change-risk.md)", codex_readme)
                 self.assertIn("(docs/clarification.md)", codex_readme)
                 self.assertIn("(docs/evidence-learning.md)", codex_readme)
+                self.assertIn("(docs/self-hosting.md)", codex_readme)
+                self.assertIn("(docs/self-host-migration.md)", codex_readme)
             with __import__("zipfile").ZipFile(claude.output) as archive:
                 claude_names = set(archive.namelist())
                 self.assertIn(package_factory.CLAUDE_PLUGIN, claude_names)
@@ -151,11 +182,18 @@ class PackageFactoryTests(unittest.TestCase):
                 self.assertIn("docs/change-risk.md", claude_names)
                 self.assertIn("docs/clarification.md", claude_names)
                 self.assertIn("docs/evidence-learning.md", claude_names)
+                self.assertIn("docs/self-hosting.md", claude_names)
+                self.assertIn("docs/self-host-migration.md", claude_names)
+                self.assertIn("formal/StageGate.lean", claude_names)
+                self.assertIn("formal/FutureRoot.lean", claude_names)
+                self.assertIn("formal/self_host_policy_vectors.json", claude_names)
                 claude_readme = archive.read("README.md").decode("utf-8")
                 self.assertIn("(docs/business-rules.md)", claude_readme)
                 self.assertIn("(docs/change-risk.md)", claude_readme)
                 self.assertIn("(docs/clarification.md)", claude_readme)
                 self.assertIn("(docs/evidence-learning.md)", claude_readme)
+                self.assertIn("(docs/self-hosting.md)", claude_readme)
+                self.assertIn("(docs/self-host-migration.md)", claude_readme)
             self.assertEqual(
                 {name for name in codex_names if name.startswith("plugins/factory/factory/")},
                 {name for name in claude_names if name.startswith("plugins/factory/factory/")},
@@ -214,10 +252,10 @@ class PackageFactoryTests(unittest.TestCase):
             }).encode(),
             package_factory.CLAUDE_MARKETPLACE: json.dumps({
                 "name": "dark-factory", "owner": {"name": "Test"},
-                "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.14.0"}],
+                "plugins": [{"name": "factory", "source": "./plugins/factory", "version": package_factory.VERSION}],
             }).encode(),
             package_factory.CLAUDE_PLUGIN: json.dumps({
-                "name": "factory", "version": "0.14.0", "description": "test",
+                "name": "factory", "version": package_factory.VERSION, "description": "test",
             }).encode(),
         }
         for skill in package_factory.SKILLS:

@@ -18,6 +18,7 @@ from factory.state import (
     StateError,
     Store,
     _digest,
+    spec_acceptance_mapping_projection,
 )
 from factory import risk
 from factory.self_host import issue_digest
@@ -131,6 +132,7 @@ class StoreTests(unittest.TestCase):
             produce,
             lambda _artifact, _state: review_for(stage, verdict, f"reviewer-{stage}"),
         )
+
 
     def test_store_construction_and_invalid_run_creation_do_not_create_state(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -728,6 +730,90 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(child.stdout.strip(), "locked")
         self.run_fixture_stage("analyze")
         self.assertEqual(self.store.get_artifact(self.run_id, "analyze")["stage"], "analyze")
+
+
+class SpecAcceptanceProjectionTests(unittest.TestCase):
+    @staticmethod
+    def values():
+        requirements = {
+            "requirements": [{"id": "REQ-001", "text": "private requirement text"}]
+        }
+        spec = {
+            "recipe_digest": "a" * 64,
+            "acceptance_mapping_status": "evaluated",
+            "configured_acceptance_check_ids": ["acceptance-visible"],
+            "criteria": [
+                {
+                    "id": "AC-001",
+                    "requirement_id": "REQ-001",
+                    "check_ids": ["acceptance-visible"],
+                    "then": "private criterion text",
+                }
+            ],
+        }
+        return requirements, spec
+
+    def test_projection_contains_only_bounded_valid_ids_and_binding_state(self):
+        requirements, spec = self.values()
+        projection = spec_acceptance_mapping_projection(spec, requirements)
+        self.assertEqual(
+            projection,
+            {
+                "mapping_status": "evaluated",
+                "plan_status": "bound",
+                "recipe_digest": "a" * 64,
+                "plan_sha256": _digest(
+                    {
+                        "recipe_digest": "a" * 64,
+                        "acceptance_check_ids": ["acceptance-visible"],
+                        "requirements": [
+                            {
+                                "requirement_id": "REQ-001",
+                                "criterion_id": "AC-001",
+                                "check_ids": ["acceptance-visible"],
+                            }
+                        ],
+                    }
+                ),
+                "acceptance_check_ids": ["acceptance-visible"],
+                "requirements": [
+                    {
+                        "requirement_id": "REQ-001",
+                        "criterion_id": "AC-001",
+                        "check_ids": ["acceptance-visible"],
+                    }
+                ],
+                "unmapped_requirement_ids": [],
+                "unmapped_criterion_ids": [],
+            },
+        )
+        self.assertNotIn("private", str(projection))
+
+    def test_projection_rejects_malformed_long_control_and_unissued_ids(self):
+        requirements, spec = self.values()
+        invalid_specs = []
+        long_id = self.values()[1]
+        long_id["configured_acceptance_check_ids"] = ["a" * 65]
+        invalid_specs.append(long_id)
+        control_id = self.values()[1]
+        control_id["configured_acceptance_check_ids"] = ["valid\u0001id"]
+        invalid_specs.append(control_id)
+        unissued = self.values()[1]
+        unissued["criteria"][0]["check_ids"] = ["other-check"]
+        invalid_specs.append(unissued)
+        malformed_requirement = {"requirements": [{"id": "REQ-00\n"}]}
+        empty_evaluated = self.values()[1]
+        empty_evaluated["configured_acceptance_check_ids"] = []
+        empty_evaluated["criteria"][0]["check_ids"] = []
+        for candidate in invalid_specs:
+            with self.subTest(candidate=candidate):
+                self.assertIsNone(
+                    spec_acceptance_mapping_projection(candidate, requirements)
+                )
+        self.assertIsNone(
+            spec_acceptance_mapping_projection(empty_evaluated, requirements)
+        )
+        self.assertIsNone(spec_acceptance_mapping_projection(spec, malformed_requirement))
 
 
 if __name__ == "__main__":

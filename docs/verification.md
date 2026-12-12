@@ -2,6 +2,72 @@
 
 この文書では、変更前baseline、以前の0.1.0検証、0.12.0の後続検証と先行統合snapshotを分けます。Issueごとの現行ファイル、参照test ID、制限は[Issue別の実装・検査対応](issue-coverage.md)を参照してください。ファイル名やtest IDが載っていることだけでは、test実行・PASS・Issue closeを示しません。
 
+## 0.14.0検証の再確認（2026-12-13 JST）
+
+対象はcommit `aafa26b902f2dd93123e3e6b62ed2f17ebfb4b84`、tree `c4be7c91b4f1b0eb36a412f851348dfea1b9b4f1`です。これは0.14.0の検証記録であり、現行ソース内の0.14.1を検証した結果ではありません。
+
+### テスト
+
+| Python | 結果 |
+|---|---|
+| 3.11.14 | 413件PASS、skip 0件 |
+| 3.12.12 | 413件PASS、skip 0件 |
+| 3.13.14 | 413件PASS、skip 0件 |
+| 3.14.6 | 413件PASS、skip 0件、`ResourceWarning`なし |
+
+4環境でDocker統合とLean/Lake 4.31.0を有効にして実行しました。Python 3.14では`ResourceWarning`をerrorにしました。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory FACTORY_TEST_DOCKER=1 \
+FACTORY_LEAN="<Lean 4.31.0の絶対パス>" \
+<Python 3.11.14 / 3.12.12 / 3.13.14 / 3.14.6> \
+  -B -W error::ResourceWarning -m unittest discover -s tests
+```
+
+### 配布ZIPとCLI smoke
+
+同じcommitからtargetごとに別ディレクトリへ2回生成し、同じtargetのZIP bytesが一致しました。
+
+| Target | ZIP members | SHA-256 | native CLI smoke |
+|---|---:|---|---|
+| Codex | 47 | `79ad70bd9d6873ee0a1c69a634f0aa9dd90f7767d48d871bd57f8b15c276d2fb` | Codex CLI 0.162.1、isolated install PASS |
+| Claude Code | 48 | `12ff8bc647b28b3aa67aefc20340d18497b10af785e8d37c1487197a8f5d4c6f` | Claude Code 2.1.346、isolated install PASS |
+
+各smokeは通信を拒否するsandboxで、target ZIPと同じsource commitを指定して実行しました。temporary homeへの導入後、Codexは29ファイル、Claude Codeは30ファイルについてZIPとのbytes・mode一致、plugin enabled、6 skillsの表示、`factory --help`のexit 0を確認しました。両方で`factory self-host identity`も通り、Python 3.9.6から隔離Python 3.14.6へのfallbackとrunner SHA-256 `75e855e95dca30cfaf9994ce3b5b8417dcf4f8440e2d22129a1be18041f6a37b`を確認しました。
+
+smokeとは別の既存Codex登録では、0.14.0 pluginのsourceとcacheにある30ファイルすべてのbytes・modeが対象Git commitと一致し、plugin enabled、6 skillsをapp-server `skills/list`で確認しました。このsource installの結果をZIP smokeの29-file結果と混同しません。
+
+再現するbuildとsmoke commandは次の形です。ZIP名とSHA-256は上記commitにだけ対応します。
+
+```sh
+CODE_SHA=aafa26b902f2dd93123e3e6b62ed2f17ebfb4b84
+mkdir -p dist/repro-a dist/repro-b
+for target in codex claude-code; do
+  python3.14 scripts/package_factory.py --target "$target" \
+    --source-commit "$CODE_SHA" --output "dist/repro-a/factory-0.14.0-$target.zip"
+  python3.14 scripts/package_factory.py --target "$target" \
+    --source-commit "$CODE_SHA" --output "dist/repro-b/factory-0.14.0-$target.zip"
+  cmp "dist/repro-a/factory-0.14.0-$target.zip" \
+    "dist/repro-b/factory-0.14.0-$target.zip"
+  cmp "dist/repro-a/factory-0.14.0-$target.zip.provenance.json" \
+    "dist/repro-b/factory-0.14.0-$target.zip.provenance.json"
+done
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3.14 scripts/factory_package_smoke.py \
+  --zip dist/repro-b/factory-0.14.0-codex.zip \
+  --target codex --source-commit "$CODE_SHA"
+sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  python3.14 scripts/factory_package_smoke.py \
+  --zip dist/repro-b/factory-0.14.0-claude-code.zip \
+  --target claude-code --source-commit "$CODE_SHA"
+```
+
+### 配布物の範囲制限
+
+当時のhash・provenance・native install結果は各ZIP内のmemberについての整合性を示しますが、READMEの全リンクやLakeの全rootを網羅したことは示しません。対象ZIPをREADMEと`formal/lakefile.toml`に照合すると、両targetで次のリンク先が欠けていました: `docs/evaluation.md`、`docs/issue-coverage.md`、`docs/issue-intake.md`、`docs/local-ci-contract.md`、`docs/operator-tools.md`、`docs/packaging.md`、`docs/release-versioning.md`、`docs/runtime-controls.md`、`docs/self-hosting.md`、`docs/self-host-migration.md`、`docs/source-tools.md`。Lake rootの`formal/RecipeApproval.lean`、`formal/ReviewVerdicts.lean`、`formal/SelfHostPolicy.lean`、`formal/StageGate.lean`と、`formal/self_host_policy_vectors.json`もZIPにありませんでした。したがって0.14.0のZIP smokeはmemberの整合性と導入を確認した範囲に限られ、完全な配布内容の合格根拠には使いません。
+
+この欠落に対応した現行版は0.14.1です。0.14.0のtest・ZIP hash・CLI結果を0.14.1へ転用せず、0.14.1のpackage build、完全性smoke、native CLI installは未検証として扱います。
+
 ## 0.12.0 起動処理の最終検証（2026-12-12 JST）
 
 対象はcommit `2086fe7b256ed5377dc6870a90af2f5c81dc8a85`（tree `45271b3b80b213e6e7f8d4766c6d73c294cebb65`）です。通常の直接コマンドは`status`を含めPython 3.11以上を選び、self-hostは隔離されていない起動を拒否します。後述の検証と同じDocker/LeanコマンドをPython 3.11.14、3.12.12、3.13.14、3.14.6で実行し、各環境348件すべてPASS、skip 0件でした。承認済みrecipeの5項目もすべてPASSしました。

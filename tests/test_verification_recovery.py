@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import io
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import preview, risk, self_host, sources, workflow
+from factory import cli, preview, risk, self_host, sources, workflow
 from factory.agents import AgentTimeoutError
 from factory.sources import Repository
 from factory.state import StateError, Store
@@ -126,6 +129,16 @@ class VerificationRecoveryTests(unittest.TestCase):
         self.preview_artifact = self._preview_artifact()
         self._seed_through_preview()
 
+    def _cli_status(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["status", "--repo", str(self.repo.root), "--run", self.run_id],
+                factory_factory=lambda *_args: self.factory,
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
     def git(self, *args):
         return subprocess.check_output(
             ["git", "-C", str(self.repo_root), *args],
@@ -226,10 +239,23 @@ class VerificationRecoveryTests(unittest.TestCase):
                 "stage": "spec",
                 "recipe_digest": self.factory.recipe_digest,
                 "acceptance_mapping_status": "evaluated",
+                "configured_acceptance_check_ids": [CHECK_ID],
+                "criteria": [
+                    {
+                        "id": "AC-001",
+                        "requirement_id": "REQ-001",
+                        "check_ids": [CHECK_ID],
+                    }
+                ],
             },
             "implement": implementation,
             "preview": self.preview_artifact,
         }
+        artifacts["spec"]["acceptance_plan_sha256"] = (
+            workflow.spec_acceptance_plan_digest(
+                artifacts["spec"], artifacts["requirements"]
+            )
+        )
         for stage, artifact in artifacts.items():
             self.factory.store.run_stage(
                 self.run_id,
@@ -320,6 +346,17 @@ class VerificationRecoveryTests(unittest.TestCase):
                 "check_id": CHECK_ID,
             },
         )
+        code, stdout, stderr = self._cli_status()
+        self.assertEqual(code, 0, stderr)
+        cli_status = json.loads(stdout)["status"]
+        self.assertEqual(
+            cli_status["stop_gate"]["reason"],
+            "verification_candidate_revision_required",
+        )
+        self.assertIn("next_action", cli_status["stop_gate"])
+        self.assertIn("--recover-from <RUN_ID>", cli_status["stop_gate"]["next_action"])
+        self.assertIn("--allow-model-data", cli_status["stop_gate"]["next_action"])
+        self.assertNotIn("factory ", cli_status["stop_gate"]["next_action"])
         new_run = self.factory.new_run(recovery_from=self.run_id)
         after = self.factory.store.load(self.run_id)
         derived = self.factory.store.load(new_run)
@@ -357,6 +394,13 @@ class VerificationRecoveryTests(unittest.TestCase):
         self.assertEqual(status["classification"], "retry_environment")
         self.assertEqual(status["reason_code"], "temporary_environment_failure")
         self.assertEqual(status["failure_class"], "preview_start_failed")
+        code, stdout, stderr = self._cli_status()
+        self.assertEqual(code, 0, stderr)
+        cli_status = json.loads(stdout)["status"]
+        self.assertEqual(cli_status["stop_gate"]["reason"], "verification_retry_environment")
+        self.assertIn("--run <RUN_ID>", cli_status["stop_gate"]["next_action"])
+        self.assertIn("--allow-model-data", cli_status["stop_gate"]["next_action"])
+        self.assertNotIn("factory ", cli_status["stop_gate"]["next_action"])
         self._failed_verify(AgentTimeoutError("synthetic bounded reviewer timeout"))
         status = self.factory.status(self.run_id)["verification_recovery"]
         self.assertEqual(status["classification"], "retry_environment")

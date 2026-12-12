@@ -1,4 +1,6 @@
 import importlib.util
+import contextlib
+import io
 import json
 import os
 import socket
@@ -107,6 +109,86 @@ class RecipeCheckScriptTests(unittest.TestCase):
         self.assertEqual(result["check_ids"], ["python-syntax", "cli-response", "snapshot-boundary"])
 
 
+class IssueTriageScriptTests(unittest.TestCase):
+    def test_fixture_cli_emits_reviewed_candidate_without_repository_writes(self):
+        module = load_script("issue_triage")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = _repository(root / "repo")
+            fixture = root / "issue.json"
+            fixture.write_text(
+                json.dumps(
+                    {
+                        "number": 31,
+                        "title": "Synthetic CLI triage fixture",
+                        "body": "Bounded fixture acceptance text.",
+                        "state": "OPEN",
+                        "url": "https://github.com/example/repo/issues/31",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            class FixtureAgents:
+                def __init__(self, allow_model_data):
+                    if allow_model_data is not True:
+                        raise AssertionError("the CLI must pass its explicit local opt-in")
+                    self.calls = []
+
+                def respond(self, stage, role, instructions, data, schema):
+                    self.calls.append((stage, role, data))
+                    if role == "worker":
+                        return (
+                            {
+                                "decision": "adopt",
+                                "rationale": "The synthetic acceptance text is actionable.",
+                                "reasons": ["bounded fixture evidence"],
+                                "dependencies": [],
+                                "estimate_minutes": 30,
+                                "reconsideration": "Revisit if the synthetic scope changes.",
+                            },
+                            {"session_id": "fixture-worker"},
+                        )
+                    return (
+                        {
+                            "verdict": "PASS",
+                            "decision": "adopt",
+                            "rationale": "The decision follows the fixture text.",
+                        },
+                        {"session_id": "fixture-reviewer"},
+                    )
+
+            fixture_agents = FixtureAgents(True)
+            stdout = io.StringIO()
+            before_head = _git(repo.root, "rev-parse", "HEAD")
+            before_status = _git(repo.root, "status", "--porcelain")
+            with (
+                patch.object(agents, "CodexAgents", return_value=fixture_agents) as constructor,
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = module.main(
+                    [
+                        "triage",
+                        "--repo",
+                        str(repo.root),
+                        "--issue",
+                        "example/repo#31",
+                        "--issue-fixture",
+                        str(fixture),
+                        "--allow-model-data",
+                    ]
+                )
+            result = json.loads(stdout.getvalue())
+            self.assertEqual(code, 0)
+            self.assertEqual(result["candidate_check_id"], "triage-pilot")
+            self.assertEqual((result["decision"], result["status"]), ("adopt", "reviewed"))
+            self.assertEqual([call[1] for call in fixture_agents.calls], ["worker", "reviewer"])
+            self.assertEqual(fixture_agents.calls[0][2]["issue"]["number"], 31)
+            constructor.assert_called_once_with(allow_model_data=True)
+            self.assertEqual(_git(repo.root, "rev-parse", "HEAD"), before_head)
+            self.assertEqual(_git(repo.root, "status", "--porcelain"), before_status)
+            self.assertFalse(repo.state_dir.exists())
+
+
 class DoctorScriptTests(unittest.TestCase):
     def setUp(self):
         self.module = load_script("doctor")
@@ -175,11 +257,25 @@ class DoctorScriptTests(unittest.TestCase):
                 cwd=self.root,
                 runner=runner,
             )
+            repeated_report = self.module.diagnose(
+                path=str(bin_dir),
+                env={"PATH": str(bin_dir), "HOME": str(home)},
+                cwd=self.root,
+                runner=runner,
+            )
+        self.assertEqual(
+            report["checks"]["python"],
+            {
+                "status": "available" if self.module.sys.version_info >= (3, 11) else "unsupported",
+                "version": ".".join(map(str, self.module.sys.version_info[:3])),
+            },
+        )
         self.assertEqual(report["checks"]["git"], {"status": "available", "version": "2.50.1"})
         self.assertEqual(report["checks"]["gh"], {"status": "available", "version": "2.82.1"})
         self.assertEqual(report["checks"]["codex"]["version"], "0.162.1")
         self.assertEqual(report["checks"]["docker"]["status"], "available")
         self.assertEqual(report["checks"]["docker"]["context_kind"], "local_unix")
+        self.assertEqual(repeated_report, report)
         self.assertTrue(any("info" in command for command in commands))
 
     def test_remote_docker_host_is_classified_without_a_daemon_probe(self):

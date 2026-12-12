@@ -32,6 +32,8 @@ from .state import (
     StateError,
     Store,
     _bounded_failure_reference_ids,
+    spec_acceptance_plan_digest,
+    spec_acceptance_mapping_projection,
 )
 from .state import _FEEDBACK_PROVENANCE_CODES, _expected_stop_source
 from . import retry_policy, runtime_profile
@@ -179,6 +181,9 @@ def _status_review(stage: str, review: dict[str, Any]) -> dict[str, Any]:
         "session_id": review["session_id"],
         "feedback_ids": review.get("feedback_ids", []),
     }
+    feedback_status = review.get("feedback_status")
+    if feedback_status in {"identified", "unidentified", "not_applicable"}:
+        result["feedback_status"] = feedback_status
     reason_code = _status_review_reason(stage, review)
     if reason_code is not None:
         result["reason_code"] = reason_code
@@ -287,6 +292,9 @@ def _status_attempt(stage: str, entry: dict[str, Any]) -> dict[str, Any]:
             "emitted_check_ids": list(entry["emitted_check_ids"]),
         }
     )
+    feedback_status = entry.get("feedback_status")
+    if feedback_status in {"identified", "unidentified", "not_applicable"}:
+        result["feedback_status"] = feedback_status
     return result
 
 
@@ -391,6 +399,7 @@ class _PreviewStartupBoundary:
         return self._deployment.__exit__(exc_type, exc, traceback)
 
 SPEC_RECIPE_APPROVAL_STOP_REASON = "approved specification requires a fresh recipe-bound approval"
+SPEC_REVIEW_BLOCKED_STOP_REASON = "spec_review_blocked"
 SPEC_RECIPE_APPROVAL_RECOVERY = (
     "Passed stages are immutable. Start a new run and approve the specification with the configured recipe."
 )
@@ -421,6 +430,37 @@ def _configured_acceptance_checks(recipe: dict[str, Any] | None) -> list[dict[st
         if "regression_paths" in item:
             result[-1]["regression_paths"] = list(item["regression_paths"])
     return result
+
+
+def _validated_acceptance_plan_digest(
+    state: dict[str, Any], recipe: dict[str, Any]
+) -> str:
+    """Bind the reviewed requirement/check map to the exact normalized recipe."""
+    stages = state.get("stages")
+    spec_stage = stages.get("spec") if isinstance(stages, dict) else None
+    requirements_stage = stages.get("requirements") if isinstance(stages, dict) else None
+    spec_artifact = spec_stage.get("artifact") if isinstance(spec_stage, dict) else None
+    requirements_artifact = (
+        requirements_stage.get("artifact")
+        if isinstance(requirements_stage, dict)
+        else None
+    )
+    try:
+        normalized = preview.normalize_recipe(recipe)
+    except preview.PreviewError as exc:
+        raise WorkflowError("Acceptance plan recipe is invalid") from exc
+    recipe_digest = _canonical_digest(normalized)
+    if not isinstance(spec_artifact, dict) or spec_artifact.get("recipe_digest") != recipe_digest:
+        raise WorkflowError("Acceptance plan recipe differs from the approved specification")
+    plan_digest = spec_acceptance_plan_digest(spec_artifact, requirements_artifact)
+    if not isinstance(plan_digest, str) or not _SHA256_RE.fullmatch(plan_digest):
+        raise WorkflowError("Approved specification acceptance plan is invalid")
+    if (
+        "acceptance_plan_sha256" in spec_artifact
+        and spec_artifact.get("acceptance_plan_sha256") != plan_digest
+    ):
+        raise WorkflowError("Approved specification acceptance plan digest is stale")
+    return plan_digest
 
 
 def _approved_input_reference_id_candidates(
@@ -2480,6 +2520,7 @@ def _review_summary(
             "lean": artifact.get("lean"),
             "recipe_digest": artifact.get("recipe_digest"),
             "acceptance_mapping_status": artifact.get("acceptance_mapping_status"),
+            "acceptance_plan_sha256": artifact.get("acceptance_plan_sha256"),
         }
         if isinstance(artifact.get("business_rule_bundle"), dict):
             summary["business_rule_bundle"] = artifact["business_rule_bundle"]
@@ -3483,7 +3524,21 @@ class Factory:
             if record["status"] == "passed":
                 continue
             if record["status"] in {"failed", "blocked"}:
-                if (
+                if stage == "spec" and record["status"] == "blocked":
+                    reason = SPEC_REVIEW_BLOCKED_STOP_REASON
+                elif stage == "verify":
+                    recovery, _evidence = self._verification_recovery_evidence(state)
+                    classification = recovery.get("classification")
+                    reason = (
+                        f"verification_{classification}"
+                        if classification in {
+                            "candidate_revision_required",
+                            "retry_environment",
+                            "unknown",
+                        }
+                        else "verification_unknown"
+                    )
+                elif (
                     record["status"] == "failed"
                     and self.recipe is not None
                     and stage in {"implement", "preview"}
@@ -3491,15 +3546,11 @@ class Factory:
                 ):
                     reason = SPEC_RECIPE_APPROVAL_STOP_REASON
                 else:
-                    reason = (
-                        "independent_review_or_deterministic_gate_blocked"
-                        if record["status"] == "blocked"
-                        else "stage_failed; inspect bounded checks and persisted attempt history"
-                    )
+                    reason = "review_blocked" if record["status"] == "blocked" else "stage_failed"
             elif record["status"] == "running":
-                reason = "stage is currently running under an active lease"
+                reason = "stage_running"
             elif record["status"] == "interrupted":
-                reason = "stage_interrupted; rerun the stage to resume with a recorded attempt"
+                reason = "verification_interrupted" if stage == "verify" else "stage_interrupted"
             elif stage == "requirements" and state["issue"] is None:
                 reason = "issue is not bound"
             elif (
@@ -3534,7 +3585,7 @@ class Factory:
             elif stage == "preview" and self.recipe is None:
                 reason = "operator-authored preview recipe is required"
             else:
-                reason = "waiting for this stage and its independent review"
+                reason = "stage_pending"
             stop_gate = {"stage": stage, "status": record["status"], "reason": reason}
             break
         clarification_state = state.get("clarification")
@@ -3561,6 +3612,7 @@ class Factory:
             "issue": _safe_issue_identity(state["issue"]),
             "stages": stages,
             "stop_gate": stop_gate,
+            "acceptance_mapping": self._status_acceptance_mapping(state),
             "checks": checks,
             "branch": (
                 {"name": preview_artifact.get("branch"), "commit": preview_artifact.get("commit")}
@@ -3629,6 +3681,101 @@ class Factory:
         if "recovery" in state:
             result["recovery"] = state["recovery"]
         return result
+
+    @staticmethod
+    def _status_acceptance_mapping(state: dict[str, Any]) -> dict[str, Any]:
+        """Expose only a validated ID projection from the approved spec or a BLOCK."""
+        stages = state.get("stages")
+        spec_stage = stages.get("spec") if isinstance(stages, dict) else None
+        spec_status = spec_stage.get("status") if isinstance(spec_stage, dict) else None
+        requirements_stage = stages.get("requirements") if isinstance(stages, dict) else None
+        requirements_artifact = (
+            requirements_stage.get("artifact")
+            if isinstance(requirements_stage, dict)
+            else None
+        )
+        if spec_status == "passed" and isinstance(spec_stage, dict):
+            projection = spec_acceptance_mapping_projection(
+                spec_stage.get("artifact"), requirements_artifact
+            )
+            digest = spec_stage.get("artifact_sha256")
+            attempt = spec_stage.get("attempts")
+            if (
+                projection is None
+                or not isinstance(digest, str)
+                or not _SHA256_RE.fullmatch(digest)
+                or type(attempt) is not int
+                or not 1 <= attempt <= MAX_STAGE_ATTEMPTS
+                or (
+                    "acceptance_plan_sha256" in spec_stage.get("artifact", {})
+                    and spec_stage["artifact"].get("acceptance_plan_sha256")
+                    != projection["plan_sha256"]
+                )
+            ):
+                return {
+                    "status": "unavailable",
+                    "approval": "approved",
+                    "mapping_status": "unavailable",
+                    "plan_status": "unavailable",
+                    "reason": "approved_spec_mapping_invalid",
+                }
+            return {
+                "status": "approved" if projection["mapping_status"] == "evaluated" else "unevaluated",
+                "approval": "approved",
+                "attempt": attempt,
+                "artifact_sha256": digest,
+                **projection,
+            }
+        if spec_status == "blocked" and isinstance(spec_stage, dict):
+            history = spec_stage.get("history")
+            latest = history[-1] if isinstance(history, list) and history else None
+            projection = (
+                latest.get("spec_mapping_projection")
+                if isinstance(latest, dict)
+                and latest.get("status") == "blocked"
+                else None
+            )
+            if isinstance(projection, dict):
+                return {
+                    "status": "proposed",
+                    "approval": "not_approved",
+                    "attempt": projection.get("attempt"),
+                    "artifact_sha256": projection.get("artifact_sha256"),
+                    "projection_sha256": projection.get("projection_sha256"),
+                    **{
+                        key: projection[key]
+                        for key in (
+                            "mapping_status",
+                            "plan_status",
+                            "recipe_digest",
+                            "plan_sha256",
+                            "acceptance_check_ids",
+                            "requirements",
+                            "unmapped_requirement_ids",
+                            "unmapped_criterion_ids",
+                        )
+                    },
+                }
+            return {
+                "status": "unavailable",
+                "approval": "not_approved",
+                "mapping_status": "unavailable",
+                "plan_status": "unavailable",
+                "reason": "blocked_spec_mapping_unavailable",
+            }
+        reason = {
+            "pending": "spec_not_completed",
+            "running": "spec_in_progress",
+            "failed": "spec_candidate_unavailable",
+            "interrupted": "spec_candidate_unavailable",
+        }.get(spec_status, "spec_candidate_unavailable")
+        return {
+            "status": "unavailable",
+            "approval": "unavailable",
+            "mapping_status": "unavailable",
+            "plan_status": "unavailable",
+            "reason": reason,
+        }
 
     def _approved_graph(self, run_id: str) -> dict[str, Any]:
         graph = self.store.get_artifact(run_id, "graph")
@@ -4624,6 +4771,9 @@ class Factory:
         }
         if business_rule_bundle is not None:
             artifact["business_rule_bundle"] = business_rule_bundle
+        projection = spec_acceptance_mapping_projection(artifact, requirements)
+        if projection is not None:
+            artifact["acceptance_plan_sha256"] = projection["plan_sha256"]
         _assert_no_obvious_secret(artifact, "Specification artifact")
         return artifact
 
@@ -5177,11 +5327,16 @@ class Factory:
     def _branch_residue_status(self, run_id: str, state: dict[str, Any]) -> dict[str, str]:
         ref = f"refs/heads/factory/{run_id}"
         try:
+            existence = sources.git_run(
+                self.repo.root, "show-ref", "--verify", "--quiet", ref, check=False
+            )
+            if existence.returncode == 1:
+                return {"status": "absent"}
+            if existence.returncode != 0:
+                return {"status": "unavailable"}
             result = sources.git_run(self.repo.root, "show-ref", "--verify", "--hash", ref, check=False)
         except Exception:
             return {"status": "unavailable"}
-        if result.returncode == 1:
-            return {"status": "absent"}
         if result.returncode != 0:
             return {"status": "unavailable"}
         try:
@@ -5278,6 +5433,7 @@ class Factory:
         approval_error = self._spec_recipe_approval_error(state)
         if approval_error is not None:
             raise WorkflowError(approval_error)
+        acceptance_plan_sha256 = _validated_acceptance_plan_digest(state, recipe)
         self._check_self_host(state["revision"], state)
         implementation = state["stages"]["implement"]["artifact"]
         if implementation.get("base_revision") != state["revision"]:
@@ -5447,6 +5603,7 @@ class Factory:
                 "regression_check_ids": regression_check_ids,
                 "recipe": recipe,
                 "recipe_digest": recipe_digest,
+                "acceptance_plan_sha256": acceptance_plan_sha256,
                 "operator_scenario_sha256": (
                     scenario.get("sha256") if isinstance(scenario, dict) else None
                 ),
@@ -6077,6 +6234,10 @@ class Factory:
         self._preview_authentication(run_id, state, pinned, create_key=False)
         recipe = preview.normalize_recipe(self.recipe)
         recipe_digest = _canonical_digest(recipe)
+        acceptance_plan_sha256 = _validated_acceptance_plan_digest(state, recipe)
+        pinned_plan_digest = pinned.get("acceptance_plan_sha256")
+        if pinned_plan_digest is not None and pinned_plan_digest != acceptance_plan_sha256:
+            raise WorkflowError("Verification acceptance plan differs from the reviewed preview")
         self._business_rule_recipe_check_ids(
             business_rule_bundle, recipe, recipe_digest
         )
@@ -6245,6 +6406,7 @@ class Factory:
             "branch": pinned["branch"],
             "commit": pinned["commit"],
             "recipe_digest": recipe_digest,
+            "acceptance_plan_sha256": acceptance_plan_sha256,
             "snapshot_digest": pinned["snapshot_digest"],
             "checks": results,
             "operator_scenario_sha256": (
@@ -7368,13 +7530,10 @@ class Factory:
                     and all(not item["check_ids"] for item in artifact["criteria"])
                 )
             else:
-                criteria_mapped = (
-                    all(
-                        bool(item["check_ids"]) and set(item["check_ids"]).issubset(available)
-                        for item in artifact["criteria"]
-                    )
-                    if available
-                    else all(not item["check_ids"] for item in artifact["criteria"])
+                criteria_mapped = bool(available) and all(
+                    bool(item["check_ids"])
+                    and set(item["check_ids"]).issubset(available)
+                    for item in artifact["criteria"]
                 )
                 mapped = mapping_status == "evaluated" and valid_digest and criteria_mapped
             ids = [item["id"] for item in artifact["criteria"]]
@@ -7532,6 +7691,15 @@ class Factory:
                 )
             return checks
         if stage == "preview":
+            spec_artifact = state["stages"]["spec"]["artifact"]
+            requirements_artifact = state["stages"]["requirements"]["artifact"]
+            expected_plan_digest = spec_acceptance_plan_digest(
+                spec_artifact, requirements_artifact
+            )
+            spec_plan_matches = (
+                "acceptance_plan_sha256" not in spec_artifact
+                or spec_artifact.get("acceptance_plan_sha256") == expected_plan_digest
+            )
             pinned_scenario = state["stages"]["spec"]["artifact"].get(
                 "operator_scenario_sha256"
             )
@@ -7572,6 +7740,13 @@ class Factory:
                     "operator_scenario",
                     scenario_ok,
                     "Separately mounted operator scenario matches its specification digest and passes",
+                ),
+                _check_record(
+                    "acceptance_plan_binding",
+                    isinstance(expected_plan_digest, str)
+                    and spec_plan_matches
+                    and artifact.get("acceptance_plan_sha256") == expected_plan_digest,
+                    "Preview uses the normalized recipe and approved requirement-to-check plan",
                 ),
             ]
             required_bundle = state["stages"]["requirements"]["artifact"].get(
@@ -7624,6 +7799,19 @@ class Factory:
         if stage == "verify":
             checks = list(artifact.get("deterministic_checks", []))
             pinned_preview = state["stages"]["preview"]["artifact"]
+            spec_artifact = state["stages"]["spec"]["artifact"]
+            requirements_artifact = state["stages"]["requirements"]["artifact"]
+            expected_plan_digest = spec_acceptance_plan_digest(
+                spec_artifact, requirements_artifact
+            )
+            spec_plan_matches = (
+                "acceptance_plan_sha256" not in spec_artifact
+                or spec_artifact.get("acceptance_plan_sha256") == expected_plan_digest
+            )
+            preview_plan_matches = (
+                "acceptance_plan_sha256" not in pinned_preview
+                or pinned_preview.get("acceptance_plan_sha256") == expected_plan_digest
+            )
             pinned_scenario = pinned_preview.get("operator_scenario_sha256")
             scenario_results = artifact.get("operator_scenario_checks", [])
             if pinned_scenario is None:
@@ -7647,6 +7835,14 @@ class Factory:
                         artifact.get("recipe_digest")
                         == state["stages"]["preview"]["artifact"].get("recipe_digest"),
                         "Verification used the reviewed normalized recipe",
+                    ),
+                    _check_record(
+                        "acceptance_plan_binding",
+                        isinstance(expected_plan_digest, str)
+                        and spec_plan_matches
+                        and preview_plan_matches
+                        and artifact.get("acceptance_plan_sha256") == expected_plan_digest,
+                        "Verification uses the exact normalized recipe and approved requirement-to-check plan",
                     ),
                     _check_record(
                         "same_snapshot",

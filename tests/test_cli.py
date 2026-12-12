@@ -790,12 +790,134 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("API_KEY", stdout)
         self.assertNotIn("free text with spaces", stdout)
         self.assertNotIn("untrusted check name", stdout)
-
         self.factory.stages["implement"]["review"]["reason_code"] = "unknown reason with secrets"
         code, stdout, _stderr = self.run_cli(["status", "--repo", ".", "--run", RUN_ID])
         self.assertEqual(code, 0)
         review = json.loads(stdout)["status"]["stages"]["implement"]["review"]
         self.assertNotIn("reason_code", review)
+
+    def test_status_whitelists_acceptance_mapping_and_stop_recovery_guidance(self):
+        valid_mapping = {
+            "status": "proposed",
+            "approval": "not_approved",
+            "mapping_status": "evaluated",
+            "plan_status": "bound",
+            "attempt": 1,
+            "artifact_sha256": "a" * 64,
+            "projection_sha256": "b" * 64,
+            "recipe_digest": "c" * 64,
+            "plan_sha256": "d" * 64,
+            "acceptance_check_ids": ["acceptance-visible"],
+            "requirements": [
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-001",
+                    "check_ids": ["acceptance-visible"],
+                }
+            ],
+            "unmapped_requirement_ids": [],
+            "unmapped_criterion_ids": [],
+            "raw_task_text": "PRIVATE TASK TEXT",
+            "command": "PRIVATE COMMAND",
+        }
+        projected = cli._safe_status(
+            {
+                "acceptance_mapping": valid_mapping,
+                "stop_gate": {
+                    "stage": "spec",
+                    "status": "blocked",
+                    "reason": "spec_review_blocked",
+                    "raw_reason": "PRIVATE REASON",
+                },
+            }
+        )
+        mapping = projected["acceptance_mapping"]
+        self.assertEqual(mapping["status"], "proposed")
+        self.assertEqual(mapping["approval"], "not_approved")
+        self.assertNotIn("raw_task_text", mapping)
+        self.assertNotIn("command", mapping)
+        self.assertEqual(projected["stop_gate"]["reason"], "spec_review_blocked")
+        self.assertIn("next_action", projected["stop_gate"])
+        self.assertNotIn("PRIVATE", str(projected))
+        self.assertNotIn("factory ", projected["stop_gate"]["next_action"])
+        self.assertNotIn("--", projected["stop_gate"]["next_action"])
+
+        invalid = dict(valid_mapping)
+        invalid["requirements"] = [
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_ids": ["not-issued"],
+            }
+        ]
+        malformed = cli._safe_status(
+            {
+                "acceptance_mapping": invalid,
+                "stop_gate": {"stage": "verify", "status": "failed", "reason": "secret"},
+            }
+        )
+        self.assertNotIn("acceptance_mapping", malformed)
+        self.assertEqual(malformed["stop_gate"]["reason"], "gate_blocked")
+        self.assertIn("next_action", malformed["stop_gate"])
+
+        malformed_reason = dict(valid_mapping, reason={"private": "unexpected"})
+        reason_status = cli._safe_status({"acceptance_mapping": malformed_reason})
+        self.assertIn("acceptance_mapping", reason_status)
+        self.assertNotIn("reason", reason_status["acceptance_mapping"])
+        self.assertNotIn("unexpected", str(reason_status))
+
+        for reason in (
+            "verification_candidate_revision_required",
+            "verification_retry_environment",
+            "verification_unknown",
+            "verification_interrupted",
+            "stage_failed",
+            "stage_interrupted",
+        ):
+            with self.subTest(reason=reason):
+                result = cli._safe_status(
+                    {
+                        "stop_gate": {
+                            "stage": "verify",
+                            "status": "failed",
+                            "reason": reason,
+                        }
+                    }
+                )
+                self.assertEqual(result["stop_gate"]["reason"], reason)
+                self.assertTrue(result["stop_gate"]["next_action"])
+                self.assertNotIn("factory ", result["stop_gate"]["next_action"])
+                if reason == "verification_candidate_revision_required":
+                    self.assertIn("--recover-from <RUN_ID>", result["stop_gate"]["next_action"])
+                    self.assertIn("--allow-model-data", result["stop_gate"]["next_action"])
+                elif reason == "verification_retry_environment":
+                    self.assertIn("--run <RUN_ID>", result["stop_gate"]["next_action"])
+                    self.assertIn("--allow-model-data", result["stop_gate"]["next_action"])
+
+        legacy_interrupted = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stages": {
+                    "verify": {"status": "interrupted", "attempts": 1},
+                },
+            }
+        )
+        self.assertEqual(
+            legacy_interrupted["stop_gate"]["reason"], "verification_interrupted"
+        )
+        self.assertIn("confirm the prior process has stopped", legacy_interrupted["stop_gate"]["next_action"])
+        self.assertNotIn("--", legacy_interrupted["stop_gate"]["next_action"])
+
+        legacy_failed = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stages": {
+                    "implement": {"status": "failed", "attempts": 1},
+                },
+            }
+        )
+        self.assertEqual(legacy_failed["stop_gate"]["reason"], "stage_failed")
+        self.assertIn("correct the cause", legacy_failed["stop_gate"]["next_action"])
 
     def test_serve_emits_json_lifecycle_status(self):
         with patch("factory.cli.load_recipe", return_value={"version": 1}):

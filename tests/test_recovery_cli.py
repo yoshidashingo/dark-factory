@@ -32,10 +32,13 @@ _ACTIONS = {
         "the new run starts with fresh approvals."
     ),
     "retry_environment": (
-        "Run factory stage verify --repo <PATH> --run <RUN_ID> --allow-model-data; "
-        "the approved candidate, snapshot, recipe, and image remain pinned."
+        "Retry verification with --run <RUN_ID> and --allow-model-data only for a temporary "
+        "environment failure; the approved candidate, snapshot, recipe, and image remain pinned."
     ),
-    "unknown": "Review the saved verification evidence before choosing a retry or a fresh run.",
+    "unknown": (
+        "Review the saved verification evidence and bounded diagnostics; choose an explicit "
+        "retry or a fresh run only after understanding what remains uncertain."
+    ),
 }
 
 

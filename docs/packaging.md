@@ -1,6 +1,6 @@
 # Packaging
 
-`scripts/package_factory.py` creates deterministic target archives from committed Git blobs. The Codex and Claude Code ZIPs use the same committed `factory` Python package, portable `bin/factory` launcher, `formal/BusinessRules.lean` proof source, and six skills. Each archive includes its native marketplace manifest and the shared `plugins/factory/plugin.json` identity file that the isolated launcher fingerprints. Claude Code also receives its native `plugins/factory/.claude-plugin/plugin.json` manifest. The version must agree across both plugin manifests and the Claude Code marketplace entry.
+`scripts/package_factory.py` creates deterministic target archives from committed Git blobs. Both ZIPs include every `docs/*.md` guide linked by `README.md`, every Lean root declared in `formal/lakefile.toml`, the Lean toolchain and project file, and the static support files used by `tests/test_lean.py`. They also include the same committed `factory` Python package, portable `bin/factory` launcher, and six skills. Each archive includes its native marketplace manifest and the shared `plugins/factory/plugin.json` identity file that the isolated launcher fingerprints. Claude Code also receives its native `plugins/factory/.claude-plugin/plugin.json` manifest. The version must agree across both plugin manifests and the Claude Code marketplace entry.
 
 The package command requires `--source-commit` with the full SHA of the clean worktree `HEAD`. It refuses staged, unstaged, or untracked files in package paths. To build an older revision, check it out in a clean worktree first. A build does not read uncommitted files even if they have the same path as committed inputs.
 
@@ -8,10 +8,10 @@ The package command requires `--source-commit` with the full SHA of the clean wo
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.0-codex.zip
+  --output dist/factory-0.14.1-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.0-claude-code.zip
+  --output dist/factory-0.14.1-claude-code.zip
 ```
 
 For each ZIP, the packager writes a detached file named `<zip-name>.provenance.json`. It lists the target, version, source commit, ZIP SHA-256, and each member's path, Git mode, size, and SHA-256. This metadata is an integrity record, not a digital signature.

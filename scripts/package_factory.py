@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unicodedata
 import zipfile
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 TARGETS = ("codex", "claude-code")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
@@ -37,16 +38,30 @@ COMMON_STATIC_PATHS = (
     "docs/evidence-learning.md",
     "docs/verification.md",
     "docs/lean.md",
-    "formal/OrderInvariant.lean",
-    "formal/OrderModel.lean",
-    "formal/BusinessRules.lean",
-    "formal/ChangeRisk.lean",
     "formal/lakefile.toml",
     "formal/lean-toolchain",
     "formal/runtime_order_model.py",
+    "formal/self_host_policy_vectors.json",
     "tests/test_lean.py",
     "plugins/factory/bin/factory",
 )
+FORMAL_TEST_SUPPORT_PATHS = (
+    "formal/runtime_order_model.py",
+    "formal/self_host_policy_vectors.json",
+    "tests/test_lean.py",
+)
+REQUIRED_FORMAL_ROOTS = (
+    "OrderModel",
+    "OrderInvariant",
+    "RecipeApproval",
+    "ReviewVerdicts",
+    "SelfHostPolicy",
+    "StageGate",
+    "BusinessRules",
+    "ChangeRisk",
+)
+_README_DOC_LINK = re.compile(r"\]\((docs/[^)\s?#]+\.md)(?:#[^)]*)?\)")
+_LEAN_ROOT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _INVALID_WINDOWS_CHARS = set('<>:"/\\|?*')
 _RESERVED_DEVICE_STEM = re.compile(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$")
 _FULL_COMMIT = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -89,6 +104,39 @@ class PackageBuild:
     target: str
     version: str
     zip_sha256: str
+
+
+def _readme_doc_paths(readme: bytes) -> tuple[str, ...]:
+    try:
+        text = readme.decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise PackageError("README is not valid UTF-8") from exc
+    paths = tuple(sorted(set(_README_DOC_LINK.findall(text))))
+    _check_paths(paths)
+    return paths
+
+
+def _formal_library_paths(lakefile: bytes) -> tuple[str, ...]:
+    try:
+        config = tomllib.loads(lakefile.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise PackageError("Formal lakefile is not valid UTF-8 TOML") from exc
+    libraries = config.get("lean_lib")
+    if not isinstance(libraries, list) or not libraries:
+        raise PackageError("Formal lakefile must declare at least one Lean library")
+    roots: set[str] = set()
+    for library in libraries:
+        declared = library.get("roots") if isinstance(library, dict) else None
+        if not isinstance(declared, list) or not declared:
+            raise PackageError("Every formal Lean library must declare its roots")
+        for root in declared:
+            if not isinstance(root, str) or not _LEAN_ROOT.fullmatch(root):
+                raise PackageError("Formal lakefile contains an invalid Lean root")
+            roots.add(root)
+    missing_roots = sorted(set(REQUIRED_FORMAL_ROOTS) - roots)
+    if missing_roots:
+        raise PackageError(f"Formal lakefile omits mandatory Lean roots: {missing_roots}")
+    return tuple(sorted(f"formal/{root.replace('.', '/')}.lean" for root in roots))
 
 
 def _windows_path_error(path: str) -> str | None:
@@ -179,6 +227,11 @@ def _resolve_commit(repo_root: Path, requested: str) -> str:
         raise PackageError("Resolved source commit does not match the full requested commit ID")
     if resolved != head:
         raise PackageError("Source commit must equal HEAD; check it out in a clean worktree first")
+    readme = _git(repo_root, "show", f"{resolved}:README.md", binary=True)
+    lakefile = _git(repo_root, "show", f"{resolved}:formal/lakefile.toml", binary=True)
+    assert isinstance(readme, bytes) and isinstance(lakefile, bytes)
+    linked_docs = _readme_doc_paths(readme)
+    formal_roots = _formal_library_paths(lakefile)
     dirty = str(
         _git(
             repo_root,
@@ -190,6 +243,8 @@ def _resolve_commit(repo_root: Path, requested: str) -> str:
             CLAUDE_MARKETPLACE,
             "plugins/factory",
             *COMMON_STATIC_PATHS,
+            *linked_docs,
+            *formal_roots,
         )
     )
     if dirty:
@@ -215,7 +270,13 @@ def _git_tree(repo_root: Path, commit: str) -> dict[str, GitFile]:
     return files
 
 
-def _package_paths(target: str, tree: dict[str, GitFile]) -> tuple[str, ...]:
+def _package_paths(
+    target: str,
+    tree: dict[str, GitFile],
+    *,
+    repo_root: Path,
+    source_commit: str,
+) -> tuple[str, ...]:
     if target not in TARGETS:
         raise PackageError(f"Unsupported target: {target}")
     marketplace = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
@@ -236,11 +297,27 @@ def _package_paths(target: str, tree: dict[str, GitFile]) -> tuple[str, ...]:
         raise PackageError(f"Expected exactly six skills; missing={missing}, extra={extra}")
     if not python_files:
         raise PackageError("The committed Factory Python package is empty")
+    required_inputs = {"README.md", "formal/lakefile.toml"}
+    missing_inputs = sorted(required_inputs - set(tree))
+    if missing_inputs:
+        raise PackageError(f"Required package files are missing from Git: {missing_inputs}")
+    readme = _read_blob(repo_root, source_commit, tree["README.md"])
+    lakefile = _read_blob(repo_root, source_commit, tree["formal/lakefile.toml"])
+    linked_docs = _readme_doc_paths(readme)
+    formal_roots = _formal_library_paths(lakefile)
     # The isolated launcher fingerprints plugin.json on both targets, so the
     # Codex plugin manifest is shared runtime identity metadata. Claude also
     # receives its native .claude-plugin manifest and marketplace separately.
     plugin_manifests = (CODEX_PLUGIN, CLAUDE_PLUGIN) if target == "claude-code" else (CODEX_PLUGIN,)
-    paths = (marketplace, *plugin_manifests, *COMMON_STATIC_PATHS, *python_files, *skill_files)
+    paths = tuple(sorted({
+        marketplace,
+        *plugin_manifests,
+        *COMMON_STATIC_PATHS,
+        *linked_docs,
+        *formal_roots,
+        *python_files,
+        *skill_files,
+    }))
     _check_paths(paths)
     missing = sorted(set(paths) - set(tree))
     if missing:
@@ -382,7 +459,7 @@ def build(
     repo_root = repo_root.resolve()
     source = _resolve_commit(repo_root, source_commit)
     tree = _git_tree(repo_root, source)
-    paths = _package_paths(target, tree)
+    paths = _package_paths(target, tree, repo_root=repo_root, source_commit=source)
     contents = {path: _read_blob(repo_root, source, tree[path]) for path in paths}
     # Check both targets' manifests even though each archive contains only its own.
     for required in (CODEX_MARKETPLACE, CODEX_PLUGIN, CLAUDE_MARKETPLACE, CLAUDE_PLUGIN):

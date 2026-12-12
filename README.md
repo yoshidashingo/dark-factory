@@ -1,6 +1,6 @@
 # dark-factory
 
-dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.0** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
+dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.1** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
 
 外部サービスへのpull request作成やレビュー環境へのdeployは行いません。GitHub連携は指定Issueなどの読み取りに限り、IssueやPRの作成・更新・コメント・closeは行いません。配布用ZIPの作成、検証、tag付け、公開はそれぞれ別の操作です。
 
@@ -113,6 +113,17 @@ python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_
   --recipe /absolute/path/to/preview-recipe.json --ttl-seconds 3600
 ```
 
+仕様の後は`status` JSONの`status.acceptance_mapping`で要求から受入checkまでの対応を確認します。`plan_sha256`は要求・基準・check IDから作るplanのSHA-256で、`plan_status: bound`と合わせて読みます。
+
+| `acceptance_mapping.status` | 読み方と次の対応 |
+| --- | --- |
+| `approved` | 対応が承認済み。`requirements`のREQ→AC→check IDと`plan_sha256`を照合します。 |
+| `proposed` | BLOCKされた仕様の対応案です。`approval: not_approved`の間は受入条件として扱わず、指摘を解消して仕様を再評価します。 |
+| `unevaluated` | 受入checkへの対応が未評価で、planは未確定です。check IDを設定して仕様を再評価します。 |
+| `unavailable` | 対応を確認できません。固定の`reason`と`stop_gate.next_action`を読み、仕様根拠を整えるまで次段階へ進みません。 |
+
+停止時は`stop_gate.reason`が理由、`stop_gate.next_action`が次の操作の案内です。承認が必要な操作は利用者の明示承認を確認します。`next_action`がない場合は操作を推測せず、保存された仕様とstatusを確認します。
+
 ### 業務ルールと evidence prefetch
 
 業務ルールの登録には、review済みfact/ruleと運用者の明示承認が必要です。planの一覧には、fact originと依存pathをすべて`--allowed-path`で渡します。固定caseでは通常の境界値に加え、初期ledgerを持つ拒否caseを検査します。個別の登録、observer recipe、stale時の再承認手順は[業務ルール運用ガイド](docs/business-rules.md)を参照してください。
@@ -160,24 +171,24 @@ python3 -I -S -B plugins/factory/bin/factory self-host receipt \
 
 Scoped runのgrantはcaller-owned regular JSON fileで、対象repositoryとGit common directoryの外に置きます。runner、issue、base、recipe、image、許可pathのdigestを照合します。execution pathと独立verification pathは同じgrantに含められません。詳細は[self-hosting guide](docs/self-hosting.md)と[self-host migration design](docs/self-host-migration.md)を参照してください。
 
-## 0.14.0配布物の作成と検査
+## 0.14.1配布物の作成と検査
 
-`0.14.0` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
+`0.14.1` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.0-codex.zip
+  --output dist/factory-0.14.1-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.0-claude-code.zip
+  --output dist/factory-0.14.1-claude-code.zip
 
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.0-codex.zip --target codex \
+  --zip dist/factory-0.14.1-codex.zip --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.0-claude-code.zip --target claude-code \
+  --zip dist/factory-0.14.1-claude-code.zip --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 ```
 

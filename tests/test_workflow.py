@@ -1,5 +1,6 @@
 import json
 import io
+import contextlib
 import sqlite3
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import workflow
+from factory import cli, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError
@@ -1074,6 +1075,27 @@ class WorkflowTests(unittest.TestCase):
                 {stage: state["stages"][stage]["status"] for stage in STAGES},
                 {stage: "passed" for stage in STAGES},
             )
+            normalized_recipe_digest = workflow._canonical_digest(
+                workflow.preview.normalize_recipe(self.factory.recipe)
+            )
+            spec_artifact = state["stages"]["spec"]["artifact"]
+            preview_artifact = state["stages"]["preview"]["artifact"]
+            verify_artifact = state["stages"]["verify"]["artifact"]
+            acceptance_plan_sha256 = spec_artifact["acceptance_plan_sha256"]
+            self.assertEqual(spec_artifact["recipe_digest"], normalized_recipe_digest)
+            self.assertEqual(preview_artifact["acceptance_plan_sha256"], acceptance_plan_sha256)
+            self.assertEqual(verify_artifact["acceptance_plan_sha256"], acceptance_plan_sha256)
+            self.assertIn(
+                "acceptance_plan_binding",
+                [item["id"] for item in state["checks"]["verify"]],
+            )
+            self.assertTrue(
+                next(
+                    item
+                    for item in state["checks"]["verify"]
+                    if item["id"] == "acceptance_plan_binding"
+                )["passed"]
+            )
             self.assertEqual(len({review["session_id"] for review in state["reviews"].values()}), len(STAGES))
             self.assertEqual(self.git_text("rev-parse", "HEAD"), self.repo.revision)
             branch_record = state["stages"]["preview"]["artifact"]
@@ -1174,6 +1196,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("body_excerpt", status_json)
             self.assertNotIn("Please change the heading", status_json)
             self.assertNotIn("<h1>", status_json)
+            status_mapping = self.factory.status(run_id)["acceptance_mapping"]
+            self.assertEqual(status_mapping["plan_sha256"], acceptance_plan_sha256)
             self.assertEqual(self.factory.query(run_id, "index.html")["revision"], self.repo.revision)
 
             verified_deployments = list(FakeDeployment.instances)
@@ -1299,6 +1323,63 @@ class WorkflowTests(unittest.TestCase):
                 artifact = self.factory.run_stage(run_id, "preview")
             self.assertTrue(orphan.exists())
             self.assertNotEqual(Path(artifact["snapshot_path"]).name, orphan.name)
+
+    def _assert_preview_export_failure_residue(
+        self, *, preserve_candidate_ref: bool, expected_residue: str
+    ):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_implementation(run_id)
+            FakeDeployment.instances = []
+            ref_cleanup = (
+                patch.object(self.factory, "_delete_candidate_ref")
+                if preserve_candidate_ref
+                else contextlib.nullcontext()
+            )
+            with ref_cleanup:
+                with patch.object(
+                    workflow.branch,
+                    "export_snapshot",
+                    side_effect=workflow.branch.BranchError("synthetic fixture export failure"),
+                ):
+                    with self.assertRaisesRegex(StateError, "Stage preview failed"):
+                        self.factory.run_stage(run_id, "preview")
+
+        state_before_status = self.factory.store.load(run_id)
+        self.assertEqual(state_before_status["stages"]["preview"]["status"], "failed")
+        self.assertNotIn("artifact", state_before_status["stages"]["preview"])
+        self.assertEqual(FakeDeployment.instances, [])
+
+        real_status = self.factory.status(run_id)
+        self.assertEqual(real_status["branch_residue"]["status"], expected_residue)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args: self.factory,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        safe_status = json.loads(stdout.getvalue())["status"]
+        self.assertEqual(safe_status["branch_residue"]["status"], expected_residue)
+        self.assertEqual(safe_status["stages"]["preview"]["status"], "failed")
+        self.assertIsNone(safe_status["preview"])
+        self.assertIsNone(safe_status["branch"])
+        self.assertEqual(safe_status["preview_trust"]["external_recipe"], "not_approved")
+        self.assertEqual(safe_status["preview_trust"]["authorization"], "not_approved")
+        self.assertEqual(self.factory.store.load(run_id), state_before_status)
+
+    def test_preview_export_failure_reports_unadopted_branch_without_approval(self):
+        self._assert_preview_export_failure_residue(
+            preserve_candidate_ref=True,
+            expected_residue="unadopted_candidate",
+        )
+
+    def test_preview_export_failure_reports_cleaned_absence_without_approval(self):
+        self._assert_preview_export_failure_residue(
+            preserve_candidate_ref=False,
+            expected_residue="absent",
+        )
 
     def test_deterministic_test_failure_blocks_reviewer_pass_and_retry_reuses_branch(self):
         run_id = self.factory.new_run()

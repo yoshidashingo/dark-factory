@@ -242,6 +242,10 @@ class RecipeApprovalTests(unittest.TestCase):
                     "status": "passed",
                     "artifact": graph,
                 },
+                "requirements": {
+                    "status": "passed",
+                    "artifact": copy.deepcopy(self.requirements),
+                },
                 "spec": {"status": "passed", "artifact": copy.deepcopy(spec_artifact)},
                 "implement": {
                     "status": "passed",
@@ -280,15 +284,57 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(artifact["recipe_digest"], workflow._canonical_digest(expected))
         self.assertEqual(artifact["acceptance_mapping_status"], "evaluated")
         self.assertEqual(artifact["configured_acceptance_check_ids"], ["heading-acceptance"])
+        self.assertEqual(
+            artifact["acceptance_plan_sha256"],
+            workflow.spec_acceptance_plan_digest(artifact, self.requirements),
+        )
         reviewer_call = next(
             call for call in factory.agents.calls
             if call["stage"] == "spec" and call["role"] == "reviewer"
         )
         self.assertEqual(reviewer_call["data"]["artifact"]["recipe_digest"], factory.recipe_digest)
+        self.assertEqual(
+            reviewer_call["data"]["artifact"]["acceptance_plan_sha256"],
+            artifact["acceptance_plan_sha256"],
+        )
         prerequisites = reviewer_call["data"]["prerequisites"]
         self.assertEqual(prerequisites["recipe_digest"], factory.recipe_digest)
         self.assertEqual(prerequisites["acceptance_mapping_status"], "evaluated")
         self.assertEqual(review["verdict"], "PASS")
+
+    def test_plan_digest_recomputes_for_legacy_spec_and_rejects_stale_or_changed_inputs(self):
+        factory = Factory(self.repo, _Agents(), recipe())
+        approved, _review = self.approved_spec(factory)
+        expected = workflow.spec_acceptance_plan_digest(approved, self.requirements)
+        state = self.factory_state()
+        state["stages"]["spec"] = {
+            "status": "passed",
+            "artifact": copy.deepcopy(approved),
+        }
+
+        legacy_spec = state["stages"]["spec"]["artifact"]
+        legacy_spec.pop("acceptance_plan_sha256")
+        self.assertEqual(
+            workflow._validated_acceptance_plan_digest(state, factory.recipe), expected
+        )
+
+        legacy_spec["acceptance_plan_sha256"] = "f" * 64
+        with self.assertRaisesRegex(WorkflowError, "acceptance plan digest is stale"):
+            workflow._validated_acceptance_plan_digest(state, factory.recipe)
+        legacy_spec.pop("acceptance_plan_sha256")
+
+        changed_recipe = recipe()
+        changed_recipe["checks"][1]["acceptance_contract"]["expected_format"] = (
+            "JSON object with a heading"
+        )
+        with self.assertRaisesRegex(WorkflowError, "differs from the approved specification"):
+            workflow._validated_acceptance_plan_digest(state, changed_recipe)
+
+        malformed_spec = copy.deepcopy(legacy_spec)
+        malformed_spec["criteria"][0]["check_ids"] = ["not-configured"]
+        state["stages"]["spec"]["artifact"] = malformed_spec
+        with self.assertRaisesRegex(WorkflowError, "acceptance plan is invalid"):
+            workflow._validated_acceptance_plan_digest(state, factory.recipe)
 
     def test_spec_uses_current_normalized_contract_when_recipe_changes_before_approval(self):
         factory = Factory(self.repo, _Agents(), recipe())
@@ -431,6 +477,8 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(safe["stages"]["spec"]["status"], "passed")
         self.assertEqual(safe["stages"]["preview"]["status"], "passed")
         self.assertEqual(safe["preview"]["health_status"], "healthy")
+        self.assertEqual(safe["acceptance_mapping"]["status"], "unavailable")
+        self.assertEqual(safe["acceptance_mapping"]["approval"], "approved")
 
     def test_optional_recipe_status_read_preserves_a_stored_block_review(self):
         configured = Factory(self.repo, _Agents(), recipe())

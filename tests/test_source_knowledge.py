@@ -121,6 +121,35 @@ class SourceKnowledgeTests(unittest.TestCase):
                     "source_unavailable",
                 )
 
+    def test_source_range_reads_past_two_thousand_bytes_and_reports_bad_bounds(self):
+        late_line = "LATE_RANGE_SENTINEL\n"
+        content = "x" * 2_100 + "\n" + late_line + "last line\n"
+        self.write("src/late.txt", content)
+        self.commit("late source range")
+        repo = Repository(self.root)
+        revision = repo.revision
+        blob = sources.read_pinned_blob(repo, revision, "src/late.txt")
+
+        result = knowledge.source_range(
+            repo,
+            revision,
+            "src/late.txt",
+            2,
+            2,
+            expected_blob=blob["blob"],
+        )
+        self.assertGreater(len("x" * 2_100 + "\n"), 2_000)
+        self.assertEqual(result["content"], late_line)
+        self.assertEqual(result["blob"], blob["blob"])
+
+        for start, end in ((0, 1), (3, 2), (1, 4_002)):
+            with self.subTest(start=start, end=end), self.assertRaises(knowledge.KnowledgeError):
+                knowledge.source_range(repo, revision, "src/late.txt", start, end)
+
+        out_of_bounds = knowledge.source_range(repo, revision, "src/late.txt", 3, 4)
+        self.assertIsNone(out_of_bounds["content"])
+        self.assertEqual(out_of_bounds["omission_reason"], "line_range_out_of_bounds")
+
     def test_symbol_resolution_is_scoped_aliased_and_conservative(self):
         self.write("pkg/helper.py", "def run():\n    return 1\n")
         self.write(

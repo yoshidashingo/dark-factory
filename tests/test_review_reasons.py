@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import io
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from factory import cli, risk, workflow
 from factory.sources import Repository
@@ -45,6 +49,38 @@ class FixedReviewAgent:
                 "feedback_ids": [],
             },
             {"session_id": "review-" + stage},
+        )
+
+
+class EmptyAcceptanceSpecAgent(FixedReviewAgent):
+    def respond(
+        self, stage: str, role: str, instructions: str, data: Any, schema: dict[str, Any]
+    ):
+        if role != "worker":
+            return super().respond(stage, role, instructions, data, schema)
+        self.calls.append((stage, role))
+        requirement_id = data["requirements"]["items"][0]["id"]
+        return (
+            {
+                "summary": "A draft without an acceptance check.",
+                "criteria": [
+                    {
+                        "id": "AC-001",
+                        "requirement_id": requirement_id,
+                        "given": "fixture",
+                        "when": "fixture",
+                        "then": "fixture",
+                        "check_ids": [],
+                    }
+                ],
+                "lean": {
+                    "decision": "not_applicable",
+                    "property": "fixture",
+                    "scope": "fixture",
+                    "rationale": "fixture",
+                },
+            },
+            {"session_id": "spec-worker"},
         )
 
 
@@ -204,6 +240,7 @@ def _seeded_artifact(
             }],
         }
     if stage == "preview":
+        state = factory.store.load(run_id)
         return {
             "branch": "factory/" + run_id,
             "revision": revision,
@@ -211,6 +248,10 @@ def _seeded_artifact(
             "tree": revision,
             "recipe": factory.recipe,
             "recipe_digest": factory.recipe_digest,
+            "acceptance_plan_sha256": workflow.spec_acceptance_plan_digest(
+                state["stages"]["spec"]["artifact"],
+                state["stages"]["requirements"]["artifact"],
+            ),
             "snapshot_manifest": [],
             "snapshot_digest": workflow._canonical_digest([]),
             "health": {"status": "healthy"},
@@ -269,6 +310,15 @@ class ReviewReasonContractTests(unittest.TestCase):
         stage: str,
         artifact: dict[str, Any],
     ):
+        if stage == "preview" and "acceptance_plan_sha256" not in artifact:
+            state = factory.store.load(run_id)
+            artifact = {
+                **artifact,
+                "acceptance_plan_sha256": workflow.spec_acceptance_plan_digest(
+                    state["stages"]["spec"]["artifact"],
+                    state["stages"]["requirements"]["artifact"],
+                ),
+            }
         with self.assertRaisesRegex(StateError, "blocked by review"):
             factory.store.run_stage(
                 run_id,
@@ -286,6 +336,16 @@ class ReviewReasonContractTests(unittest.TestCase):
         self.assertEqual(public["review"]["verdict"], "BLOCK")
         self.assertEqual(agent.calls, [(stage, "reviewer")])
         return persisted, internal, public
+
+    def _cli_status(self, factory: workflow.Factory, run_id: str) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                factory_factory=lambda *_args: factory,
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
 
     def test_wrong_stage_reviewer_reasons_remain_blocked_and_are_classified(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -370,6 +430,48 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(
                 reviewer_state["reviews"]["spec"]["reason_code"], "missing_acceptance_mapping"
             )
+            blocked_entry = reviewer_state["stages"]["spec"]["history"][-1]
+            self.assertNotIn("artifact", reviewer_state["stages"]["spec"])
+            self.assertIn("spec_mapping_projection", blocked_entry)
+            self.assertEqual(
+                set(blocked_entry["spec_mapping_projection"]),
+                {
+                    "schema_version",
+                    "approval",
+                    "attempt",
+                    "artifact_sha256",
+                    "projection_sha256",
+                    "mapping_status",
+                    "plan_status",
+                    "recipe_digest",
+                    "plan_sha256",
+                    "acceptance_check_ids",
+                    "requirements",
+                    "unmapped_requirement_ids",
+                    "unmapped_criterion_ids",
+                },
+            )
+            code, stdout, stderr = self._cli_status(reviewer_factory, reviewer_run)
+            self.assertEqual(code, 0, stderr)
+            cli_status = json.loads(stdout)["status"]
+            mapping = cli_status["acceptance_mapping"]
+            self.assertEqual(mapping["status"], "proposed")
+            self.assertEqual(mapping["approval"], "not_approved")
+            self.assertEqual(mapping["mapping_status"], "evaluated")
+            self.assertEqual(
+                mapping["requirements"],
+                [
+                    {
+                        "requirement_id": "REQ-001",
+                        "criterion_id": "AC-001",
+                        "check_ids": ["acceptance-fixture"],
+                    }
+                ],
+            )
+            self.assertEqual(cli_status["stop_gate"]["reason"], "spec_review_blocked")
+            self.assertIn("next_action", cli_status["stop_gate"])
+            self.assertNotIn("Fixture specification", stdout)
+            self.assertNotIn("Given", stdout)
 
             deterministic_factory, deterministic_agent = self._factory(repo, "PASS", "none")
             deterministic_run = deterministic_factory.new_run()
@@ -391,6 +493,113 @@ class ReviewReasonContractTests(unittest.TestCase):
                 deterministic_state["reviews"]["spec"]["reason_code"],
                 "missing_acceptance_mapping",
             )
+            code, stdout, stderr = self._cli_status(deterministic_factory, deterministic_run)
+            self.assertEqual(code, 0, stderr)
+            mapping = json.loads(stdout)["status"]["acceptance_mapping"]
+            self.assertEqual(mapping["status"], "unavailable")
+            self.assertEqual(mapping["approval"], "not_approved")
+            self.assertEqual(mapping["reason"], "blocked_spec_mapping_unavailable")
+
+    def test_real_cli_status_shows_approved_mapping_before_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            factory, _agent = self._factory(repo, "PASS", "none")
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "spec")
+            self._seed_passed(factory, run_id, "spec", _spec(mapped=True))
+
+            code, stdout, stderr = self._cli_status(factory, run_id)
+
+            self.assertEqual(code, 0, stderr)
+            status = json.loads(stdout)["status"]
+            mapping = status["acceptance_mapping"]
+            self.assertEqual(mapping["status"], "approved")
+            self.assertEqual(mapping["approval"], "approved")
+            self.assertEqual(mapping["mapping_status"], "evaluated")
+            self.assertEqual(mapping["plan_status"], "bound")
+            self.assertEqual(mapping["recipe_digest"], factory.recipe_digest)
+            self.assertEqual(
+                mapping["requirements"],
+                [
+                    {
+                        "requirement_id": "REQ-001",
+                        "criterion_id": "AC-001",
+                        "check_ids": ["acceptance-fixture"],
+                    }
+                ],
+            )
+            self.assertEqual(status["stages"]["verify"]["status"], "pending")
+
+            stale_spec = _spec(mapped=True)
+            stale_spec["acceptance_plan_sha256"] = "f" * 64
+            stale_mapping = workflow.Factory._status_acceptance_mapping(
+                {
+                    "stages": {
+                        "requirements": {"artifact": _requirements()},
+                        "spec": {
+                            "status": "passed",
+                            "attempts": 1,
+                            "artifact": stale_spec,
+                            "artifact_sha256": "a" * 64,
+                        },
+                    }
+                }
+            )
+            self.assertEqual(stale_mapping["status"], "unavailable")
+            self.assertEqual(stale_mapping["reason"], "approved_spec_mapping_invalid")
+
+    def test_empty_configured_acceptance_checks_block_spec_without_bound_status_or_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            agent = EmptyAcceptanceSpecAgent("PASS", "none")
+            invalid_recipe = _recipe()
+            invalid_recipe["checks"] = [
+                item
+                for item in invalid_recipe["checks"]
+                if item["category"] != "acceptance"
+            ]
+            factory = workflow.Factory(repo, agent, invalid_recipe)
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "spec")
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                factory.run_stage(run_id, "spec")
+
+            before_status = factory.store.load(run_id)
+            self.assertEqual(
+                [item["id"] for item in before_status["checks"]["spec"] if not item["passed"]],
+                ["acceptance_test_mapping"],
+            )
+            self.assertEqual(
+                before_status["reviews"]["spec"]["reason_code"],
+                "missing_acceptance_mapping",
+            )
+            self.assertEqual(agent.calls, [("spec", "worker"), ("spec", "reviewer")])
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            cli_status = json.loads(stdout)["status"]
+            mapping = cli_status["acceptance_mapping"]
+            self.assertEqual(mapping["status"], "unavailable")
+            self.assertEqual(mapping["approval"], "not_approved")
+            self.assertEqual(mapping["plan_status"], "unavailable")
+            self.assertEqual(mapping["reason"], "blocked_spec_mapping_unavailable")
+            self.assertEqual(cli_status["stop_gate"]["reason"], "spec_review_blocked")
+            self.assertEqual(factory.store.load(run_id), before_status)
+
+            with (
+                patch.object(workflow.branch, "validate_edits") as validate_edits,
+                patch.object(workflow.branch, "create_review_branch") as create_branch,
+                patch.object(workflow.branch, "export_snapshot") as export_snapshot,
+                patch.object(workflow.preview, "deployment") as deployment,
+            ):
+                with self.assertRaisesRegex(
+                    workflow.WorkflowError,
+                    "Preview recipe must include static, acceptance, and red_team checks",
+                ):
+                    factory._preview(run_id, factory.store.load(run_id))
+            validate_edits.assert_not_called()
+            create_branch.assert_not_called()
+            export_snapshot.assert_not_called()
+            deployment.assert_not_called()
 
     def test_missing_requirement_coverage_is_distinct_from_check_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -556,6 +765,10 @@ class ReviewReasonContractTests(unittest.TestCase):
                 "branch": "factory/" + run_id,
                 "snapshot_manifest": [],
                 "snapshot_digest": workflow._canonical_digest([]),
+                "acceptance_plan_sha256": workflow.spec_acceptance_plan_digest(
+                    state["stages"]["spec"]["artifact"],
+                    state["stages"]["requirements"]["artifact"],
+                ),
                 "health": {"status": "healthy", "image_id": _IMAGE},
                 "host_proxy": {"status": "loopback_bind_checked"},
                 "scoped_delta": implementation["scoped_delta"],

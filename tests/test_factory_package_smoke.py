@@ -14,6 +14,11 @@ from scripts import package_factory
 
 
 TEST_COMMIT = "1" * 40
+_TEST_LAKEFILE = (
+    b'name = "FactoryFormal"\n[[lean_lib]]\nname = "FactoryFormal"\nroots = [\n'
+    b'  "OrderModel", "OrderInvariant", "RecipeApproval", "ReviewVerdicts",\n'
+    b'  "SelfHostPolicy", "StageGate", "BusinessRules", "ChangeRisk", "FutureRoot"\n]\n'
+)
 
 
 def write_test_zip(
@@ -23,6 +28,7 @@ def write_test_zip(
     extra_members: list[tuple[str, bytes]] | None = None,
     duplicate: str | None = None,
     omit: set[str] | None = None,
+    member_overrides: dict[str, bytes] | None = None,
     metadata_overrides: dict[str, object] | None = None,
 ) -> Path:
     marketplace_path = package_factory.CODEX_MARKETPLACE if target == "codex" else package_factory.CLAUDE_MARKETPLACE
@@ -33,18 +39,18 @@ def write_test_zip(
         else {
             "name": "dark-factory",
             "owner": {"name": "Test Maintainers"},
-            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.14.0"}],
+            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": package_factory.VERSION}],
         }
     )
     plugin = (
-        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "factory", "version": "0.14.0", "description": "Test Factory."}
+        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "factory", "version": package_factory.VERSION, "description": "Test Factory."}
         if target == "codex"
-        else {"name": "factory", "version": "0.14.0", "description": "Test Factory."}
+        else {"name": "factory", "version": package_factory.VERSION, "description": "Test Factory."}
     )
     runtime_plugin = {
         "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
         "name": "factory",
-        "version": "0.14.0",
+        "version": package_factory.VERSION,
         "description": "Test Factory.",
     }
     members: dict[str, tuple[bytes, str]] = {
@@ -54,16 +60,32 @@ def write_test_zip(
             b"[Business rules](docs/business-rules.md)\n"
             b"[Change risk](docs/change-risk.md)\n"
             b"[Clarification](docs/clarification.md)\n"
-            b"[Evidence learning](docs/evidence-learning.md)\n",
+            b"[Evidence learning](docs/evidence-learning.md)\n"
+            b"[Self-hosting](docs/self-hosting.md)\n"
+            b"[Self-host migration](docs/self-host-migration.md)\n",
             "100644",
         ),
         "docs/business-rules.md": (b"# Business rules\n", "100644"),
         "docs/change-risk.md": (b"# Change risk\n", "100644"),
         "docs/clarification.md": (b"# Clarification\n", "100644"),
         "docs/evidence-learning.md": (b"# Evidence learning\n", "100644"),
+        "docs/self-hosting.md": (b"# Self-hosting\n", "100644"),
+        "docs/self-host-migration.md": (b"# Self-host migration\n", "100644"),
         "docs/lean.md": (b"# Lean\n", "100644"),
         "formal/ChangeRisk.lean": (b"theorem t : True := by trivial\n", "100644"),
-        "formal/lakefile.toml": (b'name = "FactoryFormal"\n', "100644"),
+        "formal/OrderModel.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/OrderInvariant.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/RecipeApproval.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/ReviewVerdicts.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/SelfHostPolicy.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/BusinessRules.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/StageGate.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/FutureRoot.lean": (b"theorem t : True := by trivial\n", "100644"),
+        "formal/lakefile.toml": (_TEST_LAKEFILE, "100644"),
+        "formal/lean-toolchain": (b"leanprover/lean4:v4.31.0\n", "100644"),
+        "formal/runtime_order_model.py": (b"VALUE = True\n", "100644"),
+        "formal/self_host_policy_vectors.json": (b'{"schema_version":1}\n', "100644"),
+        "tests/test_lean.py": (b"import unittest\n", "100644"),
         "plugins/factory/bin/factory": (b"#!/usr/bin/env python3\nprint('factory')\n", "100755"),
         "plugins/factory/factory/__init__.py": (b"\n", "100644"),
         "plugins/factory/factory/__main__.py": (b"\n", "100644"),
@@ -71,6 +93,10 @@ def write_test_zip(
         "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
     }
     members[package_factory.CODEX_PLUGIN] = (json.dumps(runtime_plugin).encode(), "100644")
+    for name, body in (member_overrides or {}).items():
+        if name not in members:
+            raise AssertionError(f"test override target is not a package member: {name}")
+        members[name] = (body, members[name][1])
     for skill in package_factory.SKILLS:
         members[f"plugins/factory/skills/{skill}/SKILL.md"] = (
             f"---\nname: {skill}\ndescription: test.\n---\n".encode(),
@@ -111,7 +137,7 @@ def write_test_zip(
     metadata: dict[str, object] = {
         "schema_version": 1,
         "target": target,
-        "version": "0.14.0",
+        "version": package_factory.VERSION,
         "source_commit": TEST_COMMIT,
         "zip_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "members": records,
@@ -128,14 +154,14 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 "pluginId": "factory@dark-factory",
                 "name": "factory",
                 "marketplaceName": "dark-factory",
-                "version": "0.14.0",
+                "version": package_factory.VERSION,
                 "enabled": True,
             }],
             "available": [],
         }
         claude_listing = [{
             "id": "factory@dark-factory",
-            "version": "0.14.0",
+            "version": package_factory.VERSION,
             "enabled": True,
             "installPath": "/tmp/claude/factory",
         }]
@@ -159,14 +185,23 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("docs/clarification.md", members)
             self.assertIn("docs/lean.md", members)
             self.assertIn("formal/ChangeRisk.lean", members)
+            self.assertIn("formal/StageGate.lean", members)
+            self.assertIn("formal/FutureRoot.lean", members)
             self.assertIn("formal/lakefile.toml", members)
+            self.assertIn("formal/self_host_policy_vectors.json", members)
+            self.assertIn("formal/runtime_order_model.py", members)
+            self.assertIn("tests/test_lean.py", members)
             self.assertIn("plugins/factory/factory/clarification.py", members)
             self.assertIn("plugins/factory/factory/risk.py", members)
             self.assertIn("docs/evidence-learning.md", members)
+            self.assertIn("docs/self-hosting.md", members)
+            self.assertIn("docs/self-host-migration.md", members)
             self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/change-risk.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/clarification.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/self-hosting.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/self-host-migration.md)", package["contents"]["README.md"].decode("utf-8"))
             destination = Path(temporary) / "extract"
             smoke_module.extract_validated(package, destination)
             self.assertTrue((destination / "plugins/factory/bin/factory").exists())
@@ -174,6 +209,8 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertTrue((destination / "docs/change-risk.md").is_file())
             self.assertTrue((destination / "docs/clarification.md").is_file())
             self.assertTrue((destination / "formal/ChangeRisk.lean").is_file())
+            self.assertTrue((destination / "formal/StageGate.lean").is_file())
+            self.assertTrue((destination / "formal/self_host_policy_vectors.json").is_file())
             self.assertTrue((destination / "plugins/factory/factory/clarification.py").is_file())
             self.assertTrue((destination / "plugins/factory/factory/risk.py").is_file())
             self.assertTrue((destination / "docs/evidence-learning.md").is_file())
@@ -198,14 +235,23 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("docs/clarification.md", names)
             self.assertIn("docs/lean.md", names)
             self.assertIn("formal/ChangeRisk.lean", names)
+            self.assertIn("formal/StageGate.lean", names)
+            self.assertIn("formal/FutureRoot.lean", names)
             self.assertIn("formal/lakefile.toml", names)
+            self.assertIn("formal/self_host_policy_vectors.json", names)
+            self.assertIn("formal/runtime_order_model.py", names)
+            self.assertIn("tests/test_lean.py", names)
             self.assertIn("plugins/factory/factory/clarification.py", names)
             self.assertIn("plugins/factory/factory/risk.py", names)
             self.assertIn("docs/evidence-learning.md", names)
+            self.assertIn("docs/self-hosting.md", names)
+            self.assertIn("docs/self-host-migration.md", names)
             self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/change-risk.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/clarification.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/self-hosting.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/self-host-migration.md)", package["contents"]["README.md"].decode("utf-8"))
 
     def test_rejects_unsafe_and_collision_paths_before_extraction(self):
         cases = [
@@ -245,8 +291,37 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             missing_guide = write_test_zip(
                 root / "missing-guide.zip", omit={"docs/change-risk.md"}
             )
-            with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
+            with self.assertRaisesRegex(smoke_module.SmokeError, "README links to missing packaged guides"):
                 smoke_module.inspect_package(missing_guide, target="codex")
+
+            missing_self_host_guide = write_test_zip(
+                root / "missing-self-host-guide.zip", omit={"docs/self-host-migration.md"}
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "README links to missing packaged guides"):
+                smoke_module.inspect_package(missing_self_host_guide, target="codex")
+
+            missing_stage_gate = write_test_zip(
+                root / "missing-stage-gate.zip", omit={"formal/StageGate.lean"}
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "Lean roots declared"):
+                smoke_module.inspect_package(missing_stage_gate, target="codex")
+
+            missing_mandatory_root = write_test_zip(
+                root / "missing-mandatory-root.zip",
+                member_overrides={
+                    "formal/lakefile.toml": _TEST_LAKEFILE.replace(
+                        b'"SelfHostPolicy", "StageGate", ', b'"SelfHostPolicy", '
+                    )
+                },
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "omits mandatory Lean roots.*StageGate"):
+                smoke_module.inspect_package(missing_mandatory_root, target="codex")
+
+            missing_vectors = write_test_zip(
+                root / "missing-vectors.zip", omit={"formal/self_host_policy_vectors.json"}
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
+                smoke_module.inspect_package(missing_vectors, target="codex")
 
             wrong_target = write_test_zip(
                 root / "wrong-target.zip", metadata_overrides={"target": "claude-code"}

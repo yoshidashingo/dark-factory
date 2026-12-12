@@ -149,6 +149,51 @@ class SourceWorkflowTests(unittest.TestCase):
             edge["evidence"].pop("provenance")
         self.assertEqual(cli._safe_graph_export(explicit_v1, "b" * 32)["graph_schema_version"], 1)
 
+    def test_graph_export_is_stable_after_worktree_and_head_change(self):
+        self.write("app.py", "import lib\nAPP_VALUE = 1\n")
+        self.write("lib.py", "LIB_VALUE = 2\n")
+        self.commit("pinned graph export")
+        repo = Repository(self.root)
+
+        class AcceptingReviewer:
+            def respond(self, stage, role, _instructions, _data, _schema):
+                if role != "reviewer":
+                    raise AssertionError(f"Unexpected {role} call for {stage}")
+                return (
+                    {
+                        "verdict": "PASS",
+                        "evidence": ["The local graph fixture passed review."],
+                        "reason_code": "none",
+                        "feedback_ids": [],
+                    },
+                    {"session_id": f"graph-export-{stage}-review"},
+                )
+
+        factory = workflow.Factory(repo, AcceptingReviewer())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        pinned_revision = factory.store.load(run_id)["revision"]
+        first = factory.export_graph(run_id)
+        first_json = json.dumps(first, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        self.write("app.py", "WORKTREE_GRAPH_EXPORT_CANARY\n")
+        worktree_only = factory.export_graph(run_id)
+        worktree_only_json = json.dumps(
+            worktree_only, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        self.assertEqual(worktree_only_json, first_json)
+        self.write("new.py", "NEW_HEAD_GRAPH_EXPORT_CANARY = True\n")
+        self.commit("advance head after graph export")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), pinned_revision)
+
+        second = factory.export_graph(run_id)
+        second_json = json.dumps(second, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(second_json, first_json)
+        self.assertEqual(second["revision"], pinned_revision)
+        self.assertNotIn("WORKTREE_GRAPH_EXPORT_CANARY", second_json)
+        self.assertNotIn("NEW_HEAD_GRAPH_EXPORT_CANARY", second_json)
+
     def test_analysis_review_validator_reconciles_counts_and_omitted_body_evidence(self):
         self.write("README.md", "safe included content\n")
         self.write(".env", "API_KEY=SECRET_OMITTED_BODY_SENTINEL\n")

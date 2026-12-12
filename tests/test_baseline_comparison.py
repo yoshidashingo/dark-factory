@@ -223,10 +223,37 @@ class BaselineComparisonTests(unittest.TestCase):
         return self.git(*args).stdout.decode("utf-8", "strict").strip()
 
     def _approved_spec(self):
+        acceptance_check_ids = sorted(
+            item["id"]
+            for item in self.factory.recipe["checks"]
+            if item["category"] == "acceptance"
+        )
         return {
-            "criteria": [],
+            "criteria": [
+                {
+                    "id": "AC-001",
+                    "requirement_id": "REQ-001",
+                    "check_ids": acceptance_check_ids,
+                }
+            ],
+            "configured_acceptance_check_ids": acceptance_check_ids,
             "recipe_digest": self.factory.recipe_digest,
             "acceptance_mapping_status": "evaluated",
+        }
+
+    @staticmethod
+    def _requirements_artifact():
+        return {
+            "summary": "Synthetic baseline comparison requirement.",
+            "requirements": [
+                {
+                    "id": "REQ-001",
+                    "text": "Compare the configured acceptance checks.",
+                    "source": "issue",
+                    "evidence_paths": [],
+                }
+            ],
+            "open_questions": [],
         }
 
     def _candidate(self, run_id=RUN_ID):
@@ -309,7 +336,7 @@ class BaselineComparisonTests(unittest.TestCase):
                 "graph": {"artifact": graph},
                 # Verification always follows requirements; this fixture is a
                 # legacy no-business-rule chain, so the artifact is empty.
-                "requirements": {"artifact": {}},
+                "requirements": {"artifact": self._requirements_artifact()},
                 "implement": {"artifact": implementation},
                 "preview": {"artifact": pinned},
                 "spec": {"artifact": self._approved_spec()},
@@ -495,7 +522,7 @@ class BaselineComparisonTests(unittest.TestCase):
         seed_artifacts = {
             "analyze": analysis,
             "graph": graph,
-            "requirements": {"fixture": "requirements"},
+            "requirements": self._requirements_artifact(),
             "spec": self._approved_spec(),
             "implement": implementation,
             "preview": pinned,

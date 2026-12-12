@@ -9,7 +9,15 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory \
   python3 scripts/factory_eval.py
 ```
 
-既定実行は corpus の fixture attempt を採点し、JSON report を stdout に出します。`fixture_baseline` はスコア関数と fixture が一致しているかを示し、100%でも model や実運用の成功を意味しません。`--output <path>` を付けると指定したローカルファイルへ出力できます。
+既定実行はcorpusのfixture attemptを採点し、JSON reportをstdoutに出します。既定実行と任意の`--cases`入力は明示的に`corpus_identity.pinned: false`です。source commitを固定して比較する場合は、完全なcommit IDを渡します。
+
+```sh
+SOURCE_COMMIT="$(git rev-parse HEAD)"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory \
+  python3 scripts/factory_eval.py --source-commit "$SOURCE_COMMIT"
+```
+
+`--source-commit`は既定corpusだけを受け付けます。指定commit内の`tests/fixtures/factory_evaluation_cases.json` blobを読み、作業tree上の既定corpus bytesと完全一致することを確認してから評価します。short SHA、不正commit、blob欠落、fixture変更時は停止します。reportの`corpus_identity`にはpin状態、完全なcommit ID、相対path、fixture bytesのSHA-256を記録します。これはcorpusの識別だけを固定し、モデルや実案件の結果を検証するものではありません。`fixture_baseline`はスコア関数とfixtureが一致しているかを示し、100%でもmodelや実運用の成功を意味しません。`--output <path>`を付けると指定したローカルファイルへ出力できます。
 
 保存済みの結果を比較する場合は `--observations <json>` を指定します。入力はすべての case を含め、`source_kind: "model_observation"`、`run_id`、`provider`、`model` と case ごとの attempt 情報を持ちます。attempt は verdict、artifact digest、reviewer session、check ID と pass/fail を記録します。tool は各期待 verdict、check の存在と結果、BLOCK 後の新しい artifact digest、retry reason、異なる reviewer session を採点します。
 

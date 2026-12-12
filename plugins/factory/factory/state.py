@@ -57,6 +57,9 @@ _FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_SPEC_REQUIREMENT_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
+_SPEC_CRITERION_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
+_SPEC_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 _EVIDENCE_ID_RE = re.compile(r"ev-[0-9a-f]{56}\Z")
@@ -293,6 +296,319 @@ def _json_bytes(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
+def _spec_plan_digest(
+    recipe_digest: str, acceptance_check_ids: list[str], rows: list[dict[str, Any]]
+) -> str:
+    return _digest(
+        {
+            "recipe_digest": recipe_digest,
+            "acceptance_check_ids": acceptance_check_ids,
+            "requirements": rows,
+        }
+    )
+
+
+def spec_acceptance_mapping_projection(
+    spec_artifact: Any, requirements_artifact: Any
+) -> dict[str, Any] | None:
+    """Project only validated REQ -> AC -> operator check IDs from a spec."""
+    if not isinstance(spec_artifact, dict) or not isinstance(requirements_artifact, dict):
+        return None
+    raw_requirements = requirements_artifact.get("requirements")
+    raw_criteria = spec_artifact.get("criteria")
+    raw_checks = spec_artifact.get("configured_acceptance_check_ids")
+    mapping_status = spec_artifact.get("acceptance_mapping_status")
+    recipe_digest = spec_artifact.get("recipe_digest")
+    if (
+        not isinstance(raw_requirements, list)
+        or not 1 <= len(raw_requirements) <= 12
+        or not isinstance(raw_criteria, list)
+        or not 1 <= len(raw_criteria) <= 20
+        or not isinstance(raw_checks, list)
+        or len(raw_checks) > 100
+        or not isinstance(mapping_status, str)
+        or mapping_status not in {"evaluated", "unevaluated"}
+    ):
+        return None
+
+    requirement_ids: list[str] = []
+    for item in raw_requirements:
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(identifier)
+            or identifier in requirement_ids
+        ):
+            return None
+        requirement_ids.append(identifier)
+
+    check_ids: list[str] = []
+    for identifier in raw_checks:
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+            or identifier in check_ids
+        ):
+            return None
+        check_ids.append(identifier)
+    if check_ids != sorted(check_ids):
+        return None
+
+    if mapping_status == "evaluated":
+        if (
+            not isinstance(recipe_digest, str)
+            or not _SHA256_RE.fullmatch(recipe_digest)
+            or not check_ids
+        ):
+            return None
+    elif recipe_digest is not None or check_ids:
+        return None
+
+    rows: list[dict[str, Any]] = []
+    criterion_ids: list[str] = []
+    covered_requirements: set[str] = set()
+    unmapped_criteria: list[str] = []
+    available = set(check_ids)
+    for item in raw_criteria:
+        if not isinstance(item, dict):
+            return None
+        criterion_id = item.get("id")
+        requirement_id = item.get("requirement_id")
+        mapped_checks = item.get("check_ids")
+        if (
+            not isinstance(criterion_id, str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(criterion_id)
+            or criterion_id in criterion_ids
+            or not isinstance(requirement_id, str)
+            or requirement_id not in requirement_ids
+            or not isinstance(mapped_checks, list)
+            or len(mapped_checks) > 100
+        ):
+            return None
+        normalized_checks: list[str] = []
+        for identifier in mapped_checks:
+            if (
+                not isinstance(identifier, str)
+                or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+                or identifier not in available
+                or identifier in normalized_checks
+            ):
+                return None
+            normalized_checks.append(identifier)
+        if mapping_status == "evaluated" and available and not normalized_checks:
+            return None
+        if mapping_status == "unevaluated" and normalized_checks:
+            return None
+        criterion_ids.append(criterion_id)
+        covered_requirements.add(requirement_id)
+        if not normalized_checks:
+            unmapped_criteria.append(criterion_id)
+        rows.append(
+            {
+                "requirement_id": requirement_id,
+                "criterion_id": criterion_id,
+                "check_ids": normalized_checks,
+            }
+        )
+    if not set(requirement_ids).issubset(covered_requirements):
+        return None
+
+    result = {
+        "mapping_status": mapping_status,
+        "plan_status": "bound" if mapping_status == "evaluated" else "not_assessed",
+        "recipe_digest": recipe_digest,
+        "plan_sha256": None,
+        "acceptance_check_ids": check_ids,
+        "requirements": rows,
+        "unmapped_requirement_ids": [],
+        "unmapped_criterion_ids": unmapped_criteria,
+    }
+    if mapping_status == "evaluated":
+        assert isinstance(recipe_digest, str)
+        result["plan_sha256"] = _spec_plan_digest(recipe_digest, check_ids, rows)
+    return result
+
+
+def spec_acceptance_plan_digest(
+    spec_artifact: Any, requirements_artifact: Any
+) -> str | None:
+    """Return the digest of a validated, recipe-bound spec acceptance plan."""
+    projection = spec_acceptance_mapping_projection(
+        spec_artifact, requirements_artifact
+    )
+    if not isinstance(projection, dict) or projection.get("mapping_status") != "evaluated":
+        return None
+    digest = projection.get("plan_sha256")
+    return digest if isinstance(digest, str) and _SHA256_RE.fullmatch(digest) else None
+
+
+def _build_blocked_spec_mapping_projection(
+    artifact: Any,
+    requirements_artifact: Any,
+    review_checks: Any,
+    *,
+    attempt: int,
+    artifact_digest: str,
+) -> dict[str, Any] | None:
+    """Retain a small unapproved ID trace for a BLOCK; never retain its artifact."""
+    projection = spec_acceptance_mapping_projection(artifact, requirements_artifact)
+    if (
+        projection is None
+        or projection["mapping_status"] != "evaluated"
+        or type(attempt) is not int
+        or attempt < 1
+        or not isinstance(artifact_digest, str)
+        or not _SHA256_RE.fullmatch(artifact_digest)
+        or not isinstance(review_checks, list)
+    ):
+        return None
+    by_id: dict[str, bool] = {}
+    for item in review_checks:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not isinstance(item.get("passed"), bool)
+            or item["id"] in by_id
+        ):
+            return None
+        by_id[item["id"]] = item["passed"]
+    required = ["stable_acceptance_ids", "acceptance_test_mapping"]
+    required.extend(
+        f"coverage:{item['id']}"
+        for item in requirements_artifact.get("requirements", [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    )
+    if any(by_id.get(identifier) is not True for identifier in required):
+        return None
+    result = {
+        "schema_version": 1,
+        "approval": "not_approved",
+        "attempt": attempt,
+        "artifact_sha256": artifact_digest,
+        **projection,
+    }
+    result["projection_sha256"] = _digest(result)
+    return result
+
+
+def _validate_blocked_spec_mapping_projection(
+    entry: dict[str, Any], value: Any, requirements_artifact: Any
+) -> None:
+    expected_fields = {
+        "schema_version",
+        "approval",
+        "attempt",
+        "artifact_sha256",
+        "projection_sha256",
+        "mapping_status",
+        "plan_status",
+        "recipe_digest",
+        "plan_sha256",
+        "acceptance_check_ids",
+        "requirements",
+        "unmapped_requirement_ids",
+        "unmapped_criterion_ids",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != expected_fields
+        or value.get("schema_version") != 1
+        or value.get("approval") != "not_approved"
+        or value.get("attempt") != entry.get("attempt")
+        or value.get("artifact_sha256") != entry.get("artifact_sha256")
+        or value.get("mapping_status") != "evaluated"
+        or value.get("plan_status") != "bound"
+        or not isinstance(value.get("recipe_digest"), str)
+        or not _SHA256_RE.fullmatch(value["recipe_digest"])
+        or not isinstance(value.get("plan_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["plan_sha256"])
+        or not isinstance(value.get("projection_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["projection_sha256"])
+    ):
+        raise StateError("Blocked specification mapping projection is invalid")
+    unsigned = dict(value)
+    projection_digest = unsigned.pop("projection_sha256")
+    if _digest(unsigned) != projection_digest:
+        raise StateError("Blocked specification mapping projection digest is invalid")
+    raw_requirements = (
+        requirements_artifact.get("requirements")
+        if isinstance(requirements_artifact, dict)
+        else None
+    )
+    raw_checks = value.get("acceptance_check_ids")
+    raw_rows = value.get("requirements")
+    if (
+        not isinstance(raw_requirements, list)
+        or not 1 <= len(raw_requirements) <= 12
+        or not isinstance(raw_checks, list)
+        or len(raw_checks) > 100
+        or not isinstance(raw_rows, list)
+        or not 1 <= len(raw_rows) <= 20
+    ):
+        raise StateError("Blocked specification mapping projection is unbounded")
+    requirement_ids: list[str] = []
+    for item in raw_requirements:
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(identifier)
+            or identifier in requirement_ids
+        ):
+            raise StateError("Blocked specification mapping requirement IDs are invalid")
+        requirement_ids.append(identifier)
+    check_ids: list[str] = []
+    for identifier in raw_checks:
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+            or identifier in check_ids
+        ):
+            raise StateError("Blocked specification mapping check IDs are invalid")
+        check_ids.append(identifier)
+    if check_ids != sorted(check_ids):
+        raise StateError("Blocked specification mapping check IDs are not canonical")
+    seen_criteria: set[str] = set()
+    covered_requirements: set[str] = set()
+    unmapped_criteria: list[str] = []
+    for item in raw_rows:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"requirement_id", "criterion_id", "check_ids"}
+            or not isinstance(item.get("requirement_id"), str)
+            or item["requirement_id"] not in requirement_ids
+            or not isinstance(item.get("criterion_id"), str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(item["criterion_id"])
+            or item["criterion_id"] in seen_criteria
+            or not isinstance(item.get("check_ids"), list)
+            or len(item["check_ids"]) > 100
+        ):
+            raise StateError("Blocked specification mapping row is invalid")
+        seen_criteria.add(item["criterion_id"])
+        covered_requirements.add(item["requirement_id"])
+        if not item["check_ids"]:
+            unmapped_criteria.append(item["criterion_id"])
+        seen_checks: set[str] = set()
+        for identifier in item["check_ids"]:
+            if (
+                not isinstance(identifier, str)
+                or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+                or identifier not in check_ids
+                or identifier in seen_checks
+            ):
+                raise StateError("Blocked specification mapping row check IDs are invalid")
+            seen_checks.add(identifier)
+        if check_ids and not item["check_ids"]:
+            raise StateError("Blocked specification mapping row omits configured checks")
+    if (
+        not set(requirement_ids).issubset(covered_requirements)
+        or value.get("unmapped_requirement_ids") != []
+        or value.get("unmapped_criterion_ids") != unmapped_criteria
+        or value.get("plan_sha256")
+        != _spec_plan_digest(value["recipe_digest"], check_ids, raw_rows)
+    ):
+        raise StateError("Blocked specification mapping coverage is invalid")
 
 
 def _rollback_plan_digest(value: Any) -> str:
@@ -2069,6 +2385,21 @@ class Store:
                         "type": "ReviewBlocked",
                         "message": "Independent review or deterministic gate blocked this stage",
                     }
+                    if stage == "spec":
+                        requirements_artifact = (
+                            state.get("stages", {}).get("requirements", {}).get("artifact")
+                            if isinstance(state.get("stages", {}).get("requirements"), dict)
+                            else None
+                        )
+                        projection = _build_blocked_spec_mapping_projection(
+                            artifact,
+                            requirements_artifact,
+                            review_state.get("checks"),
+                            attempt=entry["attempt"],
+                            artifact_digest=artifact_digest,
+                        )
+                        if projection is not None:
+                            entry["spec_mapping_projection"] = projection
                 if review_attempt is not None:
                     entry.update(_copy_json(review_attempt))
                 if runtime_records:
@@ -2549,6 +2880,20 @@ class Store:
                 if "runtime" in entry:
                     self._validate_runtime_history(entry["runtime"], stage)
                     allowed_history_keys.add("runtime")
+                if "spec_mapping_projection" in entry:
+                    if stage != "spec" or status != "blocked":
+                        raise StateError(
+                            "Specification mapping projection is only valid on a blocked spec attempt"
+                        )
+                    requirements_artifact = (
+                        stages["requirements"].get("artifact")
+                        if isinstance(stages.get("requirements"), dict)
+                        else None
+                    )
+                    _validate_blocked_spec_mapping_projection(
+                        entry, entry["spec_mapping_projection"], requirements_artifact
+                    )
+                    allowed_history_keys.add("spec_mapping_projection")
                 if set(entry) != allowed_history_keys:
                     raise StateError(f"Invalid attempt history schema for stage {stage}")
             if status == "pending":

@@ -2,8 +2,10 @@ import json
 import os
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from factory import self_host
+from factory import self_host, workflow
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +85,52 @@ class SelfHostPolicyTests(unittest.TestCase):
                 self.assertEqual(self_host.classify_self_host_path(path), "hard_deny")
                 with self.assertRaises(self_host.SelfHostError):
                     self_host._validate_path(path)
+
+    def test_operator_control_files_cannot_be_added_to_a_self_host_grant(self):
+        denied = (
+            ".claude/settings.json",
+            "setup.py",
+            "noxfile.py",
+            "formal/lakefile.lean",
+            ".gitlab-ci.yml",
+        )
+        self.assertEqual(self_host.classify_self_host_path(denied[0]), "hard_deny")
+        for path in denied:
+            with self.subTest(path=path), self.assertRaises(self_host.SelfHostError):
+                self_host._paths([path])
+
+    def test_self_host_receipt_requires_preview_and_verify_to_pass(self):
+        for blocked_stage, blocked_status in (("preview", "failed"), ("verify", "blocked")):
+            with self.subTest(stage=blocked_stage):
+                expected_issue_digest = "b" * 64
+                state = {
+                    "revision": "a" * 40,
+                    "self_host_scope": {"scope": "fixture"},
+                    "issue": {"number": 1, "title": "Fixture", "body": "Local only"},
+                    "stages": {
+                        stage: {"status": "passed"}
+                        for stage in workflow.STAGES
+                    },
+                }
+                state["stages"][blocked_stage]["status"] = blocked_status
+                factory = object.__new__(workflow.Factory)
+                factory._self_host_grant = SimpleNamespace(
+                    issue_sha256=expected_issue_digest
+                )
+                factory.store = SimpleNamespace(load=lambda _run_id: state)
+                factory._scope_record = lambda: {"scope": "fixture"}
+                factory._check_self_host = lambda _revision, _state: None
+                factory._pinned_business_rule_bundle = lambda _state: (None, [])
+
+                with patch(
+                    "factory.workflow.self_host.issue_digest",
+                    return_value=expected_issue_digest,
+                ):
+                    with self.assertRaisesRegex(
+                        workflow.WorkflowError,
+                        "Self-host receipt requires every stage through verify to pass",
+                    ):
+                        factory.self_host_receipt("1" * 32)
 
     def test_nfc_casefold_ignored_characters_and_short_names_protect_controls(self):
         denied = (

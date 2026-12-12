@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path, PurePosixPath
@@ -14,11 +17,13 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ROOT / "tests" / "fixtures" / "factory_evaluation_cases.json"
+DEFAULT_CASES_RELPATH = "tests/fixtures/factory_evaluation_cases.json"
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 MAX_CASES = 100
 MAX_ATTEMPTS = 10
 _FORBIDDEN_PATH_CHARS = set('<>:"\\|?*')
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_FULL_COMMIT_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 _CASE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 _CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
 _RETRY_REASONS = {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
@@ -44,13 +49,17 @@ def _reject_constant(_value: str) -> None:
     raise EvaluationError("JSON contains a non-finite number")
 
 
-def _load_json(path: Path) -> Any:
+def _read_json_bytes(path: Path) -> bytes:
     try:
         raw = path.read_bytes()
     except OSError as exc:
         raise EvaluationError("Could not read evaluation input") from exc
     if len(raw) > MAX_DOCUMENT_BYTES:
         raise EvaluationError("Evaluation input exceeds the size limit")
+    return raw
+
+
+def _decode_json(raw: bytes) -> Any:
     try:
         return json.loads(
             raw.decode("utf-8", "strict"),
@@ -59,6 +68,85 @@ def _load_json(path: Path) -> Any:
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise EvaluationError("Evaluation input is not valid UTF-8 JSON") from exc
+
+
+def _load_json(path: Path) -> Any:
+    return _decode_json(_read_json_bytes(path))
+
+
+def _corpus_bytes_and_identity(
+    cases_path: Path,
+    source_commit: str | None,
+) -> tuple[bytes, dict[str, Any]]:
+    if source_commit is None:
+        raw = _read_json_bytes(cases_path)
+        is_default = cases_path.resolve() == DEFAULT_CASES.resolve()
+        return raw, {
+            "pinned": False,
+            "source_commit": None,
+            "fixture_path": DEFAULT_CASES_RELPATH if is_default else "custom --cases input",
+            "fixture_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    if not _FULL_COMMIT_RE.fullmatch(source_commit):
+        raise EvaluationError("--source-commit must be a full 40- or 64-character commit ID")
+    try:
+        default_path = DEFAULT_CASES.resolve(strict=True)
+        requested_path = cases_path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise EvaluationError("Could not resolve the default evaluation corpus") from exc
+    if requested_path != default_path:
+        raise EvaluationError("--source-commit can pin only the default evaluation corpus")
+
+    git_environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    try:
+        resolved = subprocess.run(
+            [
+                "git", "--no-replace-objects", "-C", str(ROOT),
+                "rev-parse", "--verify", f"{source_commit}^{{commit}}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=10,
+            env=git_environment,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EvaluationError("Git is required to verify --source-commit") from exc
+    commit = resolved.stdout.decode("ascii", "ignore").strip().lower()
+    if resolved.returncode != 0 or commit != source_commit.lower():
+        raise EvaluationError("--source-commit does not resolve to the supplied full commit ID")
+
+    try:
+        blob = subprocess.run(
+            [
+                "git", "--no-replace-objects", "-C", str(ROOT), "cat-file", "blob",
+                f"{commit}:{DEFAULT_CASES_RELPATH}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=10,
+            env=git_environment,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EvaluationError("Git is required to read the pinned evaluation corpus") from exc
+    if blob.returncode != 0:
+        raise EvaluationError("Pinned commit does not contain the default evaluation corpus")
+    if len(blob.stdout) > MAX_DOCUMENT_BYTES:
+        raise EvaluationError("Pinned evaluation corpus exceeds the size limit")
+
+    working_bytes = _read_json_bytes(default_path)
+    if working_bytes != blob.stdout:
+        raise EvaluationError("Working evaluation corpus does not match the pinned commit blob")
+    return blob.stdout, {
+        "pinned": True,
+        "source_commit": commit,
+        "fixture_path": DEFAULT_CASES_RELPATH,
+        "fixture_sha256": hashlib.sha256(blob.stdout).hexdigest(),
+    }
 
 
 def _text(value: Any, label: str, *, maximum: int = 200) -> str:
@@ -444,13 +532,21 @@ def evaluate(corpus_document: Any, observation_document: Any | None = None) -> d
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
+    parser.add_argument(
+        "--source-commit",
+        help="pin the default corpus to a full local Git commit and verify its exact blob bytes",
+    )
     parser.add_argument("--observations", type=Path)
     parser.add_argument("--output", type=Path, help="write the JSON report to this local path")
     args = parser.parse_args(argv)
     try:
-        corpus = _load_json(args.cases)
+        corpus_bytes, corpus_identity = _corpus_bytes_and_identity(
+            args.cases, args.source_commit
+        )
+        corpus = _decode_json(corpus_bytes)
         observations = _load_json(args.observations) if args.observations is not None else None
         report = evaluate(corpus, observations)
+        report["corpus_identity"] = corpus_identity
         output = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
         if args.output is None:
             sys.stdout.write(output)

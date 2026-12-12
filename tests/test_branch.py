@@ -164,6 +164,7 @@ class BranchTests(unittest.TestCase):
             ".claude/settings.json",
             ".claude/agents/helper.md",
             ".claude/commands/review.md",
+            ".agents/skills/helper.md",
             ".CLAUDE/settings.json",
             "CLAUDE.md",
             "CLAUDE.local.md",

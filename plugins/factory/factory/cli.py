@@ -42,13 +42,21 @@ _STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 _MAX_QUERY_EDGES_PER_HIT = 50
 _STOP_REASONS = {
     "independent_review_or_deterministic_gate_blocked": "review_blocked",
+    "review_blocked": "review_blocked",
     "stage_failed; inspect bounded checks and persisted attempt history": "stage_failed",
+    "stage_failed": "stage_failed",
     "issue is not bound": "issue_required",
+    "issue_required": "issue_required",
     "operator-authored preview recipe is required": "recipe_required",
+    "recipe_required": "recipe_required",
     "waiting for this stage and its independent review": "stage_pending",
+    "stage_pending": "stage_pending",
     "stage_interrupted; rerun the stage to resume with a recorded attempt": "stage_interrupted",
+    "stage_interrupted": "stage_interrupted",
     "stage is currently running under an active lease": "stage_running",
+    "stage_running": "stage_running",
     "requirements are waiting for operator clarification": "clarification_required",
+    "clarification_required": "clarification_required",
     "a validated change-risk assessment is required before preview": "change_risk_assessment_required",
     "the change-risk assessment is invalid": "change_risk_assessment_invalid",
     "two independent change-risk reviews are required before approval": "change_risk_review_required",
@@ -56,6 +64,11 @@ _STOP_REASONS = {
     "change-risk approval is stale for the current implement chain": "change_risk_approval_stale",
     "change-risk coverage is unresolved; operator approval cannot waive it": "change_risk_coverage_unresolved",
     "current change-risk approval is required before preview": "change_risk_approval_required",
+    "spec_review_blocked": "spec_review_blocked",
+    "verification_candidate_revision_required": "verification_candidate_revision_required",
+    "verification_retry_environment": "verification_retry_environment",
+    "verification_unknown": "verification_unknown",
+    "verification_interrupted": "verification_interrupted",
 }
 _CHANGE_RISK_NEXT_ACTIONS = {
     "change_risk_assessment_required": (
@@ -85,10 +98,52 @@ _VERIFICATION_RECOVERY_ACTIONS = {
         "the new run starts with fresh approvals."
     ),
     "retry_environment": (
-        "Run factory stage verify --repo <PATH> --run <RUN_ID> --allow-model-data; "
-        "the approved candidate, snapshot, recipe, and image remain pinned."
+        "Retry verification with --run <RUN_ID> and --allow-model-data only for a temporary "
+        "environment failure; the approved candidate, snapshot, recipe, and image remain pinned."
     ),
-    "unknown": "Review the saved verification evidence before choosing a retry or a fresh run.",
+    "unknown": (
+        "Review the saved verification evidence and bounded diagnostics; choose an explicit "
+        "retry or a fresh run only after understanding what remains uncertain."
+    ),
+}
+_STATUS_STOP_ACTIONS = {
+    "spec_review_blocked": (
+        "Review approved REQ to AC coverage and configured acceptance IDs. Ensure the recipe has "
+        "an acceptance check and every criterion maps to it, then explicitly rerun the specification "
+        "for independent review. Proposed rows remain unapproved."
+    ),
+    "verification_interrupted": (
+        "Inspect the saved interruption reason and confirm the prior process has stopped, "
+        "then explicitly rerun verification with the same approved inputs."
+    ),
+    "stage_failed": (
+        "Review the fixed failure class and saved attempt metadata, correct the cause, "
+        "then explicitly rerun this stage with its approved inputs."
+    ),
+    "stage_interrupted": (
+        "Inspect the saved interruption reason and confirm the prior process has stopped, "
+        "then explicitly rerun this stage with its approved inputs."
+    ),
+    "review_blocked": (
+        "Inspect the bounded review reason, feedback IDs, and failed check IDs, address the cause, "
+        "then explicitly rerun this stage for a new review."
+    ),
+    "stage_running": "An active stage lease is recorded; check status again after its owner finishes.",
+    "stage_pending": "Review the prerequisite gate and proceed only when its required inputs and approvals are ready.",
+    "verification_unknown": (
+        "Review the bounded verification diagnostics and saved attempt metadata before choosing "
+        "a retry or a fresh run."
+    ),
+    "gate_blocked": (
+        "Review the read-only status, bounded check IDs, and approval state; choose an explicit "
+        "next step only after the blocking gate is understood."
+    ),
+    "issue_required": "Bind and independently review the required issue before starting requirements.",
+    "recipe_required": "Supply an operator-authored recipe before starting preview or later.",
+    "fresh_spec_approval_required": (
+        "Start a new run and approve the specification with the configured normalized recipe."
+    ),
+    "clarification_required": "Review the saved question and provide an explicit answer before resuming requirements.",
 }
 
 
@@ -764,6 +819,180 @@ def _safe_verification_recovery(value: Any) -> dict[str, Any] | None:
     return result
 
 
+def _safe_acceptance_mapping(value: Any) -> dict[str, Any] | None:
+    """Whitelist the bounded public REQ -> AC -> acceptance check projection."""
+    if not isinstance(value, dict):
+        return None
+    status = value.get("status")
+    approval = value.get("approval")
+    mapping_status = value.get("mapping_status")
+    plan_status = value.get("plan_status")
+    allowed_status = {"approved", "proposed", "unevaluated", "unavailable"}
+    allowed_approval = {"approved", "not_approved", "unavailable"}
+    allowed_mapping = {"evaluated", "unevaluated", "unavailable"}
+    allowed_plan = {"bound", "not_assessed", "unavailable"}
+    if (
+        not isinstance(status, str)
+        or status not in allowed_status
+        or not isinstance(approval, str)
+        or approval not in allowed_approval
+        or not isinstance(mapping_status, str)
+        or mapping_status not in allowed_mapping
+        or not isinstance(plan_status, str)
+        or plan_status not in allowed_plan
+    ):
+        return None
+    result: dict[str, Any] = {
+        "status": status,
+        "approval": approval,
+        "mapping_status": mapping_status,
+        "plan_status": plan_status,
+    }
+    reason = value.get("reason")
+    if isinstance(reason, str) and reason in {
+        "approved_spec_mapping_invalid",
+        "blocked_spec_mapping_unavailable",
+        "spec_not_completed",
+        "spec_in_progress",
+        "spec_candidate_unavailable",
+    }:
+        result["reason"] = reason
+    if status == "unavailable":
+        if set(result) - {"status", "approval", "mapping_status", "plan_status", "reason"}:
+            return None
+        return result
+    attempt = value.get("attempt")
+    artifact_digest = value.get("artifact_sha256")
+    recipe_digest = value.get("recipe_digest")
+    plan_digest = value.get("plan_sha256")
+    if (
+        type(attempt) is not int
+        or not 1 <= attempt <= MAX_STAGE_ATTEMPTS
+        or not isinstance(artifact_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", artifact_digest)
+        or (
+            recipe_digest is not None
+            and (
+                not isinstance(recipe_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", recipe_digest)
+            )
+        )
+        or (
+            plan_digest is not None
+            and (
+                not isinstance(plan_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", plan_digest)
+            )
+        )
+    ):
+        return None
+    if status == "proposed":
+        projection_digest = value.get("projection_sha256")
+        if not isinstance(projection_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", projection_digest
+        ):
+            return None
+        result["projection_sha256"] = projection_digest
+    check_ids = value.get("acceptance_check_ids")
+    rows = value.get("requirements")
+    unmapped_requirements = value.get("unmapped_requirement_ids")
+    unmapped_criteria = value.get("unmapped_criterion_ids")
+    if (
+        not isinstance(check_ids, list)
+        or len(check_ids) > 100
+        or not isinstance(rows, list)
+        or not 1 <= len(rows) <= 20
+        or not isinstance(unmapped_requirements, list)
+        or len(unmapped_requirements) > 12
+        or not isinstance(unmapped_criteria, list)
+        or len(unmapped_criteria) > 20
+    ):
+        return None
+    if any(
+        not isinstance(identifier, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", identifier)
+        for identifier in check_ids
+    ) or len(set(check_ids)) != len(check_ids):
+        return None
+    if check_ids != sorted(check_ids):
+        return None
+    if any(
+        not isinstance(identifier, str) or not re.fullmatch(r"REQ-[0-9]{3}", identifier)
+        for identifier in unmapped_requirements
+    ) or len(set(unmapped_requirements)) != len(unmapped_requirements):
+        return None
+    if any(
+        not isinstance(identifier, str) or not re.fullmatch(r"AC-[0-9]{3}", identifier)
+        for identifier in unmapped_criteria
+    ) or len(set(unmapped_criteria)) != len(unmapped_criteria):
+        return None
+    safe_rows: list[dict[str, Any]] = []
+    criterion_ids: set[str] = set()
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"requirement_id", "criterion_id", "check_ids"}
+            or not isinstance(row.get("requirement_id"), str)
+            or not re.fullmatch(r"REQ-[0-9]{3}", row["requirement_id"])
+            or not isinstance(row.get("criterion_id"), str)
+            or not re.fullmatch(r"AC-[0-9]{3}", row["criterion_id"])
+            or row["criterion_id"] in criterion_ids
+            or not isinstance(row.get("check_ids"), list)
+            or len(row["check_ids"]) > 100
+        ):
+            return None
+        criterion_ids.add(row["criterion_id"])
+        row_checks = row["check_ids"]
+        if (
+            any(
+                not isinstance(identifier, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", identifier)
+                or identifier not in check_ids
+                for identifier in row_checks
+            )
+            or len(set(row_checks)) != len(row_checks)
+        ):
+            return None
+        safe_rows.append(
+            {
+                "requirement_id": row["requirement_id"],
+                "criterion_id": row["criterion_id"],
+                "check_ids": list(row_checks),
+            }
+        )
+    if status == "proposed" and (approval != "not_approved" or mapping_status != "evaluated"):
+        return None
+    if status == "approved" and (approval != "approved" or mapping_status != "evaluated"):
+        return None
+    if status in {"approved", "proposed"} and (
+        not isinstance(plan_digest, str) or plan_status != "bound"
+    ):
+        return None
+    if status == "unevaluated" and (
+        approval != "approved"
+        or mapping_status != "unevaluated"
+        or plan_status != "not_assessed"
+        or recipe_digest is not None
+        or plan_digest is not None
+        or check_ids
+        or any(row["check_ids"] for row in safe_rows)
+    ):
+        return None
+    result.update(
+        {
+            "attempt": attempt,
+            "artifact_sha256": artifact_digest,
+            "recipe_digest": recipe_digest,
+            "plan_sha256": plan_digest,
+            "acceptance_check_ids": list(check_ids),
+            "requirements": safe_rows,
+            "unmapped_requirement_ids": list(unmapped_requirements),
+            "unmapped_criterion_ids": list(unmapped_criteria),
+        }
+    )
+    return result
+
+
 def _safe_recovery(value: Any) -> dict[str, str] | None:
     if not isinstance(value, dict):
         return None
@@ -947,7 +1176,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
             }:
                 safe_stage["status"] = status
                 if stop_gate is None and status in {"blocked", "failed", "interrupted", "running"}:
-                    stop_gate = name
+                    stop_gate = {"stage": name, "status": status}
             if isinstance(attempts, int) and not isinstance(attempts, bool):
                 safe_stage["attempts"] = attempts
             operator_approval = stage.get("operator_approval")
@@ -1232,6 +1461,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         reason_code = "unrecorded"
                     safe_attempt["reason_code"] = reason_code
 
+                    feedback_status = entry.get("feedback_status")
+                    if feedback_status in {"identified", "unidentified", "not_applicable"}:
+                        safe_attempt["feedback_status"] = feedback_status
+
                     raw_feedback = entry.get("feedback_ids")
                     if raw_feedback == "unrecorded":
                         feedback_ids: Any = "unrecorded"
@@ -1357,6 +1590,24 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 safe_stages[name] = safe_stage
         summary["stages"] = safe_stages
         if stop_gate is not None:
+            gate_stage = stop_gate["stage"]
+            gate_status = stop_gate["status"]
+            if gate_status == "blocked":
+                reason = "spec_review_blocked" if gate_stage == "spec" else "review_blocked"
+            elif gate_status == "interrupted":
+                reason = (
+                    "verification_interrupted"
+                    if gate_stage == "verify"
+                    else "stage_interrupted"
+                )
+            elif gate_status == "running":
+                reason = "stage_running"
+            else:
+                reason = "stage_failed"
+            stop_gate["reason"] = reason
+            stop_gate["next_action"] = _stop_gate_next_action(
+                reason, stage=gate_stage, run_id=summary.get("run_id")
+            ) or _STATUS_STOP_ACTIONS["gate_blocked"]
             summary["stop_gate"] = stop_gate
     if "stop_gate" in value:
         stop_gate = value.get("stop_gate")
@@ -1373,28 +1624,20 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 safe_gate["reason"] = "fresh_spec_approval_required"
                 safe_gate["recovery"] = SPEC_RECIPE_APPROVAL_RECOVERY
             else:
-                safe_gate["reason"] = (
-                    _STOP_REASONS.get(reason, "gate_blocked")
-                    if isinstance(reason, str)
-                    else "gate_blocked"
+                safe_gate["reason"] = _STOP_REASONS.get(
+                    reason if isinstance(reason, str) else None, "gate_blocked"
                 )
-            next_action = _change_risk_next_action(
-                safe_gate.get("reason"), summary.get("run_id")
+            reason_code = safe_gate.get("reason")
+            next_action = _stop_gate_next_action(
+                reason_code,
+                stage=safe_gate.get("stage"),
+                run_id=summary.get("run_id"),
             )
             if next_action is not None and len(next_action) <= 1_024:
                 safe_gate["next_action"] = next_action
             summary["stop_gate"] = safe_gate
         else:
             summary["stop_gate"] = None
-    elif "stop_gate" not in summary:
-        for name, stage in summary.get("stages", {}).items():
-            if stage.get("status") in {"blocked", "failed", "interrupted", "running"}:
-                summary["stop_gate"] = {
-                    "stage": name,
-                    "status": stage["status"],
-                    "reason": "review_blocked" if stage["status"] == "blocked" else "stage_failed",
-                }
-                break
     checks = value.get("checks")
     if isinstance(checks, dict):
         safe_checks: dict[str, list[dict[str, Any]]] = {}
@@ -1437,6 +1680,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
         verification_recovery = _safe_verification_recovery(value.get("verification_recovery"))
         if verification_recovery is not None:
             summary["verification_recovery"] = verification_recovery
+    if "acceptance_mapping" in value:
+        acceptance_mapping = _safe_acceptance_mapping(value.get("acceptance_mapping"))
+        if acceptance_mapping is not None:
+            summary["acceptance_mapping"] = acceptance_mapping
     if "recovery" in value:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
@@ -1804,6 +2051,26 @@ def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
             f"{safe_run_id} --stage implement --rollback-plan -"
         )
     if reason in _CHANGE_RISK_NEXT_ACTIONS:
+        return _CHANGE_RISK_NEXT_ACTIONS[reason]
+    return None
+
+
+def _stop_gate_next_action(
+    reason: Any, *, stage: Any, run_id: Any
+) -> str | None:
+    if reason in _STATUS_STOP_ACTIONS:
+        return _STATUS_STOP_ACTIONS[reason]
+    recovery_class = {
+        "verification_candidate_revision_required": "candidate_revision_required",
+        "verification_retry_environment": "retry_environment",
+        "verification_unknown": "unknown",
+    }.get(reason)
+    if recovery_class is not None:
+        return _VERIFICATION_RECOVERY_ACTIONS[recovery_class]
+    change_risk_action = _change_risk_next_action(reason, run_id)
+    if change_risk_action is not None:
+        return change_risk_action
+    if reason == "change_risk_assessment_invalid":
         return _CHANGE_RISK_NEXT_ACTIONS[reason]
     return None
 

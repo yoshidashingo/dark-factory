@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -23,6 +24,7 @@ try:  # Support both `python scripts/factory_package_smoke.py` and test imports.
         CLAUDE_PLUGIN,
         CODEX_MARKETPLACE,
         CODEX_PLUGIN,
+        FORMAL_TEST_SUPPORT_PATHS,
         SKILLS,
         TARGETS,
         VERSION,
@@ -39,6 +41,7 @@ except ImportError:  # pragma: no cover - exercised by the command-line entry po
         CLAUDE_PLUGIN,
         CODEX_MARKETPLACE,
         CODEX_PLUGIN,
+        FORMAL_TEST_SUPPORT_PATHS,
         SKILLS,
         TARGETS,
         VERSION,
@@ -53,6 +56,43 @@ except ImportError:  # pragma: no cover - exercised by the command-line entry po
 
 class SmokeError(ValueError):
     """Raised when a ZIP or isolated CLI install does not pass smoke checks."""
+
+
+_README_DOC_LINK = re.compile(r"\]\((docs/[^)\s?#]+\.md)(?:#[^)]*)?\)")
+_LEAN_ROOT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_REQUIRED_FORMAL_ROOTS = {
+    "OrderModel",
+    "OrderInvariant",
+    "RecipeApproval",
+    "ReviewVerdicts",
+    "SelfHostPolicy",
+    "StageGate",
+    "BusinessRules",
+    "ChangeRisk",
+}
+
+
+def _formal_library_paths(lakefile: bytes) -> set[str]:
+    try:
+        config = tomllib.loads(lakefile.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise SmokeError("Formal lakefile is not valid UTF-8 TOML") from exc
+    libraries = config.get("lean_lib")
+    if not isinstance(libraries, list) or not libraries:
+        raise SmokeError("Formal lakefile must declare at least one Lean library")
+    roots: set[str] = set()
+    for library in libraries:
+        declared = library.get("roots") if isinstance(library, dict) else None
+        if not isinstance(declared, list) or not declared:
+            raise SmokeError("Every formal Lean library must declare its roots")
+        for root in declared:
+            if not isinstance(root, str) or not _LEAN_ROOT.fullmatch(root):
+                raise SmokeError("Formal lakefile contains an invalid Lean root")
+            roots.add(root)
+    missing_roots = sorted(_REQUIRED_FORMAL_ROOTS - roots)
+    if missing_roots:
+        raise SmokeError(f"Formal lakefile omits mandatory Lean roots: {missing_roots}")
+    return {f"formal/{root.replace('.', '/')}.lean" for root in roots}
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -236,13 +276,9 @@ def inspect_package(
         CODEX_PLUGIN,
         plugin_path,
         "README.md",
-        "docs/business-rules.md",
-        "docs/change-risk.md",
-        "docs/clarification.md",
-        "docs/evidence-learning.md",
-        "docs/lean.md",
-        "formal/ChangeRisk.lean",
         "formal/lakefile.toml",
+        "formal/lean-toolchain",
+        *FORMAL_TEST_SUPPORT_PATHS,
         "plugins/factory/factory/clarification.py",
         "plugins/factory/factory/risk.py",
         "plugins/factory/bin/factory",
@@ -257,14 +293,17 @@ def inspect_package(
         readme_text = contents["README.md"].decode("utf-8", "strict")
     except UnicodeDecodeError as exc:
         raise SmokeError("README is not valid UTF-8") from exc
-    for guide in (
-        "docs/business-rules.md",
-        "docs/change-risk.md",
-        "docs/clarification.md",
-        "docs/evidence-learning.md",
-    ):
-        if f"({guide})" not in readme_text:
-            raise SmokeError(f"README links to missing packaged guide: {guide}")
+    linked_docs = set(_README_DOC_LINK.findall(readme_text))
+    try:
+        _check_paths(linked_docs)
+    except PackageError as exc:
+        raise SmokeError(str(exc)) from exc
+    missing_guides = sorted(linked_docs - set(contents))
+    if missing_guides:
+        raise SmokeError(f"README links to missing packaged guides: {missing_guides}")
+    missing_formal = sorted(_formal_library_paths(contents["formal/lakefile.toml"]) - set(contents))
+    if missing_formal:
+        raise SmokeError(f"ZIP is missing formal Lean roots declared by lakefile.toml: {missing_formal}")
     python_modules = sorted(
         name for name in contents
         if name.startswith("plugins/factory/factory/") and name.endswith(".py")

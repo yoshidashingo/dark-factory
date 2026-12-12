@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import io
 import json
 import re
 import sqlite3
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from factory import agents, cli, state, workflow
+from factory import agents, cli, risk, sources, state, workflow
 from factory.state import StateError
 
 
@@ -126,6 +127,239 @@ def check_ids(value):
 
 
 class ReviewAttemptHistoryTests(unittest.TestCase):
+    def test_preview_block_reason_is_retained_in_attempt_and_public_status(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            repo = factory.repo
+            store = factory.store
+            revision = repo.revision
+            analysis = sources.analyze(repo, revision)
+            graph = sources.build_graph(analysis)
+            recipe_digest = workflow._canonical_digest(None)
+            edits = [{"path": "README.md", "content": "synthetic candidate\n"}]
+            graph_digest = workflow._canonical_digest(graph)
+            edit_digest = workflow._canonical_digest(edits)
+            change_risk = risk.assess_change_risk(
+                graph,
+                analysis,
+                edits,
+                repo=repo,
+                base_revision=revision,
+                graph_digest=graph_digest,
+                edit_digest=edit_digest,
+                recipe_digest=recipe_digest,
+            )
+            artifacts = {
+                "analyze": analysis,
+                "graph": graph,
+                "requirements": {
+                    "summary": "Synthetic preview-reason fixture.",
+                    "requirements": [
+                        {
+                            "id": "REQ-001",
+                            "text": "Retain the preview stop reason.",
+                            "source": "issue",
+                            "evidence_paths": ["README.md"],
+                        }
+                    ],
+                },
+                "spec": {
+                    "recipe_digest": recipe_digest,
+                    "acceptance_mapping_status": "unevaluated",
+                },
+                "implement": {
+                    "base_revision": revision,
+                    "graph_digest": graph_digest,
+                    "edit_digest": edit_digest,
+                    "recipe_digest": recipe_digest,
+                    "change_risk": change_risk,
+                    "edits": edits,
+                },
+                "preview": {"revision": revision, "commit": revision},
+            }
+
+            def pass_review(stage):
+                return lambda _artifact, _state: {
+                    "verdict": "PASS",
+                    "session_id": f"fixture-review-{stage}",
+                    "evidence": ["synthetic stage evidence"],
+                    "checks": [],
+                }
+
+            for stage in ("analyze", "graph", "requirements", "spec", "implement"):
+                store.run_stage(
+                    run_id,
+                    stage,
+                    lambda _state, artifact=artifacts[stage]: artifact,
+                    pass_review(stage),
+                )
+
+            blocked_review = {
+                "verdict": "BLOCK",
+                "reviewer_verdict": "BLOCK",
+                "checks_verdict": "PASS",
+                "stop_source": "reviewer_only",
+                "session_id": "fixture-preview-review",
+                "evidence": ["Synthetic preview condition was not accepted."],
+                "checks": [],
+                "reason_code": "other",
+                "feedback_ids": [],
+                "feedback_status": "unidentified",
+                "feedback_registry": [],
+                "reviewer_feedback_ids": [],
+            }
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                store.run_stage(
+                    run_id,
+                    "preview",
+                    lambda _state: artifacts["preview"],
+                    lambda _artifact, _state: blocked_review,
+                )
+            status = factory.status(run_id)
+            row = status["stages"]["preview"]["history"][0]
+            self.assertEqual(
+                (
+                    row["status"],
+                    row["reviewer_verdict"],
+                    row["stop_source"],
+                    row["reason_code"],
+                    row["feedback_status"],
+                ),
+                ("blocked", "BLOCK", "reviewer_only", "other", "unidentified"),
+            )
+            self.assertEqual(cli._safe_status(status)["stages"]["preview"]["history"], [row])
+        finally:
+            temporary.cleanup()
+
+    def test_resuming_a_passed_stage_does_not_repeat_production_or_review(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            state_before = factory.store.load(run_id)
+            artifact = factory._produce(run_id, "analyze", state_before)
+            calls = {"produce": 0, "review": 0}
+
+            def produce(_state):
+                calls["produce"] += 1
+                return artifact
+
+            def review(value, saved):
+                calls["review"] += 1
+                return factory._review("analyze", value, saved, run_id)
+
+            first = factory.store.run_stage(run_id, "analyze", produce, review)
+            self.assertEqual(calls, {"produce": 1, "review": 1})
+            second = factory.store.run_stage(run_id, "analyze", produce, review)
+            self.assertEqual(second, first)
+            self.assertEqual(calls, {"produce": 1, "review": 1})
+            saved = factory.store.load(run_id)["stages"]["analyze"]
+            self.assertEqual((saved["status"], saved["attempts"]), ("passed", 1))
+        finally:
+            temporary.cleanup()
+
+    def test_operator_approval_records_time_and_issue_or_review_fields_do_not_approve(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            factory.store.require_operator_approval(run_id, "analyze")
+            state_before = factory.store.load(run_id)
+            artifact = factory._produce(run_id, "analyze", state_before)
+            factory.store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: artifact,
+                lambda value, saved: factory._review("analyze", value, saved, run_id),
+            )
+            approved = factory.store.approve_stage(run_id, "analyze")
+            approval = approved["operator_approvals"]["analyze"]
+            self.assertIs(type(approval["approved_at_ms"]), int)
+            self.assertGreater(approval["approved_at_ms"], 0)
+            self.assertEqual(state.Store.operator_approval_status(approved, "analyze"), "approved")
+
+            synthetic_model_and_issue_claim = copy.deepcopy(approved)
+            synthetic_model_and_issue_claim["operator_approvals"] = {}
+            synthetic_model_and_issue_claim["issue"]["operator_approval"] = "approved"
+            synthetic_model_and_issue_claim["reviews"]["analyze"]["operator_approval"] = "approved"
+            self.assertEqual(
+                state.Store.operator_approval_status(synthetic_model_and_issue_claim, "analyze"),
+                "pending",
+            )
+        finally:
+            temporary.cleanup()
+
+    def test_unknown_feedback_stays_unidentified_blocking_and_out_of_retry_input(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "insufficient_context", ["unknown-fixture-id"])])
+        try:
+            status, persisted = review_analyze(factory, run_id)
+            stage = status["stages"]["analyze"]
+            row = stage["history"][0]
+            self.assertEqual(stage["status"], "blocked")
+            self.assertEqual(stage["review"]["feedback_status"], "unidentified")
+            self.assertEqual(stage["review"]["feedback_ids"], [])
+            self.assertEqual(row["feedback_status"], "unidentified")
+            self.assertEqual(row["feedback_ids"], [])
+            self.assertEqual(persisted["reviews"]["analyze"]["feedback_status"], "unidentified")
+            retry_feedback = workflow.Factory._retry_feedback(persisted, "analyze", for_worker=True)
+            self.assertEqual(retry_feedback["feedback_status"], "unidentified")
+            self.assertEqual(retry_feedback["feedback_ids"], [])
+            safe_status = cli._safe_status(status)
+            self.assertEqual(
+                safe_status["stages"]["analyze"]["review"]["feedback_status"],
+                "unidentified",
+            )
+            self.assertEqual(
+                safe_status["stages"]["analyze"]["history"][0]["feedback_status"],
+                "unidentified",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(
+                cli_status["stages"]["analyze"]["review"]["feedback_status"],
+                "unidentified",
+            )
+            self.assertEqual(
+                cli_status["stages"]["analyze"]["history"][0]["feedback_status"],
+                "unidentified",
+            )
+            self.assertNotIn("unknown-fixture-id", json.dumps([status, persisted, retry_feedback]))
+
+            private_marker = "UNTRUSTED_FEEDBACK_STATUS_SENTINEL"
+            malformed = copy.deepcopy(status)
+            malformed["stages"]["analyze"]["review"]["feedback_status"] = private_marker
+            malformed["stages"]["analyze"]["history"][0]["feedback_status"] = private_marker
+            safe_malformed = cli._safe_status(malformed)
+            self.assertNotIn(
+                "feedback_status",
+                safe_malformed["stages"]["analyze"]["review"],
+            )
+            self.assertNotIn(
+                "feedback_status",
+                safe_malformed["stages"]["analyze"]["history"][0],
+            )
+            self.assertNotIn(private_marker, json.dumps(safe_malformed))
+
+            invalid_temporary, invalid_factory, invalid_run_id = make_factory(
+                [("BLOCK", "insufficient_context", ["free text with spaces"])]
+            )
+            try:
+                invalid_state = invalid_factory.store.load(invalid_run_id)
+                invalid_artifact = invalid_factory._produce(
+                    invalid_run_id, "analyze", invalid_state
+                )
+                with self.assertRaisesRegex(agents.AgentError, "bounded IDs"):
+                    invalid_factory._review(
+                        "analyze", invalid_artifact, invalid_state, invalid_run_id
+                    )
+            finally:
+                invalid_temporary.cleanup()
+        finally:
+            temporary.cleanup()
+
     def test_passing_attempt_records_both_passes_and_no_stop(self):
         temporary, factory, run_id = make_factory([("PASS", "none", [])])
         try:

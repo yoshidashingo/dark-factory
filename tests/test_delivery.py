@@ -40,6 +40,7 @@ RECIPE = {
         }
     ],
 }
+DEFAULT_SNAPSHOT_ROOT = workflow._default_snapshot_root
 
 
 class FakeStore:
@@ -224,6 +225,28 @@ class DeliveryTests(unittest.TestCase):
         )
         self.store = FakeStore(self.state, self.artifacts, self.run_dir)
 
+    def test_approved_snapshot_ignores_tmpdir_and_missing_copy_names_rebuild_action(self):
+        snapshot_root_before = DEFAULT_SNAPSHOT_ROOT()
+        with patch.dict(os.environ, {"TMPDIR": str(Path(self.temporary.name) / "different-tmp")}):
+            self.assertEqual(DEFAULT_SNAPSHOT_ROOT(), snapshot_root_before)
+
+        verifier = object.__new__(workflow.Factory)
+        verifier.repo = self.repo
+        verifier._snapshot_parent = lambda _run_id, create=False: self.snapshot.parent
+        with patch.dict(os.environ, {"TMPDIR": str(Path(self.temporary.name) / "different-tmp")}):
+            resolved = workflow.Factory._verified_snapshot(
+                verifier, self.artifacts["preview"], RUN_ID
+            )
+        self.assertEqual(resolved, self.snapshot.resolve())
+
+        (self.snapshot / "index.html").unlink()
+        self.snapshot.rmdir()
+        with self.assertRaisesRegex(
+            workflow.WorkflowError,
+            "Approved preview snapshot is unavailable or outside its run directory; rebuild preview in a fresh run",
+        ):
+            workflow.Factory._verified_snapshot(verifier, self.artifacts["preview"], RUN_ID)
+
     def _git(self, *args):
         return subprocess.run(
             ["git", *args],
@@ -385,9 +408,29 @@ class DeliveryTests(unittest.TestCase):
                 **dict(args, target_sha=self.candidate_sha),
             )
 
+    def test_draft_pr_plan_is_not_written_without_current_operator_approval(self):
+        receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        args = {
+            "target_repository": "example/repo",
+            "target_ref": "main",
+            "target_sha": self.base_sha,
+            "receipt": receipt,
+        }
+        self.state["operator_approvals"].pop("verify")
+        with self.assertRaisesRegex(delivery.DeliveryError, "operator approval"):
+            delivery.create_draft_pr_plan(self.repo, self.store, RUN_ID, **args)
+        self.assertFalse((self.run_dir / "draft-pr-plan.json").exists())
+
     def test_local_provider_checks_expiry_candidate_and_stop_state(self):
         adapter = delivery.LocalProviderAdapter(self.repo, self.store, RUN_ID)
         record = adapter.start(expires_at=1_700_000_100, now=1_700_000_000)
+        self.assertEqual(record["source_revision"], self.base_sha)
+        self.assertEqual(record["candidate_ref"], f"refs/heads/factory/{RUN_ID}")
+        self.assertEqual(record["candidate_sha"], self.candidate_sha)
+        self.assertEqual(
+            record["receipt_sha256"],
+            delivery.create_receipt(self.repo, self.store, RUN_ID)["receipt_sha256"],
+        )
         self.assertEqual(
             adapter.start(expires_at=1_700_000_100, now=1_700_000_001), record
         )
@@ -398,6 +441,20 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(stopped["state"], "stopped")
         with self.assertRaisesRegex(delivery.DeliveryError, "stopped"):
             adapter.validate(now=1_700_000_070)
+
+    def test_local_provider_rejects_candidate_ref_drift_after_start(self):
+        adapter = delivery.LocalProviderAdapter(self.repo, self.store, RUN_ID)
+        adapter.start(expires_at=1_700_000_100, now=1_700_000_000)
+        self._git("update-ref", f"refs/heads/factory/{RUN_ID}", self.base_sha)
+        with self.assertRaisesRegex(delivery.DeliveryError, "candidate ref"):
+            adapter.validate(now=1_700_000_050)
+
+    def test_local_provider_rejects_stale_operator_approval_after_start(self):
+        adapter = delivery.LocalProviderAdapter(self.repo, self.store, RUN_ID)
+        adapter.start(expires_at=1_700_000_100, now=1_700_000_000)
+        self.state["operator_approvals"].pop("verify")
+        with self.assertRaisesRegex(delivery.DeliveryError, "operator approval"):
+            adapter.validate(now=1_700_000_050)
 
     def test_scenario_is_external_digest_pinned_and_kept_separate_from_candidate(self):
         scenario_path = Path(self.temporary.name) / "holdout.json"
@@ -426,6 +483,40 @@ class DeliveryTests(unittest.TestCase):
         )
         scenario = delivery.load_holdout_scenario(scenario_path, self.repo.root)
         self.assertEqual(delivery.load_holdout_scenario(scenario_path, self.repo.root), scenario)
+        pinned_state = {
+            "stages": {
+                "spec": {"artifact": {"operator_scenario_sha256": scenario["sha256"]}}
+            }
+        }
+        verifier = object.__new__(workflow.Factory)
+        verifier._holdout_scenario = scenario
+        self.assertEqual(verifier._pinned_holdout_scenario(pinned_state), scenario)
+        changed_path = Path(self.temporary.name) / "changed-holdout.json"
+        changed_content = test_content.replace("candidate", "changed candidate")
+        changed_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": [{"path": "tests/checkout.py", "content": changed_content}],
+                    "checks": [
+                        {
+                            "id": "checkout-acceptance",
+                            "category": "acceptance",
+                            "description": "Check the pinned candidate page.",
+                            "file": "tests/checkout.py",
+                            "argv": ["python3", "-I", "/factory-holdout/tests/checkout.py"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        changed_scenario = delivery.load_holdout_scenario(changed_path, self.repo.root)
+        verifier._holdout_scenario = changed_scenario
+        self.assertEqual(changed_scenario["checks"][0]["id"], scenario["checks"][0]["id"])
+        self.assertNotEqual(changed_scenario["sha256"], scenario["sha256"])
+        with self.assertRaisesRegex(workflow.WorkflowError, "differs from the approved specification"):
+            verifier._pinned_holdout_scenario(pinned_state)
         command = delivery.holdout_commands(scenario)[0]
         self.assertEqual(command["argv"][2], "/factory-holdout/tests/checkout.py")
         spec_summary = workflow._review_summary(
