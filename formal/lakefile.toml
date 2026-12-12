@@ -10,4 +10,5 @@ roots = [
   "ReviewVerdicts",
   "SelfHostPolicy",
   "StageGate",
+  "BusinessRules",
 ]

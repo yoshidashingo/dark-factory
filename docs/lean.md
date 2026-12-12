@@ -1,6 +1,6 @@
 # Factory の Lean 検証
 
-`formal/` は依存取得なしの Lake プロジェクトです。`lake build` の既定 target は `OrderModel`、`OrderInvariant`、`RecipeApproval`、`ReviewVerdicts`、`SelfHostPolicy`、`StageGate` をすべて検証します。バージョンは [`formal/lean-toolchain`](../formal/lean-toolchain) の Lean 4.31.0 に固定しています。Lakefile と既存の Lean pilot を含むため、外部 package は使いません。
+`formal/` は依存取得なしの Lake プロジェクトです。`lake build` の既定 target は `OrderModel`、`OrderInvariant`、`RecipeApproval`、`ReviewVerdicts`、`SelfHostPolicy`、`StageGate`、`BusinessRules` をすべて検証します。バージョンは [`formal/lean-toolchain`](../formal/lean-toolchain) の Lean 4.31.0 に固定しています。Lakefile と既存の Lean pilot を含むため、外部 package は使いません。
 
 ## 再現
 
@@ -31,13 +31,14 @@ rm -rf "$FORMAL_TMP"
 - [`StageGate.lean`](../formal/StageGate.lean) は、`verify` に入るには先行する6段階すべてに PASS 承認があること、3回の stage attempt 予算、過去に BLOCK した digest の再 PASS 拒否をモデル化します。#72 の追加証拠による再考は、最初の `analyze` attempt 内で、終端 BLOCK の保存前に、新しい独立 session で1回だけ認めます。その再考は attempt 数を増やしません。
 - [`SelfHostPolicy.lean`](../formal/SelfHostPolicy.lean) は、完全な固定 scope と exact path の一致、空・unknown・hard-denied path の拒否、`execution` と `verification` を同じ grant に含めないことを検証します。[`self_host_policy_vectors.json`](../formal/self_host_policy_vectors.json) の分類結果と `hard_denied` 値を Python テストが実 `classify_self_host_path`、`hard_denied_path`、`_validate_path` で確認し、同じ path 文字列と判定値を Lean に読み込んで全分類・grant set・単一路の認可をコンパイル時に照合します。NFC/casefold/無視文字/Windows short-name 処理の実装、Git index、ファイルシステムは Lean モデルの外側です。
 - [`RecipeApproval.lean`](../formal/RecipeApproval.lean) は preview が有効な recipe digest と完全一致することを、[`ReviewVerdicts.lean`](../formal/ReviewVerdicts.lean) は deterministic check の veto を reviewer の PASS が上書きできないことを形式化します。
+- [`BusinessRules.lean`](../formal/BusinessRules.lean) は `Int` で単一イベントの minor-unit predicate をモデル化します。有効な bounds のもとで受理される条件が `0 ≤ amount ∧ amount ≤ limit` と同値であること、受理値が `0 ≤ amount ≤ limit ≤ maximum ≤ 2,147,483,647` を満たすこと、任意の ledger・値・predicate について拒否時に ledger と合計が不変であることを証明します。空の ledger から cap 超過、負値、maximum 超過、符号付き32-bit 上限を超える predicate を試します。`tests/test_lean.py` は同じ cap 比較を実際の Python `_expected` でも実行し、`<=` を `>=` に変えた mutant がこの性質を破ることを確認します。Python の `type(amount) is int` と I/O 境界は Lean の `Int` モデルの外側です。
 - `Store` の SQLite、lease とプロセス間競合、digest の実計算、Docker、Git、外部プロセスは形式モデルに含めません。対応する runtime 検査は `tests/test_state.py`、`tests/test_analysis_evidence_retry.py`、`tests/test_workflow.py`、`tests/test_self_host_policy.py` です。Lean 証明だけでこれらの実装が正しいとは判定しません。
 
 `tests/test_lean.py` は正常 project を実際に build し、shared vector 用に生成した Lean theorem 群も同じ Lake 環境でコンパイルします。意味のある一箇所の mutant で、それぞれの元の対象定理が失敗することも確認します。モデルの構文エラー、import error、ツール不足は mutant の証拠に数えません。
 
 ## 測定した `#print axioms` 出力
 
-固定ローカル版 Lean 4.31.0 / Lake 5.0.0-src+68218e8 で、一時コピーの既定 `lake build` を実行しました。終了コードは 0、default target は8 job成功でした。選択定理の実測出力は以下です。
+固定ローカル版 Lean 4.31.0 / Lake 5.0.0-src+68218e8 で、一時コピーの既定 `lake build` を実行しました。終了コードは 0、default target は9 job成功でした。選択定理の実測出力は以下です。
 
 | 定理 | Lean の出力 |
 |---|---|
@@ -48,6 +49,14 @@ rm -rf "$FORMAL_TMP"
 | `veto_is_disjunction` | `does not depend on any axioms` |
 | `stop_source_classifies_each_case` | `does not depend on any axioms` |
 | `reviewer_only_mutant_counterexample` | `does not depend on any axioms` |
+| `Factory.BusinessRules.accepted_amount_within_approved_bounds` | `does not depend on any axioms` |
+| `Factory.BusinessRules.equality_at_limit_is_accepted` | `does not depend on any axioms` |
+| `Factory.BusinessRules.cap_exceeded_is_rejected_and_unchanged` | `does not depend on any axioms` |
+| `Factory.BusinessRules.negative_amount_is_rejected_and_unchanged` | `does not depend on any axioms` |
+| `Factory.BusinessRules.amount_above_domain_is_rejected_and_unchanged` | `does not depend on any axioms` |
+| `Factory.BusinessRules.maximum_above_signed_32bit_is_rejected_and_unchanged` | `does not depend on any axioms` |
+| `Factory.BusinessRules.acceptance_iff_nonnegative_and_at_most_limit` | `depends on axioms: [propext]` |
+| `Factory.BusinessRules.rejection_preserves_ledger_and_total` | `depends on axioms: [propext]` |
 | `verify_requires_all_predecessor_approvals` | `depends on axioms: [propext]` |
 | `verify_refuses_missing_predecessor_approval` | `does not depend on any axioms` |
 | `exhausted_attempt_budget_refuses_next_attempt` | `does not depend on any axioms` |

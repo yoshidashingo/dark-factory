@@ -1,6 +1,6 @@
 # dark-factory
 
-dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.12.0** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
+dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.13.0** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
 
 外部サービスへのpull request作成やレビュー環境へのdeployは行いません。GitHub連携は指定Issueなどの読み取りに限り、IssueやPRの作成・更新・コメント・closeは行いません。配布用ZIPの作成、検証、tag付け、公開はそれぞれ別の操作です。
 
@@ -10,6 +10,8 @@ Factoryには `analyze`、`graph`、`requirements`、`spec`、`implement`、`pre
 
 - **レビュー拒否後の再試行:** 1段階の試行上限は、再開をまたいで合計3回です。自動再試行は保存済みの一時的なモデルtimeoutに限ります。#72では、analyzeの独立レビューが不足資料を示す有効なIDを返した場合だけ、固定commitの追加資料を使って新しいレビューを1回実行します。#76では、以前BLOCKされた成果物と同じ安定digestを再レビューしてPASSにできません。変更成果物の再試行には固定reason codeが必要で、試行予算はリセットされません。
 - **固定ソースの調査:** Git commitからソースグラフを作り、Python import・定義・参照、Markdown相対link、限定したWiki linkを根拠付きで記録します。検索/export、行範囲・symbol取得、reverse dependency impact、型付き範囲編集、任意のparser cache、systemごとの承認済みfacts/rulesを使えます。これらは選択したcommitから読み、dirty worktreeの本文を証拠として使いません。
+- **型付き業務ルール:** 運用者がreviewed fact/rule、exact GitHub Issue、依存path、minor-unit predicate、recipe内acceptance checkを明示承認すると、固定caseをpreview内で実行してhost側の期待結果と状態を照合します。境界caseに加え、拒否時に既存ledgerが保たれることも確認します。実アプリ向けのbindingは自動作成・有効化されません。[運用手順](docs/business-rules.md)にCLI、境界値、recipe observer形式、freshnessと再承認条件があります。
+- **review evidence prefetchの提案:** 有効なanalyze retry evidenceからprivate policyを提案し、別operatorがdigestを確認して承認した場合だけ通常runで使えます。prefetch policyはdefault offで、scoped self-host runには適用しません。実アプリ向けpolicyは有効化していません。[説明](docs/evidence-learning.md)を参照してください。
 - **Issue受付:** 指定Issueや明示選択したcommentを読み、長い本文の範囲選択、独立した採否レビュー、依存順の診断、ローカルqueue、branch更新の再評価を行えます。Issue本文とcommentは未信頼データとして扱います。
 - **recipeに基づくpreview:** 運用者のrecipeは対象repositoryの外に置きます。Docker previewはローカルのimmutable imageを使い、networkなし、read-only snapshot、非rootで実行します。verify/serveでは同じrecipeとkeyed preview authorizationを再確認します。serveはloopbackだけで公開し、TTLまたは終了操作で片付けます。
 - **自己改修のscope:** self-host runner、Issue、base、recipe、image、許可pathをdigestで結びます。executionとverificationのgrantを分け、既知の制御pathと未知pathを拒否します。
@@ -109,6 +111,26 @@ python3 plugins/factory/bin/factory serve --repo /path/to/application --run RUN_
   --recipe /absolute/path/to/preview-recipe.json --ttl-seconds 3600
 ```
 
+### 業務ルールと evidence prefetch
+
+業務ルールの登録には、review済みfact/ruleと運用者の明示承認が必要です。planの一覧には、fact originと依存pathをすべて`--allowed-path`で渡します。固定caseでは通常の境界値に加え、初期ledgerを持つ拒否caseを検査します。個別の登録、observer recipe、stale時の再承認手順は[業務ルール運用ガイド](docs/business-rules.md)を参照してください。
+
+```sh
+REPO=/path/to/application
+REVISION="$(git -C "$REPO" rev-parse HEAD)"
+PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules list \
+  --repo "$REPO" --revision "$REVISION" \
+  --issue-url https://github.com/owner/repository/issues/123 \
+  --issue-number 123 \
+  --allowed-path policy.md \
+  --allowed-path src/refunds.py \
+  --allowed-path tests/test_refunds.py
+
+PYTHONPATH=plugins/factory python3.11 -m factory.evidence_learning status
+```
+
+evidence prefetchの候補作成と別operatorによる承認は明示操作です。policyは初期状態で無効です。提案・承認・停止の条件は[evidence-learning guide](docs/evidence-learning.md)を参照してください。
+
 ### オペレーター用コマンド
 
 ```sh
@@ -136,24 +158,24 @@ python3 -I -S -B plugins/factory/bin/factory self-host receipt \
 
 Scoped runのgrantはcaller-owned regular JSON fileで、対象repositoryとGit common directoryの外に置きます。runner、issue、base、recipe、image、許可pathのdigestを照合します。execution pathと独立verification pathは同じgrantに含められません。詳細は[self-hosting guide](docs/self-hosting.md)と[self-host migration design](docs/self-host-migration.md)を参照してください。
 
-## 0.12.0配布物の作成と検査
+## 0.13.0配布物の作成と検査
 
-`0.12.0` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
+`0.13.0` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.12.0-codex.zip
+  --output dist/factory-0.13.0-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.12.0-claude-code.zip
+  --output dist/factory-0.13.0-claude-code.zip
 
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.12.0-codex.zip --target codex \
+  --zip dist/factory-0.13.0-codex.zip --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.12.0-claude-code.zip --target claude-code \
+  --zip dist/factory-0.13.0-claude-code.zip --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 ```
 
@@ -168,6 +190,8 @@ ZIPを作成してもtag付けや公開は行われません。再現可能な�
 - [receipt、offline PR plan、provider contract](docs/delivery.md)
 - [Local CIとPython/Lean/Dockerの実行契約](docs/local-ci-contract.md)
 - [固定評価corpus](docs/evaluation.md)
+- [型付き業務ルール運用](docs/business-rules.md)
+- [Evidence prefetch learning](docs/evidence-learning.md)
 - [self-host運用](docs/self-hosting.md) / [移行設計](docs/self-host-migration.md)
 - [Issue別の実装・検査対応](docs/issue-coverage.md)
 - [以前の検証と現行候補の検証範囲](docs/verification.md)

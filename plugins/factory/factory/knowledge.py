@@ -1103,6 +1103,10 @@ def _knowledge_record_valid(key: str, item: dict[str, Any]) -> bool:
             or item.get("id") != "rule:" + hashlib.sha256(_canonical(payload)).hexdigest()
         ):
             return False
+    elif key == "machine_rules":
+        # Imported lazily to avoid the knowledge/business-rule module cycle.
+        from .business_rules import _binding_record_valid
+        return _binding_record_valid(item)
     else:
         return False
     invalidated_at = item.get("invalidated_at")
@@ -1385,6 +1389,31 @@ def build_parser() -> argparse.ArgumentParser:
     invalidate.add_argument("--repo", required=True); invalidate.add_argument("--system", required=True)
     invalidate.add_argument("--id", required=True); invalidate.add_argument("--revision", required=True)
     invalidate.add_argument("--reviewer", required=True); invalidate.add_argument("--reason", required=True)
+    machine = sub.add_parser("machine-rules", help="manage separately approved typed ticket rule bindings")
+    machine_commands = machine.add_subparsers(dest="machine_rules_command", required=True)
+    add_machine = machine_commands.add_parser("add", help="explicitly approve a typed machine rule binding")
+    add_machine.add_argument("--repo", required=True); add_machine.add_argument("--revision", required=True)
+    add_machine.add_argument("--issue-url", required=True); add_machine.add_argument("--issue-number", type=int, required=True)
+    add_machine.add_argument("--system", required=True); add_machine.add_argument("--rule-id", required=True)
+    add_machine.add_argument("--dependency-path", action="append", required=True)
+    add_machine.add_argument("--limit-minor", type=int, required=True)
+    add_machine.add_argument("--max-minor", type=int, default=2_147_483_647)
+    add_machine.add_argument("--currency", required=True); add_machine.add_argument("--check-id", required=True)
+    add_machine.add_argument("--recipe", type=Path, required=True); add_machine.add_argument("--reviewer", required=True)
+    add_machine.add_argument("--approve", action="store_true", required=True)
+    add_machine.add_argument("--reapprove", action="store_true")
+    add_machine.add_argument("--legacy-text")
+    list_machine = machine_commands.add_parser("list", help="resolve exact ticket machine rule plans")
+    list_machine.add_argument("--repo", required=True); list_machine.add_argument("--revision", required=True)
+    list_machine.add_argument("--issue-url", required=True); list_machine.add_argument("--issue-number", type=int, required=True)
+    list_machine.add_argument("--allowed-path", action="append")
+    impact_machine = machine_commands.add_parser("impact", help="inspect exact-ticket pinned diff impact, including stale bindings")
+    impact_machine.add_argument("--repo", required=True); impact_machine.add_argument("--revision", required=True)
+    impact_machine.add_argument("--issue-url", required=True); impact_machine.add_argument("--issue-number", type=int, required=True)
+    invalidate_machine = machine_commands.add_parser("invalidate", help="invalidate one approved ticket binding")
+    invalidate_machine.add_argument("--repo", required=True); invalidate_machine.add_argument("--revision", required=True)
+    invalidate_machine.add_argument("--id", required=True); invalidate_machine.add_argument("--reviewer", required=True)
+    invalidate_machine.add_argument("--reason", required=True)
     return parser
 
 
@@ -1420,11 +1449,52 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "invalidate":
             result = invalidate_knowledge(repo, system=args.system, record_id=args.id,
                                           revision=args.revision, reviewer=args.reviewer, reason=args.reason)
+        elif args.command == "machine-rules" and args.machine_rules_command == "add":
+            from . import business_rules, preview
+            recipe = preview.load_recipe(args.recipe, repo.root)
+            result = business_rules.add(
+                repo,
+                issue={"url": args.issue_url, "number": args.issue_number},
+                system=args.system,
+                revision=args.revision,
+                rule_id=args.rule_id,
+                dependency_paths=args.dependency_path,
+                predicate={
+                    "op": "le", "metric": "amount_minor", "event_model": "single_refund",
+                    "limit_minor": args.limit_minor, "min_minor": 0,
+                    "max_minor": args.max_minor, "currency": args.currency,
+                },
+                recipe=recipe,
+                check_id=args.check_id,
+                reviewer=args.reviewer,
+                approved=args.approve,
+                legacy_text=args.legacy_text,
+                reapprove=args.reapprove,
+            )
+        elif args.command == "machine-rules" and args.machine_rules_command == "list":
+            from . import business_rules
+            result = business_rules.resolve(
+                repo,
+                {"url": args.issue_url, "number": args.issue_number},
+                args.revision,
+                allowed_paths=args.allowed_path,
+            )
+        elif args.command == "machine-rules" and args.machine_rules_command == "impact":
+            from . import business_rules
+            result = business_rules.impact(
+                repo, {"url": args.issue_url, "number": args.issue_number}, args.revision,
+            )
+        elif args.command == "machine-rules" and args.machine_rules_command == "invalidate":
+            from . import business_rules
+            result = business_rules.invalidate(
+                repo, binding_id=args.id, revision=args.revision,
+                reviewer=args.reviewer, reason=args.reason,
+            )
         else:
             raise KnowledgeError("unsupported knowledge operation")
         _emit(result)
         return 0
-    except (KnowledgeError, SourceError, OSError) as exc:
+    except (KnowledgeError, SourceError, OSError, ValueError) as exc:
         _emit({"error": "knowledge_operation_failed", "reason": type(exc).__name__})
         return 1
 

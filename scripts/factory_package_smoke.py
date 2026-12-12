@@ -235,6 +235,9 @@ def inspect_package(
         marketplace_path,
         CODEX_PLUGIN,
         plugin_path,
+        "README.md",
+        "docs/business-rules.md",
+        "docs/evidence-learning.md",
         "plugins/factory/bin/factory",
         "plugins/factory/factory/__init__.py",
         "plugins/factory/factory/__main__.py",
@@ -243,6 +246,13 @@ def inspect_package(
     missing = sorted(required - set(contents))
     if missing:
         raise SmokeError(f"ZIP is missing required package members: {missing}")
+    try:
+        readme_text = contents["README.md"].decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise SmokeError("README is not valid UTF-8") from exc
+    for guide in ("docs/business-rules.md", "docs/evidence-learning.md"):
+        if f"({guide})" not in readme_text:
+            raise SmokeError(f"README links to missing packaged guide: {guide}")
     python_modules = sorted(
         name for name in contents
         if name.startswith("plugins/factory/factory/") and name.endswith(".py")

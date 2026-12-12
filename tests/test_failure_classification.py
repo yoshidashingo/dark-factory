@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from factory.state import (
     StateError,
     Store,
 )
+from factory.sources import Repository
 
 
 REVISION = "a" * 40
@@ -200,18 +202,51 @@ class FailureClassificationTests(unittest.TestCase):
                 },
             )
 
-        factory.repo = object()
+        repo_root = Path(self.temporary.name) / "edit-fixture-repo"
+        repo_root.mkdir()
+        subprocess.run(
+            ["git", "-C", str(repo_root), "init", "--initial-branch=main"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_root), "config", "user.email", "failure-fixture@example.invalid"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_root), "config", "user.name", "Failure Fixture"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        (repo_root / "README.md").write_text("fixture\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(repo_root), "add", "--", "README.md"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_root), "commit", "-m", "create failure fixture"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        factory.repo = Repository(repo_root)
         factory.recipe = None
         factory._self_host_grant = None
         factory._scoped_context_cache = {}
         factory._require_issue_adopted = lambda _run_id, _state: {}
         factory._issue_intake_context = lambda _run_id, _issue: None
         factory._worker = lambda *_args: (
-            {"summary": "fixture", "edits": [{"path": "../outside.py", "content": RAW}]},
+            {"summary": "fixture", "edits": [{"path": "README.md", "content": RAW}]},
             {"session_id": "worker-fixture"},
         )
         state = {
-            "revision": REVISION,
+            "revision": factory.repo.revision,
             "issue": {
                 "number": 1,
                 "title": "fixture",
@@ -221,7 +256,7 @@ class FailureClassificationTests(unittest.TestCase):
                 "repository": "example/repo",
             },
             "stages": {
-                "analyze": {"artifact": {}},
+                "analyze": {"artifact": {"files": []}},
                 "requirements": {"artifact": {"summary": "fixture", "requirements": []}},
                 "spec": {"artifact": {"summary": "fixture", "criteria": []}},
             },

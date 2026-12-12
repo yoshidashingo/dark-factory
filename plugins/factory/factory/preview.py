@@ -741,13 +741,16 @@ def _bounded_process(
     timeout: float,
     output_limit: int = MAX_EVIDENCE_BYTES,
     environment: dict[str, str] | None = None,
+    input_data: bytes | None = None,
 ) -> dict[str, Any]:
     """Run a vector command while continuously draining bounded captured output."""
+    if input_data is not None and (not isinstance(input_data, bytes) or len(input_data) > 64 * 1024):
+        raise PreviewError("local preview input exceeds its byte limit")
     started = time.monotonic()
     try:
         process = subprocess.Popen(
             command,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
@@ -764,9 +767,30 @@ def _bounded_process(
     assert process.stdout is not None and process.stderr is not None
     selector.register(process.stdout, selectors.EVENT_READ, "stdout")
     selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+    input_thread: threading.Thread | None = None
+    if input_data is not None:
+        assert process.stdin is not None
+
+        def send_input() -> None:
+            try:
+                process.stdin.write(input_data)
+                process.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+
+        input_thread = threading.Thread(target=send_input, name="dark-factory-preview-input", daemon=True)
     deadline = started + timeout
     timed_out = False
+    input_thread_started = False
     try:
+        if input_thread is not None:
+            input_thread.start()
+            input_thread_started = True
         while selector.get_map() or process.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0 and not timed_out:
@@ -808,6 +832,14 @@ def _bounded_process(
                 stream.close()
             except OSError:
                 pass
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        if input_thread_started:
+            assert input_thread is not None
+            input_thread.join(timeout=0.2)
 
     def decode(name: str) -> str:
         return bytes(captured[name]).decode("utf-8", "replace")
@@ -1138,7 +1170,13 @@ class PreviewDeployment:
                 pass
         return False
 
-    def _docker(self, *args: str, timeout: float = _DOCKER_TIMEOUT, output_limit: int = MAX_EVIDENCE_BYTES) -> dict[str, Any]:
+    def _docker(
+        self,
+        *args: str,
+        timeout: float = _DOCKER_TIMEOUT,
+        output_limit: int = MAX_EVIDENCE_BYTES,
+        input_data: bytes | None = None,
+    ) -> dict[str, Any]:
         if self.context is None or self._docker_host is None or self._environment is None:
             raise PreviewError("preview Docker context is not initialized")
         return _bounded_process(
@@ -1146,6 +1184,7 @@ class PreviewDeployment:
             timeout=timeout,
             output_limit=output_limit,
             environment=self._environment,
+            input_data=input_data,
         )
 
     def _start_container(self) -> None:
@@ -1327,6 +1366,88 @@ class PreviewDeployment:
                 )
             evidence.append(check_result)
         return evidence
+
+    def run_business_rule_observer(
+        self, check_id: str, cases: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Feed structured single-event cases to one frozen recipe acceptance check.
+
+        The configured recipe-pinned `python3 -I -c` argv is executed unchanged
+        in the existing isolated container. Input contains IDs, amounts, and
+        an operator-pinned per-case ledger seed; no shell is generated and no
+        expected outcomes are passed to the check. A candidate snapshot path cannot
+        supply or replace the observer code.
+        """
+        from .business_rules import (
+            MAX_INITIAL_LEDGER_ENTRIES, MAX_MINOR_UNITS,
+            MAX_OBSERVER_CASES, MAX_OBSERVER_OUTPUT_BYTES,
+        )
+
+        if self._closed or self.container_id is None:
+            raise PreviewError("preview deployment is not running")
+        if (
+            not isinstance(check_id, str) or not isinstance(cases, list)
+            or not 1 <= len(cases) <= MAX_OBSERVER_CASES
+        ):
+            raise PreviewError("business rule observer identity or case count is invalid")
+        configured = [item for item in self.recipe["checks"] if item["id"] == check_id]
+        if len(configured) != 1 or configured[0]["category"] != "acceptance":
+            raise PreviewError("business rule observer must use one configured acceptance check")
+        argv = configured[0]["argv"]
+        if len(argv) != 4 or argv[:3] != ["python3", "-I", "-c"] or not argv[3]:
+            raise PreviewError("business rule observer must use the recipe-pinned python3 -I -c adapter")
+        normalized_cases: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in cases:
+            if (
+                not isinstance(item, dict)
+                or set(item) not in (
+                    {"case_id", "amount_minor"},
+                    {"case_id", "amount_minor", "initial_ledger"},
+                )
+                or not isinstance(item.get("case_id"), str)
+                or re.fullmatch(r"[a-z][a-z0-9_]{0,31}", item["case_id"]) is None
+                or item["case_id"] in seen
+                or type(item.get("amount_minor")) is not int
+                or not -1 <= item["amount_minor"] <= MAX_MINOR_UNITS + 1
+            ):
+                raise PreviewError("business rule observer case input is invalid")
+            initial_ledger = item.get("initial_ledger", [])
+            if (
+                not isinstance(initial_ledger, list)
+                or len(initial_ledger) > MAX_INITIAL_LEDGER_ENTRIES
+                or any(type(value) is not int or not 0 <= value <= MAX_MINOR_UNITS for value in initial_ledger)
+                or sum(initial_ledger) > MAX_MINOR_UNITS
+            ):
+                raise PreviewError("business rule observer initial ledger is invalid")
+            seen.add(item["case_id"])
+            normalized_cases.append({
+                "case_id": item["case_id"],
+                "amount_minor": item["amount_minor"],
+                "initial_ledger": list(initial_ledger),
+            })
+        payload = json.dumps(
+            {"schema_version": 1, "cases": normalized_cases},
+            allow_nan=False, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+        ).encode("ascii", "strict")
+        if len(payload) > 4_096:
+            raise PreviewError("business rule observer input exceeds its byte limit")
+        command = [
+            "exec", "-i", "--workdir", "/workspace", self.container_id,
+            *configured[0]["argv"],
+        ]
+        result = self._docker(
+            *command,
+            timeout=configured[0]["timeout_seconds"],
+            output_limit=MAX_OBSERVER_OUTPUT_BYTES,
+            input_data=payload,
+        )
+        return {
+            "returncode": result.get("returncode"),
+            "timed_out": result.get("timed_out"),
+            "stdout": result.get("stdout", ""),
+            "stdout_truncated": result.get("stdout_truncated"),
+        }
 
     def run_holdout_checks(self, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Run externally pinned Python checks from their separate read-only mount."""

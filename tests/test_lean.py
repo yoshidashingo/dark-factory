@@ -1,4 +1,4 @@
-"""Lean proof and representative runtime checks for acceptance condition F11."""
+"""Lean proofs and runtime checks for workflow and business-rule invariants."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from factory import self_host
+from factory import business_rules, self_host
 from factory.state import StateError, Store
 
 
@@ -28,6 +28,10 @@ RUNTIME_MUTANT_GUARD = (
     "            return True, OrderState.SHIPPED\n"
     "        return False, state\n"
 )
+BUSINESS_RULES_MUTATION = "0 ≤ amount ∧ amount ≤ maximum ∧ amount ≤ limit)"
+BUSINESS_RULES_MUTANT = "0 ≤ amount ∧ amount ≤ maximum ∧ amount ≥ limit)"
+PYTHON_BUSINESS_RULES_COMPARATOR = 'amount <= predicate["limit_minor"]'
+PYTHON_BUSINESS_RULES_MUTANT = 'amount >= predicate["limit_minor"]'
 
 
 def _lean_executable() -> str | None:
@@ -235,6 +239,45 @@ class RuntimeOrderInvariantTests(unittest.TestCase):
                 )
 
 
+def _assert_cap_exceeded_rejected_and_unchanged(result) -> None:
+    expected = {"accepted": False, "ledger": [], "total_minor": 0}
+    if result != expected:
+        raise AssertionError(
+            f"cap-exceeded event changed the ledger or total: expected {expected!r}, got {result!r}"
+        )
+
+
+class BusinessRulesRuntimeInvariantTests(unittest.TestCase):
+    def test_actual_runtime_comparator_and_mutant_preserve_the_unchanged_property(self):
+        predicate = {"min_minor": 0, "limit_minor": 10, "max_minor": 20}
+        original_result = business_rules._expected(11, predicate)
+        _assert_cap_exceeded_rejected_and_unchanged(original_result)
+
+        source_path = Path(business_rules.__file__)
+        original_source = source_path.read_text(encoding="utf-8")
+        self.assertEqual(original_source.count(PYTHON_BUSINESS_RULES_COMPARATOR), 1)
+        mutant_source = original_source.replace(
+            PYTHON_BUSINESS_RULES_COMPARATOR, PYTHON_BUSINESS_RULES_MUTANT, 1
+        )
+        with tempfile.TemporaryDirectory(prefix="factory-business-rules-mutant-") as temporary:
+            mutant_path = Path(temporary) / "business_rules_mutant.py"
+            mutant_path.write_text(mutant_source, encoding="utf-8")
+            mutant_module_name = "factory.business_rules_runtime_mutant"
+            try:
+                mutant = _load_runtime_module(mutant_path, mutant_module_name)
+                mutant_result = mutant._expected(11, predicate)
+                self.assertEqual(
+                    mutant_result,
+                    {"accepted": True, "ledger": [11], "total_minor": 11},
+                )
+                with self.assertRaisesRegex(
+                    AssertionError, "cap-exceeded event changed the ledger or total"
+                ):
+                    _assert_cap_exceeded_rejected_and_unchanged(mutant_result)
+            finally:
+                sys.modules.pop(mutant_module_name, None)
+
+
 class StageGateRuntimeTests(unittest.TestCase):
     def test_verify_cannot_start_before_earlier_review_approvals(self):
         with tempfile.TemporaryDirectory(prefix="factory-stage-gate-runtime-") as temporary:
@@ -425,6 +468,14 @@ class LeanFormalProjectTests(unittest.TestCase):
                 "authorization_requires_exact_scope_and_path": "depends on axioms: [propext]",
                 "changed_pinned_scope_is_denied": "depends on axioms: [propext]",
                 "cancelled_event_is_rejected": "does not depend on any axioms",
+                "Factory.BusinessRules.accepted_amount_within_approved_bounds": "does not depend on any axioms",
+                "Factory.BusinessRules.equality_at_limit_is_accepted": "does not depend on any axioms",
+                "Factory.BusinessRules.cap_exceeded_is_rejected_and_unchanged": "does not depend on any axioms",
+                "Factory.BusinessRules.negative_amount_is_rejected_and_unchanged": "does not depend on any axioms",
+                "Factory.BusinessRules.amount_above_domain_is_rejected_and_unchanged": "does not depend on any axioms",
+                "Factory.BusinessRules.maximum_above_signed_32bit_is_rejected_and_unchanged": "does not depend on any axioms",
+                "Factory.BusinessRules.acceptance_iff_nonnegative_and_at_most_limit": "depends on axioms: [propext]",
+                "Factory.BusinessRules.rejection_preserves_ledger_and_total": "depends on axioms: [propext]",
             }
             for theorem, axiom_status in axiom_reports.items():
                 self.assertIn(f"'{theorem}' {axiom_status}", output)
@@ -540,6 +591,23 @@ class LeanFormalProjectTests(unittest.TestCase):
                     "failed to synthesize",
                 ):
                     self.assertNotIn(syntax_or_environment_error, diagnostic)
+
+    def test_changed_business_rule_comparator_breaks_unchanged_cap_exceed_proof(self):
+        with tempfile.TemporaryDirectory(prefix="factory-business-rules-lean-mutant-") as temporary:
+            module_dir = Path(temporary) / "formal"
+            _formal_copy(module_dir)
+            path = module_dir / "BusinessRules.lean"
+            source = path.read_text(encoding="utf-8")
+            self.assertEqual(source.count(BUSINESS_RULES_MUTATION), 1)
+            path.write_text(
+                source.replace(BUSINESS_RULES_MUTATION, BUSINESS_RULES_MUTANT, 1),
+                encoding="utf-8",
+            )
+
+            build = _run_lake_build(self.lake, module_dir)
+            diagnostic = build.stdout + build.stderr
+            self.assertNotEqual(build.returncode, 0, diagnostic)
+            self.assertIn("cap_exceeded_is_rejected_and_unchanged", diagnostic)
 
 
 if __name__ == "__main__":

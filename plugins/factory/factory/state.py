@@ -57,6 +57,8 @@ _FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
+_EVIDENCE_ID_RE = re.compile(r"ev-[0-9a-f]{56}\Z")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _RECOVERY_REASONS = {
     "candidate_revision_required": "candidate_regression",
@@ -544,6 +546,89 @@ def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
             }
         )
     return result
+
+
+def _learned_prefetch_audit(review: dict[str, Any]) -> dict[str, Any] | None:
+    has_audit = "learned_prefetch_audit" in review
+    audit = review.get("learned_prefetch_audit")
+    evidence = review.get("evidence")
+    markers = [
+        item for item in evidence if isinstance(item, str) and item.startswith(_PREFETCH_AUDIT_PREFIX)
+    ] if isinstance(evidence, list) else []
+    if not has_audit and not markers:
+        return None
+    required = {
+        "schema_version",
+        "catalog_version",
+        "policy_sha256",
+        "run_id",
+        "attempt",
+        "pinned_revision",
+        "original_evidence",
+        "current_evidence",
+        "omitted_metadata_evidence",
+    }
+    if not isinstance(audit, dict) or set(audit) != required or len(markers) != 1:
+        raise StateError("Learned prefetch audit is incomplete")
+    if (
+        type(audit.get("schema_version")) is not int
+        or audit["schema_version"] != 1
+        or type(audit.get("catalog_version")) is not int
+        or audit["catalog_version"] != 1
+        or not isinstance(audit.get("policy_sha256"), str)
+        or not _SHA256_RE.fullmatch(audit["policy_sha256"])
+        or not isinstance(audit.get("run_id"), str)
+        or not _RUN_ID_RE.fullmatch(audit["run_id"])
+        or type(audit.get("attempt")) is not int
+        or audit["attempt"] < 1
+        or not isinstance(audit.get("pinned_revision"), str)
+        or not _REVISION_RE.fullmatch(audit["pinned_revision"])
+    ):
+        raise StateError("Learned prefetch audit identity is invalid")
+    from . import sources
+
+    def validate_evidence(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict) or set(value) != {"id", "path", "blob", "size"}:
+            raise StateError("Learned prefetch source evidence is invalid")
+        if (
+            not isinstance(value.get("id"), str)
+            or not _EVIDENCE_ID_RE.fullmatch(value["id"])
+            or not isinstance(value.get("path"), str)
+            or not sources._safe_relative_path(value["path"])
+            or sources._is_sensitive_path(value["path"])
+            or not isinstance(value.get("blob"), str)
+            or not _REVISION_RE.fullmatch(value["blob"])
+            or type(value.get("size")) is not int
+            or value["size"] < 0
+            or value["size"] > sources.MAX_BLOB_BYTES
+        ):
+            raise StateError("Learned prefetch source evidence metadata is invalid")
+        return value
+
+    original = validate_evidence(audit.get("original_evidence"))
+    current = validate_evidence(audit.get("current_evidence"))
+    if original != current:
+        raise StateError("Learned prefetch source changed during application")
+    omitted = audit.get("omitted_metadata_evidence")
+    if not isinstance(omitted, list) or len(omitted) > 8:
+        raise StateError("Learned prefetch omission metadata is invalid")
+    normalized = [validate_evidence(item) for item in omitted]
+    if (
+        normalized != sorted(normalized, key=lambda row: (row["id"], row["path"]))
+        or len({item["id"] for item in normalized}) != len(normalized)
+        or any(item["id"] == original["id"] for item in normalized)
+    ):
+        raise StateError("Learned prefetch omission metadata is not normalized")
+    encoded = markers[0][len(_PREFETCH_AUDIT_PREFIX) :]
+    if len(encoded.encode("utf-8", "strict")) > 4_096:
+        raise StateError("Learned prefetch audit exceeds its size limit")
+    try:
+        persisted = json.loads(encoded)
+    except json.JSONDecodeError as exc:
+        raise StateError("Learned prefetch audit marker is malformed") from exc
+    if persisted != audit or _json_text(audit, sort_keys=True) != encoded:
+        raise StateError("Learned prefetch audit marker does not match review metadata")
+    return audit
 
 
 def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
@@ -1646,6 +1731,7 @@ class Store:
             worker_session = _nonempty_text(agent["session_id"], "artifact agent session_id")
             if worker_session == session_id:
                 raise StateError("Worker and reviewer session IDs must differ")
+        _learned_prefetch_audit(result)
         _json_bytes(result)
         return result
 
@@ -1994,6 +2080,61 @@ class Store:
                     raise StateError(f"Saved checks are inconsistent for stage {stage}")
                 if _digest(review) != history[-1]["review_sha256"]:
                     raise StateError(f"Latest review digest is inconsistent for stage {stage}")
+                prefetch_audit = _learned_prefetch_audit(review)
+                if prefetch_audit is not None:
+                    if (
+                        stage != "analyze"
+                        or prefetch_audit["run_id"] != state["run_id"]
+                        or prefetch_audit["attempt"] != history[-1]["attempt"]
+                        or prefetch_audit["pinned_revision"] != state["revision"]
+                    ):
+                        raise StateError("Learned prefetch audit is not bound to this attempt")
+                    analysis = record.get("artifact")
+                    metadata = {
+                        item.get("path"): item
+                        for item in analysis.get("files", [])
+                        if isinstance(item, dict)
+                    } if isinstance(analysis, dict) and isinstance(analysis.get("files"), list) else None
+                    artifact_digest = history[-1].get("artifact_sha256")
+                    audit_sources = [
+                        prefetch_audit["original_evidence"],
+                        *prefetch_audit["omitted_metadata_evidence"],
+                    ]
+                    for source in audit_sources:
+                        pinned = metadata.get(source["path"]) if metadata is not None else None
+                        if (
+                            (metadata is not None and (
+                                not isinstance(pinned, dict)
+                                or any(pinned.get(key) != source[key] for key in ("path", "blob", "size"))
+                            ))
+                            or not isinstance(artifact_digest, str)
+                            or not _SHA256_RE.fullmatch(artifact_digest)
+                            or source["id"]
+                            != "ev-"
+                            + _digest(
+                                {
+                                    "run_id": state["run_id"],
+                                    "artifact_sha256": artifact_digest,
+                                    "attempt": prefetch_audit["attempt"],
+                                    "path": source["path"],
+                                    "blob": source["blob"],
+                                }
+                            )[:56]
+                        ):
+                            raise StateError("Learned prefetch audit source is not pinned to the artifact")
+                    marker = _PREFETCH_AUDIT_PREFIX + _json_text(prefetch_audit, sort_keys=True)
+                    matching_evidence = [
+                        entry
+                        for entry in state["evidence"]
+                        if isinstance(entry, dict)
+                        and entry.get("stage") == "analyze"
+                        and entry.get("attempt") == prefetch_audit["attempt"]
+                    ]
+                    if (
+                        len(matching_evidence) != 1
+                        or matching_evidence[0].get("items", []).count(marker) != 1
+                    ):
+                        raise StateError("Learned prefetch audit is missing from the state evidence chain")
                 expected_history = _review_attempt_record(review)
                 if expected_history is not None:
                     if any(history[-1].get(key) != value for key, value in expected_history.items()):

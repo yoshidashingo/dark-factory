@@ -241,6 +241,9 @@ class BaselineComparisonTests(unittest.TestCase):
             "run_id": run_id,
             "revision": self.base,
             "stages": {
+                # Verification always follows requirements; this fixture is a
+                # legacy no-business-rule chain, so the artifact is empty.
+                "requirements": {"artifact": {}},
                 "preview": {"artifact": pinned},
                 "spec": {"artifact": self._approved_spec()},
             },

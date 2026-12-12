@@ -81,6 +81,15 @@ class SelfHostRunnerTests(unittest.TestCase):
         )
         return result
 
+    def test_business_rule_and_evidence_learning_modules_are_protected_runtime_sources(self):
+        for module in ("business_rules", "evidence_learning"):
+            with self.subTest(module=module):
+                protected_path = f"plugins/factory/factory/{module}.py"
+                runtime_path = f"factory/{module}.py"
+                self.assertIn(protected_path, self_host._EXECUTION_MODULE_PATHS)
+                self.assertIn(runtime_path, self_host._RUNTIME_SOURCE_FILES)
+                self.assertEqual(self_host.classify_self_host_path(protected_path), "execution")
+
     @staticmethod
     def has_supported_interpreter_on_path(environment):
         probe = (

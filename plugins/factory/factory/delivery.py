@@ -357,6 +357,194 @@ def _repository_name(repo: sources.Repository) -> str:
     return f"{origin[0]}/{origin[1]}"
 
 
+def _business_rule_receipt_data(
+    repo: sources.Repository,
+    state: dict[str, Any],
+    requirements: dict[str, Any],
+    implementation: dict[str, Any],
+    spec: dict[str, Any],
+    pinned: dict[str, Any],
+    verified: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Recheck a pinned typed plan and project only verified public case outcomes."""
+    if "business_rule_bundle" not in requirements:
+        if any(
+            "business_rule" in artifact
+            for artifact in (spec, implementation, pinned, verified)
+        ):
+            raise DeliveryError("Business rule evidence exists without a pinned requirement plan")
+        issue = state.get("issue")
+        if isinstance(issue, dict):
+            try:
+                from . import workflow
+
+                verifier = object.__new__(workflow.Factory)
+                verifier._self_host_grant = None
+                scope = state.get("self_host_scope")
+                if isinstance(scope, dict):
+                    paths = scope.get("paths")
+                    if not isinstance(paths, list):
+                        raise DeliveryError("Persisted business rule scope is malformed")
+                    allowed_paths = set(paths)
+                else:
+                    allowed_paths = verifier._business_rule_allowed_paths(state)
+                current, _raw_plans = workflow._business_rule_bundle(
+                    repo, issue, state["revision"], allowed_paths=allowed_paths
+                )
+            except DeliveryError:
+                raise
+            except Exception as exc:
+                raise DeliveryError("Current business rule plan could not be checked for this legacy run") from exc
+            if current is not None:
+                raise DeliveryError(
+                    "A business rule was attached after requirements; a fresh reviewed run is required"
+                )
+        return None
+    bundle = requirements.get("business_rule_bundle")
+    if not isinstance(bundle, dict) or not isinstance(state.get("issue"), dict):
+        raise DeliveryError("Pinned business rule receipt input is malformed")
+    try:
+        from . import workflow
+
+        verifier = object.__new__(workflow.Factory)
+        verifier._self_host_grant = None
+        scope = state.get("self_host_scope")
+        if isinstance(scope, dict):
+            paths = scope.get("paths")
+            if not isinstance(paths, list):
+                raise DeliveryError("Persisted business rule scope is malformed")
+            allowed_paths = set(paths)
+        else:
+            allowed_paths = verifier._business_rule_allowed_paths(state)
+        current, _raw_plans = workflow._business_rule_bundle(
+            repo, state["issue"], state["revision"], allowed_paths=allowed_paths
+        )
+    except DeliveryError:
+        raise
+    except Exception as exc:
+        raise DeliveryError("Current business rule plan could not be revalidated") from exc
+    if current is None or current != bundle or spec.get("business_rule_bundle") != bundle:
+        raise DeliveryError("Pinned business rule plan is missing, stale, or changed")
+    try:
+        workflow._business_rule_origin_guard(
+            repo,
+            bundle,
+            state["revision"],
+            candidate_commit=pinned.get("commit"),
+        )
+    except Exception as exc:
+        raise DeliveryError("Candidate changed or obscured an approved business rule fact origin") from exc
+    combined_digest = bundle.get("plan_sha256")
+    plans = bundle.get("plans")
+    if (
+        not isinstance(combined_digest, str)
+        or not _SHA256_RE.fullmatch(combined_digest)
+        or not isinstance(plans, list)
+        or not plans
+        or implementation.get("business_rule_plan_sha256") != combined_digest
+        or pinned.get("business_rule_plan_sha256") != combined_digest
+        or verified.get("business_rule_plan_sha256") != combined_digest
+    ):
+        raise DeliveryError("Business rule plan digest is not pinned through verification")
+    normalized_recipe = preview.normalize_recipe(pinned.get("recipe"))
+    recipe_digest = canonical_sha256(normalized_recipe)
+    check_by_id = {
+        item["id"]: item for item in normalized_recipe["checks"]
+    }
+    requirements_by_id = {
+        item.get("id"): item for item in requirements.get("requirements", [])
+        if isinstance(item, dict)
+    }
+    criteria_by_id = {
+        item.get("id"): item for item in spec.get("criteria", [])
+        if isinstance(item, dict)
+    }
+    for index, plan in enumerate(plans):
+        acceptance = plan.get("acceptance")
+        requirement_id = plan.get("requirement_id")
+        criterion_id = plan.get("criterion_id")
+        check_id = acceptance.get("check_id") if isinstance(acceptance, dict) else None
+        requirement = requirements_by_id.get(requirement_id)
+        criterion = criteria_by_id.get(criterion_id)
+        check = check_by_id.get(check_id)
+        origin_path = plan.get("binding", {}).get("origin", {}).get("path")
+        if (
+            requirement_id != f"REQ-{990 + index:03d}"
+            or criterion_id != f"AC-{990 + index:03d}"
+            or not isinstance(requirement, dict)
+            or requirement.get("evidence_paths") != [origin_path]
+            or not isinstance(criterion, dict)
+            or criterion.get("requirement_id") != requirement_id
+            or check_id not in criterion.get("check_ids", [])
+            or not isinstance(check, dict)
+            or check.get("category") != "acceptance"
+            or acceptance.get("recipe_sha256") != recipe_digest
+        ):
+            raise DeliveryError("Business rule requirement, criterion, or acceptance mapping is stale")
+    verification = verified.get("business_rule_verification")
+    if (
+        not isinstance(verification, dict)
+        or verification.get("passed") is not True
+        or not workflow._business_rule_verification_matches(
+            bundle,
+            verification,
+            candidate_commit=pinned.get("commit"),
+            image_id=(pinned.get("health", {}).get("image_id") if isinstance(pinned.get("health"), dict) else None),
+            snapshot_digest=pinned.get("snapshot_digest"),
+            recipe_digest=pinned.get("recipe_digest"),
+        )
+    ):
+        raise DeliveryError("Business rule case verification is missing or not tied to the reviewed candidate")
+    verified_checks = verified.get("checks")
+    if not isinstance(verified_checks, list):
+        raise DeliveryError("Business rule acceptance check results are missing")
+    for plan in plans:
+        check_id = plan.get("acceptance", {}).get("check_id")
+        matching_checks = [
+            item for item in verified_checks
+            if isinstance(item, dict) and item.get("id") == check_id
+        ]
+        if (
+            len(matching_checks) != 1
+            or matching_checks[0].get("category") != "acceptance"
+            or matching_checks[0].get("passed") is not True
+        ):
+            raise DeliveryError("Bound business rule acceptance check did not pass exactly once")
+    case_rows: list[dict[str, Any]] = []
+    rule_rows: list[dict[str, Any]] = []
+    for plan, result in zip(plans, verification["rules"]):
+        rule_rows.append(
+            {
+                "binding_id": plan["binding_id"],
+                "plan_sha256": plan["plan_sha256"],
+                "requirement_id": plan["requirement_id"],
+                "criterion_id": plan["criterion_id"],
+                "check_id": plan["acceptance"]["check_id"],
+                "case_ids": [item["case_id"] for item in plan["cases"]],
+            }
+        )
+        case_rows.extend(
+            {
+                "binding_id": result["binding_id"],
+                "case_id": item["case_id"],
+                "accepted_match": item["accepted_match"],
+                "state_match": item["state_match"],
+                "matched": item["matched"],
+            }
+            for item in result["case_summaries"]
+        )
+    return {
+        "plan_sha256": combined_digest,
+        "candidate_sha": pinned.get("commit"),
+        "image_id": pinned.get("health", {}).get("image_id"),
+        "snapshot_sha256": pinned.get("snapshot_digest"),
+        "recipe_sha256": pinned.get("recipe_digest"),
+        "verification_gate": "PASS",
+        "rules": rule_rows,
+        "cases": case_rows,
+    }
+
+
 def create_receipt(
     repo: sources.Repository,
     store: Store,
@@ -372,6 +560,16 @@ def create_receipt(
         verified = store.get_artifact(run_id, "verify")
     except StateError as exc:
         raise DeliveryError("Run has no valid reviewed verification chain") from exc
+    try:
+        requirements = store.get_artifact(run_id, "requirements")
+    except (StateError, KeyError):
+        # Older Store facades and pre-rule run fixtures may omit this stage;
+        # the no-plan path below independently checks for late bindings.
+        requirements = {}
+    try:
+        implementation = store.get_artifact(run_id, "implement")
+    except (StateError, KeyError):
+        implementation = {}
     if state.get("run_id") != run_id or state.get("revision") != pinned.get("revision"):
         raise DeliveryError("Run and preview source identity do not match")
     if any(state["stages"][stage]["status"] != "passed" for stage in ("spec", "preview", "verify")):
@@ -429,6 +627,15 @@ def create_receipt(
     ref, commit, tree = _live_candidate(repo, run_id)
     if commit != pinned.get("commit") or tree != pinned.get("tree"):
         raise DeliveryError("Live candidate ref differs from the reviewed preview")
+    business_rule_data = _business_rule_receipt_data(
+        repo,
+        state,
+        requirements,
+        implementation,
+        spec,
+        pinned,
+        verified,
+    )
     try:
         sources.git_run(repo.root, "cat-file", "-e", f"{state['revision']}^{{commit}}")
         normalized_recipe = preview.normalize_recipe(pinned.get("recipe"))
@@ -502,14 +709,19 @@ def create_receipt(
         },
         "provenance": artifact_rows,
     }
+    if business_rule_data is not None:
+        payload["business_rules"] = business_rule_data
     payload["receipt_sha256"] = canonical_sha256(payload)
     return payload
 
 
 def verify_receipt(value: Any) -> dict[str, Any]:
     """Verify the portable receipt's integrity and strict supported schema."""
-    if not isinstance(value, dict) or set(value) != {
+    required_fields = {
         "schema_version", "kind", "identity", "verification", "provenance", "receipt_sha256"
+    }
+    if not isinstance(value, dict) or frozenset(value) not in {
+        frozenset(required_fields), frozenset(required_fields | {"business_rules"})
     }:
         raise DeliveryError("Receipt has an unsupported shape")
     if type(value.get("schema_version")) is not int or value["schema_version"] != RECEIPT_VERSION:
@@ -576,6 +788,95 @@ def verify_receipt(value: Any) -> dict[str, Any]:
         f"{stage}_{field}" for stage in ("spec", "preview", "verify") for field in ("artifact_sha256", "review_sha256")
     } or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in provenance.values()):
         raise DeliveryError("Receipt provenance is malformed")
+    if "business_rules" in value:
+        business = value.get("business_rules")
+        if (
+            not isinstance(business, dict)
+            or set(business)
+            != {
+                "plan_sha256", "candidate_sha", "image_id", "snapshot_sha256",
+                "recipe_sha256", "verification_gate", "rules", "cases",
+            }
+            or not isinstance(business.get("plan_sha256"), str)
+            or not _SHA256_RE.fullmatch(business["plan_sha256"])
+            or business.get("candidate_sha") != identity.get("candidate_sha")
+            or business.get("image_id") != identity.get("image_id")
+            or business.get("snapshot_sha256") != identity.get("snapshot_sha256")
+            or business.get("recipe_sha256") != identity.get("recipe_sha256")
+            or business.get("verification_gate") != "PASS"
+            or not isinstance(business.get("rules"), list)
+            or not 1 <= len(business["rules"]) <= 10
+            or not isinstance(business.get("cases"), list)
+            or not 1 <= len(business["cases"]) <= 80
+        ):
+            raise DeliveryError("Receipt business rule binding is malformed")
+        rule_by_binding: dict[str, dict[str, Any]] = {}
+        expected_pairs: set[tuple[str, str]] = set()
+        for index, item in enumerate(business["rules"]):
+            if (
+                not isinstance(item, dict)
+                or set(item)
+                != {
+                    "binding_id", "plan_sha256", "requirement_id", "criterion_id",
+                    "check_id", "case_ids",
+                }
+                or not isinstance(item.get("binding_id"), str)
+                or not re.fullmatch(r"machine-rule:[0-9a-f]{64}", item["binding_id"])
+                or item["binding_id"] in rule_by_binding
+                or not isinstance(item.get("plan_sha256"), str)
+                or not _SHA256_RE.fullmatch(item["plan_sha256"])
+                or item.get("requirement_id") != f"REQ-{990 + index:03d}"
+                or item.get("criterion_id") != f"AC-{990 + index:03d}"
+                or not isinstance(item.get("check_id"), str)
+                or not _CHECK_ID_RE.fullmatch(item["check_id"])
+                or not isinstance(item.get("case_ids"), list)
+                or not 1 <= len(item["case_ids"]) <= 8
+                or any(
+                    not isinstance(case_id, str)
+                    or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", case_id)
+                    for case_id in item["case_ids"]
+                )
+                or len(item["case_ids"]) != len(set(item["case_ids"]))
+            ):
+                raise DeliveryError("Receipt business rule entry is invalid")
+            rule_by_binding[item["binding_id"]] = item
+            expected_pairs.update((item["binding_id"], case_id) for case_id in item["case_ids"])
+        if [item["binding_id"] for item in business["rules"]] != sorted(rule_by_binding):
+            raise DeliveryError("Receipt business rule entries are not in canonical order")
+        for rule in business["rules"]:
+            matching_check = [
+                item for item in checks
+                if item.get("kind") == "recipe" and item.get("id") == rule["check_id"]
+            ]
+            if (
+                len(matching_check) != 1
+                or matching_check[0].get("category") != "acceptance"
+                or matching_check[0].get("passed") is not True
+            ):
+                raise DeliveryError("Receipt omits a passing rule-bound acceptance check")
+        actual_pairs: set[tuple[str, str]] = set()
+        for item in business["cases"]:
+            if (
+                not isinstance(item, dict)
+                or set(item)
+                != {"binding_id", "case_id", "accepted_match", "state_match", "matched"}
+                or item.get("binding_id") not in rule_by_binding
+                or not isinstance(item.get("case_id"), str)
+                or any(
+                    type(item.get(key)) is not bool
+                    for key in ("accepted_match", "state_match", "matched")
+                )
+                or item["matched"] is not True
+                or item["accepted_match"] is not True
+                or item["state_match"] is not True
+            ):
+                raise DeliveryError("Receipt contains a failed or malformed business rule case")
+            pair = (item["binding_id"], item["case_id"])
+            if pair in actual_pairs:
+                raise DeliveryError("Receipt business rule case identity is duplicated")
+            actual_pairs.add(pair)
+        if actual_pairs != expected_pairs:
+            raise DeliveryError("Receipt business rule case coverage is incomplete")
     return value
 
 

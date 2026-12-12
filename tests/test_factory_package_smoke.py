@@ -33,23 +33,30 @@ def write_test_zip(
         else {
             "name": "dark-factory",
             "owner": {"name": "Test Maintainers"},
-            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.12.0"}],
+            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.13.0"}],
         }
     )
     plugin = (
-        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "factory", "version": "0.12.0", "description": "Test Factory."}
+        {"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "factory", "version": "0.13.0", "description": "Test Factory."}
         if target == "codex"
-        else {"name": "factory", "version": "0.12.0", "description": "Test Factory."}
+        else {"name": "factory", "version": "0.13.0", "description": "Test Factory."}
     )
     runtime_plugin = {
         "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
         "name": "factory",
-        "version": "0.12.0",
+        "version": "0.13.0",
         "description": "Test Factory.",
     }
     members: dict[str, tuple[bytes, str]] = {
         marketplace_path: (json.dumps(marketplace).encode(), "100644"),
         plugin_path: (json.dumps(plugin).encode(), "100644"),
+        "README.md": (
+            b"[Business rules](docs/business-rules.md)\n"
+            b"[Evidence learning](docs/evidence-learning.md)\n",
+            "100644",
+        ),
+        "docs/business-rules.md": (b"# Business rules\n", "100644"),
+        "docs/evidence-learning.md": (b"# Evidence learning\n", "100644"),
         "plugins/factory/bin/factory": (b"#!/usr/bin/env python3\nprint('factory')\n", "100755"),
         "plugins/factory/factory/__init__.py": (b"\n", "100644"),
         "plugins/factory/factory/__main__.py": (b"\n", "100644"),
@@ -95,7 +102,7 @@ def write_test_zip(
     metadata: dict[str, object] = {
         "schema_version": 1,
         "target": target,
-        "version": "0.12.0",
+        "version": "0.13.0",
         "source_commit": TEST_COMMIT,
         "zip_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "members": records,
@@ -112,14 +119,14 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 "pluginId": "factory@dark-factory",
                 "name": "factory",
                 "marketplaceName": "dark-factory",
-                "version": "0.12.0",
+                "version": "0.13.0",
                 "enabled": True,
             }],
             "available": [],
         }
         claude_listing = [{
             "id": "factory@dark-factory",
-            "version": "0.12.0",
+            "version": "0.13.0",
             "enabled": True,
             "installPath": "/tmp/claude/factory",
         }]
@@ -137,9 +144,16 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertEqual(report["result"], "static-validation-passed")
             self.assertEqual(report["skills"], list(package_factory.SKILLS))
             package = smoke_module.inspect_package(archive, target="codex")
+            members = {member["path"] for member in package["members"]}
+            self.assertIn("docs/business-rules.md", members)
+            self.assertIn("docs/evidence-learning.md", members)
+            self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
             destination = Path(temporary) / "extract"
             smoke_module.extract_validated(package, destination)
             self.assertTrue((destination / "plugins/factory/bin/factory").exists())
+            self.assertTrue((destination / "docs/business-rules.md").is_file())
+            self.assertTrue((destination / "docs/evidence-learning.md").is_file())
             self.assertEqual(
                 sorted(path.parent.name for path in (destination / "plugins/factory/skills").glob("*/SKILL.md")),
                 sorted(package_factory.SKILLS),
@@ -153,8 +167,13 @@ class FactoryPackageSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             archive = write_test_zip(Path(temporary) / "factory-claude.zip", target="claude-code")
             package = smoke_module.inspect_package(archive, target="claude-code", expected_source_commit=TEST_COMMIT)
-            self.assertIn(package_factory.CODEX_PLUGIN, {member["path"] for member in package["members"]})
-            self.assertIn(package_factory.CLAUDE_PLUGIN, {member["path"] for member in package["members"]})
+            names = {member["path"] for member in package["members"]}
+            self.assertIn(package_factory.CODEX_PLUGIN, names)
+            self.assertIn(package_factory.CLAUDE_PLUGIN, names)
+            self.assertIn("docs/business-rules.md", names)
+            self.assertIn("docs/evidence-learning.md", names)
+            self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
+            self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
 
     def test_rejects_unsafe_and_collision_paths_before_extraction(self):
         cases = [
@@ -190,6 +209,12 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
                 smoke_module.inspect_package(missing, target="codex")
+
+            missing_guide = write_test_zip(
+                root / "missing-guide.zip", omit={"docs/business-rules.md"}
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
+                smoke_module.inspect_package(missing_guide, target="codex")
 
             wrong_target = write_test_zip(
                 root / "wrong-target.zip", metadata_overrides={"target": "claude-code"}

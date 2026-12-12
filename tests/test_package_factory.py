@@ -19,31 +19,36 @@ def create_fixture_repository(root: Path) -> str:
         ".claude-plugin/marketplace.json": json.dumps({
             "name": "dark-factory",
             "owner": {"name": "Test Maintainers"},
-            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.12.0"}],
+            "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.13.0"}],
         }),
         "plugins/factory/plugin.json": json.dumps({
             "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
             "name": "factory",
-            "version": "0.12.0",
+            "version": "0.13.0",
             "description": "Test Factory plugin.",
         }),
         "plugins/factory/.claude-plugin/plugin.json": json.dumps({
-            "name": "factory", "version": "0.12.0", "description": "Test Factory plugin."
+            "name": "factory", "version": "0.13.0", "description": "Test Factory plugin."
         }),
         "plugins/factory/bin/factory": "#!/usr/bin/env python3\nprint('factory')\n",
-        "README.md": "README\n",
+        "README.md": "[Business rules](docs/business-rules.md)\n[Evidence learning](docs/evidence-learning.md)\n",
         "docs/acceptance.md": "Acceptance\n",
+        "docs/business-rules.md": "# Business rules\n",
         "docs/delivery.md": "Delivery\n",
+        "docs/evidence-learning.md": "# Evidence learning\n",
         "docs/verification.md": "Verification\n",
         "docs/lean.md": "Lean\n",
         "formal/OrderInvariant.lean": "theorem t : True := by trivial\n",
         "formal/OrderModel.lean": "theorem t : True := by trivial\n",
+        "formal/BusinessRules.lean": "theorem t : True := by trivial\n",
         "formal/lean-toolchain": "leanprover/lean4:v4.12.0\n",
         "formal/runtime_order_model.py": "VALUE = True\n",
         "tests/test_lean.py": "import unittest\n",
         "plugins/factory/factory/__init__.py": "\n",
         "plugins/factory/factory/__main__.py": "\n",
+        "plugins/factory/factory/business_rules.py": "VALUE = 'business-rules'\n",
         "plugins/factory/factory/cli.py": "VALUE = 12\n",
+        "plugins/factory/factory/evidence_learning.py": "VALUE = 'evidence-learning'\n",
     }
     for skill in package_factory.SKILLS:
         files[f"plugins/factory/skills/{skill}/SKILL.md"] = (
@@ -99,15 +104,31 @@ class PackageFactoryTests(unittest.TestCase):
             self.assertEqual(claude.source_commit, commit)
             self.assertEqual(codex.target, "codex")
             self.assertEqual(claude.target, "claude-code")
-            self.assertEqual(codex.version, "0.12.0")
+            self.assertEqual(codex.version, "0.13.0")
             with __import__("zipfile").ZipFile(codex.output) as archive:
                 codex_names = set(archive.namelist())
                 self.assertIn(package_factory.CODEX_PLUGIN, codex_names)
                 self.assertNotIn(package_factory.CLAUDE_PLUGIN, codex_names)
+                self.assertIn("formal/BusinessRules.lean", codex_names)
+                self.assertIn("plugins/factory/factory/business_rules.py", codex_names)
+                self.assertIn("plugins/factory/factory/evidence_learning.py", codex_names)
+                self.assertIn("docs/business-rules.md", codex_names)
+                self.assertIn("docs/evidence-learning.md", codex_names)
+                codex_readme = archive.read("README.md").decode("utf-8")
+                self.assertIn("(docs/business-rules.md)", codex_readme)
+                self.assertIn("(docs/evidence-learning.md)", codex_readme)
             with __import__("zipfile").ZipFile(claude.output) as archive:
                 claude_names = set(archive.namelist())
                 self.assertIn(package_factory.CLAUDE_PLUGIN, claude_names)
                 self.assertIn(package_factory.CODEX_PLUGIN, claude_names)
+                self.assertIn("formal/BusinessRules.lean", claude_names)
+                self.assertIn("plugins/factory/factory/business_rules.py", claude_names)
+                self.assertIn("plugins/factory/factory/evidence_learning.py", claude_names)
+                self.assertIn("docs/business-rules.md", claude_names)
+                self.assertIn("docs/evidence-learning.md", claude_names)
+                claude_readme = archive.read("README.md").decode("utf-8")
+                self.assertIn("(docs/business-rules.md)", claude_readme)
+                self.assertIn("(docs/evidence-learning.md)", claude_readme)
             self.assertEqual(
                 {name for name in codex_names if name.startswith("plugins/factory/factory/")},
                 {name for name in claude_names if name.startswith("plugins/factory/factory/")},
@@ -166,10 +187,10 @@ class PackageFactoryTests(unittest.TestCase):
             }).encode(),
             package_factory.CLAUDE_MARKETPLACE: json.dumps({
                 "name": "dark-factory", "owner": {"name": "Test"},
-                "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.12.0"}],
+                "plugins": [{"name": "factory", "source": "./plugins/factory", "version": "0.13.0"}],
             }).encode(),
             package_factory.CLAUDE_PLUGIN: json.dumps({
-                "name": "factory", "version": "0.12.0", "description": "test",
+                "name": "factory", "version": "0.13.0", "description": "test",
             }).encode(),
         }
         for skill in package_factory.SKILLS:
