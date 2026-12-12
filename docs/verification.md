@@ -1,6 +1,28 @@
 # 検証記録
 
-この文書では、変更前baseline、以前の0.1.0検証、0.12.0候補の最終検証を分けます。Issueごとの現行ファイル、参照test ID、制限は[Issue別の実装・検査対応](issue-coverage.md)を参照してください。ファイル名やtest IDが載っていることだけでは、test実行・PASS・Issue closeを示しません。
+この文書では、変更前baseline、以前の0.1.0検証、0.12.0の後続検証と先行統合snapshotを分けます。Issueごとの現行ファイル、参照test ID、制限は[Issue別の実装・検査対応](issue-coverage.md)を参照してください。ファイル名やtest IDが載っていることだけでは、test実行・PASS・Issue closeを示しません。
+
+## 0.12.0後続検証（2026-12-12 JST）
+
+| 項目 | 結果 |
+|---|---|
+| 対象コードcommit | `e9fcc1b427369460b90c0e38992a0c41c156d91b` |
+| 対象tree | `a043283b01235ac5cd1867f681deff84b09c00ea` |
+| Python | 3.11.14、3.12.12、3.13.14、3.14.6の各環境で347件すべてPASS、skip 0件 |
+| Docker/Lean | Docker統合検査とLean/Lake 4.31.0を含む。仕様変異9件をすべて拒否 |
+| recipe検査 | 同じ独立review済み・通信なし・read-onlyのrecipeで5項目すべてPASS |
+
+各Python環境で次のDocker/Lean検査を実行しました。`LEAN_4_31_0`はLean 4.31.0の固定実行ファイルを指します。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory FACTORY_TEST_DOCKER=1 \
+FACTORY_LEAN="$LEAN_4_31_0" \
+python -W error::ResourceWarning -m unittest discover -s tests
+```
+
+recipeのSHA-256は`a163a8f0a314c514e5c2338c343441fbb4321f5cfaa08e59758568affb59ed38`です。#75では、0.11時代のmixed grantを含む履歴を読み取り専用で参照できるようにしつつ、現行runtimeはmixed grantを引き続き拒否します。保存済みの3 runについて各8段階のstatus viewをローカルで読み取り、状態変更はしていません。実際のrun IDはこの記録に含めません。
+
+下の0.12.0先行統合snapshotに記録したZIP SHA-256とidentity fingerprintは、commit `836a81ecb7ab8c2f16ceeb2d327792fc2142db2c`だけに適用されます。今回のcommitのpackage証拠はDraft PRに記録します。
 
 ## 変更前baseline: 2026-12-12
 
@@ -66,7 +88,7 @@ GitHub連携は指定Issueのread-only取得のみで、GitHub書き込みや他
 
 </details>
 
-## 0.12.0候補の最終検証（2026-12-12 JST）
+## 0.12.0先行統合snapshot（2026-12-12 JST）
 
 ### 検証対象とテスト
 
