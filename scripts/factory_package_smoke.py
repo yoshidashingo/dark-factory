@@ -32,7 +32,9 @@ try:  # Support both `python scripts/factory_package_smoke.py` and test imports.
         _FULL_COMMIT,
         _canonical_json,
         _check_paths,
+        _readme_package_paths,
         _sha256,
+        README_JA_PATH,
         provenance_path,
     )
 except ImportError:  # pragma: no cover - exercised by the command-line entry point
@@ -49,7 +51,9 @@ except ImportError:  # pragma: no cover - exercised by the command-line entry po
         _FULL_COMMIT,
         _canonical_json,
         _check_paths,
+        _readme_package_paths,
         _sha256,
+        README_JA_PATH,
         provenance_path,
     )
 
@@ -58,7 +62,6 @@ class SmokeError(ValueError):
     """Raised when a ZIP or isolated CLI install does not pass smoke checks."""
 
 
-_README_DOC_LINK = re.compile(r"\]\((docs/[^)\s?#]+\.md)(?:#[^)]*)?\)")
 _LEAN_ROOT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _REQUIRED_FORMAL_ROOTS = {
     "OrderModel",
@@ -290,12 +293,9 @@ def inspect_package(
     if missing:
         raise SmokeError(f"ZIP is missing required package members: {missing}")
     try:
-        readme_text = contents["README.md"].decode("utf-8", "strict")
-    except UnicodeDecodeError as exc:
-        raise SmokeError("README is not valid UTF-8") from exc
-    linked_docs = set(_README_DOC_LINK.findall(readme_text))
-    try:
-        _check_paths(linked_docs)
+        linked_docs = set(
+            _readme_package_paths(contents["README.md"], contents.get(README_JA_PATH))
+        )
     except PackageError as exc:
         raise SmokeError(str(exc)) from exc
     missing_guides = sorted(linked_docs - set(contents))

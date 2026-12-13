@@ -9,8 +9,25 @@ from pathlib import Path
 from scripts import package_factory
 
 
-def create_fixture_repository(root: Path) -> str:
+def create_fixture_repository(
+    root: Path,
+    *,
+    japanese_navigation: bool = False,
+    include_japanese_readme: bool = True,
+    reverse_language_link: bool = True,
+    include_japanese_guide: bool = True,
+) -> str:
     """Create a tiny clean source tree with every required committed input."""
+    english_readme = (
+        "[Business rules](docs/business-rules.md)\n"
+        "[Change risk](docs/change-risk.md)\n"
+        "[Clarification](docs/clarification.md)\n"
+        "[Evidence learning](docs/evidence-learning.md)\n"
+        "[Self-hosting](docs/self-hosting.md)\n"
+        "[Self-host migration](docs/self-host-migration.md)\n"
+    )
+    if japanese_navigation:
+        english_readme += '<a href="README-ja.md">日本語版</a>\n'
     files = {
         ".agents/plugins/marketplace.json": json.dumps({
             "name": "dark-factory",
@@ -31,14 +48,7 @@ def create_fixture_repository(root: Path) -> str:
             "name": "factory", "version": package_factory.VERSION, "description": "Test Factory plugin."
         }),
         "plugins/factory/bin/factory": "#!/usr/bin/env python3\nprint('factory')\n",
-        "README.md": (
-            "[Business rules](docs/business-rules.md)\n"
-            "[Change risk](docs/change-risk.md)\n"
-            "[Clarification](docs/clarification.md)\n"
-            "[Evidence learning](docs/evidence-learning.md)\n"
-            "[Self-hosting](docs/self-hosting.md)\n"
-            "[Self-host migration](docs/self-host-migration.md)\n"
-        ),
+        "README.md": english_readme,
         "docs/acceptance.md": "Acceptance\n",
         "docs/business-rules.md": "# Business rules\n",
         "docs/change-risk.md": "# Change risk\n",
@@ -76,6 +86,14 @@ def create_fixture_repository(root: Path) -> str:
         "plugins/factory/factory/evidence_learning.py": "VALUE = 'evidence-learning'\n",
         "plugins/factory/factory/risk.py": "VALUE = 'risk'\n",
     }
+    if japanese_navigation and include_japanese_readme:
+        japanese_readme = "# 日本語\n"
+        if reverse_language_link:
+            japanese_readme += '<a href="README.md">English version</a>\n'
+        japanese_readme += "[日本語ガイド](docs/japanese-only.md)\n"
+        files["README-ja.md"] = japanese_readme
+        if include_japanese_guide:
+            files["docs/japanese-only.md"] = "# 日本語ガイド\n"
     for skill in package_factory.SKILLS:
         files[f"plugins/factory/skills/{skill}/SKILL.md"] = (
             f"---\nname: {skill}\ndescription: Test skill.\n---\n\nTest.\n"
@@ -157,6 +175,7 @@ class PackageFactoryTests(unittest.TestCase):
                 self.assertIn("docs/evidence-learning.md", codex_names)
                 self.assertIn("docs/self-hosting.md", codex_names)
                 self.assertIn("docs/self-host-migration.md", codex_names)
+                self.assertNotIn("README-ja.md", codex_names)
                 self.assertIn("formal/StageGate.lean", codex_names)
                 self.assertIn("formal/FutureRoot.lean", codex_names)
                 self.assertIn("formal/self_host_policy_vectors.json", codex_names)
@@ -184,6 +203,7 @@ class PackageFactoryTests(unittest.TestCase):
                 self.assertIn("docs/evidence-learning.md", claude_names)
                 self.assertIn("docs/self-hosting.md", claude_names)
                 self.assertIn("docs/self-host-migration.md", claude_names)
+                self.assertNotIn("README-ja.md", claude_names)
                 self.assertIn("formal/StageGate.lean", claude_names)
                 self.assertIn("formal/FutureRoot.lean", claude_names)
                 self.assertIn("formal/self_host_policy_vectors.json", claude_names)
@@ -198,6 +218,71 @@ class PackageFactoryTests(unittest.TestCase):
                 {name for name in codex_names if name.startswith("plugins/factory/factory/")},
                 {name for name in claude_names if name.startswith("plugins/factory/factory/")},
             )
+
+    def test_packages_declared_japanese_readme_and_its_guides_for_both_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            root.mkdir()
+            commit = create_fixture_repository(root, japanese_navigation=True)
+            for target in package_factory.TARGETS:
+                with self.subTest(target=target):
+                    result = package_factory.build(
+                        Path(temporary) / f"factory-{target}.zip",
+                        target=target,
+                        source_commit=commit,
+                        repo_root=root,
+                    )
+                    self.assertIn("README-ja.md", result.files)
+                    self.assertIn("docs/japanese-only.md", result.files)
+                    with __import__("zipfile").ZipFile(result.output) as archive:
+                        self.assertIn("README-ja.md", archive.namelist())
+                        self.assertIn("docs/japanese-only.md", archive.namelist())
+                        self.assertIn('<a href="README-ja.md">', archive.read("README.md").decode("utf-8"))
+                        self.assertIn('<a href="README.md">', archive.read("README-ja.md").decode("utf-8"))
+
+    def test_rejects_declared_japanese_readme_or_guide_gaps(self):
+        cases = (
+            ({"include_japanese_readme": False}, "README-ja.md is missing"),
+            ({"reverse_language_link": False}, "must include the English README language link"),
+            ({"include_japanese_guide": False}, "Required package files are missing"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, (options, message) in enumerate(cases):
+                with self.subTest(options=options):
+                    root = Path(temporary) / f"repo-{index}"
+                    root.mkdir()
+                    commit = create_fixture_repository(root, japanese_navigation=True, **options)
+                    with self.assertRaisesRegex(package_factory.PackageError, message):
+                        package_factory.build(
+                            Path(temporary) / f"factory-{index}.zip",
+                            source_commit=commit,
+                            repo_root=root,
+                        )
+
+    def test_rejects_uncommitted_japanese_readme_and_linked_guide_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            root.mkdir()
+            commit = create_fixture_repository(root, japanese_navigation=True)
+            readme_ja = root / "README-ja.md"
+            original_readme_ja = readme_ja.read_text(encoding="utf-8")
+            readme_ja.write_text(original_readme_ja + "uncommitted\n", encoding="utf-8")
+            with self.assertRaisesRegex(package_factory.PackageError, "differ from HEAD"):
+                package_factory.build(
+                    Path(temporary) / "readme-ja-dirty.zip",
+                    source_commit=commit,
+                    repo_root=root,
+                )
+
+            readme_ja.write_text(original_readme_ja, encoding="utf-8")
+            guide = root / "docs/japanese-only.md"
+            guide.write_text(guide.read_text(encoding="utf-8") + "uncommitted\n", encoding="utf-8")
+            with self.assertRaisesRegex(package_factory.PackageError, "differ from HEAD"):
+                package_factory.build(
+                    Path(temporary) / "japanese-guide-dirty.zip",
+                    source_commit=commit,
+                    repo_root=root,
+                )
 
     def test_rejects_worktree_only_package_changes(self):
         with tempfile.TemporaryDirectory() as temporary:

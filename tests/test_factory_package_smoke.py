@@ -25,6 +25,10 @@ def write_test_zip(
     path: Path,
     *,
     target: str = "codex",
+    japanese_navigation: bool = False,
+    reverse_language_link: bool = True,
+    include_japanese_readme: bool = True,
+    include_japanese_guide: bool = True,
     extra_members: list[tuple[str, bytes]] | None = None,
     duplicate: str | None = None,
     omit: set[str] | None = None,
@@ -53,18 +57,20 @@ def write_test_zip(
         "version": package_factory.VERSION,
         "description": "Test Factory.",
     }
+    english_readme = (
+        b"[Business rules](docs/business-rules.md)\n"
+        b"[Change risk](docs/change-risk.md)\n"
+        b"[Clarification](docs/clarification.md)\n"
+        b"[Evidence learning](docs/evidence-learning.md)\n"
+        b"[Self-hosting](docs/self-hosting.md)\n"
+        b"[Self-host migration](docs/self-host-migration.md)\n"
+    )
+    if japanese_navigation:
+        english_readme += b'<a href="README-ja.md">Japanese</a>\n'
     members: dict[str, tuple[bytes, str]] = {
         marketplace_path: (json.dumps(marketplace).encode(), "100644"),
         plugin_path: (json.dumps(plugin).encode(), "100644"),
-        "README.md": (
-            b"[Business rules](docs/business-rules.md)\n"
-            b"[Change risk](docs/change-risk.md)\n"
-            b"[Clarification](docs/clarification.md)\n"
-            b"[Evidence learning](docs/evidence-learning.md)\n"
-            b"[Self-hosting](docs/self-hosting.md)\n"
-            b"[Self-host migration](docs/self-host-migration.md)\n",
-            "100644",
-        ),
+        "README.md": (english_readme, "100644"),
         "docs/business-rules.md": (b"# Business rules\n", "100644"),
         "docs/change-risk.md": (b"# Change risk\n", "100644"),
         "docs/clarification.md": (b"# Clarification\n", "100644"),
@@ -92,6 +98,14 @@ def write_test_zip(
         "plugins/factory/factory/clarification.py": (b"VALUE = 'clarification'\n", "100644"),
         "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
     }
+    if japanese_navigation and include_japanese_readme:
+        japanese_readme = b"# Japanese\n"
+        if reverse_language_link:
+            japanese_readme += b'<a href="README.md">English version</a>\n'
+        japanese_readme += b"[Japanese guide](docs/japanese-only.md)\n"
+        members["README-ja.md"] = (japanese_readme, "100644")
+        if include_japanese_guide:
+            members["docs/japanese-only.md"] = (b"# Japanese guide\n", "100644")
     members[package_factory.CODEX_PLUGIN] = (json.dumps(runtime_plugin).encode(), "100644")
     for name, body in (member_overrides or {}).items():
         if name not in members:
@@ -196,6 +210,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("docs/evidence-learning.md", members)
             self.assertIn("docs/self-hosting.md", members)
             self.assertIn("docs/self-host-migration.md", members)
+            self.assertNotIn("README-ja.md", members)
             self.assertIn("(docs/business-rules.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/change-risk.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/clarification.md)", package["contents"]["README.md"].decode("utf-8"))
@@ -252,6 +267,63 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("(docs/evidence-learning.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/self-hosting.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/self-host-migration.md)", package["contents"]["README.md"].decode("utf-8"))
+
+    def test_accepts_japanese_readme_and_its_guides_for_both_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for target in package_factory.TARGETS:
+                with self.subTest(target=target):
+                    archive = write_test_zip(
+                        Path(temporary) / f"factory-{target}.zip",
+                        target=target,
+                        japanese_navigation=True,
+                    )
+                    package = smoke_module.inspect_package(archive, target=target)
+                    members = {member["path"] for member in package["members"]}
+                    self.assertIn("README-ja.md", members)
+                    self.assertIn("docs/japanese-only.md", members)
+                    self.assertIn('<a href="README-ja.md">', package["contents"]["README.md"].decode("utf-8"))
+                    self.assertIn('<a href="README.md">', package["contents"]["README-ja.md"].decode("utf-8"))
+
+    def test_rejects_japanese_readme_and_guide_gaps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            missing_readme = write_test_zip(
+                Path(temporary) / "missing-readme-ja.zip",
+                japanese_navigation=True,
+                include_japanese_readme=False,
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "README-ja.md is missing"):
+                smoke_module.inspect_package(missing_readme, target="codex")
+
+            missing_reverse_link = write_test_zip(
+                Path(temporary) / "missing-reverse-link.zip",
+                japanese_navigation=True,
+                reverse_language_link=False,
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "must include the English README language link"):
+                smoke_module.inspect_package(missing_reverse_link, target="codex")
+
+            missing_guide = write_test_zip(
+                Path(temporary) / "missing-japanese-guide.zip",
+                japanese_navigation=True,
+                include_japanese_guide=False,
+            )
+            with self.assertRaisesRegex(smoke_module.SmokeError, "README links to missing packaged guides"):
+                smoke_module.inspect_package(missing_guide, target="codex")
+
+    def test_rejects_unlinked_japanese_readme_for_both_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for target in package_factory.TARGETS:
+                with self.subTest(target=target):
+                    archive = write_test_zip(
+                        Path(temporary) / f"unlinked-{target}.zip",
+                        target=target,
+                        extra_members=[("README-ja.md", b"# Japanese\n")],
+                    )
+                    with self.assertRaisesRegex(
+                        smoke_module.SmokeError,
+                        "README-ja.md is included without the English README language link",
+                    ):
+                        smoke_module.inspect_package(archive, target=target)
 
     def test_rejects_unsafe_and_collision_paths_before_extraction(self):
         cases = [

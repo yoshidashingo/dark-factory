@@ -61,6 +61,9 @@ REQUIRED_FORMAL_ROOTS = (
     "ChangeRisk",
 )
 _README_DOC_LINK = re.compile(r"\]\((docs/[^)\s?#]+\.md)(?:#[^)]*)?\)")
+README_JA_PATH = "README-ja.md"
+_README_JA_LINK = '<a href="README-ja.md">'
+_README_EN_LINK = '<a href="README.md">'
 _LEAN_ROOT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _INVALID_WINDOWS_CHARS = set('<>:"/\\|?*')
 _RESERVED_DEVICE_STEM = re.compile(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])$")
@@ -106,14 +109,30 @@ class PackageBuild:
     zip_sha256: str
 
 
-def _readme_doc_paths(readme: bytes) -> tuple[str, ...]:
+def _readme_text(readme: bytes, label: str) -> str:
     try:
-        text = readme.decode("utf-8", "strict")
+        return readme.decode("utf-8", "strict")
     except UnicodeDecodeError as exc:
-        raise PackageError("README is not valid UTF-8") from exc
-    paths = tuple(sorted(set(_README_DOC_LINK.findall(text))))
-    _check_paths(paths)
-    return paths
+        raise PackageError(f"{label} is not valid UTF-8") from exc
+
+
+def _readme_package_paths(readme: bytes, readme_ja: bytes | None = None) -> tuple[str, ...]:
+    """Return linked guides, requiring the paired Japanese README when declared."""
+    english_text = _readme_text(readme, "README")
+    paths = set(_README_DOC_LINK.findall(english_text))
+    declares_japanese = _README_JA_LINK in english_text
+    if readme_ja is not None and not declares_japanese:
+        raise PackageError("README-ja.md is included without the English README language link")
+    if declares_japanese:
+        if readme_ja is None:
+            raise PackageError("README.md declares Japanese but README-ja.md is missing")
+        japanese_text = _readme_text(readme_ja, "README-ja.md")
+        if _README_EN_LINK not in japanese_text:
+            raise PackageError("README-ja.md must include the English README language link")
+        paths.add(README_JA_PATH)
+        paths.update(_README_DOC_LINK.findall(japanese_text))
+    _check_paths(sorted(paths))
+    return tuple(sorted(paths))
 
 
 def _formal_library_paths(lakefile: bytes) -> tuple[str, ...]:
@@ -230,7 +249,15 @@ def _resolve_commit(repo_root: Path, requested: str) -> str:
     readme = _git(repo_root, "show", f"{resolved}:README.md", binary=True)
     lakefile = _git(repo_root, "show", f"{resolved}:formal/lakefile.toml", binary=True)
     assert isinstance(readme, bytes) and isinstance(lakefile, bytes)
-    linked_docs = _readme_doc_paths(readme)
+    readme_ja: bytes | None = None
+    if _README_JA_LINK.encode("ascii") in readme:
+        try:
+            readme_ja_value = _git(repo_root, "show", f"{resolved}:{README_JA_PATH}", binary=True)
+        except PackageError as exc:
+            raise PackageError("README.md declares Japanese but README-ja.md is missing from Git") from exc
+        assert isinstance(readme_ja_value, bytes)
+        readme_ja = readme_ja_value
+    linked_docs = _readme_package_paths(readme, readme_ja)
     formal_roots = _formal_library_paths(lakefile)
     dirty = str(
         _git(
@@ -303,7 +330,12 @@ def _package_paths(
         raise PackageError(f"Required package files are missing from Git: {missing_inputs}")
     readme = _read_blob(repo_root, source_commit, tree["README.md"])
     lakefile = _read_blob(repo_root, source_commit, tree["formal/lakefile.toml"])
-    linked_docs = _readme_doc_paths(readme)
+    readme_ja: bytes | None = None
+    if _README_JA_LINK.encode("ascii") in readme:
+        readme_ja_file = tree.get(README_JA_PATH)
+        if readme_ja_file is not None:
+            readme_ja = _read_blob(repo_root, source_commit, readme_ja_file)
+    linked_docs = _readme_package_paths(readme, readme_ja)
     formal_roots = _formal_library_paths(lakefile)
     # The isolated launcher fingerprints plugin.json on both targets, so the
     # Codex plugin manifest is shared runtime identity metadata. Claude also
