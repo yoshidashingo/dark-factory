@@ -126,6 +126,33 @@ def check_ids(value):
     )
 
 
+def requirements_block_status(status):
+    result = copy.deepcopy(status)
+    blocked = copy.deepcopy(result["stages"]["analyze"])
+    blocked["review"]["reason_code"] = "requirement_mismatch"
+    blocked["history"][-1]["reason_code"] = "requirement_mismatch"
+    result["stages"]["analyze"] = {
+        "status": "passed",
+        "attempts": 1,
+        "review": None,
+        "history": [],
+    }
+    result["stages"]["graph"] = {
+        "status": "passed",
+        "attempts": 1,
+        "review": None,
+        "history": [],
+    }
+    result["stages"]["requirements"] = blocked
+    result["checks"]["requirements"] = copy.deepcopy(result["checks"]["analyze"])
+    result["stop_gate"] = {
+        "stage": "requirements",
+        "status": "blocked",
+        "reason": "review_blocked",
+    }
+    return result
+
+
 class ReviewAttemptHistoryTests(unittest.TestCase):
     def test_preview_block_reason_is_retained_in_attempt_and_public_status(self):
         temporary, factory, run_id = make_factory([("PASS", "none", [])])
@@ -509,6 +536,185 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             )
             self.assertTrue(check_ids(rows[0]["emitted_check_ids"]))
             self.assertTrue(check_ids(rows[1]["emitted_check_ids"]))
+        finally:
+            temporary.cleanup()
+
+    def test_unidentified_analyze_block_status_does_not_recommend_unchanged_retry(self):
+        action = (
+            "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
+            "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
+            "Do not retry the unchanged artifact."
+        )
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            status, _persisted = review_analyze(factory, run_id)
+            stage = status["stages"]["analyze"]
+            self.assertEqual(
+                (
+                    stage["status"],
+                    stage["review"]["verdict"],
+                    stage["review"]["reviewer_verdict"],
+                    stage["review"]["checks_verdict"],
+                    stage["review"]["stop_source"],
+                    stage["review"]["reason_code"],
+                    stage["review"]["feedback_status"],
+                    stage["review"]["feedback_ids"],
+                    stage["history"][-1]["failed_check_ids"],
+                ),
+                ("blocked", "BLOCK", "BLOCK", "PASS", "reviewer_only", "other", "unidentified", [], []),
+            )
+            self.assertTrue(status["checks"]["analyze"])
+            self.assertTrue(all(item.get("passed") is True for item in status["checks"]["analyze"]))
+
+            projected = cli._safe_status(status)
+            self.assertEqual(projected["stop_gate"]["next_action"], action)
+
+            fallback_status = copy.deepcopy(status)
+            del fallback_status["stop_gate"]
+            self.assertEqual(cli._safe_status(fallback_status)["stop_gate"]["next_action"], action)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(cli_status["stop_gate"]["next_action"], action)
+
+            def assert_generic(candidate):
+                safe = cli._safe_status(candidate)
+                self.assertNotEqual(safe["stop_gate"]["next_action"], action)
+
+            controls = []
+            missing_feedback = copy.deepcopy(status)
+            del missing_feedback["stages"]["analyze"]["review"]["feedback_ids"]
+            controls.append(("missing feedback IDs", missing_feedback))
+            malformed_feedback = copy.deepcopy(status)
+            malformed_feedback["stages"]["analyze"]["review"]["feedback_ids"] = "unrecorded"
+            controls.append(("malformed feedback IDs", malformed_feedback))
+            identified_feedback = copy.deepcopy(status)
+            identified_feedback["stages"]["analyze"]["review"]["feedback_ids"] = ["windows_paths"]
+            controls.append(("identified feedback ID", identified_feedback))
+            missing_failed_ids = copy.deepcopy(status)
+            del missing_failed_ids["stages"]["analyze"]["history"][-1]["failed_check_ids"]
+            controls.append(("missing failed check IDs", missing_failed_ids))
+            failed_check_id = copy.deepcopy(status)
+            failed_check_id["stages"]["analyze"]["history"][-1]["failed_check_ids"] = ["windows_paths"]
+            controls.append(("failed check ID", failed_check_id))
+            failed_check = copy.deepcopy(status)
+            failed_check["checks"]["analyze"][0]["passed"] = False
+            controls.append(("actual failed check", failed_check))
+            deterministic_block = copy.deepcopy(status)
+            deterministic_block["stages"]["analyze"]["review"]["checks_verdict"] = "BLOCK"
+            controls.append(("deterministic rejection", deterministic_block))
+            other_stage = copy.deepcopy(status)
+            other_stage["stop_gate"]["stage"] = "graph"
+            controls.append(("other stage", other_stage))
+            malformed_gate = copy.deepcopy(status)
+            malformed_gate["stop_gate"]["reason"] = ["malformed"]
+            controls.append(("malformed explicit gate", malformed_gate))
+            inconsistent_review = copy.deepcopy(status)
+            inconsistent_review["stages"]["analyze"]["review"]["reviewer_verdict"] = "PASS"
+            controls.append(("inconsistent review", inconsistent_review))
+            for name, candidate in controls:
+                with self.subTest(control=name):
+                    assert_generic(candidate)
+
+            retry_temporary, retry_factory, retry_run_id = make_factory([("BLOCK", "other", [])])
+            try:
+                retry_status, _ = review_analyze(retry_factory, retry_run_id, fail_paths=True)
+                self.assertNotEqual(
+                    cli._safe_status(retry_status)["stop_gate"]["next_action"], action
+                )
+            finally:
+                retry_temporary.cleanup()
+        finally:
+            temporary.cleanup()
+
+    def test_unidentified_requirements_block_points_to_human_issue_review(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            status, _persisted = review_analyze(factory, run_id)
+            status = requirements_block_status(status)
+
+            safe = cli._safe_status(status)
+            action = safe["stop_gate"]["next_action"]
+            self.assertIn("original issue", action)
+            self.assertIn("saved requirements and review evidence", action)
+            self.assertIn("Do not resend the unchanged requirements artifact", action)
+            self.assertNotIn("retry this stage", action.lower())
+            self.assertEqual(safe["stop_gate"]["reason"], "review_blocked")
+            self.assertEqual(safe["issue"]["number"], 58)
+            self.assertNotIn(ISSUE_BODY, json.dumps(safe, sort_keys=True))
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            factory.status = lambda _run: status
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(cli_status["stop_gate"]["next_action"], action)
+
+            controls = []
+            identified = copy.deepcopy(status)
+            identified["stages"]["requirements"]["review"]["feedback_ids"] = ["REQ-001"]
+            identified["stages"]["requirements"]["history"][-1]["feedback_ids"] = ["REQ-001"]
+            controls.append(("identified feedback", identified))
+            failed_check = copy.deepcopy(status)
+            failed_check["checks"]["requirements"][0]["passed"] = False
+            controls.append(("failed requirement check", failed_check))
+            wrong_reason = copy.deepcopy(status)
+            wrong_reason["stages"]["requirements"]["review"]["reason_code"] = "other"
+            controls.append(("different review reason", wrong_reason))
+            missing_history_id = copy.deepcopy(status)
+            del missing_history_id["stages"]["requirements"]["history"][-1]["emitted_check_ids"]
+            controls.append(("missing emitted check IDs", missing_history_id))
+            for name, candidate in controls:
+                with self.subTest(control=name):
+                    projected = cli._safe_status(candidate)
+                    self.assertNotIn("original issue", projected["stop_gate"]["next_action"])
+        finally:
+            temporary.cleanup()
+
+    def test_attempt_limit_and_unidentified_block_are_both_shown(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            status, _persisted = review_analyze(factory, run_id)
+            status = requirements_block_status(status)
+            requirements = status["stages"]["requirements"]
+            requirements["attempts"] = state.MAX_STAGE_ATTEMPTS
+            last = requirements["history"][-1]
+            requirements["history"] = [
+                {**copy.deepcopy(last), "attempt": attempt}
+                for attempt in range(1, state.MAX_STAGE_ATTEMPTS + 1)
+            ]
+            safe = cli._safe_status(status)
+            action = safe["stop_gate"]["next_action"]
+            self.assertIn("original issue", action)
+            self.assertIn("saved requirements and review evidence", action)
+            self.assertIn("attempt limit", action.lower())
+            self.assertIn("start a fresh run", action.lower())
+            self.assertIn("do not retry", action.lower())
+            self.assertEqual(safe["stop_gate"]["reason"], "review_blocked")
+
+            invalid_attempts = (None, True, 3.0, state.MAX_STAGE_ATTEMPTS + 1, state.MAX_STAGE_ATTEMPTS - 1)
+            for attempts in invalid_attempts:
+                with self.subTest(attempts=attempts):
+                    candidate = copy.deepcopy(status)
+                    if attempts is None:
+                        del candidate["stages"]["requirements"]["attempts"]
+                    else:
+                        candidate["stages"]["requirements"]["attempts"] = attempts
+                    projected = cli._safe_status(candidate)
+                    self.assertIn("do not retry", projected["stop_gate"]["next_action"].lower())
+                    self.assertNotIn("reached its 3-attempt limit", projected["stop_gate"]["next_action"].lower())
         finally:
             temporary.cleanup()
 

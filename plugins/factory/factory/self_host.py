@@ -410,6 +410,8 @@ def _path_key(component: str) -> str:
 def _hard_deny_reason(path: str) -> str | None:
     if not isinstance(path, str) or not sources._safe_relative_path(path):
         return "invalid_relative_path"
+    if path == "README-ja.md":
+        return "localized_root_policy_document"
     if sources.edit_control_path_reason(path) is not None:
         return "agent_or_integration_control_path"
     if sources._is_sensitive_path(path):

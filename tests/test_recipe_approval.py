@@ -437,10 +437,23 @@ class RecipeApprovalTests(unittest.TestCase):
             configured._implement(state, state["run_id"])
         self.assertEqual(configured.agents.calls, [])
 
-        status_run_id = configured.new_run()
+        status_run_id = recipe_less.new_run()
+        implement_pending = self.status_state(unevaluated, run_id=status_run_id)
+        with patch.object(recipe_less.store, "load_status", return_value=implement_pending):
+            pending_safe = cli._safe_status(recipe_less.status(status_run_id))
+        self.assertEqual(pending_safe["stop_gate"]["reason"], "stage_pending")
+
         status_state = self.status_state(unevaluated, run_id=status_run_id)
-        with patch.object(configured.store, "load_status", return_value=status_state):
-            safe = cli._safe_status(configured.status(status_run_id))
+        status_state["stages"]["implement"]["status"] = "passed"
+        with (
+            patch.object(recipe_less.store, "load_status", return_value=status_state),
+            patch.object(recipe_less.store, "risk_approval_status", return_value="not_required"),
+        ):
+            raw = recipe_less.status(status_run_id)
+            self.assertEqual(
+                raw["stop_gate"]["reason"], workflow.SPEC_RECIPE_APPROVAL_STOP_REASON
+            )
+            safe = cli._safe_status(raw)
         self.assertEqual(safe["stop_gate"]["reason"], "fresh_spec_approval_required")
         self.assertIn("Passed stages are immutable", safe["stop_gate"]["recovery"])
         self.assertIn("Start a new run", safe["stop_gate"]["recovery"])
@@ -450,6 +463,18 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(fresh_review["verdict"], "PASS")
         self.assertEqual(fresh_spec["recipe_digest"], fresh.recipe_digest)
         self.assertEqual(fresh_spec["acceptance_mapping_status"], "evaluated")
+
+        no_recipe = Factory(self.repo, _Agents(), None)
+        evaluated_run_id = no_recipe.new_run()
+        evaluated_state = self.status_state(fresh_spec, run_id=evaluated_run_id)
+        evaluated_state["stages"]["implement"]["status"] = "passed"
+        with (
+            patch.object(no_recipe.store, "load_status", return_value=evaluated_state),
+            patch.object(no_recipe.store, "risk_approval_status", return_value="not_required"),
+        ):
+            evaluated_safe = cli._safe_status(no_recipe.status(evaluated_run_id))
+        self.assertEqual(evaluated_safe["stop_gate"]["reason"], "recipe_required")
+
         fresh_state = self.preview_state(fresh_spec)
         edits = fresh_state["stages"]["implement"]["artifact"]["edits"]
         with (
@@ -460,6 +485,46 @@ class RecipeApprovalTests(unittest.TestCase):
                 fresh._preview(fresh_state["run_id"], fresh_state)
         validate_edits.assert_called_once()
         create_branch.assert_called_once()
+
+    def test_unevaluated_recipe_status_waits_for_prior_operator_approval(self):
+        recipe_less = Factory(self.repo, _Agents(), None)
+        unevaluated, _review = self.approved_spec(recipe_less)
+        run_id = recipe_less.new_run()
+        state = self.status_state(unevaluated, run_id=run_id)
+        state["stages"]["implement"]["status"] = "passed"
+        state["approval_requirements"] = ["implement"]
+        expected = copy.deepcopy(state)
+        with (
+            patch.object(recipe_less.store, "load_status", return_value=state),
+            patch.object(recipe_less.store, "risk_approval_status", return_value="not_required"),
+        ):
+            pending = cli._safe_status(recipe_less.status(run_id))
+        self.assertEqual(pending["stages"]["implement"]["operator_approval"]["status"], "pending")
+        self.assertEqual(pending["stop_gate"]["reason"], "operator_approval_required")
+        self.assertEqual(state, expected)
+
+        implement = state["stages"]["implement"]
+        implement["artifact_sha256"] = "a" * 64
+        implement["review_sha256"] = "b" * 64
+        implement["prerequisites"] = {}
+        state["operator_approvals"] = {
+            "implement": {
+                "stage": "implement",
+                "artifact_sha256": implement["artifact_sha256"],
+                "review_sha256": implement["review_sha256"],
+                "prerequisites": {},
+                "approved_at_ms": 1,
+            }
+        }
+        expected = copy.deepcopy(state)
+        with (
+            patch.object(recipe_less.store, "load_status", return_value=state),
+            patch.object(recipe_less.store, "risk_approval_status", return_value="not_required"),
+        ):
+            resolved = cli._safe_status(recipe_less.status(run_id))
+        self.assertEqual(resolved["stages"]["implement"]["operator_approval"]["status"], "approved")
+        self.assertEqual(resolved["stop_gate"]["reason"], "fresh_spec_approval_required")
+        self.assertEqual(state, expected)
 
     def test_completed_legacy_status_remains_readable_without_recipe_binding(self):
         factory = Factory(self.repo, _Agents(), recipe())
@@ -512,7 +577,9 @@ class RecipeApprovalTests(unittest.TestCase):
                 "status": "passed" if passed else "pending",
                 "attempts": 1 if passed else 0,
             }
+        stages["requirements"]["artifact"] = copy.deepcopy(self.requirements)
         stages["spec"]["artifact"] = copy.deepcopy(spec_artifact)
+        stages["spec"]["artifact_sha256"] = workflow._canonical_digest(spec_artifact)
         if preview_passed:
             stages["preview"]["artifact"] = {
                 "branch": f"factory/{run_id}",

@@ -11,6 +11,12 @@ When `acceptance_mapping` is present, report its approval and mapping status tog
 
 When `stop_gate.next_action` is present, report that fixed, bounded instruction and the associated risk status. For `change_risk_coverage_unresolved`, review the listed omission paths and resolve the analysis gap; rollback approval cannot waive missing coverage. For a pending rollback approval, use the stdin command only after the user explicitly authorizes that approval. Never expose freeform state text as a next action.
 
+For a requirements-stage BLOCK with `reason_code` `requirement_mismatch`, use only exact current candidate requirement IDs whose feedback registry provenance is `candidate_requirement`. If a missing requirement has no matching candidate ID, keep the BLOCK and say that no corresponding ID was recorded; never invent an ID or substitute an approved requirement ID. This rule applies only to `requirement_mismatch`: retain the existing pinned-evidence ID flow for `insufficient_context` and the approved-requirement references used in later stages.
+
+When a retry limit is exhausted, report that the limit was reached and follow the fixed `next_action`; do not recommend retrying the same run or stage. At the preview gate, `fresh_spec_approval_required` means the specification's recipe-bound approval must be refreshed; for an `unevaluated` mapping, that requires a new specification approval with a configured recipe. `recipe_required` means a recipe is missing. Describe it as the bound recipe for the current evaluated specification only when `acceptance_mapping` confirms an approved, evaluated mapping. Report pending or stale prior operator approvals before recipe guidance.
+
+When `revision_context` is present, report top-level `status.revision` as the run's pinned revision, separately from `revision_context.worktree_head`, its comparison, and `uncommitted_changes_included`. The comparison uses the repository HEAD captured when this status command initialized its repository handle; status does not inspect dirty files, and uncommitted changes are never included in the comparison.
+
 ## Run the CLI
 
 For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).

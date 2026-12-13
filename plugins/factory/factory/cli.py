@@ -57,6 +57,7 @@ _STOP_REASONS = {
     "stage_running": "stage_running",
     "requirements are waiting for operator clarification": "clarification_required",
     "clarification_required": "clarification_required",
+    "operator_approval_required": "operator_approval_required",
     "a validated change-risk assessment is required before preview": "change_risk_assessment_required",
     "the change-risk assessment is invalid": "change_risk_assessment_invalid",
     "two independent change-risk reviews are required before approval": "change_risk_review_required",
@@ -144,7 +145,40 @@ _STATUS_STOP_ACTIONS = {
         "Start a new run and approve the specification with the configured normalized recipe."
     ),
     "clarification_required": "Review the saved question and provide an explicit answer before resuming requirements.",
+    "operator_approval_required": (
+        "Review the pending approval for the stopped stage and obtain the user's explicit approval before continuing."
+    ),
 }
+_UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
+    "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
+    "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
+    "Do not retry the unchanged artifact."
+)
+_UNIDENTIFIED_REQUIREMENTS_BLOCK_NEXT_ACTION = (
+    "Independent requirements review recorded a mismatch without identifying specific feedback IDs. "
+    "Keep this run stopped and have an operator compare the original issue with the saved requirements and review evidence. "
+    "Do not resend the unchanged requirements artifact."
+)
+_ATTEMPT_LIMIT_NEXT_ACTION = (
+    "The {stage} stage reached its {limit}-attempt limit. Resolve the cause using saved evidence and start a fresh run; "
+    "do not retry this stage in the current run."
+)
+_UNKNOWN_ATTEMPT_HISTORY_NEXT_ACTION = (
+    "The saved attempt count and history are incomplete or inconsistent. Keep this run stopped while an operator "
+    "checks the saved history and resolves the cause; do not retry this run or assume the attempt limit was reached "
+    "until the count is confirmed."
+)
+_INTERRUPTED_PROCESS_GUIDANCE = (
+    "Confirm the prior process has stopped before taking any further action."
+)
+_SAME_APPROVED_RECIPE_NEXT_ACTION = (
+    "Reopen the run with the same operator-authored recipe bound to the approved specification; "
+    "do not substitute a different recipe."
+)
+_SPEC_MAPPING_RECOVERY_GUIDANCE = (
+    "Review the saved spec mapping and configured acceptance IDs. "
+    "Keep proposed rows unapproved until they are validated."
+)
 
 
 def _run_id(value: str) -> str:
@@ -1035,6 +1069,178 @@ def _safe_recovery(value: Any) -> dict[str, str] | None:
     return result
 
 
+def _has_unidentified_review_block_evidence(
+    value: dict[str, Any], safe_gate: Any, *, stage: str, reason_code: str
+) -> bool:
+    if not (
+        isinstance(safe_gate, dict)
+        and safe_gate.get("stage") == stage
+        and safe_gate.get("status") == "blocked"
+        and safe_gate.get("reason") == "review_blocked"
+    ):
+        return False
+    if "stop_gate" in value:
+        raw_gate = value.get("stop_gate")
+        raw_reason = raw_gate.get("reason") if isinstance(raw_gate, dict) else None
+        if not (
+            isinstance(raw_gate, dict)
+            and raw_gate.get("stage") == stage
+            and raw_gate.get("status") == "blocked"
+            and isinstance(raw_reason, str)
+            and raw_reason in {
+                "review_blocked",
+                "independent_review_or_deterministic_gate_blocked",
+            }
+        ):
+            return False
+
+    raw_stages = value.get("stages")
+    raw_stage = raw_stages.get(stage) if isinstance(raw_stages, dict) else None
+    raw_review = raw_stage.get("review") if isinstance(raw_stage, dict) else None
+    raw_history = raw_stage.get("history") if isinstance(raw_stage, dict) else None
+    latest_attempt = raw_history[-1] if isinstance(raw_history, list) and raw_history else None
+    expected_review_fields = {
+        "reviewer_verdict": "BLOCK",
+        "checks_verdict": "PASS",
+        "stop_source": "reviewer_only",
+        "reason_code": reason_code,
+        "feedback_status": "unidentified",
+    }
+    if not (
+        isinstance(raw_stage, dict)
+        and raw_stage.get("status") == "blocked"
+        and isinstance(raw_review, dict)
+        and raw_review.get("verdict") == "BLOCK"
+        and all(raw_review.get(key) == item for key, item in expected_review_fields.items())
+        and isinstance(raw_review.get("feedback_ids"), list)
+        and raw_review["feedback_ids"] == []
+        and (
+            "failed_check_ids" not in raw_review
+            or (
+                isinstance(raw_review.get("failed_check_ids"), list)
+                and raw_review["failed_check_ids"] == []
+            )
+        )
+    ):
+        return False
+
+    raw_check_stages = value.get("checks")
+    raw_checks = raw_check_stages.get(stage) if isinstance(raw_check_stages, dict) else None
+    check_ids: list[str] = []
+    if not isinstance(raw_checks, list) or not raw_checks:
+        return False
+    for check in raw_checks:
+        identifier = check.get("id") if isinstance(check, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _STATUS_CHECK_ID_RE.fullmatch(identifier)
+            or type(check.get("passed")) is not bool
+            or check["passed"] is not True
+        ):
+            return False
+        check_ids.append(identifier)
+    if len(check_ids) != len(set(check_ids)):
+        return False
+
+    return (
+        isinstance(raw_history, list)
+        and bool(raw_history)
+        and isinstance(latest_attempt, dict)
+        and latest_attempt.get("status") == "blocked"
+        and type(latest_attempt.get("attempt")) is int
+        and 1 <= latest_attempt["attempt"] <= MAX_STAGE_ATTEMPTS
+        and type(raw_stage.get("attempts")) is int
+        and latest_attempt["attempt"] == raw_stage["attempts"]
+        and all(latest_attempt.get(key) == item for key, item in expected_review_fields.items())
+        and isinstance(latest_attempt.get("feedback_ids"), list)
+        and latest_attempt["feedback_ids"] == []
+        and isinstance(latest_attempt.get("failed_check_ids"), list)
+        and latest_attempt["failed_check_ids"] == []
+        and latest_attempt.get("emitted_check_ids") == check_ids
+    )
+
+
+def _has_unidentified_analysis_block_evidence(value: dict[str, Any], safe_gate: Any) -> bool:
+    return _has_unidentified_review_block_evidence(
+        value, safe_gate, stage="analyze", reason_code="other"
+    )
+
+
+def _has_unidentified_requirements_block_evidence(
+    value: dict[str, Any], safe_gate: Any
+) -> bool:
+    return _has_unidentified_review_block_evidence(
+        value, safe_gate, stage="requirements", reason_code="requirement_mismatch"
+    )
+
+
+def _attempt_history_disposition(value: dict[str, Any], safe_gate: Any) -> str | None:
+    if not isinstance(safe_gate, dict):
+        return None
+    clarification = value.get("clarification")
+    if (
+        safe_gate.get("reason") == "clarification_required"
+        or isinstance(clarification, dict)
+        and clarification.get("status") == "pending"
+    ):
+        return None
+    stage = safe_gate.get("stage")
+    status = safe_gate.get("status")
+    if status not in {"failed", "blocked", "interrupted"} or stage not in STAGES:
+        return None
+    stages = value.get("stages")
+    raw_stage = stages.get(stage) if isinstance(stages, dict) else None
+    if not isinstance(raw_stage, dict) or raw_stage.get("status") != status:
+        return "unknown"
+    attempts = raw_stage.get("attempts")
+    history = raw_stage.get("history")
+    if (
+        type(attempts) is not int
+        or not 1 <= attempts <= MAX_STAGE_ATTEMPTS
+        or not isinstance(history, list)
+        or len(history) != attempts
+    ):
+        return "unknown"
+    for ordinal, entry in enumerate(history, start=1):
+        attempt_status = entry.get("status") if isinstance(entry, dict) else None
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("attempt")) is not int
+            or entry["attempt"] != ordinal
+            or not isinstance(attempt_status, str)
+            or attempt_status not in {"failed", "blocked", "interrupted"}
+        ):
+            return "unknown"
+    if history[-1].get("status") != status:
+        return "unknown"
+    return "limit" if attempts == MAX_STAGE_ATTEMPTS else "retryable"
+
+
+def _has_approved_recipe_binding(status: dict[str, Any]) -> bool:
+    mapping = status.get("acceptance_mapping")
+    return (
+        isinstance(mapping, dict)
+        and mapping.get("status") == "approved"
+        and mapping.get("approval") == "approved"
+        and mapping.get("mapping_status") == "evaluated"
+        and isinstance(mapping.get("recipe_digest"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", mapping["recipe_digest"]) is not None
+    )
+
+
+def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str, Any]) -> str | None:
+    reason = safe_gate.get("reason")
+    if reason == "fresh_spec_approval_required":
+        recovery = safe_gate.get("recovery")
+        return recovery if isinstance(recovery, str) else None
+    if reason == "operator_approval_required":
+        return _STATUS_STOP_ACTIONS[reason]
+    if reason == "spec_review_blocked":
+        return _SPEC_MAPPING_RECOVERY_GUIDANCE
+    risk_action = _change_risk_next_action(reason, status.get("run_id"))
+    return risk_action
+
+
 def _safe_status(value: Any) -> dict[str, Any]:
     """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
     from .workflow import (
@@ -1054,6 +1260,24 @@ def _safe_status(value: Any) -> dict[str, Any]:
     revision = value.get("revision")
     if isinstance(revision, str) and not _OBJECT_ID_RE.fullmatch(revision):
         summary.pop("revision", None)
+    raw_worktree_head = value.get("worktree_head")
+    worktree_head = (
+        raw_worktree_head
+        if isinstance(raw_worktree_head, str) and _OBJECT_ID_RE.fullmatch(raw_worktree_head)
+        else None
+    )
+    pinned_revision = summary.get("revision")
+    if worktree_head is None or not isinstance(pinned_revision, str):
+        comparison = "unknown"
+    elif worktree_head == pinned_revision:
+        comparison = "same"
+    else:
+        comparison = "different"
+    summary["revision_context"] = {
+        "worktree_head": worktree_head,
+        "comparison": comparison,
+        "uncommitted_changes_included": False,
+    }
     if "issue" in value:
         summary["issue"] = _safe_issue(value.get("issue"))
     if "issue_intake" in value:
@@ -1688,6 +1912,79 @@ def _safe_status(value: Any) -> dict[str, Any]:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
             summary["recovery"] = recovery
+
+    safe_gate = summary.get("stop_gate")
+    if isinstance(safe_gate, dict):
+        unidentified_action = None
+        if _has_unidentified_analysis_block_evidence(value, safe_gate):
+            unidentified_action = _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION
+        elif _has_unidentified_requirements_block_evidence(value, safe_gate):
+            unidentified_action = _UNIDENTIFIED_REQUIREMENTS_BLOCK_NEXT_ACTION
+        same_recipe_required = (
+            safe_gate.get("reason") == "recipe_required"
+            and safe_gate.get("stage") in {"implement", "preview"}
+            and _has_approved_recipe_binding(summary)
+        )
+        if same_recipe_required:
+            safe_gate["next_action"] = _SAME_APPROVED_RECIPE_NEXT_ACTION
+
+        attempt_disposition = _attempt_history_disposition(value, safe_gate)
+        stage = safe_gate.get("stage")
+        if attempt_disposition == "unknown":
+            action = _UNKNOWN_ATTEMPT_HISTORY_NEXT_ACTION
+            if unidentified_action is not None:
+                action = f"{unidentified_action} {action}"
+            if same_recipe_required:
+                action = f"{action} {_SAME_APPROVED_RECIPE_NEXT_ACTION}"
+            if safe_gate.get("status") == "interrupted" or safe_gate.get("reason") in {
+                "stage_interrupted",
+                "verification_interrupted",
+            }:
+                action = f"{action} {_INTERRUPTED_PROCESS_GUIDANCE}"
+            recovery_guidance = _stopped_gate_recovery_guidance(safe_gate, summary)
+            if recovery_guidance is not None:
+                action = f"{action} {recovery_guidance}"
+            verification_recovery = summary.get("verification_recovery")
+            if (
+                stage == "verify"
+                and safe_gate.get("reason") == "verification_candidate_revision_required"
+            ):
+                recovery_action = _VERIFICATION_RECOVERY_ACTIONS["candidate_revision_required"]
+                action = f"{action} {recovery_action}"
+            if stage == "verify" and isinstance(verification_recovery, dict):
+                verification_recovery["action"] = action
+            safe_gate["next_action"] = action
+        elif attempt_disposition == "limit":
+            limit_action = _ATTEMPT_LIMIT_NEXT_ACTION.format(
+                stage=stage, limit=MAX_STAGE_ATTEMPTS
+            )
+            if unidentified_action is not None:
+                limit_action = f"{unidentified_action} {limit_action}"
+            if same_recipe_required:
+                limit_action = f"{limit_action} {_SAME_APPROVED_RECIPE_NEXT_ACTION}"
+            if safe_gate.get("status") == "interrupted" or safe_gate.get("reason") in {
+                "stage_interrupted",
+                "verification_interrupted",
+            }:
+                limit_action = f"{limit_action} {_INTERRUPTED_PROCESS_GUIDANCE}"
+            recovery_guidance = _stopped_gate_recovery_guidance(safe_gate, summary)
+            if recovery_guidance is not None:
+                limit_action = f"{limit_action} {recovery_guidance}"
+            safe_gate["next_action"] = limit_action
+            verification_recovery = summary.get("verification_recovery")
+            if (
+                stage == "verify"
+                and safe_gate.get("reason") == "verification_candidate_revision_required"
+            ):
+                limit_action = (
+                    f"{limit_action} "
+                    f"{_VERIFICATION_RECOVERY_ACTIONS['candidate_revision_required']}"
+                )
+                safe_gate["next_action"] = limit_action
+            if stage == "verify" and isinstance(verification_recovery, dict):
+                verification_recovery["action"] = limit_action
+        elif unidentified_action is not None:
+            safe_gate["next_action"] = unidentified_action
     return summary
 
 

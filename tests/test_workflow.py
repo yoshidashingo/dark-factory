@@ -200,6 +200,8 @@ class FixtureAgents:
                         }
                     ],
                     "open_questions": [],
+                    "assumptions": [],
+                    "clarification_resolutions": [],
                 },
                 metadata,
             )
@@ -805,6 +807,25 @@ class WorkflowTests(unittest.TestCase):
              summary["file_details"]["omitted"], summary["file_details"]["truncated"]),
             (34, 12, 22, True),
         )
+
+    def test_legacy_requirements_artifact_without_optional_arrays_remains_readable(self):
+        legacy = {
+            "summary": "Legacy saved requirements.",
+            "requirements": [
+                {
+                    "id": "REQ-001",
+                    "text": "Keep the saved requirement readable.",
+                    "source": "issue",
+                    "evidence_paths": [],
+                }
+            ],
+            "open_questions": [],
+        }
+        summary = workflow._review_summary("requirements", legacy)
+
+        self.assertEqual(summary["requirements"], legacy["requirements"])
+        self.assertEqual(summary["assumptions"], [])
+        self.assertEqual(summary["clarification_resolutions"], [])
 
     def test_graph_review_summary_closes_sample_edges_and_reaches_late_edges(self):
         nodes = [

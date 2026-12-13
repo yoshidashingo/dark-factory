@@ -9,11 +9,14 @@ import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, cli
+from factory import agents, cli, issue_intake, workflow
 from factory.agents import AgentError, CodexAgents
 from factory.sources import Repository
 from factory.state import Store
 from factory.workflow import Factory
+
+
+_OPTION_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,15}$"
 
 
 def event_stream(*events):
@@ -30,6 +33,28 @@ def good_events(session="session-123"):
         {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}},
         {"type": "turn.completed", "turn_id": "turn-1"},
     )
+
+
+def _assert_strict_provider_schema(testcase, schema, path="root"):
+    if schema.get("type") == "object" or "properties" in schema:
+        properties = schema.get("properties")
+        required = schema.get("required")
+        testcase.assertEqual(schema.get("type"), "object", path)
+        testcase.assertIsInstance(properties, dict, path)
+        testcase.assertIsInstance(required, list, path)
+        testcase.assertEqual(len(required), len(set(required)), path)
+        testcase.assertEqual(set(required), set(properties), path)
+        testcase.assertIs(schema.get("additionalProperties"), False, path)
+    for key, child in schema.get("properties", {}).items():
+        _assert_strict_provider_schema(testcase, child, f"{path}.properties.{key}")
+    if "items" in schema:
+        _assert_strict_provider_schema(testcase, schema["items"], f"{path}.items")
+    if isinstance(schema.get("additionalProperties"), dict):
+        _assert_strict_provider_schema(
+            testcase, schema["additionalProperties"], f"{path}.additionalProperties"
+        )
+    for index, child in enumerate(schema.get("anyOf", [])):
+        _assert_strict_provider_schema(testcase, child, f"{path}.anyOf[{index}]")
 
 
 class _CaptureStdin(io.BytesIO):
@@ -277,6 +302,165 @@ class CodexAgentsTests(unittest.TestCase):
         self.assertNotIn("secret source fragment", str(raised.exception))
         self.assertEqual(raised.exception.runtime_record["observed"]["outcome"], "timed_out")
         self.assertEqual(raised.exception.runtime_record["requested"]["timeout_seconds"], 180)
+
+    def test_all_factory_wire_schemas_use_recursive_strict_object_rules(self):
+        workflow_schemas = {
+            "requirements": workflow._REQUIREMENTS_SCHEMA,
+            "spec": workflow._SPEC_SCHEMA,
+            "implement": workflow._IMPLEMENT_SCHEMA,
+            "review": workflow._REVIEW_SCHEMA,
+            "graph_recheck_review": workflow._GRAPH_RECHECK_REVIEW_SCHEMA,
+            "clarification_review": workflow._CLARIFICATION_REVIEW_SCHEMA,
+        }
+        issue_schemas = {
+            "issue_triage_decision": issue_intake._DECISION_SCHEMA,
+            "issue_triage_review": issue_intake._REVIEW_SCHEMA,
+        }
+        self.assertEqual(len(workflow_schemas) + len(issue_schemas), 8)
+        for name, schema in {**workflow_schemas, **issue_schemas}.items():
+            with self.subTest(schema=name):
+                _assert_strict_provider_schema(self, schema, name)
+
+        self.assertEqual(
+            set(workflow._REQUIREMENTS_SCHEMA["required"]),
+            set(workflow._REQUIREMENTS_SCHEMA["properties"]),
+        )
+        self.assertTrue(
+            {"assumptions", "clarification_resolutions"}.issubset(
+                workflow._REQUIREMENTS_SCHEMA["required"]
+            )
+        )
+        _assert_strict_provider_schema(self, workflow._EDIT_SCHEMA, "edit")
+
+    def test_requirement_option_ids_use_one_fixed_provider_pattern(self):
+        question_schema = workflow._REQUIREMENTS_SCHEMA["properties"]["open_questions"][
+            "items"
+        ]
+        option_id_schema = question_schema["properties"]["options"]["items"]["properties"]["id"]
+        recommended_id_schema = question_schema["properties"]["recommended_option_id"]
+        for name, schema in (
+            ("option id", option_id_schema),
+            ("recommended option id", recommended_id_schema),
+        ):
+            with self.subTest(field=name):
+                self.assertEqual(schema.get("type"), "string")
+                self.assertEqual(schema.get("pattern"), _OPTION_ID_PATTERN)
+                agents._check_schema(schema)
+
+        invalid_schemas = (
+            {"pattern": _OPTION_ID_PATTERN},
+            {"type": ["string"], "pattern": _OPTION_ID_PATTERN},
+            {"type": "integer", "pattern": _OPTION_ID_PATTERN},
+            {"type": "string", "pattern": r"^[A-Z][A-Z0-9_-]{0,15}$"},
+            {"type": "string", "pattern": r"^[a-z]+$"},
+        )
+        for schema in invalid_schemas:
+            with self.subTest(schema=schema), self.assertRaises(AgentError):
+                agents._check_schema(schema)
+
+    def test_both_schema_matchers_enforce_the_complete_option_id_string(self):
+        question_schema = workflow._REQUIREMENTS_SCHEMA["properties"]["open_questions"][
+            "items"
+        ]
+        option_schema = question_schema["properties"]["options"]["items"]["properties"]["id"]
+        recommended_schema = question_schema["properties"]["recommended_option_id"]
+        matchers = (agents._matches_schema, workflow._matches_schema)
+        valid_ids = ("a", "a" * 16, "option_2", "a-b")
+        invalid_ids = (
+            "OPTION-A",
+            "a" * 17,
+            "A",
+            "éclair",
+            "a/b",
+            "a\n",
+            "a\r\n",
+            "",
+        )
+
+        for matcher in matchers:
+            for field, schema in (
+                ("option id", option_schema),
+                ("recommended option id", recommended_schema),
+            ):
+                for identifier in valid_ids:
+                    with self.subTest(
+                        matcher=matcher.__module__, field=field, identifier=identifier
+                    ):
+                        self.assertTrue(matcher(identifier, schema))
+                for identifier in invalid_ids:
+                    with self.subTest(
+                        matcher=matcher.__module__, field=field, identifier=identifier
+                    ):
+                        self.assertFalse(matcher(identifier, schema))
+
+    def test_workflow_matcher_rejects_patterns_on_nonstring_schema_types(self):
+        invalid_schemas = (
+            {"type": "integer", "pattern": _OPTION_ID_PATTERN},
+            {"type": "null", "pattern": _OPTION_ID_PATTERN},
+        )
+        matching_values = (1, None)
+        for schema, value in zip(invalid_schemas, matching_values):
+            with self.subTest(schema=schema):
+                self.assertFalse(workflow._matches_schema(value, schema))
+
+    def test_provider_boundary_rejects_non_strict_objects_at_every_schema_branch(self):
+        non_strict_object = {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": [],
+            "additionalProperties": False,
+        }
+        invalid_schemas = (
+            {
+                **self.schema,
+                "properties": {"answer": {"type": "string"}, "optional": {"type": "string"}},
+            },
+            {
+                **self.schema,
+                "required": ["answer", "missing"],
+            },
+            {
+                **self.schema,
+                "required": ["answer", "answer"],
+            },
+            {
+                **self.schema,
+                "additionalProperties": True,
+            },
+            {
+                **self.schema,
+                "properties": {"answer": non_strict_object},
+            },
+            {
+                **self.schema,
+                "properties": {
+                    "answer": {
+                        "type": "array",
+                        "items": non_strict_object,
+                    }
+                },
+            },
+            {
+                **self.schema,
+                "properties": {
+                    "answer": {
+                        "anyOf": [non_strict_object, {"type": "string"}],
+                    }
+                },
+            },
+            {"type": "array", "items": {"type": "string"}},
+            {
+                **self.schema,
+                "anyOf": [self.schema, {"type": "null"}],
+            },
+        )
+        for schema in invalid_schemas:
+            with self.subTest(schema=schema), patch.object(agents.subprocess, "Popen") as popen:
+                with self.assertRaises(AgentError):
+                    CodexAgents(True).respond(
+                        "analyze", "worker", "Do the work.", {}, schema
+                    )
+                popen.assert_not_called()
 
     def test_nonzero_exit_does_not_echo_cli_diagnostics(self):
         factory, _instances = self.fake_process(returncode=9, stderr=b"token=secret-value")

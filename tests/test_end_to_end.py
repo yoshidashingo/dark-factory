@@ -80,6 +80,8 @@ class E2EFixtureAgents:
                         }
                     ],
                     "open_questions": [],
+                    "assumptions": [],
+                    "clarification_resolutions": [],
                 },
                 metadata,
             )
@@ -575,9 +577,20 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
 
     def run_cli(self, mode: str):
         process_calls: list[tuple[str, str, float | None, str | None]] = []
+        response_contracts: list[dict[str, object]] = []
         issue_runtime_records: list[dict[str, object]] = []
         synthetic_agents = E2EFixtureAgents()
         factories: list[Factory] = []
+
+        if mode in {"canonical-dependency", "ambiguous-dependency", "hold-ambiguous-dependency"}:
+            issue_snapshot = json.loads(self.issue_fixture.read_text(encoding="utf-8"))
+            if mode == "canonical-dependency":
+                issue_snapshot["body"] = "This change depends on Other/Repo#77."
+            else:
+                issue_snapshot["body"] = (
+                    "Possible relation: other/repo#77. The prerequisite relationship is unclear."
+                )
+            self.issue_fixture.write_text(json.dumps(issue_snapshot), encoding="utf-8")
 
         def bounded_adapter(argv, *, cwd, environment, request, timeout_seconds=None):
             if argv[-1] == "--version":
@@ -608,13 +621,38 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
             call_index = sum(1 for item in process_calls if item[0] == stage)
             if stage != "issue_triage":
                 raise AssertionError(f"unexpected real adapter stage: {stage}")
+            schema_path = Path(argv[argv.index("--output-schema") + 1])
+            response_contracts.append(
+                {
+                    "role": role,
+                    "instructions": request_body["instructions"],
+                    "data": request_body["data"],
+                    "schema": json.loads(schema_path.read_text(encoding="utf-8")),
+                }
+            )
             if role == "worker":
                 session_id = "synthetic-issue-triage-worker"
+                decision_outcome = "hold" if mode == "hold-ambiguous-dependency" else "adopt"
+                dependencies = (
+                    ["Other/Repo#77"]
+                    if mode == "canonical-dependency"
+                    else ["other/repo#77"]
+                    if mode == "ambiguous-dependency"
+                    else ["other#77"]
+                    if mode == "malformed-dependency"
+                    else ["other/repo#77"]
+                    if mode == "unsupported-canonical-dependency"
+                    else []
+                )
                 response = {
-                    "decision": "adopt",
-                    "rationale": "The fixture issue has bounded, actionable acceptance scope.",
+                    "decision": decision_outcome,
+                    "rationale": (
+                        "The selected issue leaves the prerequisite unclear."
+                        if mode == "hold-ambiguous-dependency"
+                        else "The fixture issue has bounded, actionable acceptance scope."
+                    ),
                     "reasons": ["The requested visible message is testable."],
-                    "dependencies": [],
+                    "dependencies": dependencies,
                     "estimate_minutes": 30,
                     "reconsideration": "Revisit if the accepted issue scope changes.",
                 }
@@ -625,9 +663,13 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
                     else "synthetic-issue-triage-reviewer"
                 )
                 response = {
-                    "verdict": "BLOCK" if mode == "block" else "PASS",
-                    "decision": "adopt",
-                    "rationale": "The independent reviewer checked the bounded issue decision.",
+                    "verdict": "BLOCK" if mode in {"block", "ambiguous-dependency"} else "PASS",
+                    "decision": "hold" if mode == "hold-ambiguous-dependency" else "adopt",
+                    "rationale": (
+                        "The selected text does not establish the referenced prerequisite."
+                        if mode == "ambiguous-dependency"
+                        else "The independent reviewer checked the bounded issue decision."
+                    ),
                 }
             else:
                 raise AssertionError(f"unexpected issue triage role: {role}")
@@ -696,13 +738,13 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
                 factory_factory=factory_builder,
             )
         output = stdout.getvalue()
-        if not output:
-            self.fail(f"CLI produced no JSON output: {stderr.getvalue()}")
+        result = json.loads(output) if output else None
         return {
             "code": code,
-            "result": json.loads(output),
+            "result": result,
             "stderr": stderr.getvalue(),
             "process_calls": process_calls,
+            "response_contracts": response_contracts,
             "runtime_records": issue_runtime_records,
             "factory": factories[0],
             "synthetic_calls": synthetic_agents.calls,
@@ -745,6 +787,7 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
         self.assertEqual(result["completed_through"], "requirements")
         decision = self.assert_triage_adapter_evidence(run)
         self.assertEqual(decision["decision"], "adopt")
+        self.assertEqual(decision["dependencies"], [])
         self.assertEqual(decision["status"], "reviewed")
         self.assertEqual(decision["review_verdict"], "PASS")
         self.assertIs(decision["review_match"], True)
@@ -758,6 +801,90 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
         self.assertEqual(state["stages"]["implement"]["status"], "pending")
         self.assertIn(("requirements", "worker"), [call[:2] for call in run["synthetic_calls"]])
         self.assertIn(("requirements", "reviewer"), [call[:2] for call in run["synthetic_calls"]])
+
+    def test_canonical_dependency_is_reviewed_with_exact_evidence_before_requirements(self) -> None:
+        run = self.run_cli("canonical-dependency")
+        self.assertEqual(run["code"], 0, run["stderr"])
+        self.assertEqual(run["result"]["state"], "completed_through")
+        decision = self.assert_triage_adapter_evidence(run)
+        self.assertEqual(decision["dependencies"], ["other/repo#77"])
+        self.assertEqual(decision["status"], "reviewed")
+        worker_contract, reviewer_contract = run["response_contracts"]
+        worker_description = worker_contract["schema"]["properties"]["dependencies"]["description"]
+        self.assertIn("Use [] when there are no dependencies", worker_description)
+        self.assertIn("join body segments", worker_description)
+        self.assertIn("choose hold", worker_contract["instructions"])
+        self.assertIn("BLOCK adoption", reviewer_contract["instructions"])
+        self.assertEqual(reviewer_contract["role"], "reviewer")
+        self.assertEqual(
+            reviewer_contract["data"]["worker_decision"]["dependencies"],
+            ["Other/Repo#77"],
+        )
+        state = run["factory"].store.load(run["result"]["run_id"])
+        self.assertEqual(state["stages"]["requirements"]["status"], "passed")
+        self.assertEqual(state["stages"]["implement"]["status"], "pending")
+
+    def test_ambiguous_dependency_is_independently_blocked(self) -> None:
+        run = self.run_cli("ambiguous-dependency")
+        self.assertEqual(run["code"], 0, run["stderr"])
+        self.assertEqual(run["result"]["state"], "paused_for_issue_decision")
+        decision = self.assert_triage_adapter_evidence(run)
+        self.assertEqual(decision["dependencies"], ["other/repo#77"])
+        self.assertEqual(decision["status"], "provisional")
+        self.assertEqual(decision["review_verdict"], "BLOCK")
+        self.assertNotEqual(decision["worker_session_id"], decision["reviewer_session_id"])
+        state = run["factory"].store.load(run["result"]["run_id"])
+        self.assertEqual(state["stages"]["requirements"]["status"], "pending")
+        self.assertEqual(state["stages"]["requirements"]["attempts"], 0)
+        self.assertFalse(
+            issue_intake.IssueIntakeStore(run["factory"].repo.state_dir).implementation_gate(
+                run["result"]["run_id"], state["issue_sha256"]
+            )["allowed"]
+        )
+
+    def test_unclear_dependency_uses_reviewed_hold_and_pauses(self) -> None:
+        run = self.run_cli("hold-ambiguous-dependency")
+        self.assertEqual(run["code"], 0, run["stderr"])
+        self.assertEqual(run["result"]["state"], "paused_for_issue_decision")
+        decision = self.assert_triage_adapter_evidence(run)
+        self.assertEqual(decision["decision"], "hold")
+        self.assertEqual(decision["dependencies"], [])
+        self.assertEqual(decision["status"], "reviewed")
+        self.assertEqual(decision["review_verdict"], "PASS")
+        state = run["factory"].store.load(run["result"]["run_id"])
+        self.assertEqual(state["stages"]["requirements"]["status"], "pending")
+        self.assertEqual(state["stages"]["requirements"]["attempts"], 0)
+
+    def test_malformed_or_unpinned_dependency_fails_closed_in_normal_cli(self) -> None:
+        for mode in ("malformed-dependency", "unsupported-canonical-dependency"):
+            with self.subTest(mode=mode):
+                run = self.run_cli(mode)
+                self.assertEqual(run["code"], 1)
+                self.assertIsNone(run["result"])
+                diagnostic = json.loads(run["stderr"])
+                self.assertEqual(diagnostic["error"], "operation_failed")
+                self.assertEqual(diagnostic["stage"], "requirements")
+                self.assertEqual([call[1] for call in run["process_calls"] if call[0] == "issue_triage"], ["worker"])
+                self.assertEqual(len(run["runtime_records"]), 1)
+                self.assertFalse(
+                    any(
+                        call[0] in {"requirements", "spec", "implement"}
+                        for call in run["synthetic_calls"]
+                    )
+                )
+                factory = run["factory"]
+                state = factory.store.load(diagnostic["run_id"])
+                history = issue_intake.IssueIntakeStore(factory.repo.state_dir).decision_history(
+                    diagnostic["run_id"], state["issue_sha256"]
+                )
+                self.assertEqual(history["decisions"], [])
+                self.assertEqual(state["stages"]["requirements"]["status"], "pending")
+                self.assertEqual(state["stages"]["requirements"]["attempts"], 0)
+                self.assertFalse(
+                    issue_intake.IssueIntakeStore(factory.repo.state_dir).implementation_gate(
+                        diagnostic["run_id"], state["issue_sha256"]
+                    )["allowed"]
+                )
 
     def test_blocked_independent_review_pauses_before_requirements(self) -> None:
         run = self.run_cli("block")
