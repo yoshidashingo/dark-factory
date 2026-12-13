@@ -24,6 +24,8 @@ factory stage implement --repo . --run <RUN_ID> --agent-timeout implement:worker
 
 Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. This prevents an intervening completion or failure from turning an old timeout into retry authorization.
 
+Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
+
 A prior `BLOCK` cannot be cleared by reviewing the same stable artifact again. A changed artifact needs a fixed retry reason:
 
 ```text

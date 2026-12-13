@@ -14,6 +14,9 @@ from typing import Any
 _STAGES = frozenset(
     {"analyze", "graph", "requirements", "spec", "implement", "preview", "verify", "report"}
 )
+# Issue triage is an adapter call recorded in the same bounded runtime profile,
+# but it is not a workflow stage and cannot receive a timeout override.
+_CALL_RECORD_STAGES = _STAGES | {"issue_triage"}
 _ROLES = frozenset({"worker", "reviewer"})
 _MODEL = "gpt-6-luna"
 _EFFORT = "max"
@@ -93,7 +96,11 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
         raise RuntimeProfileError("Runtime call record schema is invalid")
     stage_value = value.get("stage")
     role = value.get("role")
-    if not isinstance(stage_value, str) or stage_value not in _STAGES or (stage is not None and stage_value != stage):
+    if (
+        not isinstance(stage_value, str)
+        or stage_value not in _CALL_RECORD_STAGES
+        or (stage is not None and stage_value != stage)
+    ):
         raise RuntimeProfileError("Runtime call record stage is invalid")
     if not isinstance(role, str) or role not in _ROLES:
         raise RuntimeProfileError("Runtime call record role is invalid")

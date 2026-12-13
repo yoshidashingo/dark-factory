@@ -2,13 +2,18 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents
+from factory import agents, cli
 from factory.agents import AgentError, CodexAgents
+from factory.sources import Repository
+from factory.state import Store
+from factory.workflow import Factory
 
 
 def event_stream(*events):
@@ -279,6 +284,132 @@ class CodexAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentError, "unsuccessful status") as raised:
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
         self.assertNotIn("secret-value", str(raised.exception))
+
+    def test_requirements_cli_records_nonzero_worker_exit_without_retry_or_advancement(self):
+        repo_root = Path(self.home.name) / "synthetic-repo"
+        repo_root.mkdir()
+        (repo_root / "index.html").write_text("<!doctype html><h1>Fixture</h1>\n", encoding="utf-8")
+
+        def git(*args):
+            result = subprocess.run(
+                ["git", "-C", str(repo_root), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
+        git("init", "--initial-branch=main")
+        git("config", "user.email", "factory-tests@example.invalid")
+        git("config", "user.name", "Factory Tests")
+        git("add", "index.html")
+        git("commit", "-m", "synthetic requirements failure fixture")
+
+        class PassingPrerequisiteReviewer:
+            def __init__(self):
+                self.sequence = 0
+
+            def respond(self, stage, role, _instructions, _data, _schema):
+                if role != "reviewer" or stage not in {"analyze", "graph"}:
+                    raise AssertionError(f"Unexpected prerequisite agent call: {stage}/{role}")
+                self.sequence += 1
+                return (
+                    {
+                        "verdict": "PASS",
+                        "evidence": ["Reviewed the pinned synthetic fixture."],
+                        "reason_code": "none",
+                        "feedback_ids": [],
+                    },
+                    {"session_id": f"fixture-prerequisite-{self.sequence}"},
+                )
+
+        repo = Repository(repo_root)
+        prepared = Factory(repo, PassingPrerequisiteReviewer())
+        run_id = prepared.new_run()
+        prepared.run_stage(run_id, "analyze")
+        prepared.run_stage(run_id, "graph")
+        prepared.store.bind_issue(
+            run_id,
+            {
+                "number": 1,
+                "title": "Synthetic requirements failure",
+                "body": "Exercise a local nonzero child process.",
+                "url": "https://github.com/fixture/project/issues/1",
+                "state": "open",
+                "repository": "fixture/project",
+            },
+        )
+
+        raw_stderr = "SYNTHETIC_RAW_STDERR_SENTINEL"
+        child_calls = Path(self.home.name) / "codex-child-calls.log"
+        self.codex_path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "request = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
+            f"with pathlib.Path({str(child_calls)!r}).open('a', encoding='utf-8') as log:\n"
+            "    log.write(request['request']['stage'] + ':' + request['request']['role'] + '\\n')\n"
+            f"sys.stderr.write({raw_stderr!r})\n"
+            "sys.exit(9)\n",
+            encoding="utf-8",
+        )
+        self.codex_path.chmod(0o700)
+
+        observed_errors = []
+        original_respond = CodexAgents.respond
+
+        def observe_agent_error(agent, *args, **kwargs):
+            try:
+                return original_respond(agent, *args, **kwargs)
+            except AgentError as exc:
+                observed_errors.append(exc)
+                raise
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        def factory_builder(cli_repo, codex_agents, recipe):
+            return Factory(cli_repo, codex_agents, recipe=recipe)
+
+        with patch.object(CodexAgents, "respond", observe_agent_error), contextlib.redirect_stdout(
+            stdout
+        ), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "stage",
+                    "requirements",
+                    "--repo",
+                    str(repo_root),
+                    "--run",
+                    run_id,
+                    "--allow-model-data",
+                ],
+                factory_factory=factory_builder,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(child_calls.read_text(encoding="utf-8").splitlines(), ["requirements:worker"])
+        self.assertEqual(len(observed_errors), 1)
+        self.assertIs(type(observed_errors[0]), AgentError)
+        self.assertNotIsInstance(observed_errors[0], agents.AgentTimeoutError)
+        self.assertEqual(observed_errors[0].runtime_record["observed"]["outcome"], "failed")
+
+        state = Store(repo.state_dir).load(run_id)
+        requirements = state["stages"]["requirements"]
+        self.assertEqual(requirements["status"], "failed")
+        self.assertEqual(requirements["attempts"], 1)
+        attempt = requirements["history"][0]
+        self.assertEqual(attempt["failure_class"], "unknown")
+        self.assertIn("unsuccessful status", attempt["cause"]["message"])
+        self.assertEqual(
+            [(item["stage"], item["role"], item["observed"]["outcome"]) for item in attempt["runtime"]],
+            [("requirements", "worker", "failed")],
+        )
+        self.assertEqual(state["stages"]["spec"]["status"], "pending")
+        self.assertEqual(state["operator_approvals"], {})
+        self.assertNotIn("requirements", state["reviews"])
+        for output in (stdout.getvalue(), stderr.getvalue(), json.dumps(state)):
+            self.assertNotIn(raw_stderr, output)
 
     def test_malformed_events_missing_session_and_incomplete_turn_fail_closed(self):
         failures = (

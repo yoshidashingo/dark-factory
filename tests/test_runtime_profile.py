@@ -59,6 +59,25 @@ class RuntimeProfileTests(unittest.TestCase):
         self.assertEqual(reviewer["stage"], "implement")
         self.assertEqual(reviewer["observed"]["elapsed_ms"], 91)
 
+    def test_issue_triage_is_allowed_only_as_bounded_call_record_metadata(self):
+        for role in ("worker", "reviewer"):
+            with self.subTest(role=role):
+                record = self.record(stage="issue_triage", role=role)
+                self.assertEqual(validate_call_record(record, stage="issue_triage"), record)
+                self.assertEqual(project_call_records([record], stage="issue_triage"), [record])
+                with self.assertRaises(RuntimeProfileError):
+                    validate_call_record(record, stage="graph")
+                with self.assertRaises(RuntimeProfileError):
+                    validate_timeout_overrides({("issue_triage", role): 180})
+
+    def test_call_records_still_reject_unknown_stages_and_roles(self):
+        with self.assertRaises(RuntimeProfileError):
+            self.record(stage="unknown_stage")
+        with self.assertRaises(RuntimeProfileError):
+            self.record(role="unknown_role")
+        with self.assertRaises(RuntimeProfileError):
+            validate_timeout_overrides({("unknown_stage", "worker"): 180})
+
     def test_timeout_requires_an_observed_duration_and_outcome_is_bounded(self):
         with self.assertRaises(RuntimeProfileError):
             self.record(elapsed_ms=None, outcome="timed_out")
