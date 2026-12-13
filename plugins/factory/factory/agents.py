@@ -10,6 +10,7 @@ returned.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -118,6 +119,24 @@ class AgentResponseContractError(AgentError):
     """Raised when a decoded agent response fails its declared schema."""
 
     factory_failure_class = "response_contract"
+
+
+class AgentWireResponseContractError(AgentResponseContractError):
+    """Wire-level response failure carrying only a validated session digest."""
+
+    def __init__(self, message: str, *, session_sha256: str):
+        if (
+            not isinstance(session_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", session_sha256) is None
+        ):
+            raise AgentError("Codex response session digest is invalid")
+        if message not in {
+            "Codex response was not valid JSON",
+            "Codex response did not match the response schema",
+        }:
+            raise AgentError("Codex response contract message is invalid")
+        super().__init__(message)
+        self.session_sha256 = session_sha256
 
 
 class _DuplicateKeyError(ValueError):
@@ -864,6 +883,13 @@ class CodexAgents:
                     timeout_seconds=float(timeout_seconds),
                 )
                 metadata = _read_events(event_bytes)
+                session_sha256: str | None = None
+                try:
+                    session_sha256 = hashlib.sha256(
+                        metadata["session_id"].encode("utf-8", "strict")
+                    ).hexdigest()
+                except (KeyError, AttributeError, UnicodeError):
+                    pass
 
                 try:
                     if output_path.is_symlink() or not output_path.is_file():
@@ -881,10 +907,20 @@ class CodexAgents:
                 try:
                     response = _decode_json(response_bytes)
                 except AgentError as exc:
+                    if session_sha256 is not None:
+                        raise AgentWireResponseContractError(
+                            "Codex response was not valid JSON",
+                            session_sha256=session_sha256,
+                        ) from exc
                     raise AgentResponseContractError(
                         "Codex response was not valid JSON"
                     ) from exc
                 if not isinstance(response, dict) or not _matches_schema(response, schema):
+                    if session_sha256 is not None:
+                        raise AgentWireResponseContractError(
+                            "Codex response did not match the response schema",
+                            session_sha256=session_sha256,
+                        )
                     raise AgentResponseContractError(
                         "Codex response did not match the response schema"
                     )

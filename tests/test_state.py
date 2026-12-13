@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -589,6 +590,102 @@ class StoreTests(unittest.TestCase):
         history = self.store.load(self.run_id)["stages"]["analyze"]["history"]
         self.assertEqual([item["status"] for item in history], ["interrupted", "passed"])
         self.assertEqual(history[0]["cause_code"], "orphaned_process")
+
+    def test_graph_recheck_checkpoint_requires_owned_graph_review_context(self):
+        self.run_fixture_stage("analyze")
+        artifact = artifact_for("graph", "worker-graph")
+        pending = {
+            "run_id": self.run_id,
+            "stage": "graph",
+            "attempt": 1,
+            "artifact_sha256": _digest(artifact),
+            "registry_sha256": _digest([]),
+            "ids": ["graph-check-1"],
+            "excluded_session_sha256": [
+                hashlib.sha256(b"malformed-review-session").hexdigest()
+            ],
+        }
+        with self.assertRaisesRegex(StateError, "active graph review context"):
+            self.store.checkpoint_graph_recheck(pending)
+
+    def test_graph_recheck_orphan_survives_and_rejects_changed_candidate_or_registry(self):
+        self.run_fixture_stage("analyze")
+        script = (
+            "import hashlib, os, sys; from pathlib import Path; "
+            "from factory.state import Store, _digest; "
+            "store=Store(Path(sys.argv[1])); run_id=sys.argv[2]; "
+            "artifact={'stage':'graph','summary':'graph output','agent':{'session_id':'worker-graph'}}; "
+            "pending={'run_id':run_id,'stage':'graph','attempt':1,"
+            "'artifact_sha256':_digest(artifact),'registry_sha256':_digest([]),"
+            "'ids':['graph-check-1'],'excluded_session_sha256':["
+            "hashlib.sha256(b'malformed-review-session').hexdigest()]}; "
+            "store.run_stage(run_id,'graph',lambda _state: artifact,"
+            "lambda _artifact,_state: (store.checkpoint_graph_recheck(pending),os._exit(23)))"
+        )
+        child = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.store.state_dir), self.run_id],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 23, child.stderr)
+        orphaned_state = self.store.load(self.run_id)
+        self.assertEqual(orphaned_state["stages"]["graph"]["status"], "running")
+        initial_pending = Store.pending_graph_recheck(orphaned_state)
+        self.assertEqual(initial_pending["attempt"], 1)
+        self.assertEqual(initial_pending["ids"], ["graph-check-1"])
+
+        malformed_state = json.loads(json.dumps(orphaned_state))
+        malformed_state["stages"]["graph"]["history"][0]["graph_recheck_pending"][
+            "attempt"
+        ] = 2
+        with self.assertRaisesRegex(StateError, "checkpoint identity"):
+            self.store._validate_state(malformed_state, self.run_id)
+
+        changed_artifact = artifact_for("graph", "worker-graph")
+        changed_artifact["summary"] = "changed graph output"
+
+        def changed_candidate_review(artifact, callback_state):
+            saved = Store.pending_graph_recheck(callback_state)
+            rebound = dict(
+                saved,
+                attempt=callback_state["stages"]["graph"]["attempts"] + 1,
+                artifact_sha256=_digest(artifact),
+            )
+            self.store.checkpoint_graph_recheck(rebound)
+            return review_for("graph")
+
+        with self.assertRaisesRegex(StateError, "changed its bound identity"):
+            self.store.run_stage(
+                self.run_id,
+                "graph",
+                lambda _state: changed_artifact,
+                changed_candidate_review,
+            )
+
+        original_artifact = artifact_for("graph", "worker-graph")
+
+        def changed_registry_review(_artifact, callback_state):
+            saved = Store.pending_graph_recheck(callback_state)
+            rebound = dict(
+                saved,
+                attempt=callback_state["stages"]["graph"]["attempts"] + 1,
+                registry_sha256="f" * 64,
+            )
+            self.store.checkpoint_graph_recheck(rebound)
+            return review_for("graph")
+
+        with self.assertRaisesRegex(StateError, "changed its bound identity"):
+            self.store.run_stage(
+                self.run_id,
+                "graph",
+                lambda _state: original_artifact,
+                changed_registry_review,
+            )
+        latest = Store.pending_graph_recheck(self.store.load(self.run_id))
+        self.assertEqual(latest, initial_pending)
+        self.assertEqual(self.store.load(self.run_id)["stages"]["graph"]["attempts"], 3)
 
     def test_tampered_artifact_is_rejected_on_load_and_direct_entry(self):
         self.run_fixture_stage("analyze")

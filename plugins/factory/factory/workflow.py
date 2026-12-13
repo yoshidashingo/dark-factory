@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -21,7 +22,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import branch, clarification, delivery, evidence_learning, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
-from .agents import AgentError, AgentResponseContractError
+from .agents import (
+    AgentError,
+    AgentResponseContractError,
+    AgentTimeoutError,
+    AgentWireResponseContractError,
+)
 from .sources import Repository
 from .state import (
     DETERMINISTIC_REFUSAL_CODES,
@@ -763,15 +769,59 @@ _IMPLEMENT_SCHEMA = _object(
 
 _REVIEW_SCHEMA = _object(
     {
-        "verdict": {"type": "string", "enum": ["PASS", "BLOCK"]},
-        "evidence": _array(_string(500), 12, min_items=1),
+        "verdict": {
+            "type": "string",
+            "enum": ["PASS", "BLOCK"],
+            "description": (
+                "PASS is allowed only when current evidence supports this exact artifact, "
+                "reason_code is none, and feedback_ids is empty."
+            ),
+        },
+        "evidence": {
+            **_array(_string(500), 12, min_items=1),
+            "description": "Provide at least one substantive, nonblank item of current evidence.",
+        },
         "reason_code": {
             "type": "string",
             "enum": list(REVIEW_REASON_CODES),
+            "description": (
+                "For PASS, this must be none; BLOCK uses a reason supported by current evidence."
+            ),
         },
-        "feedback_ids": _array(_string(64), 10),
+        "feedback_ids": {
+            **_array(_string(64), 10),
+            "description": (
+                "Use exact current feedback_registry IDs only. PASS requires an empty list; "
+                "an empty list alone is never evidence for PASS."
+            ),
+        },
     }
 )
+
+_GRAPH_RECHECK_REVIEW_SCHEMA = _object(
+    {
+        **_REVIEW_SCHEMA["properties"],
+        "rechecked_feedback": _array(
+            _object(
+                {
+                    "id": _string(64),
+                    "disposition": {
+                        "type": "string",
+                        "enum": ["cleared", "confirmed", "unresolved"],
+                    },
+                    "evidence": _string(400),
+                }
+            ),
+            10,
+            min_items=1,
+        ),
+    }
+)
+
+
+class GraphReviewRecheckTimeout(AgentResponseContractError):
+    """A graph recheck timeout is a failed independent review contract."""
+
 
 _CLARIFICATION_REVIEW_SCHEMA = _object(
     {
@@ -4192,6 +4242,16 @@ class Factory:
         try:
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
+            if (
+                stage == "graph"
+                and role == "reviewer"
+                and schema is _GRAPH_RECHECK_REVIEW_SCHEMA
+                and isinstance(exc, AgentWireResponseContractError)
+                and session_digest_sink is not None
+            ):
+                digest = getattr(exc, "session_sha256", None)
+                if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+                    session_digest_sink.append(digest)
             self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
             raise
         self._capture_runtime_call(
@@ -6449,9 +6509,7 @@ class Factory:
         state: dict[str, Any],
         run_id: str | None = None,
     ) -> dict[str, Any]:
-        review, catalog, initial_sources = self._review_once(
-            stage, artifact, state, run_id
-        )
+        review, catalog, initial_sources = self._review_once(stage, artifact, state, run_id)
         change_risk = artifact.get("change_risk") if stage == "implement" else None
         if (
             isinstance(change_risk, dict)
@@ -6814,6 +6872,306 @@ class Factory:
                 )
         return displaced
 
+    @staticmethod
+    def _graph_recheck_registry_ids(
+        registry: list[dict[str, str]], values: list[str]
+    ) -> tuple[list[str], bool]:
+        counts: dict[str, int] = {}
+        for item in registry:
+            identifier = item.get("id") if isinstance(item, dict) else None
+            if isinstance(identifier, str):
+                counts[identifier] = counts.get(identifier, 0) + 1
+        recognized: list[str] = []
+        for value in values:
+            if (
+                isinstance(value, str)
+                and _FEEDBACK_ID_RE.fullmatch(value)
+                and counts.get(value) == 1
+                and value not in recognized
+            ):
+                recognized.append(value)
+        eligible = (
+            bool(values)
+            and len(values) == len(set(values))
+            and len(recognized) == len(values)
+        )
+        return recognized, eligible
+
+    @staticmethod
+    def _graph_recheck_excluded_hashes(
+        *sources_of_hashes: Any,
+    ) -> list[str]:
+        result: list[str] = []
+        for values in sources_of_hashes:
+            if not isinstance(values, (list, tuple)):
+                continue
+            for value in values:
+                if isinstance(value, str) and _SHA256_RE.fullmatch(value) and value not in result:
+                    result.append(value)
+        if len(result) > MAX_STAGE_ATTEMPTS + 1:
+            raise AgentResponseContractError(
+                "Graph recheck session exclusion history exceeds its bound"
+            )
+        return result
+
+    def _graph_recheck_payload(
+        self,
+        *,
+        run_id: str | None,
+        state: dict[str, Any],
+        artifact: dict[str, Any],
+        registry: list[dict[str, str]],
+        ids: list[str],
+        excluded_session_sha256: list[str],
+    ) -> dict[str, Any]:
+        graph_state = state.get("stages", {}).get("graph", {})
+        attempts = graph_state.get("attempts") if isinstance(graph_state, dict) else None
+        if (
+            not isinstance(run_id, str)
+            or type(attempts) is not int
+            or not 1 <= attempts + 1 <= MAX_STAGE_ATTEMPTS
+            or not ids
+            or len(ids) > 10
+            or len(ids) != len(set(ids))
+            or any(not isinstance(item, str) or not _FEEDBACK_ID_RE.fullmatch(item) for item in ids)
+        ):
+            raise AgentResponseContractError("Graph recheck binding is invalid")
+        return {
+            "run_id": run_id,
+            "stage": "graph",
+            "attempt": attempts + 1,
+            "artifact_sha256": _canonical_digest(artifact),
+            "registry_sha256": _canonical_digest(registry),
+            "ids": list(ids),
+            "excluded_session_sha256": list(excluded_session_sha256),
+        }
+
+    def _assert_review_session_fresh(
+        self,
+        stage: str,
+        artifact: dict[str, Any],
+        state: dict[str, Any],
+        reviewer: dict[str, Any],
+        *,
+        excluded_session_ids: tuple[str, ...] = (),
+        excluded_session_sha256: tuple[str, ...] | list[str] = (),
+    ) -> None:
+        prior_sessions = {
+            item["session_id"]
+            for item in state.get("evidence", [])
+            if isinstance(item, dict) and isinstance(item.get("session_id"), str)
+        }
+        prior_session_hashes = {
+            _review_session_sha256(session_id) for session_id in prior_sessions
+        }
+        prior_sessions.update(excluded_session_ids)
+        prior_session_hashes.update(
+            _review_session_sha256(session_id) for session_id in excluded_session_ids
+        )
+        prior_session_hashes.update(
+            item for item in excluded_session_sha256 if isinstance(item, str)
+        )
+        for prior_stage in STAGES:
+            prior_artifact = state["stages"][prior_stage].get("artifact")
+            if isinstance(prior_artifact, dict):
+                prior_agent = prior_artifact.get("agent")
+                if isinstance(prior_agent, dict) and isinstance(prior_agent.get("session_id"), str):
+                    prior_sessions.add(prior_agent["session_id"])
+                    prior_session_hashes.add(
+                        _review_session_sha256(prior_agent["session_id"])
+                    )
+        for evidence_entry in state.get("evidence", []):
+            items = evidence_entry.get("items") if isinstance(evidence_entry, dict) else None
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if (
+                    isinstance(item, str)
+                    and item.startswith("prior_reviewer_session_sha256:")
+                ):
+                    digest = item.partition(":")[2]
+                    if _SHA256_RE.fullmatch(digest):
+                        prior_session_hashes.add(digest)
+        for prior_review in state.get("reviews", {}).values():
+            audit = prior_review.get("evidence_retry") if isinstance(prior_review, dict) else None
+            initial = audit.get("initial") if isinstance(audit, dict) else None
+            digest = initial.get("session_sha256") if isinstance(initial, dict) else None
+            if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
+                prior_session_hashes.add(digest)
+        reviewer_digest = _review_session_sha256(reviewer["session_id"])
+        if reviewer["session_id"] in prior_sessions or reviewer_digest in prior_session_hashes:
+            raise AgentError("Reviewer session identity was reused across runtime stages")
+        artifact_agent = artifact.get("agent")
+        if (
+            isinstance(artifact_agent, dict)
+            and reviewer["session_id"] == artifact_agent.get("session_id")
+        ):
+            raise AgentError("Worker and reviewer session identities must differ")
+
+    def _run_graph_recheck(
+        self,
+        *,
+        run_id: str | None,
+        state: dict[str, Any],
+        artifact: dict[str, Any],
+        registry: list[dict[str, str]],
+        review_data: dict[str, Any],
+        base_instructions: str,
+        ids: list[str],
+        pending: dict[str, Any] | None,
+        session_digest_sink: list[str] | None,
+        excluded_session_ids: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        recognized, eligible = self._graph_recheck_registry_ids(registry, ids)
+        if not eligible or recognized != ids:
+            raise AgentResponseContractError("Graph recheck IDs are not uniquely registered")
+        previous_hashes: list[str] = []
+        if pending is not None:
+            previous = pending.get("excluded_session_sha256")
+            if (
+                pending.get("run_id") != run_id
+                or pending.get("stage") != "graph"
+                or pending.get("artifact_sha256") != _canonical_digest(artifact)
+                or pending.get("registry_sha256") != _canonical_digest(registry)
+                or pending.get("ids") != ids
+                or not isinstance(previous, list)
+                or len(previous) > MAX_STAGE_ATTEMPTS + 1
+                or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in previous)
+                or len(previous) != len(set(previous))
+            ):
+                raise AgentResponseContractError("Pending graph recheck binding changed")
+            previous_hashes = list(previous)
+        excluded_hashes = self._graph_recheck_excluded_hashes(
+            previous_hashes,
+            [
+                _review_session_sha256(session_id)
+                for session_id in excluded_session_ids
+            ],
+        )
+        checkpoint = self._graph_recheck_payload(
+            run_id=run_id,
+            state=state,
+            artifact=artifact,
+            registry=registry,
+            ids=ids,
+            excluded_session_sha256=excluded_hashes,
+        )
+        self.store.checkpoint_graph_recheck(checkpoint)
+
+        followup_data = copy.deepcopy(review_data)
+        followup_data["recheck_feedback_ids"] = list(ids)
+        instructions = (
+            base_instructions
+            + " Recheck these exact current feedback IDs in a fresh independent review: "
+            + "recheck_feedback_ids. Use the same pinned artifact and prerequisites. "
+            + "Return exactly one rechecked_feedback entry for each listed ID, in the same order, "
+            + "with disposition cleared, confirmed, or unresolved and concise evidence. "
+            + "Do not include any other rechecked_feedback IDs. PASS is allowed only when every "
+            + "listed ID is cleared, evidence supports the exact artifact, reason_code is none, "
+            + "and feedback_ids is empty. For BLOCK, include every confirmed or unresolved ID "
+            + "in feedback_ids and any additional exact current registry IDs; never include a "
+            + "cleared ID. prior_attempt_feedback is history only, not evidence."
+        )
+        try:
+            response, reviewer = self._respond(
+                "graph",
+                "reviewer",
+                instructions,
+                followup_data,
+                _GRAPH_RECHECK_REVIEW_SCHEMA,
+                session_digest_sink=session_digest_sink,
+            )
+            self._assert_review_session_fresh(
+                "graph",
+                artifact,
+                state,
+                reviewer,
+                excluded_session_ids=excluded_session_ids,
+                excluded_session_sha256=tuple(excluded_hashes),
+            )
+            if response["verdict"] == "PASS" and any(
+                not item.strip() for item in response["evidence"]
+            ):
+                raise AgentResponseContractError("Graph recheck evidence must be nonblank")
+            rechecked = response["rechecked_feedback"]
+            rechecked_ids = [item["id"] for item in rechecked]
+            if rechecked_ids != ids or any(not item["evidence"].strip() for item in rechecked):
+                raise AgentResponseContractError("Graph recheck dispositions do not match the pending IDs")
+            response_ids = response["feedback_ids"]
+            recognized_response_ids, _response_ids_exact = self._graph_recheck_registry_ids(
+                registry, response_ids
+            )
+            if any(not _FEEDBACK_ID_RE.fullmatch(item) for item in response_ids):
+                raise AgentResponseContractError("Graph recheck feedback IDs are syntactically invalid")
+            dispositions = {item["id"]: item["disposition"] for item in rechecked}
+            required_block_ids = {
+                identifier
+                for identifier, disposition in dispositions.items()
+                if disposition in {"confirmed", "unresolved"}
+            }
+            if response["verdict"] == "PASS":
+                if (
+                    response["reason_code"] != "none"
+                    or response_ids
+                    or any(value != "cleared" for value in dispositions.values())
+                ):
+                    raise AgentResponseContractError("Graph recheck PASS contradicts its evidence or dispositions")
+            else:
+                # Unknown and repeated extras are omitted. Keep every exact, uniquely
+                # registered ID so a genuine BLOCK is not weakened by one bad extra.
+                response_ids = recognized_response_ids
+                response["feedback_ids"] = response_ids
+                if not required_block_ids.issubset(response_ids):
+                    raise AgentResponseContractError("Graph recheck BLOCK omitted a confirmed or unresolved ID")
+                if any(
+                    dispositions.get(identifier) == "cleared"
+                    for identifier in response_ids
+                    if identifier in dispositions
+                ):
+                    raise AgentResponseContractError("Graph recheck BLOCK includes a cleared ID")
+
+            reviewer_digest = _review_session_sha256(reviewer["session_id"])
+            excluded_hashes = self._graph_recheck_excluded_hashes(
+                excluded_hashes,
+                [
+                    item
+                    for item in (session_digest_sink or [])
+                    if item != reviewer_digest
+                ],
+            )
+            audit = {
+                "ids": list(ids),
+                "dispositions": [
+                    {
+                        "id": item["id"],
+                        "disposition": item["disposition"],
+                        "evidence_sha256": hashlib.sha256(
+                            item["evidence"].encode("utf-8", "strict")
+                        ).hexdigest(),
+                    }
+                    for item in rechecked
+                ],
+                "excluded_session_sha256": excluded_hashes,
+                "reviewer_session_sha256": _review_session_sha256(reviewer["session_id"]),
+                "reviewer_evidence_sha256": _canonical_digest(response["evidence"]),
+            }
+            return response, reviewer, audit
+        except Exception as exc:
+            updated_hashes = self._graph_recheck_excluded_hashes(
+                excluded_hashes, session_digest_sink or []
+            )
+            checkpoint["excluded_session_sha256"] = updated_hashes
+            self.store.checkpoint_graph_recheck(checkpoint)
+            if isinstance(exc, GraphReviewRecheckTimeout):
+                raise
+            if isinstance(exc, AgentTimeoutError):
+                wrapped = GraphReviewRecheckTimeout("Graph review recheck timed out")
+                wrapped.runtime_record = getattr(exc, "runtime_record", None)
+                raise wrapped from exc
+            wrapped = AgentResponseContractError("Independent graph recheck failed strict review validation")
+            wrapped.runtime_record = getattr(exc, "runtime_record", None)
+            raise wrapped from exc
+
     def _review_once(
         self,
         stage: str,
@@ -7000,6 +7358,11 @@ class Factory:
                 "and do not quote source code or issue text."
             ),
         }
+        graph_recheck_pending = (
+            self.store.pending_graph_recheck(state) if stage == "graph" else None
+        )
+        if stage == "graph" and session_digest_sink is None:
+            session_digest_sink = []
         review_scope = {
             "analyze": (
                 "Review scope: file_inventory is a bounded path/blob/size inventory; its total, shown, "
@@ -7125,82 +7488,103 @@ class Factory:
                 "Do not infer an execution result from a plan or propose commands."
             )
         review_scope += (
+            " Current artifact evidence is the basis for this review. prior_attempt_feedback is history only, "
+            "not evidence or authorization; do not use it to support the current verdict. PASS requires at "
+            "least one substantive, nonblank evidence item, reason_code exactly none, and feedback_ids empty. "
             " feedback_registry is the finite list of IDs and provenance that may be used in feedback_ids. "
-            "Copy exact IDs only; unknown, ambiguous, duplicate, or out-of-stage IDs are discarded and make "
-            "feedback_status unidentified. An empty or unidentified feedback list never permits PASS."
+            "Copy exact current IDs only. An empty feedback_ids list is required for PASS, but it is never "
+            "evidence for PASS; an unidentified list also cannot support PASS."
         )
-        response, reviewer = self._respond(
-            stage,
-            "reviewer",
-            (
-                f"Independently review the {stage} artifact against its prerequisites and policy. "
-                "Return PASS only when the evidence supports the stage. Use concise evidence that "
-                "refers to IDs, digests, or checks rather than quoting input text. "
-                f"{review_scope} {_review_reason_guidance(stage)}"
-            ),
-            data,
-            _REVIEW_SCHEMA,
-            session_digest_sink=session_digest_sink,
+        base_instructions = (
+            f"Independently review the {stage} artifact against its prerequisites and policy. "
+            "Return PASS only when current evidence supports the exact stage artifact. Use concise "
+            "evidence that refers to IDs, digests, or checks rather than quoting input text. "
+            f"{review_scope} {_review_reason_guidance(stage)}"
         )
-        prior_sessions = {
-            item["session_id"]
-            for item in state.get("evidence", [])
-            if isinstance(item, dict) and isinstance(item.get("session_id"), str)
-        }
-        prior_session_hashes = {
-            _review_session_sha256(session_id) for session_id in prior_sessions
-        }
-        prior_sessions.update(excluded_session_ids)
-        prior_session_hashes.update(
-            _review_session_sha256(session_id) for session_id in excluded_session_ids
-        )
-        for prior_stage in STAGES:
-            prior_artifact = state["stages"][prior_stage].get("artifact")
-            if isinstance(prior_artifact, dict):
-                prior_agent = prior_artifact.get("agent")
-                if isinstance(prior_agent, dict) and isinstance(prior_agent.get("session_id"), str):
-                    prior_sessions.add(prior_agent["session_id"])
-                    prior_session_hashes.add(
-                        _review_session_sha256(prior_agent["session_id"])
+        frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
+        graph_recheck_audit: dict[str, Any] | None = None
+        if graph_recheck_pending is not None:
+            response, reviewer, graph_recheck_audit = self._run_graph_recheck(
+                run_id=run_id,
+                state=state,
+                artifact=artifact,
+                registry=feedback_registry,
+                review_data=frozen_review_data,
+                base_instructions=base_instructions,
+                ids=graph_recheck_pending.get("ids", []),
+                pending=graph_recheck_pending,
+                session_digest_sink=session_digest_sink,
+            )
+        else:
+            response, reviewer = self._respond(
+                stage,
+                "reviewer",
+                base_instructions,
+                copy.deepcopy(frozen_review_data) if stage == "graph" else frozen_review_data,
+                _REVIEW_SCHEMA,
+                session_digest_sink=session_digest_sink,
+            )
+            self._assert_review_session_fresh(
+                stage,
+                artifact,
+                state,
+                reviewer,
+                excluded_session_ids=excluded_session_ids,
+            )
+            if (
+                stage == "graph"
+                and response["verdict"] == "PASS"
+                and response["reason_code"] == "none"
+                and response["feedback_ids"]
+            ):
+                recognized_ids, eligible = self._graph_recheck_registry_ids(
+                    feedback_registry, response["feedback_ids"]
+                )
+                current_session_hash = (
+                    session_digest_sink[-1]
+                    if session_digest_sink
+                    else _review_session_sha256(reviewer["session_id"])
+                )
+                if eligible:
+                    response, reviewer, graph_recheck_audit = self._run_graph_recheck(
+                        run_id=run_id,
+                        state=state,
+                        artifact=artifact,
+                        registry=feedback_registry,
+                        review_data=frozen_review_data,
+                        base_instructions=base_instructions,
+                        ids=list(response["feedback_ids"]),
+                        pending=None,
+                        session_digest_sink=session_digest_sink,
+                        excluded_session_ids=(reviewer["session_id"],),
                     )
-        for evidence_entry in state.get("evidence", []):
-            items = evidence_entry.get("items") if isinstance(evidence_entry, dict) else None
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if (
-                    isinstance(item, str)
-                    and item.startswith("prior_reviewer_session_sha256:")
-                ):
-                    digest = item.partition(":")[2]
-                    if _SHA256_RE.fullmatch(digest):
-                        prior_session_hashes.add(digest)
-        for prior_review in state.get("reviews", {}).values():
-            audit = prior_review.get("evidence_retry") if isinstance(prior_review, dict) else None
-            initial = audit.get("initial") if isinstance(audit, dict) else None
-            digest = initial.get("session_sha256") if isinstance(initial, dict) else None
-            if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
-                prior_session_hashes.add(digest)
-        if (
-            reviewer["session_id"] in prior_sessions
-            or _review_session_sha256(reviewer["session_id"]) in prior_session_hashes
+                else:
+                    if recognized_ids:
+                        excluded_hashes = self._graph_recheck_excluded_hashes(
+                            [current_session_hash]
+                        )
+                        checkpoint = self._graph_recheck_payload(
+                            run_id=run_id,
+                            state=state,
+                            artifact=artifact,
+                            registry=feedback_registry,
+                            ids=recognized_ids,
+                            excluded_session_sha256=excluded_hashes,
+                        )
+                        self.store.checkpoint_graph_recheck(checkpoint)
+                    raise AgentResponseContractError(
+                        "Passing graph review feedback IDs are not a unique exact registry set"
+                    )
+        if response["verdict"] == "PASS" and any(
+            not item.strip() for item in response["evidence"]
         ):
-            raise AgentError("Reviewer session identity was reused across runtime stages")
-        artifact_agent = artifact.get("agent")
-        if (
-            isinstance(artifact_agent, dict)
-            and reviewer["session_id"] == artifact_agent.get("session_id")
-        ):
-            raise AgentError("Worker and reviewer session identities must differ")
-        if any(
-            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", value)
-            for value in response["feedback_ids"]
-        ):
-            raise AgentError("Reviewer feedback must use bounded IDs, not free-form text")
+            raise AgentResponseContractError("Review evidence must be nonblank")
+        if any(not _FEEDBACK_ID_RE.fullmatch(value) for value in response["feedback_ids"]):
+            raise AgentResponseContractError("Reviewer feedback must use bounded IDs, not free-form text")
         if response["verdict"] == "PASS" and response["reason_code"] != "none":
-            raise AgentError("Passing review must use reason_code none")
+            raise AgentResponseContractError("Passing review must use reason_code none")
         if response["verdict"] == "PASS" and response["feedback_ids"]:
-            raise AgentError("Passing review must not include retry feedback IDs")
+            raise AgentResponseContractError("Passing review must not include retry feedback IDs")
         normalized_feedback, feedback_status = _normalize_feedback_ids(
             response["feedback_ids"], feedback_registry
         )
@@ -7254,6 +7638,12 @@ class Factory:
             },
             "evidence_item_count": len(response["evidence"]),
         }
+        if graph_recheck_audit is not None:
+            review["graph_recheck"] = graph_recheck_audit
+            for digest in graph_recheck_audit["excluded_session_sha256"]:
+                marker = "prior_reviewer_session_sha256:" + digest
+                if marker not in review["evidence"]:
+                    review["evidence"].append(marker)
         if prefetch_application_audit is not None:
             encoded_prefetch = _json_text(prefetch_application_audit)
             if len(encoded_prefetch.encode("utf-8", "strict")) > 4_096:

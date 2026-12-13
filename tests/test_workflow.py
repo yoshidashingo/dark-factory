@@ -1,6 +1,9 @@
+import copy
+import hashlib
 import json
 import io
 import contextlib
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -10,10 +13,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from factory import agents as agent_module
 from factory import cli, workflow
 from factory import self_host
 from factory import runtime_profile
-from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError
+from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, CodexAgents
 from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -233,6 +237,29 @@ class FixtureAgents:
         raise AssertionError(f"Unexpected worker stage: {stage}")
 
 
+class GraphReviewSequenceAgents(FixtureAgents):
+    """Use fixed synthetic graph reviewer outputs while retaining local call logs."""
+
+    def __init__(self, graph_reviews):
+        super().__init__()
+        self.graph_reviews = list(graph_reviews)
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage != "graph" or role != "reviewer":
+            return response, metadata
+        if not self.graph_reviews:
+            raise AssertionError("Unexpected graph reviewer call")
+        queued = self.graph_reviews.pop(0)
+        if isinstance(queued, BaseException):
+            raise queued
+        if isinstance(queued, tuple):
+            queued, session_id = queued
+            metadata["session_id"] = session_id
+            self.calls[-1]["session_id"] = session_id
+        return copy.deepcopy(queued), metadata
+
+
 class _DeadThread:
     @staticmethod
     def is_alive():
@@ -398,6 +425,13 @@ class WorkflowTests(unittest.TestCase):
     def run_before_issue(self, run_id):
         self.factory.run_stage(run_id, "analyze")
         self.factory.run_stage(run_id, "graph")
+
+    def _synthetic_graph_run(self, graph_reviews):
+        agents = GraphReviewSequenceAgents(graph_reviews)
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        return factory, agents, run_id
 
     def triage_bound_issue(self, factory, run_id):
         result = factory.triage_issue_intake(run_id)
@@ -1464,6 +1498,714 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "credential-like"):
             self.factory.bind_issue(run_id, "example/project#7", self.fixture)
         self.assertIsNone(self.factory.store.load(run_id)["issue"])
+
+    def test_graph_pass_feedback_contradiction_gets_fresh_typed_review(self):
+        invalid_marker = "SYNTHETIC_INVALID_GRAPH_REVIEW_91f8"
+        initial = {
+            "verdict": "PASS",
+            "evidence": [invalid_marker],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "PASS",
+            "evidence": ["The pinned graph and approved analysis revisions match."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision matches the approved analysis revision.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        self.assertEqual(state["stages"]["graph"]["status"], "passed")
+        self.assertEqual(review["verdict"], "PASS")
+        audit = review["graph_recheck"]
+        self.assertEqual(audit["ids"], ["graph_revision"])
+        self.assertEqual(audit["dispositions"][0]["id"], "graph_revision")
+        self.assertEqual(audit["dispositions"][0]["disposition"], "cleared")
+        self.assertRegex(audit["dispositions"][0]["evidence_sha256"], r"^[0-9a-f]{64}$")
+
+        graph_review_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_review_calls), 2)
+        self.assertNotEqual(graph_review_calls[0]["session_id"], graph_review_calls[1]["session_id"])
+        for key in ("artifact", "prerequisites", "feedback_registry"):
+            self.assertEqual(graph_review_calls[0]["data"][key], graph_review_calls[1]["data"][key])
+        self.assertEqual(
+            graph_review_calls[1]["data"]["prior_attempt_feedback"],
+            graph_review_calls[0]["data"]["prior_attempt_feedback"],
+        )
+        self.assertEqual(
+            graph_review_calls[1]["data"]["recheck_feedback_ids"], ["graph_revision"]
+        )
+        self.assertIn(
+            "PASS is allowed only",
+            graph_review_calls[0]["schema"]["properties"]["verdict"]["description"],
+        )
+        self.assertIn(
+            "PASS requires an empty list",
+            graph_review_calls[0]["schema"]["properties"]["feedback_ids"]["description"],
+        )
+        self.assertNotIn("rechecked_feedback", graph_review_calls[0]["schema"]["properties"])
+        followup_fields = graph_review_calls[1]["schema"]["properties"]["rechecked_feedback"]
+        self.assertEqual(
+            set(followup_fields["items"]["properties"]),
+            {"id", "disposition", "evidence"},
+        )
+        self.assertIn("rechecked_feedback", graph_review_calls[1]["schema"]["required"])
+        self.assertIn("every listed ID is cleared", graph_review_calls[1]["instructions"])
+        self.assertIn(
+            "prior_attempt_feedback is history only, not evidence",
+            graph_review_calls[1]["instructions"],
+        )
+        self.assertNotIn(invalid_marker, json.dumps(graph_review_calls[1], ensure_ascii=False))
+        self.assertNotIn(invalid_marker, json.dumps(state, ensure_ascii=False))
+        self.assertNotIn("graph", state.get("operator_approvals", {}))
+
+        analyze_review = next(
+            call for call in agents.calls if call["stage"] == "analyze" and call["role"] == "reviewer"
+        )
+        self.assertNotIn("rechecked_feedback", analyze_review["schema"]["properties"])
+        self.assertNotIn("recheck_feedback_ids", analyze_review["instructions"])
+
+    def test_graph_block_with_none_reason_and_known_id_stays_blocked_without_recheck(self):
+        blocked = {
+            "verdict": "BLOCK",
+            "evidence": ["The pinned graph revision does not match the reviewed input."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([blocked])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        graph_review_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_review_calls), 1)
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["reason_code"], "other")
+        self.assertEqual(review["feedback_ids"], ["graph_revision"])
+        self.assertNotIn("graph_recheck", review)
+
+    def test_graph_recheck_block_retains_unresolved_and_additional_registered_finding(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["The synthetic initial review contains a registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "BLOCK",
+            "evidence": ["The graph revision concern remains unresolved."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision", "file:index.html"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "unresolved",
+                    "evidence": "The reviewer cannot resolve the pinned revision comparison.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        registered_ids = {item["id"] for item in calls[0]["data"]["feedback_registry"]}
+        self.assertIn("file:index.html", registered_ids)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["graph_revision", "file:index.html"])
+        self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "unresolved")
+
+    def test_graph_recheck_unknown_new_finding_is_terminal_unidentified_block(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "BLOCK",
+            "evidence": ["A new finding cannot be resolved from the current registry."],
+            "reason_code": "other",
+            "feedback_ids": ["unregistered_fixture_finding"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision is now confirmed to match.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["reason_code"], "other")
+        self.assertEqual(review["feedback_status"], "unidentified")
+        self.assertEqual(review["feedback_ids"], [])
+        self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "cleared")
+        self.assertEqual(len(calls), 2)
+
+        with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
+            factory.run_stage(run_id, "graph", retry_reason="review_feedback_applied")
+        self.assertEqual(
+            len([
+                call for call in agents.calls
+                if call["stage"] == "graph" and call["role"] == "reviewer"
+            ]),
+            2,
+        )
+
+    def test_graph_recheck_mixed_unknown_preserves_registered_unresolved_id(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "BLOCK",
+            "evidence": ["The registered concern remains unresolved."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision", "unregistered_fixture_finding"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "unresolved",
+                    "evidence": "The reviewer cannot resolve the graph revision concern.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["graph_revision"])
+        self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "unresolved")
+        self.assertEqual(len(calls), 2)
+
+    def test_graph_recheck_rejects_initial_and_failed_session_reuse_until_fresh_retry(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        cleared = {
+            "verdict": "PASS",
+            "evidence": ["The new reviewer verifies the graph revision."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision matches the approved analysis.",
+                }
+            ],
+        }
+        failed_recheck = {
+            "verdict": "PASS",
+            "evidence": ["This recheck intentionally omits typed per-ID results."],
+            "reason_code": "none",
+            "feedback_ids": [],
+        }
+
+        scenarios = (
+            (
+                "reuse_initial_session",
+                [
+                    (initial, "synthetic-initial-review-a"),
+                    (cleared, "synthetic-initial-review-a"),
+                    (cleared, "synthetic-initial-review-a"),
+                    (cleared, "synthetic-fresh-review-a"),
+                ],
+                ["synthetic-initial-review-a", "synthetic-initial-review-a"],
+            ),
+            (
+                "reuse_failed_recheck_session",
+                [
+                    (initial, "synthetic-initial-review-b"),
+                    (failed_recheck, "synthetic-failed-recheck-b"),
+                    (cleared, "synthetic-failed-recheck-b"),
+                    (cleared, "synthetic-fresh-review-b"),
+                ],
+                ["synthetic-initial-review-b", "synthetic-failed-recheck-b"],
+            ),
+        )
+        for name, sequence, excluded_session_ids in scenarios:
+            with self.subTest(case=name):
+                factory, agents, run_id = self._synthetic_graph_run(sequence)
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                failed_state = factory.store.load(run_id)
+                failed_pending = failed_state["stages"]["graph"]["history"][0][
+                    "graph_recheck_pending"
+                ]
+                excluded_hashes = set(failed_pending["excluded_session_sha256"])
+                self.assertTrue(
+                    {
+                        hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+                        for session_id in excluded_session_ids
+                    }.issubset(excluded_hashes)
+                )
+                for raw_session_id in excluded_session_ids:
+                    self.assertNotIn(raw_session_id, json.dumps(failed_state))
+
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                second_failed_state = factory.store.load(run_id)
+                self.assertEqual(
+                    second_failed_state["stages"]["graph"]["history"][-1]["status"],
+                    "failed",
+                )
+
+                result = factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                calls = [
+                    call for call in agents.calls
+                    if call["stage"] == "graph" and call["role"] == "reviewer"
+                ]
+                self.assertEqual(state["stages"]["graph"]["status"], "passed")
+                self.assertEqual(len(calls), 4)
+                self.assertEqual(result["revision"], state["revision"])
+                self.assertEqual(
+                    state["reviews"]["graph"]["graph_recheck"]["ids"], ["graph_revision"]
+                )
+                self.assertEqual(
+                    state["reviews"]["graph"]["graph_recheck"]["reviewer_session_sha256"],
+                    hashlib.sha256(calls[-1]["session_id"].encode("utf-8")).hexdigest(),
+                )
+
+    def test_real_codex_adapter_wire_failures_persist_hashes_and_reject_reuse(self):
+        valid_analyze = {
+            "verdict": "PASS",
+            "evidence": ["The synthetic pinned source audit is consistent."],
+            "reason_code": "none",
+            "feedback_ids": [],
+        }
+        initial_graph = {
+            "verdict": "PASS",
+            "evidence": ["A registered graph concern requires an independent check."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        typed_pass = {
+            "verdict": "PASS",
+            "evidence": ["The new reviewer confirms the graph revision."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The candidate graph revision equals the approved analysis revision.",
+                }
+            ],
+        }
+        cases = (
+            ("invalid_json", b"{synthetic invalid JSON"),
+            (
+                "schema_mismatch",
+                json.dumps({
+                    "verdict": "PASS",
+                    "evidence": ["Missing the required typed feedback array."],
+                    "reason_code": "none",
+                    "feedback_ids": [],
+                }).encode("utf-8"),
+            ),
+        )
+        fake_codex = self.root / "synthetic-bin" / "codex"
+        fake_codex.parent.mkdir()
+        fake_codex.write_text("synthetic adapter target; never executed\n", encoding="utf-8")
+
+        for case_name, wire_failure in cases:
+            with self.subTest(case=case_name):
+                failed_session = f"synthetic-{case_name}-failed-recheck"
+                initial_session = f"synthetic-{case_name}-initial-review"
+                fresh_session = f"synthetic-{case_name}-fresh-review"
+                script = [
+                    (f"synthetic-{case_name}-analyze-review", json.dumps(valid_analyze).encode("utf-8")),
+                    (initial_session, json.dumps(initial_graph).encode("utf-8")),
+                    (failed_session, wire_failure),
+                    (failed_session, json.dumps(typed_pass).encode("utf-8")),
+                    (fresh_session, json.dumps(typed_pass).encode("utf-8")),
+                ]
+                call_sessions = []
+                output_paths = []
+
+                def synthetic_run_bounded(argv, **_kwargs):
+                    if not script:
+                        raise AssertionError("Unexpected Codex adapter call")
+                    session_id, response_bytes = script.pop(0)
+                    response_path = Path(argv[argv.index("-o") + 1])
+                    self.assertFalse(response_path.is_symlink())
+                    self.assertNotIn(self.repo.root, response_path.resolve().parents)
+                    response_path.write_bytes(response_bytes)
+                    output_paths.append(response_path)
+                    call_sessions.append(session_id)
+                    events = b"".join(
+                        json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
+                        for event in (
+                            {"type": "thread.started", "thread_id": session_id},
+                            {"type": "turn.completed", "turn_id": "synthetic-turn"},
+                        )
+                    )
+                    return 0, events, b""
+
+                factory = Factory(self.repo, CodexAgents(allow_model_data=True), recipe())
+                run_id = factory.new_run()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "HOME": str(self.root),
+                            "PATH": str(fake_codex.parent)
+                            + os.pathsep
+                            + os.environ.get("PATH", os.defpath),
+                        },
+                    ),
+                    patch.object(agent_module.shutil, "which", return_value=str(fake_codex)),
+                    patch.object(
+                        agent_module,
+                        "_probe_codex_runtime",
+                        return_value={"version": "0.162.1", "version_source": "synthetic test"},
+                    ),
+                    patch.object(agent_module, "_run_bounded", side_effect=synthetic_run_bounded),
+                ):
+                    factory.run_stage(run_id, "analyze")
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, "graph")
+
+                    first_failure = factory.store.load(run_id)
+                    pending = first_failure["stages"]["graph"]["history"][0][
+                        "graph_recheck_pending"
+                    ]
+                    expected_failed_hashes = {
+                        hashlib.sha256(session.encode("utf-8")).hexdigest()
+                        for session in (initial_session, failed_session)
+                    }
+                    self.assertTrue(expected_failed_hashes.issubset(
+                        set(pending["excluded_session_sha256"])
+                    ))
+                    serialized_failure = json.dumps(first_failure, ensure_ascii=False)
+                    self.assertNotIn(initial_session, serialized_failure)
+                    self.assertNotIn(failed_session, serialized_failure)
+
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, "graph")
+                    second_failure = factory.store.load(run_id)
+                    self.assertEqual(
+                        second_failure["stages"]["graph"]["history"][-1]["status"],
+                        "failed",
+                    )
+                    self.assertIn(
+                        hashlib.sha256(failed_session.encode("utf-8")).hexdigest(),
+                        second_failure["stages"]["graph"]["history"][-1][
+                            "graph_recheck_pending"
+                        ]["excluded_session_sha256"],
+                    )
+
+                    factory.run_stage(run_id, "graph")
+                    final_state = factory.store.load(run_id)
+                    self.assertEqual(
+                        [item["status"] for item in final_state["stages"]["graph"]["history"]],
+                        ["failed", "failed", "passed"],
+                    )
+                    self.assertEqual(
+                        final_state["reviews"]["graph"]["graph_recheck"][
+                            "reviewer_session_sha256"
+                        ],
+                        hashlib.sha256(fresh_session.encode("utf-8")).hexdigest(),
+                    )
+                    self.assertEqual(script, [])
+                    self.assertEqual(len(output_paths), 5)
+
+    def test_failed_graph_recheck_persists_ids_for_explicit_typed_retry_and_replay_is_vetoed(self):
+        marker = "SYNTHETIC_RECHECK_CONTRADICTION_bf27"
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["The initial review found a registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        contradictory_followup = {
+            "verdict": "PASS",
+            "evidence": [marker],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "A synthetic, contradictory response must not pass.",
+                }
+            ],
+        }
+        retry_block = {
+            "verdict": "BLOCK",
+            "evidence": ["The pinned revision still needs a fresh resolution."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "confirmed",
+                    "evidence": "The approved and candidate graph revisions remain different.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run(
+            [initial, contradictory_followup, retry_block]
+        )
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "graph")
+
+        failed_state = factory.store.load(run_id)
+        failed_history = failed_state["stages"]["graph"]["history"]
+        self.assertEqual([item["status"] for item in failed_history], ["failed"])
+        pending = failed_history[0]["graph_recheck_pending"]
+        self.assertEqual(pending["ids"], ["graph_revision"])
+        failed_graph_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(failed_graph_calls), 2)
+        excluded = pending["excluded_session_sha256"]
+        self.assertEqual(len(excluded), 2)
+        self.assertEqual(
+            set(excluded),
+            {
+                hashlib.sha256(call["session_id"].encode("utf-8")).hexdigest()
+                for call in failed_graph_calls
+            },
+        )
+        self.assertNotIn(marker, json.dumps(failed_state, ensure_ascii=False))
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        graph_review_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_review_calls), 3)
+        self.assertEqual(
+            graph_review_calls[2]["data"]["recheck_feedback_ids"], ["graph_revision"]
+        )
+        self.assertEqual(
+            graph_review_calls[2]["schema"]["properties"]["rechecked_feedback"]["items"]["properties"]["id"]["type"],
+            "string",
+        )
+        self.assertIsNone(graph_review_calls[2]["data"]["prior_attempt_feedback"])
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["graph_revision"])
+        self.assertEqual(review["graph_recheck"]["ids"], ["graph_revision"])
+        self.assertEqual(
+            review["graph_recheck"]["dispositions"][0]["disposition"], "confirmed"
+        )
+        self.assertIsNone(factory.store.pending_graph_recheck(state))
+
+        with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
+            factory.run_stage(run_id, "graph", retry_reason="review_feedback_applied")
+        self.assertEqual(
+            len([
+                call for call in agents.calls
+                if call["stage"] == "graph" and call["role"] == "reviewer"
+            ]),
+            3,
+        )
+
+    def test_mixed_or_duplicate_graph_ids_fail_closed_and_keep_only_known_pending_ids(self):
+        invalid_id_sets = (
+            ["graph_revision", "unregistered_fixture_id"],
+            ["graph_revision", "graph_revision"],
+        )
+        for index, feedback_ids in enumerate(invalid_id_sets):
+            with self.subTest(feedback_ids=feedback_ids):
+                initial = {
+                    "verdict": "PASS",
+                    "evidence": ["Synthetic invalid feedback set."],
+                    "reason_code": "none",
+                    "feedback_ids": feedback_ids,
+                }
+                factory, agents, run_id = self._synthetic_graph_run([initial])
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                history = state["stages"]["graph"]["history"]
+                graph_review_calls = [
+                    call for call in agents.calls
+                    if call["stage"] == "graph" and call["role"] == "reviewer"
+                ]
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["status"], "failed")
+                self.assertEqual(len(graph_review_calls), 1)
+                self.assertEqual(history[0]["graph_recheck_pending"]["ids"], ["graph_revision"])
+                self.assertNotIn("graph_recheck", state.get("reviews", {}).get("graph", {}))
+
+    def test_missing_blank_unresolved_or_repeated_graph_recheck_fails_closed(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        valid_entry = {
+            "id": "graph_revision",
+            "disposition": "cleared",
+            "evidence": "The pinned graph revision matches the approved analysis.",
+        }
+        cases = (
+            ("missing", {
+                "verdict": "PASS", "evidence": ["No typed result."],
+                "reason_code": "none", "feedback_ids": [],
+            }),
+            ("blank", {
+                "verdict": "PASS", "evidence": ["Blank per-ID evidence."],
+                "reason_code": "none", "feedback_ids": [],
+                "rechecked_feedback": [{**valid_entry, "evidence": "   "}],
+            }),
+            ("unresolved", {
+                "verdict": "PASS", "evidence": ["Unresolved issue cannot pass."],
+                "reason_code": "none", "feedback_ids": [],
+                "rechecked_feedback": [{**valid_entry, "disposition": "unresolved"}],
+            }),
+            ("repeated_contradiction", {
+                "verdict": "PASS", "evidence": ["The response repeats the contradiction."],
+                "reason_code": "none", "feedback_ids": ["graph_revision"],
+                "rechecked_feedback": [valid_entry],
+            }),
+        )
+        for name, followup in cases:
+            with self.subTest(case=name):
+                factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+                try:
+                    factory.run_stage(run_id, "graph")
+                except StateError:
+                    pass
+                else:
+                    self.fail(f"{name} graph recheck incorrectly passed")
+                state = factory.store.load(run_id)
+                self.assertIn(state["stages"]["graph"]["status"], {"failed", "blocked"})
+                self.assertNotEqual(state["stages"]["graph"]["status"], "passed")
+                self.assertEqual(
+                    len([
+                        call for call in agents.calls
+                        if call["stage"] == "graph" and call["role"] == "reviewer"
+                    ]),
+                    2,
+                )
+
+    def test_graph_recheck_timeout_does_not_autoretry_the_stage(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        factory, agents, run_id = self._synthetic_graph_run(
+            [initial, AgentTimeoutError("synthetic graph recheck timeout")]
+        )
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        graph_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_calls), 2)
+        self.assertEqual(state["stages"]["graph"]["attempts"], 1)
+        self.assertEqual(len(state["stages"]["graph"]["history"]), 1)
+        self.assertEqual(
+            state["stages"]["graph"]["history"][0]["graph_recheck_pending"]["ids"],
+            ["graph_revision"],
+        )
+
+    def test_graph_recheck_does_not_override_a_failed_deterministic_check(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        cleared = {
+            "verdict": "PASS",
+            "evidence": ["The typed review clears the registered concern."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The pinned graph revision matches the approved analysis.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, cleared])
+        original_stage_checks = factory._stage_checks
+
+        def fail_separate_deterministic_check(stage, artifact, state):
+            if stage == "graph":
+                return original_stage_checks(stage, artifact, state) + [{
+                    "id": "test:fixture",
+                    "passed": False,
+                    "detail": "Synthetic deterministic veto.",
+                }]
+            return original_stage_checks(stage, artifact, state)
+
+        with patch.object(factory, "_stage_checks", side_effect=fail_separate_deterministic_check):
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["checks_verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["test:fixture"])
 
 
 if __name__ == "__main__":

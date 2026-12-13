@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
@@ -132,6 +133,30 @@ _REVIEW_HISTORY_REASON_CODES = frozenset(
         "other",
         "stage_inapplicable",
     }
+)
+_GRAPH_RECHECK_PENDING_FIELDS = frozenset(
+    {
+        "run_id",
+        "stage",
+        "attempt",
+        "artifact_sha256",
+        "registry_sha256",
+        "ids",
+        "excluded_session_sha256",
+    }
+)
+_GRAPH_RECHECK_AUDIT_FIELDS = frozenset(
+    {
+        "ids",
+        "dispositions",
+        "excluded_session_sha256",
+        "reviewer_session_sha256",
+        "reviewer_evidence_sha256",
+    }
+)
+_GRAPH_RECHECK_DISPOSITIONS = frozenset({"cleared", "confirmed", "unresolved"})
+_GRAPH_RECHECK_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
+    "factory_graph_recheck_context", default=None
 )
 
 
@@ -783,10 +808,17 @@ def _feedback_registry_record(value: Any, stage: str) -> list[dict[str, str]]:
     return result
 
 
-def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
+def _review_attempt_record(
+    review: dict[str, Any], stage: str | None = None
+) -> dict[str, Any] | None:
     """Return the bounded independent/deterministic outcome saved for one attempt."""
+    has_graph_recheck = "graph_recheck" in review
+    if has_graph_recheck and stage != "graph":
+        raise StateError("Graph recheck audit is only valid for the graph stage")
     present = _REVIEW_METADATA_MARKERS.intersection(review)
     if not present:
+        if has_graph_recheck:
+            raise StateError("Graph recheck audit requires complete review metadata")
         return None
     if present != _REVIEW_METADATA_MARKERS:
         raise StateError("Review attempt verdict metadata is incomplete")
@@ -884,6 +916,10 @@ def _review_attempt_record(review: dict[str, Any]) -> dict[str, Any] | None:
                 "feedback_status": feedback_status,
                 "feedback_registry": registry,
             }
+        )
+    if has_graph_recheck:
+        result["graph_recheck"] = _graph_recheck_audit_record(
+            review["graph_recheck"], review
         )
     return result
 
@@ -1035,6 +1071,220 @@ def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
         if entry.get("feedback_status") != expected_status:
             raise StateError(f"Review feedback evidence is not in the registry for stage {stage}")
     return True
+
+
+def _graph_recheck_pending_record(
+    value: Any,
+    *,
+    run_id: str,
+    attempt: int,
+    candidate_digest: Any,
+) -> dict[str, Any]:
+    """Validate the bounded durable identity of an outstanding graph recheck."""
+    if not isinstance(value, dict) or set(value) != _GRAPH_RECHECK_PENDING_FIELDS:
+        raise StateError("Graph recheck checkpoint schema is invalid")
+    checkpoint_run_id = value.get("run_id")
+    if (
+        not isinstance(checkpoint_run_id, str)
+        or not _RUN_ID_RE.fullmatch(checkpoint_run_id)
+        or checkpoint_run_id != run_id
+        or value.get("stage") != "graph"
+        or type(value.get("attempt")) is not int
+        or value["attempt"] < 1
+        or value["attempt"] > MAX_STAGE_ATTEMPTS
+        or value["attempt"] != attempt
+        or not isinstance(value.get("artifact_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["artifact_sha256"])
+        or not isinstance(candidate_digest, str)
+        or not _SHA256_RE.fullmatch(candidate_digest)
+        or value["artifact_sha256"] != candidate_digest
+        or not isinstance(value.get("registry_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["registry_sha256"])
+    ):
+        raise StateError("Graph recheck checkpoint identity is inconsistent")
+    identifiers = _bounded_review_ids(value.get("ids"), "graph recheck IDs")
+    if len(set(identifiers)) != len(identifiers):
+        raise StateError("Graph recheck IDs must be unique")
+    excluded = value.get("excluded_session_sha256")
+    if (
+        not isinstance(excluded, list)
+        or len(excluded) > MAX_STAGE_ATTEMPTS + 1
+        or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in excluded)
+        or len(set(excluded)) != len(excluded)
+        or not excluded
+    ):
+        raise StateError("Graph recheck excluded reviewer identities are invalid")
+    return {
+        "run_id": checkpoint_run_id,
+        "stage": "graph",
+        "attempt": attempt,
+        "artifact_sha256": value["artifact_sha256"],
+        "registry_sha256": value["registry_sha256"],
+        "ids": identifiers,
+        "excluded_session_sha256": list(excluded),
+    }
+
+
+def _graph_recheck_audit_record(value: Any, review: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate a hash-only summary of the independent graph recheck."""
+    if not isinstance(value, dict) or set(value) != _GRAPH_RECHECK_AUDIT_FIELDS:
+        raise StateError("Graph recheck audit schema is invalid")
+    identifiers = _bounded_review_ids(value.get("ids"), "graph recheck audit IDs")
+    if len(set(identifiers)) != len(identifiers):
+        raise StateError("Graph recheck audit IDs must be unique")
+    dispositions = value.get("dispositions")
+    if not isinstance(dispositions, list) or len(dispositions) != len(identifiers):
+        raise StateError("Graph recheck dispositions do not match the checkpoint IDs")
+    normalized_dispositions: list[dict[str, str]] = []
+    for identifier, item in zip(identifiers, dispositions):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"id", "disposition", "evidence_sha256"}
+            or item.get("id") != identifier
+            or not isinstance(item.get("disposition"), str)
+            or item["disposition"] not in _GRAPH_RECHECK_DISPOSITIONS
+            or not isinstance(item.get("evidence_sha256"), str)
+            or not _SHA256_RE.fullmatch(item["evidence_sha256"])
+        ):
+            raise StateError("Graph recheck disposition is invalid")
+        normalized_dispositions.append(
+            {
+                "id": identifier,
+                "disposition": item["disposition"],
+                "evidence_sha256": item["evidence_sha256"],
+            }
+        )
+    excluded = value.get("excluded_session_sha256")
+    if (
+        not isinstance(excluded, list)
+        or len(excluded) > MAX_STAGE_ATTEMPTS + 1
+        or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in excluded)
+        or len(set(excluded)) != len(excluded)
+        or not excluded
+    ):
+        raise StateError("Graph recheck audit exclusions are invalid")
+    reviewer_session = value.get("reviewer_session_sha256")
+    reviewer_evidence = value.get("reviewer_evidence_sha256")
+    if (
+        not isinstance(reviewer_session, str)
+        or not _SHA256_RE.fullmatch(reviewer_session)
+        or reviewer_session in excluded
+        or not isinstance(reviewer_evidence, str)
+        or not _SHA256_RE.fullmatch(reviewer_evidence)
+    ):
+        raise StateError("Graph recheck final reviewer identity is invalid")
+    result = {
+        "ids": identifiers,
+        "dispositions": normalized_dispositions,
+        "excluded_session_sha256": list(excluded),
+        "reviewer_session_sha256": reviewer_session,
+        "reviewer_evidence_sha256": reviewer_evidence,
+    }
+    if review is not None:
+        session_id = review.get("session_id")
+        evidence = review.get("evidence")
+        evidence_markers = (
+            [
+                item.partition(":")[2]
+                for item in evidence
+                if isinstance(item, str) and item.startswith("reviewer_evidence_sha256:")
+            ]
+            if isinstance(evidence, list)
+            else []
+        )
+        if (
+            not isinstance(session_id, str)
+            or hashlib.sha256(session_id.encode("utf-8", "strict")).hexdigest()
+            != reviewer_session
+            or evidence_markers != [reviewer_evidence]
+        ):
+            raise StateError("Graph recheck audit does not match its final review")
+        registry = _feedback_registry_record(review.get("feedback_registry"), "graph")
+        registry_ids = {item["id"] for item in registry}
+        if any(identifier not in registry_ids for identifier in identifiers):
+            raise StateError("Graph recheck audit refers to IDs outside the feedback registry")
+        verdict = review.get("verdict")
+        reviewer_feedback_ids = review.get("reviewer_feedback_ids", [])
+        if (
+            verdict not in {"PASS", "BLOCK"}
+            or not isinstance(reviewer_feedback_ids, list)
+        ):
+            raise StateError("Graph recheck final verdict metadata is invalid")
+        for item in normalized_dispositions:
+            disposition = item["disposition"]
+            is_retained = item["id"] in reviewer_feedback_ids
+            if disposition in {"confirmed", "unresolved"} and (
+                verdict != "BLOCK" or not is_retained
+            ):
+                raise StateError("Confirmed or unresolved graph recheck finding is not retained")
+            if disposition == "cleared" and is_retained:
+                raise StateError("Cleared graph recheck finding remains in reviewer feedback")
+            if verdict == "PASS" and disposition != "cleared":
+                raise StateError("Passing graph recheck must clear every checkpoint ID")
+    return result
+
+
+def _graph_recheck_history_pending(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate graph recheck lineage and return its latest unresolved checkpoint."""
+    graph = state.get("stages", {}).get("graph")
+    history = graph.get("history") if isinstance(graph, dict) else None
+    if not isinstance(history, list):
+        return None
+    pending: dict[str, Any] | None = None
+    run_id = state.get("run_id")
+    for entry in history:
+        if not isinstance(entry, dict):
+            raise StateError("Graph recheck history entry is invalid")
+        status = entry.get("status")
+        checkpoint_value = entry.get("graph_recheck_pending")
+        audit_value = entry.get("graph_recheck")
+        checkpoint: dict[str, Any] | None = None
+        if checkpoint_value is not None:
+            candidate_digest = (
+                entry.get("artifact_sha256")
+                if status in {"passed", "blocked"}
+                else entry.get("candidate_artifact_sha256")
+            )
+            checkpoint = _graph_recheck_pending_record(
+                checkpoint_value,
+                run_id=run_id,
+                attempt=entry.get("attempt"),
+                candidate_digest=candidate_digest,
+            )
+            if status in {"passed", "blocked"} and audit_value is None:
+                raise StateError("Terminal graph checkpoint is missing its resolution audit")
+            if status not in {"running", "failed", "interrupted", "passed", "blocked"}:
+                raise StateError("Graph checkpoint is attached to an unsupported attempt")
+            if pending is not None:
+                if (
+                    checkpoint["run_id"] != pending["run_id"]
+                    or checkpoint["stage"] != pending["stage"]
+                    or checkpoint["artifact_sha256"] != pending["artifact_sha256"]
+                    or checkpoint["registry_sha256"] != pending["registry_sha256"]
+                    or checkpoint["ids"] != pending["ids"]
+                    or checkpoint["attempt"] <= pending["attempt"]
+                    or checkpoint["excluded_session_sha256"][: len(pending["excluded_session_sha256"])]
+                    != pending["excluded_session_sha256"]
+                    or len(checkpoint["excluded_session_sha256"])
+                    > len(pending["excluded_session_sha256"]) + 1
+                ):
+                    raise StateError("Graph recheck checkpoint changed its bound identity")
+            pending = checkpoint
+        elif status in {"passed", "blocked"} and pending is not None:
+            raise StateError("Graph review completed without resolving its pending recheck")
+
+        if audit_value is not None:
+            if status not in {"passed", "blocked"} or checkpoint is None:
+                raise StateError("Graph recheck audit is not bound to a terminal checkpoint")
+            audit = _graph_recheck_audit_record(audit_value)
+            if (
+                audit["ids"] != checkpoint["ids"]
+                or audit["excluded_session_sha256"]
+                != checkpoint["excluded_session_sha256"]
+            ):
+                raise StateError("Graph recheck audit differs from its checkpoint")
+            pending = None
+    return _copy_json(pending) if pending is not None else None
 
 
 def _revision(value: Any) -> str:
@@ -1204,6 +1454,89 @@ class Store:
             state = self._read_state(db, run_id)
         self._validate_state(state, run_id, allow_legacy_status_scope=True)
         return state
+
+    @staticmethod
+    def pending_graph_recheck(state: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the latest durable graph recheck checkpoint, if one is outstanding."""
+        if not isinstance(state, dict) or not isinstance(state.get("run_id"), str):
+            raise StateError("Graph recheck state is invalid")
+        context = _GRAPH_RECHECK_CONTEXT.get()
+        if context is not None and context.get("stage") == "graph":
+            if context.get("run_id") != state.get("run_id"):
+                raise StateError("Graph recheck cannot cross run boundaries")
+        return _graph_recheck_history_pending(state)
+
+    def checkpoint_graph_recheck(self, pending: dict[str, Any]) -> None:
+        """Persist or extend a pending graph recheck under the active stage lease."""
+        context = _GRAPH_RECHECK_CONTEXT.get()
+        if (
+            not isinstance(context, dict)
+            or context.get("store") is not self
+            or context.get("stage") != "graph"
+            or not isinstance(context.get("run_id"), str)
+            or not isinstance(context.get("token"), str)
+            or type(context.get("attempt")) is not int
+            or not isinstance(context.get("callback_state"), dict)
+        ):
+            raise StateError("Graph recheck checkpoint requires the active graph review context")
+        run_id = context["run_id"]
+        attempt = context["attempt"]
+        callback_state = context["callback_state"]
+        callback_pending = _graph_recheck_history_pending(callback_state)
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                _record, entry, _lease = self._owned_attempt(
+                    state, "graph", context["token"]
+                )
+                if entry.get("attempt") != attempt:
+                    raise StateError("Graph recheck attempt binding changed")
+                candidate_digest = entry.get("candidate_artifact_sha256")
+                normalized = _graph_recheck_pending_record(
+                    pending,
+                    run_id=run_id,
+                    attempt=attempt,
+                    candidate_digest=candidate_digest,
+                )
+                existing = entry.get("graph_recheck_pending")
+                existing_normalized = (
+                    _graph_recheck_pending_record(
+                        existing,
+                        run_id=run_id,
+                        attempt=attempt,
+                        candidate_digest=candidate_digest,
+                    )
+                    if existing is not None
+                    else None
+                )
+                base = existing_normalized or callback_pending
+                if base is not None:
+                    if (
+                        normalized["run_id"] != base["run_id"]
+                        or normalized["stage"] != base["stage"]
+                        or normalized["artifact_sha256"] != base["artifact_sha256"]
+                        or normalized["registry_sha256"] != base["registry_sha256"]
+                        or normalized["ids"] != base["ids"]
+                        or normalized["attempt"] < base["attempt"]
+                        or normalized["excluded_session_sha256"][
+                            : len(base["excluded_session_sha256"])
+                        ]
+                        != base["excluded_session_sha256"]
+                        or len(normalized["excluded_session_sha256"])
+                        > len(base["excluded_session_sha256"]) + 1
+                    ):
+                        raise StateError("Graph recheck retry changed its bound identity")
+                elif _graph_recheck_history_pending(state) is not None:
+                    raise StateError("Graph recheck checkpoint omitted an earlier pending identity")
+                entry["graph_recheck_pending"] = normalized
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
 
     def bind_issue(
         self,
@@ -1892,11 +2225,27 @@ class Store:
                         stable_digest,
                         regeneration,
                     )
-                    review_state = self._review(
-                        review(_copy_json(artifact), _copy_json(callback_state)),
-                        artifact,
-                    )
-                    review_attempt = _review_attempt_record(review_state)
+                    graph_context_token = None
+                    if stage == "graph":
+                        graph_context_token = _GRAPH_RECHECK_CONTEXT.set(
+                            {
+                                "store": self,
+                                "run_id": run_id,
+                                "stage": stage,
+                                "attempt": attempt,
+                                "token": token,
+                                "callback_state": _copy_json(callback_state),
+                            }
+                        )
+                    try:
+                        review_value = review(
+                            _copy_json(artifact), _copy_json(callback_state)
+                        )
+                    finally:
+                        if graph_context_token is not None:
+                            _GRAPH_RECHECK_CONTEXT.reset(graph_context_token)
+                    review_state = self._review(review_value, artifact)
+                    review_attempt = _review_attempt_record(review_state, stage)
                 except clarification.ClarificationRequest as exc:
                     try:
                         question_id_value = self._pause_for_clarification(
@@ -2369,6 +2718,40 @@ class Store:
                 self._validate_state(state, run_id)
                 record, entry, _lease = self._owned_attempt(state, stage, token)
                 blocked = review_state["verdict"] == "BLOCK"
+                checkpoint_value = entry.get("graph_recheck_pending")
+                audit_value = review_state.get("graph_recheck")
+                outstanding = _graph_recheck_history_pending(state)
+                if stage == "graph":
+                    if checkpoint_value is None:
+                        if audit_value is not None or outstanding is not None:
+                            raise StateError(
+                                "A pending graph recheck must be rebound before final review"
+                            )
+                    else:
+                        checkpoint = _graph_recheck_pending_record(
+                            checkpoint_value,
+                            run_id=run_id,
+                            attempt=entry["attempt"],
+                            candidate_digest=artifact_digest,
+                        )
+                        if audit_value is None:
+                            raise StateError("Graph recheck final review is missing its audit")
+                        audit = _graph_recheck_audit_record(audit_value, review_state)
+                        registry = _feedback_registry_record(
+                            review_state.get("feedback_registry"), "graph"
+                        )
+                        if (
+                            audit["ids"] != checkpoint["ids"]
+                            or audit["excluded_session_sha256"]
+                            != checkpoint["excluded_session_sha256"]
+                            or _digest(registry) != checkpoint["registry_sha256"]
+                            or outstanding != checkpoint
+                        ):
+                            raise StateError(
+                                "Graph recheck final review differs from its checkpoint"
+                            )
+                elif checkpoint_value is not None or audit_value is not None:
+                    raise StateError("Graph recheck metadata cannot be saved on this stage")
                 entry.pop("token_sha256", None)
                 entry["status"] = "blocked" if blocked else "passed"
                 entry["finished_at_ms"] = int(time.time() * 1_000)
@@ -2789,6 +3172,34 @@ class Store:
                         raise StateError(f"Stable artifact digest is missing for stage {stage}")
                 if ("candidate_artifact_sha256" in entry) != ("candidate_stable_sha256" in entry):
                     raise StateError(f"Candidate artifact digests are incomplete for stage {stage}")
+                if "graph_recheck_pending" in entry:
+                    if stage != "graph":
+                        raise StateError("Graph recheck checkpoint is attached to a non-graph stage")
+                    candidate_digest = (
+                        entry.get("artifact_sha256")
+                        if entry["status"] in {"passed", "blocked"}
+                        else entry.get("candidate_artifact_sha256")
+                    )
+                    normalized_checkpoint = _graph_recheck_pending_record(
+                        entry["graph_recheck_pending"],
+                        run_id=expected_run_id,
+                        attempt=number,
+                        candidate_digest=candidate_digest,
+                    )
+                    if normalized_checkpoint != entry["graph_recheck_pending"]:
+                        raise StateError("Graph recheck checkpoint is not normalized")
+                    if entry["status"] in {"passed", "blocked"} and "graph_recheck" not in entry:
+                        raise StateError("Resolved graph checkpoint is missing its audit")
+                    if entry["status"] not in {
+                        "running", "failed", "interrupted", "passed", "blocked"
+                    }:
+                        raise StateError("Graph recheck checkpoint has an invalid attempt status")
+                if "graph_recheck" in entry:
+                    if stage != "graph" or entry["status"] not in {"passed", "blocked"}:
+                        raise StateError("Graph recheck audit is attached to an invalid attempt")
+                    normalized_audit = _graph_recheck_audit_record(entry["graph_recheck"])
+                    if normalized_audit != entry["graph_recheck"]:
+                        raise StateError("Graph recheck audit is not normalized")
                 if entry["status"] == "interrupted" and entry.get("cause_code") not in {
                     "orphaned_process",
                     "keyboard_interrupt",
@@ -2861,6 +3272,10 @@ class Store:
                         allowed_history_keys.add(key)
                 if "artifact_stable_sha256" in entry:
                     allowed_history_keys.add("artifact_stable_sha256")
+                if "graph_recheck_pending" in entry:
+                    allowed_history_keys.add("graph_recheck_pending")
+                if "graph_recheck" in entry:
+                    allowed_history_keys.add("graph_recheck")
                 if has_review_history:
                     allowed_history_keys.update(_REVIEW_HISTORY_FIELDS)
                     allowed_history_keys.update(
@@ -2953,6 +3368,20 @@ class Store:
                     raise StateError(f"Saved checks are inconsistent for stage {stage}")
                 if _digest(review) != history[-1]["review_sha256"]:
                     raise StateError(f"Latest review digest is inconsistent for stage {stage}")
+                if review.get("graph_recheck") != history[-1].get("graph_recheck"):
+                    raise StateError("Graph recheck audit differs between review and attempt history")
+                if "graph_recheck" in review:
+                    checkpoint = _graph_recheck_pending_record(
+                        history[-1].get("graph_recheck_pending"),
+                        run_id=expected_run_id,
+                        attempt=history[-1]["attempt"],
+                        candidate_digest=history[-1].get("artifact_sha256"),
+                    )
+                    registry = _feedback_registry_record(
+                        review.get("feedback_registry"), "graph"
+                    )
+                    if _digest(registry) != checkpoint["registry_sha256"]:
+                        raise StateError("Final graph recheck uses a different feedback registry")
                 prefetch_audit = _learned_prefetch_audit(review)
                 if prefetch_audit is not None:
                     if (
@@ -3008,7 +3437,7 @@ class Store:
                         or matching_evidence[0].get("items", []).count(marker) != 1
                     ):
                         raise StateError("Learned prefetch audit is missing from the state evidence chain")
-                expected_history = _review_attempt_record(review)
+                expected_history = _review_attempt_record(review, stage)
                 if expected_history is not None:
                     if any(history[-1].get(key) != value for key, value in expected_history.items()):
                         raise StateError(f"Latest review attempt history is inconsistent for stage {stage}")
@@ -3016,6 +3445,7 @@ class Store:
                     raise StateError(f"Unexpected review attempt history for stage {stage}")
             elif stage in state["reviews"]:
                 raise StateError(f"Unexpected review for stage {stage}")
+        _graph_recheck_history_pending(state)
         for entry in state["evidence"]:
             if not isinstance(entry, dict) or entry.get("stage") not in STAGES:
                 raise StateError("Invalid run evidence record")

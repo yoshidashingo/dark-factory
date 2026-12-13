@@ -8,10 +8,10 @@ The package command requires `--source-commit` with the full SHA of the clean wo
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.1-codex.zip
+  --output dist/factory-0.14.2-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.1-claude-code.zip
+  --output dist/factory-0.14.2-claude-code.zip
 ```
 
 For each ZIP, the packager writes a detached file named `<zip-name>.provenance.json`. It lists the target, version, source commit, ZIP SHA-256, and each member's path, Git mode, size, and SHA-256. This metadata is an integrity record, not a digital signature.
