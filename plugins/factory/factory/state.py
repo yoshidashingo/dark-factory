@@ -131,6 +131,7 @@ _REVIEW_HISTORY_REASON_CODES = frozenset(
         "snapshot_mismatch",
         "failed_check",
         "report_mismatch",
+        "analysis_evidence_mismatch",
         "other",
         "stage_inapplicable",
     }

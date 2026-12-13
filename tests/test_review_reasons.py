@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import contextlib
+import copy
 import io
 import json
 import subprocess
@@ -88,6 +89,64 @@ class EmptyAcceptanceSpecAgent(FixedReviewAgent):
             },
             {"session_id": "spec-worker"},
         )
+
+
+class SpecRepairAgent:
+    def __init__(self):
+        self.calls: list[tuple[str, str]] = []
+        self.inputs: list[dict[str, Any]] = []
+        self.instructions: list[str] = []
+        self.schemas: list[dict[str, Any]] = []
+
+    def respond(self, stage: str, role: str, instructions: str, data: Any, schema: dict[str, Any]):
+        if stage != "spec":
+            raise AssertionError(f"unexpected stage: {stage}")
+        self.calls.append((stage, role))
+        if role == "worker":
+            self.inputs.append(copy.deepcopy(data))
+            self.instructions.append(instructions)
+            self.schemas.append(copy.deepcopy(schema))
+            check_ids = (
+                [item["id"] for item in data["configured_acceptance_checks"]]
+                if data["acceptance_mapping_status"] == "evaluated"
+                else []
+            )
+            criteria = [
+                {
+                    "id": f"AC-{index:03d}",
+                    "requirement_id": item["id"],
+                    "given": f"The fixture is configured for {item['text']}",
+                    "when": "The behavior described by this requirement is exercised",
+                    "then": f"The observable result satisfies {item['text']}",
+                    "check_ids": check_ids,
+                }
+                for index, item in enumerate(data["requirements"]["items"], start=1)
+            ]
+            return (
+                {
+                    "summary": "Fixture specification with one observable criterion per requirement.",
+                    "criteria": criteria,
+                    "lean": {
+                        "decision": "not_applicable",
+                        "property": "The fixture's requirement mapping is covered.",
+                        "scope": "Local synthetic acceptance criteria.",
+                        "rationale": "The fixture does not need a formal proof.",
+                    },
+                },
+                {"session_id": f"spec-worker-{len(self.inputs)}"},
+            )
+        if role == "reviewer":
+            self.instructions.append(instructions)
+            return (
+                {
+                    "verdict": "PASS",
+                    "evidence": ["Every approved fixture requirement has a concrete criterion."],
+                    "reason_code": "none",
+                    "feedback_ids": [],
+                },
+                {"session_id": f"spec-reviewer-{len(self.calls)}"},
+            )
+        raise AssertionError(f"unexpected role: {role}")
 
 
 def _git(root: Path, *args: str) -> None:
@@ -192,6 +251,34 @@ def _spec(mapped: bool = True, requirement_id: str = "REQ-001") -> dict[str, Any
         ),
         "acceptance_mapping_status": "evaluated",
     }
+
+
+def _spec_for_requirements(requirement_ids: tuple[str, ...], *, mapped: bool = True) -> dict[str, Any]:
+    spec = _spec(mapped=mapped, requirement_id=requirement_ids[0])
+    spec["criteria"] = [
+        {
+            "id": f"AC-{index:03d}",
+            "requirement_id": identifier,
+            "given": f"The fixture is configured for {identifier}.",
+            "when": f"The behavior in {identifier} is exercised.",
+            "then": f"The observable outcome satisfies {identifier}.",
+            "check_ids": ["acceptance-fixture"] if mapped else [],
+        }
+        for index, identifier in enumerate(requirement_ids, start=1)
+    ]
+    return spec
+
+
+def _unconfigured_spec_for_requirements(requirement_ids: tuple[str, ...]) -> dict[str, Any]:
+    spec = _spec_for_requirements(requirement_ids, mapped=False)
+    spec.update(
+        {
+            "recipe_digest": None,
+            "acceptance_mapping_status": "unevaluated",
+            "configured_acceptance_check_ids": [],
+        }
+    )
+    return spec
 
 
 def _seed_review(stage: str) -> dict[str, Any]:
@@ -315,6 +402,8 @@ class ReviewReasonContractTests(unittest.TestCase):
         run_id: str,
         stage: str,
         artifact: dict[str, Any],
+        *,
+        retry_reason: str | None = None,
     ):
         if stage == "preview" and "acceptance_plan_sha256" not in artifact:
             state = factory.store.load(run_id)
@@ -331,6 +420,7 @@ class ReviewReasonContractTests(unittest.TestCase):
                 stage,
                 lambda _state: artifact,
                 lambda item, state: factory._review(stage, item, state, run_id),
+                retry_reason=retry_reason,
             )
         persisted = factory.store.load(run_id)
         internal = factory.status(run_id)["stages"][stage]
@@ -351,6 +441,31 @@ class ReviewReasonContractTests(unittest.TestCase):
                 ["status", "--repo", str(factory.repo.root), "--run", run_id],
                 factory_factory=lambda *_args: factory,
             )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _cli_stage(
+        self,
+        factory: workflow.Factory,
+        run_id: str,
+        stage: str,
+        *,
+        retry_reason: str | None = None,
+    ) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        args = [
+            "stage",
+            stage,
+            "--repo",
+            str(factory.repo.root),
+            "--run",
+            run_id,
+            "--allow-model-data",
+        ]
+        if retry_reason is not None:
+            args.extend(["--retry-reason", retry_reason])
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(args, factory_factory=lambda *_args: factory)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_wrong_stage_reviewer_reasons_remain_blocked_and_are_classified(self) -> None:
@@ -505,6 +620,399 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(mapping["status"], "unavailable")
             self.assertEqual(mapping["approval"], "not_approved")
             self.assertEqual(mapping["reason"], "blocked_spec_mapping_unavailable")
+
+    def test_spec_status_diagnostics_include_requirement_gaps_beyond_ten_ids(self) -> None:
+        requirement_ids = tuple(f"REQ-{index:03d}" for index in range(1, 13))
+        for recipe_configured in (True, False):
+            with self.subTest(recipe_configured=recipe_configured), tempfile.TemporaryDirectory() as td:
+                repo = _repository(Path(td))
+                agent = FixedReviewAgent("BLOCK", "requirement_mismatch", ["REQ-012"])
+                factory = workflow.Factory(repo, agent, _recipe() if recipe_configured else None)
+                run_id = factory.new_run()
+                self._seed_before(factory, run_id, "spec", _requirements(requirement_ids))
+                candidate = (
+                    _spec(mapped=True)
+                    if recipe_configured
+                    else _unconfigured_spec_for_requirements(("REQ-001",))
+                )
+                state, _stage_status, _public = self._run_blocked(
+                    factory, agent, run_id, "spec", candidate
+                )
+                status = factory.status(run_id)
+
+                self.assertEqual(
+                    status.get("spec_diagnostics"),
+                    {
+                        "missing_requirement_ids": list(requirement_ids[1:]),
+                        "acceptance_test_mapping": "passed",
+                    },
+                )
+                latest = state["stages"]["spec"]["history"][-1]
+                self.assertEqual(
+                    latest["failed_check_ids"],
+                    [f"coverage:{identifier}" for identifier in requirement_ids[1:11]],
+                )
+                self.assertEqual(len(latest["failed_check_ids"]), 10)
+                code, stdout, stderr = self._cli_status(factory, run_id)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(
+                    json.loads(stdout)["status"]["spec_diagnostics"],
+                    status["spec_diagnostics"],
+                )
+
+    def test_spec_status_diagnostics_do_not_infer_gaps_from_reviewer_feedback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            agent = FixedReviewAgent("BLOCK", "requirement_mismatch", ["REQ-001"])
+            factory = workflow.Factory(repo, agent, _recipe())
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "spec")
+            _state, _stage_status, _public = self._run_blocked(
+                factory, agent, run_id, "spec", _spec(mapped=True)
+            )
+            status = factory.status(run_id)
+
+            self.assertEqual(
+                status.get("spec_diagnostics"),
+                {"missing_requirement_ids": [], "acceptance_test_mapping": "passed"},
+            )
+
+    def test_spec_status_diagnostics_report_mapping_and_coverage_failures_separately(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            recipe_without_acceptance = _recipe()
+            recipe_without_acceptance["checks"] = [
+                item
+                for item in recipe_without_acceptance["checks"]
+                if item["category"] != "acceptance"
+            ]
+            agent = FixedReviewAgent("PASS", "none")
+            factory = workflow.Factory(repo, agent, recipe_without_acceptance)
+            run_id = factory.new_run()
+            self._seed_before(
+                factory, run_id, "spec", _requirements(("REQ-001", "REQ-002"))
+            )
+            candidate = _spec_for_requirements(("REQ-001",), mapped=False)
+            candidate["recipe_digest"] = factory.recipe_digest
+            candidate["configured_acceptance_check_ids"] = []
+            _state, _stage_status, _public = self._run_blocked(
+                factory, agent, run_id, "spec", candidate
+            )
+
+            self.assertEqual(
+                factory.status(run_id)["spec_diagnostics"],
+                {
+                    "missing_requirement_ids": ["REQ-002"],
+                    "acceptance_test_mapping": "failed",
+                },
+            )
+
+    def test_verified_spec_diagnostics_fail_closed_on_stale_or_inconsistent_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            agent = FixedReviewAgent("PASS", "none")
+            factory = workflow.Factory(repo, agent, _recipe())
+            run_id = factory.new_run()
+            requirement_ids = ("REQ-001", "REQ-002", "REQ-003")
+            self._seed_before(factory, run_id, "spec", _requirements(requirement_ids))
+            _state, _status, _public = self._run_blocked(
+                factory,
+                agent,
+                run_id,
+                "spec",
+                _spec_for_requirements(("REQ-001",), mapped=True),
+            )
+            persisted = factory.store.load(run_id)
+            expected = {
+                "missing_requirement_ids": ["REQ-002", "REQ-003"],
+                "acceptance_test_mapping": "passed",
+            }
+            self.assertEqual(workflow.Factory._verified_spec_diagnostics(persisted), expected)
+
+            stale_attempt = copy.deepcopy(persisted)
+            stale_attempt["stages"]["spec"]["history"][-1]["attempt"] = 2
+            inconsistent_digest = copy.deepcopy(persisted)
+            inconsistent_digest["stages"]["spec"]["history"][-1]["review_sha256"] = "f" * 64
+            split_checks = copy.deepcopy(persisted)
+            split_checks["reviews"]["spec"]["checks"][0]["passed"] = False
+            wrong_history_ids = copy.deepcopy(persisted)
+            wrong_history_ids["stages"]["spec"]["history"][-1]["failed_check_ids"] = [
+                "coverage:REQ-003"
+            ]
+            unknown_requirement = copy.deepcopy(persisted)
+            for checks in (
+                unknown_requirement["checks"]["spec"],
+                unknown_requirement["reviews"]["spec"]["checks"],
+            ):
+                for item in checks:
+                    if item["id"] == "coverage:REQ-002":
+                        item["id"] = "coverage:REQ-999"
+            latest = unknown_requirement["stages"]["spec"]["history"][-1]
+            latest["emitted_check_ids"] = [item["id"] for item in unknown_requirement["checks"]["spec"]]
+            latest["failed_check_ids"] = [
+                item["id"]
+                for item in unknown_requirement["checks"]["spec"]
+                if item["passed"] is False
+            ][:10]
+            latest["review_sha256"] = workflow._canonical_digest(
+                unknown_requirement["reviews"]["spec"]
+            )
+
+            for invalid in (
+                stale_attempt,
+                inconsistent_digest,
+                split_checks,
+                wrong_history_ids,
+                unknown_requirement,
+            ):
+                with self.subTest(invalid=invalid):
+                    self.assertIsNone(workflow.Factory._verified_spec_diagnostics(invalid))
+
+    def test_spec_retry_uses_verified_missing_ids_and_independent_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            requirement_ids = tuple(f"REQ-{index:03d}" for index in range(1, 10))
+            requirements = _requirements(requirement_ids)
+            for item in requirements["requirements"]:
+                item["text"] = f"The application persists the selected result for {item['id']}."
+            first_agent = FixedReviewAgent(
+                "BLOCK", "requirement_mismatch", ["REQ-007", "REQ-008", "REQ-009"]
+            )
+            first_agent.sequence = 100
+            factory = workflow.Factory(repo, first_agent, None)
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "spec", requirements)
+            _first_state, _first_stage_status, _first_public = self._run_blocked(
+                factory,
+                first_agent,
+                run_id,
+                "spec",
+                _unconfigured_spec_for_requirements(requirement_ids[:7]),
+            )
+            first_status = factory.status(run_id)
+            self.assertEqual(
+                first_status["spec_diagnostics"],
+                {
+                    "missing_requirement_ids": ["REQ-008", "REQ-009"],
+                    "acceptance_test_mapping": "passed",
+                },
+            )
+            self.assertNotIn("REQ-007", first_status["spec_diagnostics"]["missing_requirement_ids"])
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(
+                json.loads(stdout)["status"]["spec_diagnostics"],
+                first_status["spec_diagnostics"],
+            )
+
+            second_agent = FixedReviewAgent(
+                "BLOCK", "requirement_mismatch", ["REQ-007", "REQ-008", "REQ-009"]
+            )
+            second_agent.sequence = 200
+            factory.agents = second_agent
+            _second_state, _second_stage_status, _second_public = self._run_blocked(
+                factory,
+                second_agent,
+                run_id,
+                "spec",
+                _unconfigured_spec_for_requirements(requirement_ids[:6]),
+                retry_reason="review_feedback_applied",
+            )
+            second_status = factory.status(run_id)
+            self.assertEqual(
+                second_status["spec_diagnostics"],
+                {
+                    "missing_requirement_ids": ["REQ-007", "REQ-008", "REQ-009"],
+                    "acceptance_test_mapping": "passed",
+                },
+            )
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(
+                json.loads(stdout)["status"]["spec_diagnostics"],
+                second_status["spec_diagnostics"],
+            )
+
+            before = factory.store.load(run_id)
+            prior_approvals = copy.deepcopy(before.get("operator_approvals", {}))
+            repair_agent = SpecRepairAgent()
+            factory.agents = repair_agent
+            code, stdout, stderr = self._cli_stage(
+                factory,
+                run_id,
+                "spec",
+                retry_reason="review_feedback_applied",
+            )
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)["result"]["status"], "passed")
+            repaired = factory.store.load(run_id)
+
+            self.assertEqual(
+                repair_agent.inputs[0]["retry_missing_requirement_ids"],
+                ["REQ-007", "REQ-008", "REQ-009"],
+            )
+            self.assertEqual(
+                [item["requirement_id"] for item in repair_agent.inputs[0]["coverage_checklist"]],
+                list(requirement_ids),
+            )
+            self.assertEqual(
+                repair_agent.inputs[0]["acceptance_criteria_budget"]["candidate_maximum"], 20
+            )
+            self.assertIn("retry_missing_requirement_ids", repair_agent.instructions[0])
+            self.assertEqual(repair_agent.schemas[0]["properties"]["criteria"]["maxItems"], 20)
+            self.assertIn("every approved requirement", repair_agent.instructions[-1])
+            self.assertEqual(repaired["reviews"]["spec"]["verdict"], "PASS")
+            self.assertNotEqual(
+                repaired["reviews"]["spec"]["session_id"],
+                repaired["stages"]["spec"]["artifact"]["agent"]["session_id"],
+            )
+            self.assertEqual(
+                [item["requirement_id"] for item in repaired["stages"]["spec"]["artifact"]["criteria"]],
+                list(requirement_ids),
+            )
+            self.assertTrue(
+                all(item["passed"] is True for item in repaired["checks"]["spec"])
+            )
+            self.assertEqual(repaired.get("operator_approvals", {}), prior_approvals)
+            self.assertNotIn("spec_diagnostics", factory.status(run_id))
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            final_status = json.loads(stdout)["status"]
+            self.assertNotIn("spec_diagnostics", final_status)
+            self.assertEqual(final_status["stop_gate"]["stage"], "implement")
+            self.assertEqual(final_status["stages"]["implement"]["status"], "pending")
+            self.assertEqual(final_status["stages"]["preview"]["status"], "pending")
+
+    def test_three_spec_blocks_show_latest_gaps_and_exhaust_same_run_before_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            requirement_ids = tuple(f"REQ-{index:03d}" for index in range(1, 10))
+            requirements = _requirements(requirement_ids)
+            factory = workflow.Factory(
+                repo,
+                FixedReviewAgent("BLOCK", "requirement_mismatch"),
+                None,
+            )
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "spec", requirements)
+
+            attempts = (
+                (100, requirement_ids[:7], ["REQ-008", "REQ-009"]),
+                (200, requirement_ids[:6], ["REQ-007", "REQ-008", "REQ-009"]),
+                (300, requirement_ids[:7], ["REQ-008", "REQ-009"]),
+            )
+            reviewer_sessions: list[str] = []
+            for number, (session_start, covered_ids, missing_ids) in enumerate(attempts, start=1):
+                agent = FixedReviewAgent(
+                    "BLOCK", "requirement_mismatch", ["REQ-007", "REQ-008", "REQ-009"]
+                )
+                agent.sequence = session_start
+                factory.agents = agent
+                candidate = _unconfigured_spec_for_requirements(covered_ids)
+                candidate["summary"] = f"Distinct synthetic candidate {number}."
+                if number > 1:
+                    self._run_blocked(
+                        factory,
+                        agent,
+                        run_id,
+                        "spec",
+                        candidate,
+                        retry_reason="review_feedback_applied",
+                    )
+                else:
+                    self._run_blocked(factory, agent, run_id, "spec", candidate)
+
+                saved = factory.store.load(run_id)
+                review = saved["reviews"]["spec"]
+                latest = saved["stages"]["spec"]["history"][-1]
+                reviewer_sessions.append(review["session_id"])
+                self.assertEqual(review["reviewer_feedback_ids"], ["REQ-007", "REQ-008", "REQ-009"])
+                self.assertEqual(latest["attempt"], number)
+                self.assertEqual(latest["status"], "blocked")
+                self.assertEqual(latest["reviewer_verdict"], "BLOCK")
+                status = factory.status(run_id)
+                self.assertEqual(
+                    status["spec_diagnostics"],
+                    {
+                        "missing_requirement_ids": missing_ids,
+                        "acceptance_test_mapping": "passed",
+                    },
+                )
+            self.assertEqual(len(set(reviewer_sessions)), 3)
+
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            cli_status = json.loads(stdout)["status"]
+            self.assertEqual(cli_status["spec_diagnostics"], status["spec_diagnostics"])
+            self.assertEqual(cli_status["stages"]["spec"]["status"], "blocked")
+            self.assertEqual(cli_status["stages"]["spec"]["attempts"], 3)
+            self.assertEqual(cli_status["acceptance_mapping"]["approval"], "not_approved")
+            self.assertIn("REQ-008, REQ-009", cli_status["stop_gate"]["next_action"])
+            self.assertIn("attempt limit", cli_status["stop_gate"]["next_action"].lower())
+            self.assertIn("fresh run", cli_status["stop_gate"]["next_action"].lower())
+            self.assertNotIn("recipe", cli_status["stop_gate"]["next_action"].lower())
+
+            before_fourth = factory.store.load(run_id)
+            callbacks: list[str] = []
+            with self.assertRaisesRegex(StateError, "exhausted its 3-attempt budget"):
+                factory.store.run_stage(
+                    run_id,
+                    "spec",
+                    lambda _state: callbacks.append("worker"),
+                    lambda _artifact, _state: callbacks.append("reviewer"),
+                    retry_reason="review_feedback_applied",
+                )
+            self.assertEqual(callbacks, [])
+            self.assertEqual(factory.store.load(run_id), before_fourth)
+
+    def test_spec_worker_budget_accounts_for_reserved_business_rule_criteria(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            agent = SpecRepairAgent()
+            factory = workflow.Factory(repo, agent, _recipe())
+            run_id = factory.new_run()
+            requirements = _requirements(("REQ-001", "REQ-002"))
+            self._seed_before(factory, run_id, "spec", requirements)
+            state = factory.store.load(run_id)
+            bundle = {
+                "plans": [
+                    {
+                        "criterion_id": "AC-990",
+                        "requirement_id": "REQ-001",
+                        "predicate": {
+                            "currency": "USD",
+                            "min_minor": 0,
+                            "max_minor": 100,
+                            "limit_minor": 50,
+                        },
+                        "acceptance": {"check_id": "acceptance-fixture"},
+                    }
+                ]
+            }
+            with (
+                patch.object(factory, "_pinned_business_rule_bundle", return_value=(bundle, [])),
+                patch.object(factory, "_business_rule_recipe_check_ids", return_value=["acceptance-fixture"]),
+                patch.object(
+                    factory,
+                    "_business_rule_reserved_ids",
+                    return_value=(["REQ-001"], ["AC-990"]),
+                ),
+            ):
+                factory._spec(state, run_id=run_id)
+
+            self.assertEqual(
+                agent.inputs[0]["acceptance_criteria_budget"],
+                {
+                    "total_maximum": 20,
+                    "reserved_business_rule_criteria": 1,
+                    "candidate_maximum": 19,
+                },
+            )
+            self.assertEqual(agent.schemas[0]["properties"]["criteria"]["maxItems"], 19)
+            self.assertEqual(
+                agent.inputs[0]["coverage_checklist"][0]["reserved_criterion_id"],
+                "AC-990",
+            )
 
     def test_requirements_mismatch_feedback_uses_current_candidate_ids_and_keeps_missing_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -109,9 +109,9 @@ _VERIFICATION_RECOVERY_ACTIONS = {
 }
 _STATUS_STOP_ACTIONS = {
     "spec_review_blocked": (
-        "Review approved REQ to AC coverage and configured acceptance IDs. Ensure the recipe has "
-        "an acceptance check and every criterion maps to it, then explicitly rerun the specification "
-        "for independent review. Proposed rows remain unapproved."
+        "Review the validated REQ to AC coverage, failed checks, and configured acceptance mapping. Correct only "
+        "the condition supported by the saved evidence, then request independent specification review. "
+        "Proposed rows remain unapproved; do not infer that a recipe is missing."
     ),
     "verification_interrupted": (
         "Inspect the saved interruption reason and confirm the prior process has stopped, "
@@ -154,6 +154,19 @@ _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
     "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
     "Do not retry the unchanged artifact."
 )
+_ANALYSIS_EVIDENCE_MISMATCH_NEXT_ACTION = (
+    "Independent analysis review found a mismatch between the analysis and its visible source evidence. "
+    "Keep this run stopped. Have an operator compare the pinned revision, visible source files, and saved "
+    "inventory, using only the bounded feedback IDs shown in the latest review as evidence pointers, then "
+    "record which evidence differs before continuing. Do not resend the unchanged analysis, infer a cause, "
+    "or reuse another review's decision."
+)
+_ANALYSIS_CONTEXT_BLOCK_NEXT_ACTION = (
+    "Independent analysis review still finds the pinned evidence insufficient. Keep this run stopped. Have an "
+    "operator compare the pinned revision, visible source inventory, any explicitly recorded evidence additions, "
+    "and the bounded feedback IDs shown in the latest review; identify a concrete verified source or ambiguity "
+    "before any follow-up. Do not resend the unchanged analysis or assume another retry will help."
+)
 _UNIDENTIFIED_REQUIREMENTS_BLOCK_NEXT_ACTION = (
     "Independent requirements review recorded a mismatch without identifying specific feedback IDs. "
     "Keep this run stopped and have an operator compare the original issue with the saved requirements and review evidence. "
@@ -176,9 +189,12 @@ _SAME_APPROVED_RECIPE_NEXT_ACTION = (
     "do not substitute a different recipe."
 )
 _SPEC_MAPPING_RECOVERY_GUIDANCE = (
-    "Review the saved spec mapping and configured acceptance IDs. "
-    "Keep proposed rows unapproved until they are validated."
+    "Review the saved spec mapping and configured acceptance IDs against the bounded failed checks. "
+    "Keep proposed rows unapproved until they are validated; do not infer that a recipe is missing."
 )
+_SPEC_DIAGNOSTIC_REQUIREMENT_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
+_SPEC_DIAGNOSTIC_COVERAGE_ID_RE = re.compile(r"coverage:(REQ-[0-9]{3})\Z")
+_SPEC_DIAGNOSTIC_OTHER_COVERAGE_ID_RE = re.compile(r"coverage:AC-[0-9]{3}\Z")
 
 
 def _run_id(value: str) -> str:
@@ -1087,10 +1103,10 @@ def _has_unidentified_review_block_evidence(
             and raw_gate.get("stage") == stage
             and raw_gate.get("status") == "blocked"
             and isinstance(raw_reason, str)
-            and raw_reason in {
+            and raw_reason in (
                 "review_blocked",
                 "independent_review_or_deterministic_gate_blocked",
-            }
+            )
         ):
             return False
 
@@ -1164,6 +1180,265 @@ def _has_unidentified_analysis_block_evidence(value: dict[str, Any], safe_gate: 
     return _has_unidentified_review_block_evidence(
         value, safe_gate, stage="analyze", reason_code="other"
     )
+
+
+def _has_analysis_review_reason(value: dict[str, Any], safe_gate: Any, reason_code: str) -> bool:
+    if not (
+        isinstance(safe_gate, dict)
+        and safe_gate.get("stage") == "analyze"
+        and safe_gate.get("status") == "blocked"
+        and safe_gate.get("reason") == "review_blocked"
+        and _attempt_history_disposition(value, safe_gate) in {"retryable", "limit"}
+    ):
+        return False
+    if "stop_gate" in value:
+        raw_gate = value.get("stop_gate")
+        raw_reason = raw_gate.get("reason") if isinstance(raw_gate, dict) else None
+        if not (
+            isinstance(raw_gate, dict)
+            and raw_gate.get("stage") == "analyze"
+            and raw_gate.get("status") == "blocked"
+            and raw_reason in {
+                "review_blocked",
+                "independent_review_or_deterministic_gate_blocked",
+            }
+        ):
+            return False
+    stages = value.get("stages")
+    stage = stages.get("analyze") if isinstance(stages, dict) else None
+    review = stage.get("review") if isinstance(stage, dict) else None
+    history = stage.get("history") if isinstance(stage, dict) else None
+    latest = history[-1] if isinstance(history, list) and history else None
+    feedback_ids = review.get("feedback_ids") if isinstance(review, dict) else None
+    feedback_status = review.get("feedback_status") if isinstance(review, dict) else None
+    if (
+        not isinstance(stage, dict)
+        or stage.get("status") != "blocked"
+        or not isinstance(review, dict)
+        or review.get("verdict") != "BLOCK"
+        or review.get("reviewer_verdict") != "BLOCK"
+        or review.get("checks_verdict") != "PASS"
+        or review.get("stop_source") != "reviewer_only"
+        or review.get("reason_code") != reason_code
+        or not isinstance(feedback_ids, list)
+        or len(feedback_ids) > 10
+        or any(not isinstance(item, str) or not _STATUS_ID_RE.fullmatch(item) for item in feedback_ids)
+        or len(feedback_ids) != len(set(feedback_ids))
+        or feedback_status != ("identified" if feedback_ids else "unidentified")
+        or (
+            "failed_check_ids" in review
+            and review.get("failed_check_ids") != []
+        )
+    ):
+        return False
+    checks_by_stage = value.get("checks")
+    checks = checks_by_stage.get("analyze") if isinstance(checks_by_stage, dict) else None
+    check_ids: list[str] = []
+    if not isinstance(checks, list) or not checks:
+        return False
+    for check in checks:
+        identifier = check.get("id") if isinstance(check, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _STATUS_CHECK_ID_RE.fullmatch(identifier)
+            or type(check.get("passed")) is not bool
+            or check["passed"] is not True
+            or identifier in check_ids
+        ):
+            return False
+        check_ids.append(identifier)
+    return (
+        isinstance(latest, dict)
+        and latest.get("status") == "blocked"
+        and latest.get("attempt") == stage.get("attempts")
+        and latest.get("reviewer_verdict") == "BLOCK"
+        and latest.get("checks_verdict") == "PASS"
+        and latest.get("stop_source") == "reviewer_only"
+        and latest.get("reason_code") == reason_code
+        and latest.get("feedback_status") == feedback_status
+        and latest.get("feedback_ids") == feedback_ids
+        and latest.get("failed_check_ids") == []
+        and latest.get("emitted_check_ids") == check_ids
+    )
+
+
+def _safe_spec_diagnostics(value: dict[str, Any], safe_gate: Any) -> dict[str, Any] | None:
+    """Expose spec diagnostics only when the current blocked attempt agrees with checks/history."""
+    raw = value.get("spec_diagnostics")
+    if not isinstance(raw, dict) or set(raw) != {
+        "missing_requirement_ids",
+        "acceptance_test_mapping",
+    }:
+        return None
+    missing_ids = raw.get("missing_requirement_ids")
+    mapping = raw.get("acceptance_test_mapping")
+    if (
+        not isinstance(missing_ids, list)
+        or len(missing_ids) > 12
+        or any(
+            not isinstance(identifier, str)
+            or not _SPEC_DIAGNOSTIC_REQUIREMENT_ID_RE.fullmatch(identifier)
+            for identifier in missing_ids
+        )
+        or len(missing_ids) != len(set(missing_ids))
+        or not isinstance(mapping, str)
+        or mapping not in {"passed", "failed"}
+        or not isinstance(safe_gate, dict)
+        or safe_gate.get("stage") != "spec"
+        or safe_gate.get("status") != "blocked"
+        or safe_gate.get("reason") != "spec_review_blocked"
+    ):
+        return None
+
+    stages = value.get("stages")
+    if not isinstance(stages, dict):
+        return None
+    # A spec diagnostic is actionable only when all its prerequisites are
+    # already passed; otherwise it could describe a stale or unreachable stage.
+    for prior_stage in STAGES[: _STAGE_INDEX["spec"]]:
+        prior = stages.get(prior_stage)
+        if not isinstance(prior, dict) or prior.get("status") != "passed":
+            return None
+    spec_stage = stages.get("spec")
+    if not isinstance(spec_stage, dict) or spec_stage.get("status") != "blocked":
+        return None
+    attempts = spec_stage.get("attempts")
+    history = spec_stage.get("history")
+    if (
+        _attempt_history_disposition(value, safe_gate) not in {"retryable", "limit"}
+        or not isinstance(history, list)
+        or not history
+    ):
+        return None
+    latest = history[-1]
+    review = spec_stage.get("review")
+    if not isinstance(review, dict) or latest.get("status") != "blocked":
+        return None
+    reviewer_verdict = review.get("reviewer_verdict")
+    checks_verdict = review.get("checks_verdict")
+    stop_source = review.get("stop_source")
+    if (
+        review.get("verdict") != "BLOCK"
+        or reviewer_verdict not in ("PASS", "BLOCK")
+        or checks_verdict not in ("PASS", "BLOCK")
+        or latest.get("attempt") != attempts
+        or latest.get("reviewer_verdict") != reviewer_verdict
+        or latest.get("checks_verdict") != checks_verdict
+        or latest.get("reason_code") != review.get("reason_code")
+    ):
+        return None
+    expected_source = {
+        ("BLOCK", "BLOCK"): "both",
+        ("BLOCK", "PASS"): "reviewer_only",
+        ("PASS", "BLOCK"): "deterministic_only",
+        ("PASS", "PASS"): "none",
+    }[(reviewer_verdict, checks_verdict)]
+    if expected_source == "none" or stop_source != expected_source or latest.get("stop_source") != stop_source:
+        return None
+    from .workflow import PUBLIC_REVIEW_REASON_CODES
+
+    reason_code = review.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in PUBLIC_REVIEW_REASON_CODES:
+        return None
+
+    checks_by_stage = value.get("checks")
+    raw_checks = checks_by_stage.get("spec") if isinstance(checks_by_stage, dict) else None
+    if not isinstance(raw_checks, list) or not 1 <= len(raw_checks) <= MAX_REVIEW_CHECK_IDS:
+        return None
+    check_ids: list[str] = []
+    failed_ids: list[str] = []
+    failed_coverage_ids: list[str] = []
+    acceptance_mapping_passed: bool | None = None
+    for check in raw_checks:
+        identifier = check.get("id") if isinstance(check, dict) else None
+        passed = check.get("passed") if isinstance(check, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _STATUS_CHECK_ID_RE.fullmatch(identifier)
+            or type(passed) is not bool
+            or identifier in check_ids
+        ):
+            return None
+        check_ids.append(identifier)
+        if identifier == "acceptance_test_mapping":
+            acceptance_mapping_passed = passed
+        if identifier.startswith("coverage:"):
+            coverage_match = _SPEC_DIAGNOSTIC_COVERAGE_ID_RE.fullmatch(identifier)
+            if coverage_match is not None:
+                if passed is False:
+                    failed_coverage_ids.append(coverage_match.group(1))
+            elif not _SPEC_DIAGNOSTIC_OTHER_COVERAGE_ID_RE.fullmatch(identifier):
+                return None
+        if passed is False:
+            failed_ids.append(identifier)
+    if (
+        acceptance_mapping_passed is None
+        or mapping != ("passed" if acceptance_mapping_passed else "failed")
+        or failed_coverage_ids != missing_ids
+        or len(failed_ids) != len(set(failed_ids))
+        or (checks_verdict == "PASS") != (not failed_ids)
+        or latest.get("emitted_check_ids") != check_ids
+        or latest.get("failed_check_ids") != failed_ids[:10]
+    ):
+        return None
+
+    feedback_ids = review.get("feedback_ids")
+    history_feedback_ids = latest.get("feedback_ids")
+    if not (
+        isinstance(feedback_ids, list)
+        and len(feedback_ids) <= 10
+        and all(isinstance(item, str) and _STATUS_ID_RE.fullmatch(item) for item in feedback_ids)
+        and len(feedback_ids) == len(set(feedback_ids))
+        and isinstance(history_feedback_ids, list)
+        and len(history_feedback_ids) <= 10
+        and all(
+            isinstance(item, str) and _STATUS_ID_RE.fullmatch(item)
+            for item in history_feedback_ids
+        )
+        and len(history_feedback_ids) == len(set(history_feedback_ids))
+    ):
+        return None
+    if reviewer_verdict == "PASS":
+        if feedback_ids != failed_ids[:10] or history_feedback_ids != []:
+            return None
+    elif feedback_ids != history_feedback_ids:
+        return None
+
+    return {
+        "missing_requirement_ids": list(missing_ids),
+        "acceptance_test_mapping": mapping,
+    }
+
+
+def _spec_diagnostics_next_action(diagnostics: dict[str, Any]) -> str | None:
+    missing_ids = diagnostics.get("missing_requirement_ids")
+    mapping = diagnostics.get("acceptance_test_mapping")
+    if (
+        not isinstance(missing_ids, list)
+        or not isinstance(mapping, str)
+        or mapping not in {"passed", "failed"}
+    ):
+        return None
+    if not missing_ids and mapping == "passed":
+        return None
+    parts: list[str] = []
+    if missing_ids:
+        identifiers = ", ".join(missing_ids)
+        parts.append(
+            f"Add substantive, observable acceptance criteria for the uncovered requirements {identifiers}; "
+            "each criterion should state how its behavior will be verified. Do not fill the gaps with placeholder rows."
+        )
+    if mapping == "failed":
+        parts.append(
+            "The acceptance_test_mapping check failed. Review the operator-authored recipe and configured "
+            "acceptance IDs, and supply or correct the recipe if needed."
+        )
+    parts.insert(0, "Review the saved spec mapping against the bounded failed checks.")
+    parts.append(
+        "Keep the proposed specification unapproved. After correcting the identified issue, request a fresh "
+        "independent specification review."
+    )
+    return " ".join(parts)
 
 
 def _has_unidentified_requirements_block_evidence(
@@ -1916,10 +2191,24 @@ def _safe_status(value: Any) -> dict[str, Any]:
     safe_gate = summary.get("stop_gate")
     if isinstance(safe_gate, dict):
         unidentified_action = None
-        if _has_unidentified_analysis_block_evidence(value, safe_gate):
+        spec_diagnostic_action_applied = False
+        if _has_analysis_review_reason(value, safe_gate, "analysis_evidence_mismatch"):
+            unidentified_action = _ANALYSIS_EVIDENCE_MISMATCH_NEXT_ACTION
+        elif _has_analysis_review_reason(value, safe_gate, "insufficient_context"):
+            unidentified_action = _ANALYSIS_CONTEXT_BLOCK_NEXT_ACTION
+        elif _has_unidentified_analysis_block_evidence(value, safe_gate):
             unidentified_action = _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION
         elif _has_unidentified_requirements_block_evidence(value, safe_gate):
             unidentified_action = _UNIDENTIFIED_REQUIREMENTS_BLOCK_NEXT_ACTION
+
+        spec_diagnostics = _safe_spec_diagnostics(value, safe_gate)
+        if spec_diagnostics is not None:
+            summary["spec_diagnostics"] = spec_diagnostics
+            diagnostic_action = _spec_diagnostics_next_action(spec_diagnostics)
+            if diagnostic_action is not None:
+                unidentified_action = diagnostic_action
+                spec_diagnostic_action_applied = True
+
         same_recipe_required = (
             safe_gate.get("reason") == "recipe_required"
             and safe_gate.get("stage") in {"implement", "preview"}
@@ -1942,6 +2231,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
             }:
                 action = f"{action} {_INTERRUPTED_PROCESS_GUIDANCE}"
             recovery_guidance = _stopped_gate_recovery_guidance(safe_gate, summary)
+            if spec_diagnostic_action_applied:
+                recovery_guidance = None
             if recovery_guidance is not None:
                 action = f"{action} {recovery_guidance}"
             verification_recovery = summary.get("verification_recovery")
@@ -1968,6 +2259,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
             }:
                 limit_action = f"{limit_action} {_INTERRUPTED_PROCESS_GUIDANCE}"
             recovery_guidance = _stopped_gate_recovery_guidance(safe_gate, summary)
+            if spec_diagnostic_action_applied:
+                recovery_guidance = None
             if recovery_guidance is not None:
                 limit_action = f"{limit_action} {recovery_guidance}"
             safe_gate["next_action"] = limit_action
