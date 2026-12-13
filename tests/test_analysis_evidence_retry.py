@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Callable
 
-from factory import workflow
+from factory import cli, workflow
 from factory.workflow import Factory
 from test_analysis_full_source import _make_repo, _scoped_factory
 
@@ -28,12 +28,16 @@ class ScriptedReviewer:
         self.calls: list[dict[str, Any]] = []
         self.sessions: list[str] = []
         self.assertion_errors: list[str] = []
+        self.instructions: list[str] = []
+        self.schemas: list[dict[str, Any]] = []
 
     def respond(self, stage, role, instructions, data, schema):
         if (stage, role) != ("analyze", "reviewer"):
             raise AssertionError(f"Unexpected {role} call for {stage}")
         captured = json.loads(json.dumps(data, ensure_ascii=False))
         self.calls.append(captured)
+        self.instructions.append(instructions)
+        self.schemas.append(json.loads(json.dumps(schema, ensure_ascii=False)))
         try:
             response, session_id = self.script(captured, len(self.calls))
         except AssertionError as exc:
@@ -136,6 +140,238 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         self.assertEqual(stage["status"], status)
         self.assertEqual(stage["attempts"], 1)
         self.assertEqual(len(stage["history"]), 1)
+
+    def test_analysis_review_prompt_separates_full_blob_metadata_and_scope(self):
+        """A long pinned file is visible whole; excerpt metadata is not source evidence."""
+
+        prefix = "<!doctype html>\n<html><body>PINNED_HTML_START\n"
+        suffix = "\nPINNED_HTML_END</body></html>\n"
+        long_html = prefix + "x" * (93 * 1_024 - len(prefix) - len(suffix)) + suffix
+        files = {
+            "public/index.html": long_html,
+            "README.md": "# Short pinned note\nvisible line\n",
+        }
+
+        def inspect_request(data: dict[str, Any], call: int):
+            self.assertEqual(call, 1)
+            context = data["prerequisites"]["pinned_source_files"]
+            by_path = {item["path"]: item for item in context}
+            self.assertEqual(by_path["public/index.html"]["content"], long_html)
+            self.assertIn("PINNED_HTML_END", by_path["public/index.html"]["content"])
+            self.assertEqual(by_path["README.md"]["content"], files["README.md"])
+            inventory = {
+                item["path"]: item for item in data["artifact"]["file_inventory"]["items"]
+            }
+            self.assertEqual(
+                inventory["public/index.html"]["size"],
+                len(long_html.encode("utf-8")),
+            )
+            self.assertEqual(
+                inventory["public/index.html"]["blob"],
+                by_path["public/index.html"]["blob"],
+            )
+            details = {
+                item["path"]: item for item in data["artifact"]["file_details"]["items"]
+            }
+            self.assertEqual(details["public/index.html"]["excerpt"], "")
+            return data
+
+        def pass_script(data: dict[str, Any], call: int):
+            inspect_request(data, call)
+            return _review_response("PASS", "none", []), "full-html-pass-review-72"
+
+        pass_agent = ScriptedReviewer(pass_script)
+        repo = _make_repo(self.root / "review-boundary-repo", files)
+        pass_factory = Factory(repo, pass_agent)
+        pass_run = pass_factory.new_run()
+        pass_result = pass_factory.run_stage(pass_run, "analyze")
+        pass_state = pass_factory.store.load(pass_run)
+        self.assertEqual(pass_result["revision"], pass_state["revision"])
+        self.assertEqual(pass_state["stages"]["analyze"]["status"], "passed")
+        self.assertTrue(
+            all(item["passed"] for item in pass_state["reviews"]["analyze"]["checks"])
+        )
+
+        def block_script(data: dict[str, Any], call: int):
+            inspect_request(data, call)
+            return (
+                _review_response(
+                    "BLOCK",
+                    "other",
+                    [],
+                    "The independent reviewer retained an unresolved blocker for this exact pinned artifact.",
+                ),
+                "full-html-block-review-72",
+            )
+
+        block_agent = ScriptedReviewer(block_script)
+        block_factory = Factory(repo, block_agent)
+        block_run = block_factory.new_run()
+        with self.assertRaises(workflow.StateError):
+            block_factory.run_stage(block_run, "analyze")
+        blocked_state = block_factory.store.load(block_run)
+        blocked_review = blocked_state["reviews"]["analyze"]
+        self.assertEqual(blocked_state["revision"], pass_state["revision"])
+        self.assertEqual(blocked_state["stages"]["analyze"]["status"], "blocked")
+        self.assertEqual(blocked_review["reason_code"], "other")
+        self.assertEqual(blocked_review["feedback_ids"], [])
+        self.assertEqual(blocked_review["feedback_status"], "unidentified")
+        self.assertNotEqual(pass_agent.sessions[0], block_agent.sessions[0])
+        self.assertEqual(
+            pass_agent.calls[0]["artifact"], block_agent.calls[0]["artifact"]
+        )
+        self.assertEqual(
+            [item["passed"] for item in blocked_review["checks"]], [True, True]
+        )
+
+        # A second attempt on this exact run/artifact is rejected before another
+        # independent review can erase the saved BLOCK.
+        with self.assertRaises(workflow.StateError):
+            block_factory.run_stage(block_run, "analyze")
+        replay_state = block_factory.store.load(block_run)
+        self.assertEqual(len(block_agent.calls), 1)
+        self.assertEqual(replay_state["stages"]["analyze"]["status"], "failed")
+        self.assertEqual(
+            [item["status"] for item in replay_state["stages"]["analyze"]["history"]],
+            ["blocked", "failed"],
+        )
+        self.assertEqual(
+            replay_state["stages"]["analyze"]["history"][-1]["failure_class"],
+            "blocked_artifact_replay",
+        )
+
+        instructions = pass_agent.instructions[0]
+        self.assertIn("Issue-specific requirements and application quality are outside this stage", instructions)
+        self.assertIn("ordinary omission or truncation metadata alone is not a contradiction", instructions)
+        self.assertIn("BLOCK with insufficient_context", instructions)
+        self.assertIn("exact current feedback_registry IDs", instructions)
+        self.assertIn(
+            "analysis_evidence_mismatch",
+            pass_agent.schemas[0]["properties"]["reason_code"]["enum"],
+        )
+
+    def test_analysis_evidence_mismatch_is_stage_specific_and_survives_status_history(self):
+        """An exact analysis contradiction code stays specific without triggering retrieval."""
+
+        unissued_id = "not-issued-analysis-id"
+
+        def script(data: dict[str, Any], call: int):
+            self.assertEqual(call, 1)
+            registry_ids = {item["id"] for item in data["feedback_registry"]}
+            self.assertNotIn(unissued_id, registry_ids)
+            return (
+                _review_response(
+                    "BLOCK", "analysis_evidence_mismatch", [unissued_id]
+                ),
+                "mismatch-review-72",
+            )
+
+        agent = ScriptedReviewer(script)
+        factory, run_id, _repo = self._normal_factory(
+            "analysis-mismatch",
+            self._normal_files(count=9, size=20),
+            agent,
+        )
+        with self.assertRaises(workflow.StateError):
+            factory.run_stage(run_id, "analyze")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["analyze"]
+        stage = state["stages"]["analyze"]
+        self.assertEqual(stage["status"], "blocked")
+        self.assertEqual(review["reason_code"], "analysis_evidence_mismatch")
+        self.assertEqual(review["feedback_ids"], [])
+        self.assertEqual(review["reviewer_feedback_ids"], [])
+        self.assertEqual(review["feedback_status"], "unidentified")
+        self.assertEqual(stage["history"][0]["reason_code"], "analysis_evidence_mismatch")
+        self.assertNotIn("evidence_retry", review)
+        self.assertEqual(len(agent.calls), 1)
+        self.assertNotIn(unissued_id, json.dumps(state, ensure_ascii=False))
+
+        public_status = factory.status(run_id)["stages"]["analyze"]
+        self.assertEqual(public_status["review"]["reason_code"], "analysis_evidence_mismatch")
+        self.assertEqual(
+            public_status["history"][0]["reason_code"], "analysis_evidence_mismatch"
+        )
+        cli_status = cli._safe_status(factory.status(run_id))
+        self.assertEqual(
+            cli_status["stages"]["analyze"]["review"]["reason_code"],
+            "analysis_evidence_mismatch",
+        )
+        self.assertIn(
+            "Independent analysis review found a mismatch",
+            cli_status["stop_gate"]["next_action"],
+        )
+        self.assertEqual(
+            workflow._canonical_review_reason_code(
+                "analyze", "analysis_evidence_mismatch"
+            ),
+            "analysis_evidence_mismatch",
+        )
+        self.assertEqual(
+            workflow._canonical_review_reason_code(
+                "requirements", "analysis_evidence_mismatch"
+            ),
+            workflow.OUT_OF_STAGE_REVIEW_REASON,
+        )
+        self.assertIsNone(workflow._canonical_review_reason_code("analyze", "made_up"))
+
+        exact_id: list[str] = []
+
+        def identified_script(data: dict[str, Any], call: int):
+            self.assertEqual(call, 1)
+            catalog = _catalog(data)
+            self.assertTrue(catalog)
+            exact_id[:] = [catalog[0]["id"]]
+            registry_ids = {item["id"] for item in data["feedback_registry"]}
+            self.assertIn(exact_id[0], registry_ids)
+            return (
+                _review_response(
+                    "BLOCK", "analysis_evidence_mismatch", exact_id
+                ),
+                "identified-mismatch-review-72",
+            )
+
+        identified_agent = ScriptedReviewer(identified_script)
+        identified_factory, identified_run, _repo = self._normal_factory(
+            "identified-analysis-mismatch",
+            self._normal_files(count=9, size=20),
+            identified_agent,
+        )
+        with self.assertRaises(workflow.StateError):
+            identified_factory.run_stage(identified_run, "analyze")
+        identified_state = identified_factory.store.load(identified_run)
+        identified_review = identified_state["reviews"]["analyze"]
+        self.assertEqual(identified_review["reason_code"], "analysis_evidence_mismatch")
+        self.assertEqual(identified_review["feedback_ids"], exact_id)
+        self.assertEqual(identified_review["feedback_status"], "identified")
+        identified_cli_status = cli._safe_status(identified_factory.status(identified_run))
+        self.assertIn(
+            "pinned",
+            identified_cli_status["stop_gate"]["next_action"].lower(),
+        )
+        self.assertNotIn(
+            "Inspect the bounded review reason",
+            identified_cli_status["stop_gate"]["next_action"],
+        )
+
+    def test_pass_feedback_ids_are_rejected(self):
+        """A reason-code addition does not permit feedback IDs on PASS."""
+
+        def pass_with_id_script(data: dict[str, Any], call: int):
+            registry = {item["id"] for item in data["feedback_registry"]}
+            identifier = next(iter(registry))
+            return _review_response("PASS", "none", [identifier]), "pass-id-review-72"
+
+        pass_agent = ScriptedReviewer(pass_with_id_script)
+        pass_factory, pass_run, _repo = self._normal_factory(
+            "pass-feedback-id", self._normal_files(count=9, size=20), pass_agent
+        )
+        with self.assertRaises(workflow.StateError):
+            pass_factory.run_stage(pass_run, "analyze")
+        pass_state = pass_factory.store.load(pass_run)
+        self.assertNotEqual(pass_state["stages"]["analyze"]["status"], "passed")
+        self.assertNotIn("analyze", pass_state["reviews"])
 
     def _normal_files(self, count: int = 10, size: int = 29_000) -> dict[str, str]:
         result: dict[str, str] = {}

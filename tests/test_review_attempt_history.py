@@ -153,6 +153,87 @@ def requirements_block_status(status):
     return result
 
 
+def spec_diagnostic_status(
+    status,
+    *,
+    missing_ids=("REQ-008", "REQ-009"),
+    mapping="passed",
+    reviewer_only=False,
+):
+    """Build a bounded spec-block status using fields projected by Factory.status."""
+    result = copy.deepcopy(status)
+    check_rows = [
+        {"id": "stable_requirement_ids", "passed": True},
+        {"id": "acceptance_test_mapping", "passed": mapping == "passed"},
+        {"id": "coverage:REQ-007", "passed": True},
+        {"id": "coverage:REQ-008", "passed": "REQ-008" not in missing_ids},
+        {"id": "coverage:REQ-009", "passed": "REQ-009" not in missing_ids},
+    ]
+    check_ids = [item["id"] for item in check_rows]
+    failed_ids = [item["id"] for item in check_rows if item["passed"] is False]
+    failed_coverage = [item for item in failed_ids if item.startswith("coverage:REQ-")]
+    reason_code = (
+        "missing_acceptance_mapping"
+        if "acceptance_test_mapping" in failed_ids
+        else "requirement_mismatch"
+        if failed_coverage
+        else "other"
+    )
+    review = {
+        "verdict": "BLOCK",
+        "session_id": "fixture-spec-review",
+        "reviewer_verdict": "BLOCK" if reviewer_only else "PASS",
+        "checks_verdict": "BLOCK" if failed_ids else "PASS",
+        "stop_source": (
+            "both" if reviewer_only and failed_ids else
+            "reviewer_only" if reviewer_only else
+            "deterministic_only" if failed_ids else "none"
+        ),
+        "reason_code": reason_code if failed_ids else ("other" if reviewer_only else "none"),
+        "feedback_ids": [] if reviewer_only else failed_ids,
+        "feedback_status": "unidentified" if reviewer_only else "identified",
+    }
+    if not reviewer_only and not failed_ids:
+        raise ValueError("fixture must represent a blocked spec")
+    if reviewer_only and not failed_ids and not missing_ids and mapping != "passed":
+        raise ValueError("reviewer-only fixture mapping check must pass")
+    history_entry = {
+        "attempt": 1,
+        "status": "blocked",
+        "reviewer_verdict": review["reviewer_verdict"],
+        "checks_verdict": review["checks_verdict"],
+        "stop_source": review["stop_source"],
+        "reason_code": review["reason_code"],
+        "feedback_ids": [] if reviewer_only or not failed_ids else [],
+        "failed_check_ids": failed_ids,
+        "emitted_check_ids": check_ids,
+    }
+    for stage in ("analyze", "graph", "requirements"):
+        result["stages"][stage] = {
+            "status": "passed",
+            "attempts": 1,
+            "review": None,
+            "history": [],
+        }
+    result["stages"]["spec"] = {
+        "status": "blocked",
+        "attempts": 1,
+        "review": review,
+        "history": [history_entry],
+    }
+    result["checks"]["spec"] = check_rows
+    result["stop_gate"] = {
+        "stage": "spec",
+        "status": "blocked",
+        "reason": "spec_review_blocked",
+    }
+    result["spec_diagnostics"] = {
+        "missing_requirement_ids": list(missing_ids),
+        "acceptance_test_mapping": mapping,
+    }
+    return result
+
+
 class ReviewAttemptHistoryTests(unittest.TestCase):
     def test_preview_block_reason_is_retained_in_attempt_and_public_status(self):
         temporary, factory, run_id = make_factory([("PASS", "none", [])])
@@ -631,6 +712,158 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
                 )
             finally:
                 retry_temporary.cleanup()
+        finally:
+            temporary.cleanup()
+
+    def test_analysis_evidence_mismatch_and_unresolved_context_give_safe_next_steps(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            status, _persisted = review_analyze(factory, run_id)
+            mismatch = copy.deepcopy(status)
+            mismatch["stages"]["analyze"]["review"]["reason_code"] = "analysis_evidence_mismatch"
+            mismatch["stages"]["analyze"]["history"][-1]["reason_code"] = "analysis_evidence_mismatch"
+            feedback_id = "ev-" + "a" * 56
+            mismatch["stages"]["analyze"]["review"]["feedback_ids"] = [feedback_id]
+            mismatch["stages"]["analyze"]["review"]["feedback_status"] = "identified"
+            mismatch["stages"]["analyze"]["history"][-1]["feedback_ids"] = [feedback_id]
+            mismatch["stages"]["analyze"]["history"][-1]["feedback_status"] = "identified"
+            mismatch_action = cli._safe_status(mismatch)["stop_gate"]["next_action"]
+            self.assertIn("pinned revision", mismatch_action)
+            self.assertIn("visible source files", mismatch_action)
+            self.assertIn("saved inventory", mismatch_action)
+            self.assertIn("bounded feedback IDs", mismatch_action)
+            self.assertIn("Do not resend the unchanged analysis", mismatch_action)
+            self.assertNotIn("analysis_evidence_mismatch", mismatch_action)
+            self.assertNotIn("ev-", mismatch_action)
+
+            inconsistent = copy.deepcopy(mismatch)
+            inconsistent["stages"]["analyze"]["history"][-1]["feedback_ids"] = []
+            generic_action = cli._safe_status(inconsistent)["stop_gate"]["next_action"]
+            self.assertNotEqual(generic_action, mismatch_action)
+            self.assertNotIn("pinned revision", generic_action)
+
+            insufficient_temporary, insufficient_factory, insufficient_run = make_factory(
+                [("BLOCK", "insufficient_context", ["unknown-fixture-id"])]
+            )
+            try:
+                insufficient_status, _ = review_analyze(insufficient_factory, insufficient_run)
+                action = cli._safe_status(insufficient_status)["stop_gate"]["next_action"]
+                self.assertIn("visible source inventory", action)
+                self.assertIn("evidence additions", action)
+                self.assertIn("Do not resend the unchanged analysis", action)
+                self.assertNotIn("retry this stage", action.lower())
+            finally:
+                insufficient_temporary.cleanup()
+        finally:
+            temporary.cleanup()
+
+    def test_spec_diagnostics_are_whitelisted_and_drive_specific_status_guidance(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            status, _persisted = review_analyze(factory, run_id)
+            raw_status = spec_diagnostic_status(status)
+            projected = cli._safe_status(raw_status)
+            self.assertEqual(
+                projected["spec_diagnostics"],
+                {
+                    "missing_requirement_ids": ["REQ-008", "REQ-009"],
+                    "acceptance_test_mapping": "passed",
+                },
+            )
+            action = projected["stop_gate"]["next_action"]
+            self.assertIn("REQ-008, REQ-009", action)
+            self.assertIn("substantive, observable acceptance criteria", action)
+            self.assertEqual(
+                projected["spec_diagnostics"]["acceptance_test_mapping"], "passed"
+            )
+            self.assertNotIn("recipe", action.lower())
+            self.assertIn("unapproved", action.lower())
+
+            factory.status = lambda _run_id: raw_status
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(cli_status["spec_diagnostics"], projected["spec_diagnostics"])
+            self.assertEqual(cli_status["stop_gate"]["next_action"], action)
+
+            mapped_failure = spec_diagnostic_status(status, mapping="failed")
+            mapped_action = cli._safe_status(mapped_failure)["stop_gate"]["next_action"]
+            self.assertIn("REQ-008, REQ-009", mapped_action)
+            self.assertIn("acceptance_test_mapping check failed", mapped_action)
+            self.assertIn("operator-authored recipe", mapped_action)
+
+            reviewer_only = spec_diagnostic_status(
+                status, missing_ids=(), mapping="passed", reviewer_only=True
+            )
+            reviewer_safe = cli._safe_status(reviewer_only)
+            self.assertEqual(reviewer_safe["spec_diagnostics"]["missing_requirement_ids"], [])
+            self.assertEqual(reviewer_safe["spec_diagnostics"]["acceptance_test_mapping"], "passed")
+            self.assertNotIn("acceptance_test_mapping check passed", reviewer_safe["stop_gate"]["next_action"])
+
+            controls = []
+            reversed_ids = spec_diagnostic_status(
+                status, missing_ids=("REQ-009", "REQ-008")
+            )
+            controls.append(("coverage order differs", reversed_ids))
+            stale_mapping = copy.deepcopy(raw_status)
+            stale_mapping["spec_diagnostics"]["acceptance_test_mapping"] = []
+            controls.append(("mapping has wrong type", stale_mapping))
+            stale_check = copy.deepcopy(raw_status)
+            stale_check["checks"]["spec"][1]["passed"] = False
+            controls.append(("mapping result differs from check", stale_check))
+            stale_history = copy.deepcopy(raw_status)
+            stale_history["stages"]["spec"]["history"][-1]["emitted_check_ids"].pop()
+            controls.append(("history emitted IDs differ", stale_history))
+            stale_reason = copy.deepcopy(raw_status)
+            stale_reason["stages"]["spec"]["history"][-1]["reason_code"] = "other"
+            controls.append(("history reason differs", stale_reason))
+            malformed_verdict = copy.deepcopy(raw_status)
+            malformed_verdict["stages"]["spec"]["review"]["reviewer_verdict"] = []
+            controls.append(("review verdict has wrong type", malformed_verdict))
+            malformed_history_status = copy.deepcopy(raw_status)
+            malformed_history_status["stages"]["spec"]["history"][-1]["status"] = {}
+            controls.append(("history status has wrong type", malformed_history_status))
+            wrong_stage = copy.deepcopy(raw_status)
+            wrong_stage["stop_gate"]["stage"] = "requirements"
+            controls.append(("diagnostic belongs to another gate", wrong_stage))
+            for name, candidate in controls:
+                with self.subTest(control=name):
+                    safe = cli._safe_status(candidate)
+                    self.assertNotIn("spec_diagnostics", safe)
+
+            old_status = copy.deepcopy(raw_status)
+            del old_status["spec_diagnostics"]
+            old_safe = cli._safe_status(old_status)
+            self.assertNotIn("spec_diagnostics", old_safe)
+            self.assertNotIn("REQ-008", old_safe["stop_gate"]["next_action"])
+            self.assertNotIn("ensure the recipe", old_safe["stop_gate"]["next_action"].lower())
+
+            limited = copy.deepcopy(raw_status)
+            latest = limited["stages"]["spec"]["history"][-1]
+            limited["stages"]["spec"]["attempts"] = state.MAX_STAGE_ATTEMPTS
+            limited["stages"]["spec"]["history"] = [
+                {**copy.deepcopy(latest), "attempt": attempt}
+                for attempt in range(1, state.MAX_STAGE_ATTEMPTS + 1)
+            ]
+            limited_action = cli._safe_status(limited)["stop_gate"]["next_action"]
+            self.assertIn("attempt limit", limited_action.lower())
+            self.assertIn("start a fresh run", limited_action.lower())
+            self.assertIn("saved spec mapping", limited_action.lower())
+
+            unknown_history = copy.deepcopy(raw_status)
+            unknown_history["stages"]["spec"]["history"] = []
+            unknown_action = cli._safe_status(unknown_history)["stop_gate"]["next_action"]
+            self.assertNotIn("spec_diagnostics", cli._safe_status(unknown_history))
+            self.assertIn("attempt count and history are incomplete", unknown_action.lower())
+            self.assertNotIn("reached its 3-attempt limit", unknown_action.lower())
+            self.assertNotIn("start a fresh run", unknown_action.lower())
+            self.assertIn("do not retry this run", unknown_action.lower())
         finally:
             temporary.cleanup()
 
