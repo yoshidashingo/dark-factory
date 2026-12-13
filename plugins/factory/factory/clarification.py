@@ -25,7 +25,8 @@ _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _EVIDENCE_ID_RE = re.compile(r"evc-[0-9a-f]{32}\Z")
 _QUESTION_ID_RE = re.compile(r"q-[0-9a-f]{24}\Z")
-_OPTION_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,15}\Z")
+OPTION_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,15}$"
+OPTION_ID_RE = re.compile(OPTION_ID_PATTERN)
 _QUESTION_KINDS = frozenset({"behavior", "acceptance", "permission", "conflict"})
 _EVIDENCE_SOURCES = frozenset(
     {"issue_title", "issue_body", "issue_comment", "repository_file"}
@@ -65,6 +66,26 @@ class ClarificationPaused(Exception):
 
 class ClarificationWait(Exception):
     """A stage was gated because the clarification answer is not ready."""
+
+
+def is_option_id_schema(schema: Any) -> bool:
+    """Return whether a schema node uses the one supported option ID pattern."""
+    return (
+        isinstance(schema, dict)
+        and type(schema.get("type")) is str
+        and schema["type"] == "string"
+        and type(schema.get("pattern")) is str
+        and schema["pattern"] == OPTION_ID_PATTERN
+    )
+
+
+def matches_option_id_schema(value: Any, schema: Any) -> bool:
+    """Match a value against the fixed, host-owned option ID schema."""
+    return (
+        is_option_id_schema(schema)
+        and type(value) is str
+        and OPTION_ID_RE.fullmatch(value) is not None
+    )
 
 
 def _canonical_digest(value: Any) -> str:
@@ -558,7 +579,7 @@ def validate_question(value: Any, evidence_ids: set[str]) -> dict[str, Any]:
         label = _text(item.get("label"), "Clarification option", 200)
         if (
             not isinstance(identifier, str)
-            or not _OPTION_ID_RE.fullmatch(identifier)
+            or not OPTION_ID_RE.fullmatch(identifier)
             or identifier in option_ids
         ):
             raise ClarificationError("Clarification option ID is invalid")

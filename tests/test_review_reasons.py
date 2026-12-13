@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -30,25 +31,30 @@ _IMAGE = "sha256:defc416e30ac8d460653bf04736f88ec608448d463a9bd1f75a1ecc1ee091b8
 
 
 class FixedReviewAgent:
-    def __init__(self, verdict: str, reason_code: str):
+    def __init__(self, verdict: str, reason_code: str, feedback_ids: list[str] | None = None):
         self.verdict = verdict
         self.reason_code = reason_code
+        self.feedback_ids = list(feedback_ids or [])
+        self.sequence = 0
         self.calls: list[tuple[str, str]] = []
         self.instructions: dict[str, str] = {}
         self.schemas: dict[str, dict[str, Any]] = {}
+        self.data: dict[str, Any] = {}
 
-    def respond(self, stage: str, role: str, instructions: str, _data: Any, schema: dict[str, Any]):
+    def respond(self, stage: str, role: str, instructions: str, data: Any, schema: dict[str, Any]):
         self.calls.append((stage, role))
+        self.sequence += 1
         self.instructions[stage] = instructions
         self.schemas[stage] = schema
+        self.data[stage] = data
         return (
             {
                 "verdict": self.verdict,
                 "evidence": ["fixture"],
                 "reason_code": self.reason_code,
-                "feedback_ids": [],
+                "feedback_ids": list(self.feedback_ids),
             },
-            {"session_id": "review-" + stage},
+            {"session_id": f"review-{stage}-{self.sequence}"},
         )
 
 
@@ -499,6 +505,192 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(mapping["status"], "unavailable")
             self.assertEqual(mapping["approval"], "not_approved")
             self.assertEqual(mapping["reason"], "blocked_spec_mapping_unavailable")
+
+    def test_requirements_mismatch_feedback_uses_current_candidate_ids_and_keeps_missing_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            for scoped in (False, True):
+                with self.subTest(scoped=scoped):
+                    candidate_factory, candidate_agent = self._factory(
+                        repo, "BLOCK", "requirement_mismatch"
+                    )
+                    candidate_agent.feedback_ids = ["REQ-001"]
+                    candidate_run = candidate_factory.new_run()
+                    self._seed_before(candidate_factory, candidate_run, "requirements")
+                    if scoped:
+                        candidate_factory._self_host_grant = SimpleNamespace(
+                            paths=("README.md",)
+                        )
+                        candidate_factory._scoped_source_context = (
+                            lambda _run_id, _revision: [
+                                {"path": "README.md", "content": "# Fixture\n"}
+                            ]
+                        )
+                    candidate_state, _status, _public = self._run_blocked(
+                        candidate_factory,
+                        candidate_agent,
+                        candidate_run,
+                        "requirements",
+                        _requirements(),
+                    )
+                    prompt = candidate_agent.instructions["requirements"]
+                    self.assertIn("When returning reason_code `requirement_mismatch`", prompt)
+                    self.assertIn("provenance `candidate_requirement`", prompt)
+                    self.assertIn("leave `feedback_ids` empty", prompt)
+                    self.assertIn("never invent an ID", prompt)
+                    self.assertIn("insufficient_context:", prompt)
+                    self.assertIn("approved requirement ID", prompt)
+                    self.assertEqual(
+                        [
+                            item
+                            for item in candidate_agent.data["requirements"]["feedback_registry"]
+                            if item["provenance"] == "candidate_requirement"
+                        ],
+                        [{"id": "REQ-001", "provenance": "candidate_requirement"}],
+                    )
+                    self.assertEqual(
+                        candidate_state["reviews"]["requirements"]["reason_code"],
+                        "requirement_mismatch",
+                    )
+                    self.assertEqual(
+                        candidate_state["reviews"]["requirements"]["feedback_ids"],
+                        ["REQ-001"],
+                    )
+
+            missing_factory, missing_agent = self._factory(
+                repo, "BLOCK", "requirement_mismatch"
+            )
+            missing_run = missing_factory.new_run()
+            self._seed_before(missing_factory, missing_run, "requirements")
+            missing_state, _status, _public = self._run_blocked(
+                missing_factory,
+                missing_agent,
+                missing_run,
+                "requirements",
+                _requirements(),
+            )
+            self.assertEqual(
+                missing_state["reviews"]["requirements"]["verdict"], "BLOCK"
+            )
+            self.assertEqual(
+                missing_state["reviews"]["requirements"]["reason_code"],
+                "requirement_mismatch",
+            )
+            self.assertEqual(
+                missing_state["reviews"]["requirements"]["feedback_ids"], []
+            )
+
+    def test_requirements_mismatch_rejects_approved_ids_collisions_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+
+            prior_factory, prior_agent = self._factory(
+                repo, "BLOCK", "requirement_mismatch"
+            )
+            prior_agent.feedback_ids = ["REQ-001"]
+            prior_run = prior_factory.new_run()
+            self._seed_before(prior_factory, prior_run, "requirements")
+            first_state, _status, _public = self._run_blocked(
+                prior_factory,
+                prior_agent,
+                prior_run,
+                "requirements",
+                _requirements(("REQ-001",)),
+            )
+            self.assertEqual(
+                first_state["reviews"]["requirements"]["feedback_ids"], ["REQ-001"]
+            )
+
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                prior_factory.store.run_stage(
+                    prior_run,
+                    "requirements",
+                    lambda _state: _requirements(("REQ-002",)),
+                    lambda candidate, state: prior_factory._review(
+                        "requirements", candidate, state, prior_run
+                    ),
+                    retry_reason="review_feedback_applied",
+                )
+            history_state = prior_factory.store.load(prior_run)
+            history_review = history_state["reviews"]["requirements"]
+            self.assertEqual(history_state["stages"]["requirements"]["attempts"], 2)
+            self.assertEqual(history_review["verdict"], "BLOCK")
+            self.assertEqual(history_review["reason_code"], "requirement_mismatch")
+            self.assertEqual(history_review["feedback_ids"], [])
+            self.assertEqual(history_review["feedback_status"], "unidentified")
+            self.assertEqual(
+                prior_agent.data["requirements"]["prior_attempt_feedback"]["feedback_ids"],
+                ["REQ-001"],
+            )
+            self.assertEqual(
+                [
+                    item
+                    for item in prior_agent.data["requirements"]["feedback_registry"]
+                    if item["provenance"] == "candidate_requirement"
+                ],
+                [{"id": "REQ-002", "provenance": "candidate_requirement"}],
+            )
+
+            registry_cases = (
+                (
+                    "approved-only",
+                    ["REQ-001"],
+                    [
+                        {"id": "REQ-001", "provenance": "approved_requirement"},
+                        {"id": "REQ-002", "provenance": "candidate_requirement"},
+                    ],
+                    ("REQ-002",),
+                ),
+                (
+                    "mixed",
+                    ["REQ-002", "REQ-001"],
+                    [
+                        {"id": "REQ-001", "provenance": "approved_requirement"},
+                        {"id": "REQ-002", "provenance": "candidate_requirement"},
+                    ],
+                    ("REQ-002",),
+                ),
+                (
+                    "provenance-collision",
+                    ["REQ-002"],
+                    [
+                        {"id": "REQ-002", "provenance": "approved_requirement"},
+                        {"id": "REQ-002", "provenance": "candidate_requirement"},
+                    ],
+                    ("REQ-002",),
+                ),
+                (
+                    "duplicate-candidate-id",
+                    ["REQ-002"],
+                    [{"id": "REQ-002", "provenance": "candidate_requirement"}],
+                    ("REQ-002", "REQ-002"),
+                ),
+            )
+            for label, feedback_ids, registry, requirement_ids in registry_cases:
+                with self.subTest(case=label):
+                    factory, agent = self._factory(
+                        repo, "BLOCK", "requirement_mismatch"
+                    )
+                    agent.feedback_ids = feedback_ids
+                    run_id = factory.new_run()
+                    self._seed_before(factory, run_id, "requirements")
+                    with patch.object(
+                        workflow,
+                        "_review_feedback_registry",
+                        return_value=registry,
+                    ):
+                        state, _status, _public = self._run_blocked(
+                            factory,
+                            agent,
+                            run_id,
+                            "requirements",
+                            _requirements(requirement_ids),
+                        )
+                    review = state["reviews"]["requirements"]
+                    self.assertEqual(review["verdict"], "BLOCK")
+                    self.assertEqual(review["reason_code"], "requirement_mismatch")
+                    self.assertEqual(review["feedback_ids"], [])
+                    self.assertEqual(review["feedback_status"], "unidentified")
 
     def test_real_cli_status_shows_approved_mapping_before_verification(self) -> None:
         with tempfile.TemporaryDirectory() as td:

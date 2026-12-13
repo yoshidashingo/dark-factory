@@ -543,6 +543,136 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("private source excerpt", stdout)
         self.assertNotIn("private source line", stdout)
 
+    def test_real_cli_status_revision_context_is_read_only_and_repository_bound(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo_root = root / "source"
+            repo_root.mkdir()
+            (repo_root / "README.md").write_text("Local status fixture.\n", encoding="utf-8")
+
+            def git(target: Path, *args: str) -> str:
+                result = subprocess.run(
+                    ["git", "-C", str(target), *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    0,
+                    result.stderr.decode("utf-8", "replace"),
+                )
+                return result.stdout.decode("utf-8", "strict").strip()
+
+            git(repo_root, "init", "--initial-branch=main")
+            git(repo_root, "config", "user.email", "factory-tests@example.invalid")
+            git(repo_root, "config", "user.name", "Factory Tests")
+            git(repo_root, "add", "README.md")
+            git(repo_root, "commit", "-m", "status fixture base")
+
+            repo = Repository(repo_root)
+            factory = Factory(repo, FixtureReviewAgents(), recipe=None)
+            run_id = factory.new_run()
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.store.require_operator_approval(run_id, "report")
+            pinned_revision = repo.revision
+            before_state = factory.store.load(run_id)
+            self.assertEqual(before_state["approval_requirements"], ["report"])
+
+            def factory_builder(target_repo, _agents, recipe_value=None):
+                return Factory(target_repo, FixtureReviewAgents(), recipe_value)
+
+            def run_status(target: Path):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = cli.main(
+                        ["status", "--repo", str(target), "--run", run_id],
+                        factory_factory=factory_builder,
+                    )
+                return code, stdout.getvalue(), stderr.getvalue()
+
+            def factory_refs(target: Path) -> str:
+                return git(
+                    target,
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads/factory/",
+                )
+
+            refs_before = factory_refs(repo_root)
+            self.assertEqual(refs_before, "")
+
+            code, stdout, stderr = run_status(repo_root)
+            self.assertEqual(code, 0, stderr)
+            status = json.loads(stdout)["status"]
+            self.assertEqual(status["revision"], pinned_revision)
+            self.assertEqual(
+                status["revision_context"],
+                {
+                    "worktree_head": pinned_revision,
+                    "comparison": "same",
+                    "uncommitted_changes_included": False,
+                },
+            )
+            self.assertEqual(status["stop_gate"]["reason"], "issue_required")
+            self.assertEqual(status["issue"], None)
+            self.assertEqual(
+                status["stages"]["report"]["operator_approval"]["status"], "pending"
+            )
+
+            dirty_marker = "UNCOMMITTED_FIXTURE_ONLY"
+            (repo_root / "README.md").write_text(dirty_marker, encoding="utf-8")
+            code, dirty_stdout, stderr = run_status(repo_root)
+            self.assertEqual(code, 0, stderr)
+            dirty_status = json.loads(dirty_stdout)["status"]
+            self.assertEqual(dirty_status["revision_context"]["comparison"], "same")
+            self.assertFalse(dirty_status["revision_context"]["uncommitted_changes_included"])
+            self.assertNotIn(dirty_marker, dirty_stdout)
+            self.assertEqual(factory.store.load(run_id), before_state)
+            self.assertEqual(factory_refs(repo_root), refs_before)
+
+            (repo_root / "head-moved.txt").write_text("Committed fixture only.\n", encoding="utf-8")
+            git(repo_root, "add", "head-moved.txt")
+            git(repo_root, "commit", "-m", "move fixture HEAD")
+            moved_head = git(repo_root, "rev-parse", "HEAD")
+            self.assertNotEqual(moved_head, pinned_revision)
+            code, moved_stdout, stderr = run_status(repo_root)
+            self.assertEqual(code, 0, stderr)
+            moved_status = json.loads(moved_stdout)["status"]
+            self.assertEqual(moved_status["revision"], pinned_revision)
+            self.assertEqual(
+                moved_status["revision_context"],
+                {
+                    "worktree_head": moved_head,
+                    "comparison": "different",
+                    "uncommitted_changes_included": False,
+                },
+            )
+            self.assertEqual(moved_status["stop_gate"]["reason"], "issue_required")
+            self.assertEqual(factory.store.load(run_id), before_state)
+            self.assertEqual(factory_refs(repo_root), refs_before)
+
+            other_root = root / "other"
+            other_root.mkdir()
+            (other_root / "README.md").write_text("Separate repository.\n", encoding="utf-8")
+            git(other_root, "init", "--initial-branch=main")
+            git(other_root, "config", "user.email", "factory-tests@example.invalid")
+            git(other_root, "config", "user.name", "Factory Tests")
+            git(other_root, "add", "README.md")
+            git(other_root, "commit", "-m", "separate fixture")
+            other_state_dir = Repository(other_root).state_dir
+            self.assertFalse(other_state_dir.exists())
+            code, foreign_stdout, foreign_stderr = run_status(other_root)
+            self.assertEqual(code, 1)
+            self.assertEqual(foreign_stdout, "")
+            self.assertEqual(json.loads(foreign_stderr)["error"], "operation_failed")
+            self.assertFalse(other_state_dir.exists())
+            self.assertEqual(factory.store.load(run_id), before_state)
+            self.assertEqual(factory_refs(repo_root), refs_before)
+
     def test_graph_export_emits_stable_metadata_without_excerpts_or_evidence_text(self):
         cwd = Path.cwd()
         code, stdout, stderr = self.run_cli(
@@ -842,6 +972,19 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("factory ", projected["stop_gate"]["next_action"])
         self.assertNotIn("--", projected["stop_gate"]["next_action"])
 
+        unknown_revision = cli._safe_status(
+            {"revision": "a" * 40, "worktree_head": "not-an-object-id"}
+        )
+        self.assertEqual(unknown_revision["revision"], "a" * 40)
+        self.assertEqual(
+            unknown_revision["revision_context"],
+            {
+                "worktree_head": None,
+                "comparison": "unknown",
+                "uncommitted_changes_included": False,
+            },
+        )
+
         invalid = dict(valid_mapping)
         invalid["requirements"] = [
             {
@@ -891,8 +1034,10 @@ class CliTests(unittest.TestCase):
                     self.assertIn("--recover-from <RUN_ID>", result["stop_gate"]["next_action"])
                     self.assertIn("--allow-model-data", result["stop_gate"]["next_action"])
                 elif reason == "verification_retry_environment":
-                    self.assertIn("--run <RUN_ID>", result["stop_gate"]["next_action"])
-                    self.assertIn("--allow-model-data", result["stop_gate"]["next_action"])
+                    self.assertIn("attempt count and history are incomplete", result["stop_gate"]["next_action"])
+                    self.assertIn("do not retry this run", result["stop_gate"]["next_action"])
+                    self.assertNotIn("--run", result["stop_gate"]["next_action"])
+                    self.assertNotIn("--allow-model-data", result["stop_gate"]["next_action"])
 
         legacy_interrupted = cli._safe_status(
             {
@@ -905,7 +1050,12 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             legacy_interrupted["stop_gate"]["reason"], "verification_interrupted"
         )
-        self.assertIn("confirm the prior process has stopped", legacy_interrupted["stop_gate"]["next_action"])
+        self.assertIn("attempt count and history are incomplete", legacy_interrupted["stop_gate"]["next_action"])
+        self.assertIn("do not retry this run", legacy_interrupted["stop_gate"]["next_action"])
+        self.assertIn(
+            "confirm the prior process has stopped",
+            legacy_interrupted["stop_gate"]["next_action"].lower(),
+        )
         self.assertNotIn("--", legacy_interrupted["stop_gate"]["next_action"])
 
         legacy_failed = cli._safe_status(
@@ -917,7 +1067,80 @@ class CliTests(unittest.TestCase):
             }
         )
         self.assertEqual(legacy_failed["stop_gate"]["reason"], "stage_failed")
-        self.assertIn("correct the cause", legacy_failed["stop_gate"]["next_action"])
+        self.assertIn("attempt count and history are incomplete", legacy_failed["stop_gate"]["next_action"])
+        self.assertIn("do not retry this run", legacy_failed["stop_gate"]["next_action"])
+
+        retryable_verification = cli._safe_status(
+            {
+                "stop_gate": {
+                    "stage": "verify",
+                    "status": "failed",
+                    "reason": "verification_retry_environment",
+                },
+                "stages": {
+                    "verify": {
+                        "status": "failed",
+                        "attempts": 1,
+                        "history": [{"attempt": 1, "status": "failed"}],
+                    }
+                },
+            }
+        )
+        self.assertIn("--run <RUN_ID>", retryable_verification["stop_gate"]["next_action"])
+        self.assertIn("--allow-model-data", retryable_verification["stop_gate"]["next_action"])
+
+        retryable_interruption = cli._safe_status(
+            {
+                "stop_gate": {
+                    "stage": "implement",
+                    "status": "interrupted",
+                    "reason": "stage_interrupted",
+                },
+                "stages": {
+                    "implement": {
+                        "status": "interrupted",
+                        "attempts": 1,
+                        "history": [{"attempt": 1, "status": "interrupted"}],
+                    }
+                },
+            }
+        )
+        self.assertIn(
+            "confirm the prior process has stopped",
+            retryable_interruption["stop_gate"]["next_action"],
+        )
+
+        retryable_failure = cli._safe_status(
+            {
+                "stages": {
+                    "implement": {
+                        "status": "failed",
+                        "attempts": 1,
+                        "history": [{"attempt": 1, "status": "failed"}],
+                    }
+                }
+            }
+        )
+        self.assertIn("correct the cause", retryable_failure["stop_gate"]["next_action"])
+
+        limited_history = [
+            {"attempt": number, "status": "failed"}
+            for number in range(1, cli.MAX_STAGE_ATTEMPTS + 1)
+        ]
+        limited = cli._safe_status(
+            {
+                "stages": {
+                    "implement": {
+                        "status": "failed",
+                        "attempts": cli.MAX_STAGE_ATTEMPTS,
+                        "history": limited_history,
+                    }
+                }
+            }
+        )
+        self.assertIn("attempt limit", limited["stop_gate"]["next_action"])
+        self.assertIn("do not retry this stage in the current run", limited["stop_gate"]["next_action"])
+        self.assertNotIn("--run", limited["stop_gate"]["next_action"])
 
     def test_serve_emits_json_lifecycle_status(self):
         with patch("factory.cli.load_recipe", return_value={"version": 1}):

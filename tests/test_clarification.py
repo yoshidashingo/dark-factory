@@ -45,10 +45,12 @@ class ClarificationAgents:
         mode: str = "two_questions",
         block_requirements_once: bool = False,
         clarification_review_mode: str = "pass",
+        option_id_override: str | None = None,
     ):
         self.mode = mode
         self.block_requirements_once = block_requirements_once
         self.clarification_review_mode = clarification_review_mode
+        self.option_id_override = option_id_override
         self.requirements_workers = 0
         self.requirements_reviews = 0
         self.clarification_reviews = 0
@@ -267,6 +269,8 @@ class ClarificationAgents:
                         },
                     ],
                 }
+                if self.option_id_override is not None:
+                    question["options"][0]["id"] = self.option_id_override
                 return (self._requirements_response([question]), metadata)
             return (self._requirements_response([]), metadata)
         if stage == "spec":
@@ -419,6 +423,19 @@ class ClarificationCLITests(unittest.TestCase):
         self.assertEqual(state["stages"]["requirements"]["attempts"], 0)
         self.assertEqual(state["stages"]["requirements"]["history"], [])
         self.assertEqual(state["clarification"]["status"], "pending")
+
+        requirements_call = next(
+            item
+            for item in self.agents.calls
+            if item["stage"] == "requirements" and item["role"] == "worker"
+        )
+        instructions = requirements_call["instructions"]
+        self.assertIn("Option IDs must use the lowercase", instructions)
+        self.assertIn("IDs must be unique within each question", instructions)
+        self.assertIn(
+            "recommended_option_id must exactly match one listed option id", instructions
+        )
+        self.assertIn("evidence IDs already issued in clarification_evidence", instructions)
 
         shown_code, shown_text, _ = self.command(
             ["clarify", "show", "--repo", str(self.repo_root), "--run", run_id]
@@ -603,6 +620,54 @@ class ClarificationCLITests(unittest.TestCase):
         self.assertEqual(failed["stages"]["requirements"]["attempts"], 1)
         self.assertNotIn("clarification", failed)
         self.assertNotIn("evc-", bad_stderr)
+
+    def test_malformed_option_ids_fail_before_review_or_persistence(self):
+        for option_id in ("OPTION-A", "a" * 17, "a\n", "a/b", "éclair"):
+            with self.subTest(option_id=option_id):
+                self.agents = ClarificationAgents(option_id_override=option_id)
+                code, _payload, stderr = self.start(through="requirements", events=False)
+                self.assertEqual(code, 1)
+                failure = json.loads(stderr)
+                saved = self.factories[-1].store.load(failure["run_id"])
+                self.assertNotIn("clarification", saved)
+                self.assertEqual(saved["stages"]["requirements"]["status"], "failed")
+                self.assertFalse(
+                    any(
+                        item["role"] == "reviewer"
+                        and "question_review_required" in item["data"]
+                        for item in self.agents.calls
+                    )
+                )
+
+    def test_option_ids_are_unique_and_recommendation_must_match_exactly(self):
+        evidence_id = "evc-" + "a" * 32
+        question = self.agents._behavior_question(evidence_id)
+        valid = clarification.validate_question(question, {evidence_id})
+        option_ids = {item["id"] for item in valid["options"]}
+        self.assertEqual(valid["evidence_ids"], [evidence_id])
+        self.assertNotIn(evidence_id, option_ids)
+
+        with self.assertRaises(clarification.ClarificationError):
+            clarification.validate_question(
+                {**question, "evidence_ids": [question["options"][0]["id"]]},
+                {evidence_id},
+            )
+
+        duplicate_options = {
+            **question,
+            "options": [
+                question["options"][0],
+                {**question["options"][1], "id": question["options"][0]["id"]},
+            ],
+        }
+        with self.assertRaises(clarification.ClarificationError):
+            clarification.validate_question(duplicate_options, {evidence_id})
+
+        with self.assertRaises(clarification.ClarificationError):
+            clarification.validate_question(
+                {**question, "recommended_option_id": "other"},
+                {evidence_id},
+            )
 
     def test_unapproved_or_same_session_question_review_never_saves_a_question(self):
         for mode in ("block_question", "reuse_worker_session"):

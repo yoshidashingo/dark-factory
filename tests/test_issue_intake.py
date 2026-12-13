@@ -126,6 +126,203 @@ class IssueIntakeTests(unittest.TestCase):
         self.assertEqual(mismatched["status"], "provisional")
         self.assertFalse(mismatched["review_match"])
 
+    def test_dependency_contract_requires_exact_canonical_ids_and_pinned_evidence(self):
+        worker_instructions = issue_intake._decision_instructions("worker")
+        reviewer_instructions = issue_intake._decision_instructions("reviewer")
+        schema_description = issue_intake._DECISION_SCHEMA["properties"]["dependencies"]["description"]
+        self.assertIn("dependencies to []", worker_instructions)
+        self.assertIn("selected input is insufficient or truncated, choose hold", worker_instructions)
+        self.assertIn("same spelling and letter case", schema_description)
+        self.assertIn("BLOCK adoption", reviewer_instructions)
+        self.assertIn("Do not join body segments", reviewer_instructions)
+
+        issue = self.issue("A prerequisite is other/repo#72.")
+        agent = FixtureAgents(
+            [decision("adopt", dependency="other/repo#72")],
+            [review("adopt")],
+        )
+        result = triage_issue(issue, agent)
+        self.assertEqual(result["dependencies"], ["other/repo#72"])
+        self.assertEqual(
+            agent.calls[1][2]["worker_decision"]["dependencies"],
+            ["other/repo#72"],
+        )
+
+        mixed_case_issue = self.issue("The prerequisite is Other/Repo#73.")
+        mixed_case_agent = FixtureAgents(
+            [decision("adopt", dependency="Other/Repo#73")],
+            [review("adopt")],
+        )
+        mixed_case_result = triage_issue(mixed_case_issue, mixed_case_agent)
+        self.assertEqual(mixed_case_result["dependencies"], ["other/repo#73"])
+        self.assertEqual(
+            mixed_case_agent.calls[1][2]["worker_decision"]["dependencies"],
+            ["Other/Repo#73"],
+        )
+        case_mismatch = FixtureAgents(
+            [decision("adopt", dependency="other/repo#73")],
+            [review("adopt")],
+        )
+        with self.assertRaisesRegex(IssueIntakeError, "literal support"):
+            triage_issue(mixed_case_issue, case_mismatch)
+
+        store = IssueIntakeStore(self.base / "state-mixed-case")
+        saved_case = triage_and_record(
+            store,
+            "8" * 32,
+            mixed_case_issue,
+            FixtureAgents(
+                [decision("adopt", dependency="Other/Repo#73")],
+                [review("adopt")],
+            ),
+        )
+        self.assertEqual(saved_case["dependencies"], ["other/repo#73"])
+        self.assertTrue(
+            store.implementation_gate(
+                "8" * 32,
+                canonical_sha256(mixed_case_issue),
+            )["allowed"]
+        )
+
+    def test_dependency_evidence_is_checked_separately_in_title_body_and_selected_comment(self):
+        timestamp = "2026-12-12T01:02:03Z"
+        for location in ("title", "body", "comment"):
+            with self.subTest(location=location):
+                title = "Issue intake fixture other/repo#72" if location == "title" else "Issue intake fixture"
+                body = "A prerequisite is other/repo#72." if location == "body" else "No dependency is named here."
+                issue = self.issue(body, title=title)
+                comments = None
+                if location == "comment":
+                    comments = validate_comment_bundle(
+                        issue,
+                        {
+                            "issue_url": issue["url"],
+                            "retrieved_at": timestamp,
+                            "selected_ids": [91],
+                            "comments": [
+                                {
+                                    "id": 91,
+                                    "issue_url": issue["url"],
+                                    "html_url": issue["url"] + "#issuecomment-91",
+                                    "created_at": timestamp,
+                                    "updated_at": timestamp,
+                                    "body": "The prerequisite is other/repo#72.",
+                                }
+                            ],
+                        },
+                        selected_ids=[91],
+                    )
+                agent = FixtureAgents(
+                    [decision("adopt", dependency="other/repo#72")],
+                    [review("adopt")],
+                )
+                result = triage_issue(issue, agent, comments=comments)
+                self.assertEqual(result["status"], "reviewed")
+                self.assertEqual(result["dependencies"], ["other/repo#72"])
+
+    def test_dependency_must_not_be_joined_across_body_segments_or_cut_selection_edges(self):
+        dependency = "other/repo#12"
+        body = "x" * 5_000 + dependency + "3" + "y" * 8_000
+        issue = self.issue(body)
+        first_fragment_start = 5_000
+        truncated_number_end = first_fragment_start + len(dependency)
+        agent = FixtureAgents(
+            [decision("adopt", dependency=dependency)],
+            [review("adopt")],
+        )
+        with self.assertRaisesRegex(IssueIntakeError, "literal support"):
+            triage_issue(
+                issue,
+                agent,
+                body_ranges=[(first_fragment_start, truncated_number_end)],
+            )
+        self.assertEqual([call[1] for call in agent.calls], ["worker"])
+
+        left_cut_body = "x" * 5_000 + "xother/repo#72" + "y" * 8_000
+        left_cut_issue = self.issue(left_cut_body)
+        left_cut_agent = FixtureAgents(
+            [decision("adopt", dependency="other/repo#72")],
+            [review("adopt")],
+        )
+        left_cut_start = 5_001
+        left_cut_end = left_cut_start + len("other/repo#72")
+        with self.assertRaisesRegex(IssueIntakeError, "literal support"):
+            triage_issue(
+                left_cut_issue,
+                left_cut_agent,
+                body_ranges=[(left_cut_start, left_cut_end)],
+            )
+        self.assertEqual([call[1] for call in left_cut_agent.calls], ["worker"])
+
+        split_body = "x" * 5_000 + "other/repo#" + "y" * 6_989 + "12" + "z" * 2
+        split_issue = self.issue(split_body)
+        split_agent = FixtureAgents(
+            [decision("adopt", dependency="other/repo#12")],
+            [review("adopt")],
+        )
+        with self.assertRaisesRegex(IssueIntakeError, "literal support"):
+            triage_issue(
+                split_issue,
+                split_agent,
+                body_ranges=[(5_000, 5_011), (12_000, 12_002)],
+            )
+        self.assertEqual([call[1] for call in split_agent.calls], ["worker"])
+
+    def test_dependency_in_rationale_path_or_url_does_not_supply_evidence(self):
+        unsupported_texts = (
+            "See /other/repo#72, path\\other/repo#72, and https://example.invalid/?ref=other/repo#72.",
+            "mailto:other/repo#72",
+            "custom+scheme:other/repo#72",
+        )
+        for text in unsupported_texts:
+            with self.subTest(text=text):
+                issue = self.issue(text)
+                agent = FixtureAgents(
+                    [decision("adopt", dependency="other/repo#72")],
+                    [review("adopt")],
+                )
+                agent.decisions[0]["rationale"] = "The dependency is other/repo#72."
+                with self.assertRaisesRegex(IssueIntakeError, "literal support"):
+                    triage_issue(issue, agent)
+                self.assertEqual([call[1] for call in agent.calls], ["worker"])
+
+    def test_dependency_in_normal_prose_remains_evidence_after_uri_filtering(self):
+        for text in (
+            "Depends on: other/repo#72",
+            "この作業は other/repo#72 に依存します。",
+        ):
+            with self.subTest(text=text):
+                issue = self.issue(text)
+                agent = FixtureAgents(
+                    [decision("adopt", dependency="other/repo#72")],
+                    [review("adopt")],
+                )
+                result = triage_issue(issue, agent)
+                self.assertEqual(result["status"], "reviewed")
+                self.assertEqual(result["dependencies"], ["other/repo#72"])
+
+    def test_malformed_or_unpinned_worker_dependency_never_records_or_opens_gate(self):
+        issue = self.issue()
+        issue_sha = canonical_sha256(issue)
+        for dependency in ("other#72", "other/repo#072", "other/repo#72"):
+            with self.subTest(dependency=dependency):
+                store = IssueIntakeStore(self.base / f"state-{dependency.replace('/', '-')}")
+                agent = FixtureAgents(
+                    [decision("adopt", dependency=dependency)],
+                    [review("adopt")],
+                )
+                with patch.object(
+                    issue_intake.subprocess,
+                    "run",
+                    side_effect=AssertionError("dependency validation must not query externally"),
+                ):
+                    with self.assertRaises(IssueIntakeError):
+                        triage_and_record(store, "7" * 32, issue, agent)
+                history = store.decision_history("7" * 32, issue_sha)
+                self.assertEqual(history["decisions"], [])
+                self.assertFalse(store.implementation_gate("7" * 32, issue_sha)["allowed"])
+                self.assertEqual([call[1] for call in agent.calls], ["worker"])
+
     def test_same_session_is_not_an_independent_review(self):
         agent = FixtureAgents(
             [decision("adopt")],
