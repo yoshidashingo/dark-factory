@@ -1750,6 +1750,58 @@ class WorkflowTests(unittest.TestCase):
             "",
         )
 
+    def test_preview_timeout_auto_retry_removes_the_timed_out_snapshot(self):
+        class TimeoutPreviewReviewOnce(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.preview_review_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if (
+                    stage == "preview"
+                    and role == "reviewer"
+                    and inner_self.preview_review_timeouts == 0
+                ):
+                    inner_self.preview_review_timeouts += 1
+                    raise AgentTimeoutError("synthetic preview review timeout")
+                return super(TimeoutPreviewReviewOnce, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agent = TimeoutPreviewReviewOnce()
+        factory = Factory(self.repo, agent, recipe())
+        run_id = factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
+            for stage in ("requirements", "spec", "implement"):
+                factory.run_stage(run_id, stage)
+            parent = factory._snapshot_parent(run_id)
+            FakeDeployment.instances = []
+            with patch("factory.workflow.preview.deployment", FakeDeployment):
+                artifact = factory.run_stage(run_id, "preview")
+            self.assertEqual(agent.preview_review_timeouts, 1)
+            remaining = sorted(path.name for path in parent.glob("snapshot-*"))
+            self.assertEqual(remaining, [Path(artifact["snapshot_path"]).name])
+            self.assertTrue(remaining[0].startswith("snapshot-2-"))
+            state = factory.store.load(run_id)
+            self.assertEqual(
+                [item["status"] for item in state["stages"]["preview"]["history"]],
+                ["failed", "passed"],
+            )
+            self.assertEqual(
+                state["stages"]["preview"]["history"][0]["failure_class"], "model_timeout"
+            )
+            self.assertEqual(
+                factory._snapshot_residue_status(run_id, state)["orphaned"], 0
+            )
+            self.assertEqual(
+                self.git_text("rev-parse", f"refs/heads/factory/{run_id}"),
+                artifact["commit"],
+            )
+
     def test_missing_recipe_category_stops_before_branch_or_deploy(self):
         incomplete = Factory(self.repo, FixtureAgents(), recipe(include_red_team=False))
         run_id = incomplete.new_run()
