@@ -3426,6 +3426,13 @@ class Factory:
                         and 1 <= retry_attempt < MAX_STAGE_ATTEMPTS
                     ):
                         runtime_records.clear()
+                        # The next attempt exports its own snapshot and would
+                        # overwrite this entry, so remove the timed-out one now.
+                        # The candidate ref stays: recreating it with the same
+                        # content is idempotent, and outer cleanup still owns it.
+                        stale_snapshot = self._candidate_snapshots.pop(run_id, None)
+                        if stale_snapshot is not None:
+                            self._remove_candidate_snapshot(stale_snapshot)
                         expected_timeout_attempt = retry_attempt
                         continue
                     raise

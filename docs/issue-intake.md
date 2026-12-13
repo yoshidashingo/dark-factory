@@ -16,7 +16,7 @@ Resume through a later stage. Before `requirements`, the CLI records the worker 
 factory start --repo <REPO> --run <RUN_ID> --through <STAGE> --allow-model-data
 ```
 
-`factory stage implement --repo <REPO> --run <RUN_ID> --allow-model-data` also checks the same decision before it starts the implementation stage. The Python workflow API enforces the same gate before the producer or worker can create edits.
+`factory stage requirements` and `factory stage implement --repo <REPO> --run <RUN_ID> --allow-model-data` check the same decision before they start their stage, so running a stage directly does not bypass triage. Resuming requirements after a saved clarification reuses the decision that preceded the question. The Python workflow API enforces the same gate before the producer or worker can create edits.
 
 ## Long issue bodies
 

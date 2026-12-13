@@ -407,6 +407,64 @@ class CliTests(unittest.TestCase):
             ["analyze", "graph"],
         )
 
+    def _bound_run_for_direct_stage(self):
+        run_id = self.factory.new_run()
+        self.factory.bind_issue(run_id, "example/repo#9")
+        self.factory.calls.clear()
+        return run_id
+
+    def test_direct_requirements_stage_triages_before_running(self):
+        run_id = self._bound_run_for_direct_stage()
+        code, stdout, stderr = self.run_cli(
+            ["stage", "requirements", "--repo", ".", "--run", run_id, "--allow-model-data"]
+        )
+        self.assertEqual(code, 0, stderr)
+        calls = [call[0] for call in self.factory.calls]
+        self.assertIn("triage_issue_intake", calls)
+        self.assertLess(calls.index("triage_issue_intake"), calls.index("run_stage"))
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["requirements"],
+        )
+        self.assertNotIn("untrusted issue body", stdout)
+
+    def test_direct_requirements_stage_does_not_run_after_hold_or_reject(self):
+        for decision, state in (
+            ("hold", "paused_for_issue_decision"),
+            ("reject", "paused_for_issue_decision"),
+        ):
+            with self.subTest(decision=decision):
+                self.factory.triage_decision = decision
+                run_id = self._bound_run_for_direct_stage()
+                code, stdout, stderr = self.run_cli(
+                    ["stage", "requirements", "--repo", ".", "--run", run_id, "--allow-model-data"]
+                )
+                self.assertEqual(code, 0, stderr)
+                output = json.loads(stdout)
+                self.assertEqual(output["state"], state)
+                self.assertEqual(output["issue_intake"]["decision"], decision)
+                self.assertNotIn(
+                    "run_stage", [call[0] for call in self.factory.calls]
+                )
+
+    def test_direct_requirements_stage_resumes_saved_clarification_without_triage(self):
+        run_id = self._bound_run_for_direct_stage()
+        with patch.object(
+            cli.Store,
+            "load",
+            return_value={"clarification": {"status": "answered"}},
+        ):
+            code, _stdout, stderr = self.run_cli(
+                ["stage", "requirements", "--repo", ".", "--run", run_id, "--allow-model-data"]
+            )
+        self.assertEqual(code, 0, stderr)
+        calls = [call[0] for call in self.factory.calls]
+        self.assertNotIn("triage_issue_intake", calls)
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["requirements"],
+        )
+
     def test_start_reports_long_issue_body_choice_before_triage(self):
         self.factory.issue_body = "x" * (issue_intake.MAX_SELECTED_BODY_CHARS + 500)
         with patch("factory.cli._preflight_issue"):
