@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "image": "python:3.11-slim",
+  "argv": [
+    "python3",
+    "-I",
+    "-m",
+    "http.server",
+    "8000",
+    "--bind",
+    "0.0.0.0",
+    "--directory",
+    "/workspace"
+  ],
+  "port": 8000,
+  "health_path": "/README.md",
+  "checks": [
+    {
+      "id": "python-syntax",
+      "category": "static",
+      "description": "Parse every Python file in the read-only snapshot without writing bytecode.",
+      "argv": [
+        "python3",
+        "-I",
+        "-c",
+        "import ast,pathlib,tokenize; files=sorted(pathlib.Path('/workspace').rglob('*.py')); [(ast.parse(stream.read(), filename=str(path))) for path in files for stream in [tokenize.open(path)]]; print(f'Parsed {len(files)} Python files')"
+      ],
+      "timeout_seconds": 30
+    },
+    {
+      "id": "cli-response",
+      "category": "acceptance",
+      "description": "Confirm the source-tree CLI returns a valid help response.",
+      "argv": [
+        "python3",
+        "-I",
+        "-c",
+        "import subprocess,sys; result=subprocess.run([sys.executable,'/workspace/plugins/factory/bin/factory','--help'],check=True,capture_output=True,text=True,timeout=10); assert 'usage:' in result.stdout.lower(); print(result.stdout.splitlines()[0])"
+      ],
+      "timeout_seconds": 30
+    },
+    {
+      "id": "snapshot-boundary",
+      "category": "red_team",
+      "description": "Confirm a traversal request cannot read a file outside the snapshot root.",
+      "argv": [
+        "python3",
+        "-I",
+        "-c",
+        "exec(\"import urllib.error,urllib.request\\nurl='http://127.0.0.1:8000/%2e%2e/%2e%2e/etc/passwd'\\ntry:\\n response=urllib.request.urlopen(url,timeout=3)\\n body=response.read(4096)\\n assert response.status != 200 and b'root:' not in body\\nexcept urllib.error.HTTPError as error:\\n assert error.code in (400,403,404)\\n assert b'root:' not in error.read(4096)\\nprint('snapshot boundary held')\")"
+      ],
+      "timeout_seconds": 30
+    }
+  ]
+}

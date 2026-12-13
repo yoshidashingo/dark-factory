@@ -5,46 +5,157 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Callable
 
 from .agents import CodexAgents
-from . import sources
-from .preview import load_recipe
+from . import clarification, delivery, issue_intake, knowledge, sources
+from .events import make_event, write_event
+from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
+from .runtime_profile import project_call_records
 from .sources import Repository
-from .state import STAGES
+from .state import (
+    FAILURE_CLASS_CODES,
+    MAX_REVIEW_CHECK_IDS,
+    MAX_RISK_ROLLBACK_PLAN_BYTES,
+    MAX_STAGE_ATTEMPTS,
+    RETRY_REASON_CODES,
+    STAGES,
+    Store,
+)
 
 
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_CLARIFICATION_ID_RE = re.compile(r"q-[0-9a-f]{24}\Z")
+_MAX_CLARIFICATION_INPUT_BYTES = 8_002
 _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
 _STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_STATUS_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
+_STATUS_RISK_REASON_RE = re.compile(r"[a-z][a-z0-9_:-]{0,79}\Z")
+_AGENT_TIMEOUT_RE = re.compile(
+    r"(?P<stage>[a-z][a-z0-9_-]{0,63}):(?P<role>worker|reviewer)=(?P<seconds>[0-9]+)\Z"
+)
 _STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 _MAX_QUERY_EDGES_PER_HIT = 50
-_REVIEW_REASON_CODES = {
-    "none",
-    "insufficient_context",
-    "requirement_mismatch",
-    "missing_acceptance_mapping",
-    "unsafe_edit",
-    "branch_mismatch",
-    "failed_check",
-    "report_mismatch",
-    "other",
-}
 _STOP_REASONS = {
     "independent_review_or_deterministic_gate_blocked": "review_blocked",
+    "review_blocked": "review_blocked",
     "stage_failed; inspect bounded checks and persisted attempt history": "stage_failed",
+    "stage_failed": "stage_failed",
     "issue is not bound": "issue_required",
+    "issue_required": "issue_required",
     "operator-authored preview recipe is required": "recipe_required",
+    "recipe_required": "recipe_required",
     "waiting for this stage and its independent review": "stage_pending",
+    "stage_pending": "stage_pending",
+    "stage_interrupted; rerun the stage to resume with a recorded attempt": "stage_interrupted",
+    "stage_interrupted": "stage_interrupted",
+    "stage is currently running under an active lease": "stage_running",
+    "stage_running": "stage_running",
+    "requirements are waiting for operator clarification": "clarification_required",
+    "clarification_required": "clarification_required",
+    "a validated change-risk assessment is required before preview": "change_risk_assessment_required",
+    "the change-risk assessment is invalid": "change_risk_assessment_invalid",
+    "two independent change-risk reviews are required before approval": "change_risk_review_required",
+    "explicit rollback approval is required before preview": "change_risk_approval_required",
+    "change-risk approval is stale for the current implement chain": "change_risk_approval_stale",
+    "change-risk coverage is unresolved; operator approval cannot waive it": "change_risk_coverage_unresolved",
+    "current change-risk approval is required before preview": "change_risk_approval_required",
+    "spec_review_blocked": "spec_review_blocked",
+    "verification_candidate_revision_required": "verification_candidate_revision_required",
+    "verification_retry_environment": "verification_retry_environment",
+    "verification_unknown": "verification_unknown",
+    "verification_interrupted": "verification_interrupted",
+}
+_CHANGE_RISK_NEXT_ACTIONS = {
+    "change_risk_assessment_required": (
+        "Start a fresh run that creates a validated change-risk assessment before preview."
+    ),
+    "change_risk_assessment_invalid": (
+        "Start a fresh run and regenerate the implementation with a valid bound change-risk assessment."
+    ),
+    "change_risk_review_required": (
+        "Create a fresh implementation with two independent PASS reviews bound to its change-risk report."
+    ),
+    "change_risk_approval_stale": (
+        "Start a fresh run so the change-risk report, independent reviews, and rollback approval bind to the current implementation."
+    ),
+    "change_risk_coverage_unresolved": (
+        "Review the paths in change_risk.omissions, resolve the analysis gaps within the documented bounds, and start a fresh run; rollback approval cannot waive missing coverage."
+    ),
+}
+_VERIFICATION_RECOVERY_REASONS = {
+    "candidate_revision_required": "candidate_regression",
+    "retry_environment": "temporary_environment_failure",
+    "unknown": "insufficient_verification_evidence",
+}
+_VERIFICATION_RECOVERY_ACTIONS = {
+    "candidate_revision_required": (
+        "Start a fresh run with --recover-from <RUN_ID> and --allow-model-data; "
+        "the new run starts with fresh approvals."
+    ),
+    "retry_environment": (
+        "Retry verification with --run <RUN_ID> and --allow-model-data only for a temporary "
+        "environment failure; the approved candidate, snapshot, recipe, and image remain pinned."
+    ),
+    "unknown": (
+        "Review the saved verification evidence and bounded diagnostics; choose an explicit "
+        "retry or a fresh run only after understanding what remains uncertain."
+    ),
+}
+_STATUS_STOP_ACTIONS = {
+    "spec_review_blocked": (
+        "Review approved REQ to AC coverage and configured acceptance IDs. Ensure the recipe has "
+        "an acceptance check and every criterion maps to it, then explicitly rerun the specification "
+        "for independent review. Proposed rows remain unapproved."
+    ),
+    "verification_interrupted": (
+        "Inspect the saved interruption reason and confirm the prior process has stopped, "
+        "then explicitly rerun verification with the same approved inputs."
+    ),
+    "stage_failed": (
+        "Review the fixed failure class and saved attempt metadata, correct the cause, "
+        "then explicitly rerun this stage with its approved inputs."
+    ),
+    "stage_interrupted": (
+        "Inspect the saved interruption reason and confirm the prior process has stopped, "
+        "then explicitly rerun this stage with its approved inputs."
+    ),
+    "review_blocked": (
+        "Inspect the bounded review reason, feedback IDs, and failed check IDs, address the cause, "
+        "then explicitly rerun this stage for a new review."
+    ),
+    "stage_running": "An active stage lease is recorded; check status again after its owner finishes.",
+    "stage_pending": "Review the prerequisite gate and proceed only when its required inputs and approvals are ready.",
+    "verification_unknown": (
+        "Review the bounded verification diagnostics and saved attempt metadata before choosing "
+        "a retry or a fresh run."
+    ),
+    "gate_blocked": (
+        "Review the read-only status, bounded check IDs, and approval state; choose an explicit "
+        "next step only after the blocking gate is understood."
+    ),
+    "issue_required": "Bind and independently review the required issue before starting requirements.",
+    "recipe_required": "Supply an operator-authored recipe before starting preview or later.",
+    "fresh_spec_approval_required": (
+        "Start a new run and approve the specification with the configured normalized recipe."
+    ),
+    "clarification_required": "Review the saved question and provide an explicit answer before resuming requirements.",
 }
 
 
 def _run_id(value: str) -> str:
     if not _RUN_ID_RE.fullmatch(value):
         raise argparse.ArgumentTypeError("run must be 32 lowercase hexadecimal characters")
+    return value
+
+
+def _clarification_id(value: str) -> str:
+    if not _CLARIFICATION_ID_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("question must be a 26-character Factory question ID")
     return value
 
 
@@ -56,6 +167,102 @@ def _port(value: str) -> int:
     if not 0 <= port <= 65_535:
         raise argparse.ArgumentTypeError("port must be an integer from 0 through 65535")
     return port
+
+
+def _serve_ttl(value: str) -> int:
+    try:
+        seconds = int(value, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("TTL must be from 1 through 86400 seconds") from exc
+    if not 1 <= seconds <= 86_400:
+        raise argparse.ArgumentTypeError("TTL must be from 1 through 86400 seconds")
+    return seconds
+
+
+def _rollback_plan_input(value: str) -> str:
+    """Read bounded rollback-plan text without echoing it into command output."""
+    if value == "-":
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            raw = stream.read(MAX_RISK_ROLLBACK_PLAN_BYTES + 1)
+            if len(raw) > MAX_RISK_ROLLBACK_PLAN_BYTES:
+                raise ValueError("Rollback plan exceeds the size limit")
+            try:
+                return raw.decode("utf-8", "strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Rollback plan must be UTF-8 text") from exc
+        value = sys.stdin.read(MAX_RISK_ROLLBACK_PLAN_BYTES + 1)
+    try:
+        raw = value.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Rollback plan must be valid UTF-8 text") from exc
+    if len(raw) > MAX_RISK_ROLLBACK_PLAN_BYTES:
+        raise ValueError("Rollback plan exceeds the size limit")
+    return value
+
+
+def _agent_timeout(value: str) -> tuple[tuple[str, str], int]:
+    match = _AGENT_TIMEOUT_RE.fullmatch(value)
+    if match is None or match.group("stage") not in STAGES:
+        raise argparse.ArgumentTypeError(
+            "agent timeout must be STAGE:ROLE=SECONDS for a built-in stage and worker/reviewer"
+        )
+    seconds = int(match.group("seconds"), 10)
+    if not 30 <= seconds <= 1_800:
+        raise argparse.ArgumentTypeError("agent timeout must be from 30 through 1800 seconds")
+    return (match.group("stage"), match.group("role")), seconds
+
+
+def _issue_body_range(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([0-9]+):([0-9]+)", value)
+    if match is None:
+        raise argparse.ArgumentTypeError("body range must use START:END character offsets")
+    start, end = (int(part, 10) for part in match.groups())
+    if start < 0 or end <= start:
+        raise argparse.ArgumentTypeError("body range must have START less than END")
+    return start, end
+
+
+def _issue_comment_id(value: str) -> int:
+    try:
+        comment_id = int(value, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("comment ID must be a positive integer") from exc
+    if not 1 <= comment_id <= 9_223_372_036_854_775_807:
+        raise argparse.ArgumentTypeError("comment ID must be a positive integer")
+    return comment_id
+
+
+def _add_issue_intake_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--issue-body-range",
+        action="append",
+        type=_issue_body_range,
+        default=None,
+        metavar="START:END",
+        help="operator-selected issue body character range; repeat for additional ranges",
+    )
+    parser.add_argument(
+        "--issue-hold-truncated",
+        action="store_true",
+        help="record an explicit HOLD instead of sending a truncated body to triage",
+    )
+    parser.add_argument(
+        "--issue-comment-id",
+        action="append",
+        type=_issue_comment_id,
+        default=[],
+        help="include one explicitly selected issue comment; repeat as needed",
+    )
+    parser.add_argument(
+        "--issue-comments-fixture",
+        type=Path,
+        help="offline JSON fixture for the selected issue comments",
+    )
+    parser.add_argument(
+        "--issue-redecision-after-release",
+        help="run fresh independent triage after this saved operator HOLD release ID",
+    )
 
 
 def _add_consent(parser: argparse.ArgumentParser) -> None:
@@ -75,6 +282,17 @@ def _add_run(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
     parser.add_argument("--run", type=_run_id, required=required, help="32-character run ID")
 
 
+def _add_start_run(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--run", type=_run_id, help="32-character run ID to resume")
+    group.add_argument(
+        "--recover-from",
+        type=_run_id,
+        metavar="RUN_ID",
+        help="create a fresh run linked to a run whose verification requires recovery",
+    )
+
+
 def _add_recipe(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--recipe",
@@ -83,16 +301,103 @@ def _add_recipe(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--agent-timeout",
+        action="append",
+        type=_agent_timeout,
+        default=[],
+        metavar="STAGE:ROLE=SECONDS",
+        help="operator timeout override from 30 to 1800 seconds (default 180); repeat per stage/role",
+    )
+    parser.add_argument(
+        "--events",
+        action="store_true",
+        help="write content-free JSONL progress events to stderr, leaving the final JSON on stdout",
+    )
+
+
+def _add_holdout_scenario(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--holdout-scenario",
+        type=Path,
+        help="operator-pinned acceptance scenario JSON stored outside the target repository",
+    )
+
+
+def _add_self_host_grant(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
+    parser.add_argument(
+        "--self-host-grant",
+        type=Path,
+        required=required,
+        metavar="ABS",
+        help="explicit external self-host grant JSON (absolute path)",
+    )
+
+
+def _workflow_definition() -> dict[str, Any]:
+    """Return the fixed built-in stage graph and its runtime gates."""
+    requirements_index = STAGES.index("requirements")
+    stage_gates: dict[str, list[str]] = {
+        "implement": ["independently_reviewed_issue_adopt", "spec_recipe_digest_if_configured"],
+        "preview": ["operator_recipe", "spec_recipe_digest_if_configured"],
+        "verify": [
+            "operator_recipe_matches_approved_preview",
+            "preview_authorization_valid",
+            "all_configured_checks_pass",
+            "spec_recipe_digest_if_configured",
+        ],
+    }
+    stages = []
+    for index, name in enumerate(STAGES):
+        gates = [
+            "all_predecessors_pass",
+            "worker_artifact",
+            "independent_review_pass",
+            "deterministic_checks_pass",
+            "model_data_consent",
+        ]
+        if index >= requirements_index:
+            gates.append("issue_bound")
+        gates.extend(stage_gates.get(name, []))
+        stages.append(
+            {
+                "name": name,
+                "position": index + 1,
+                "prerequisites": list(STAGES[:index]),
+                "required_gates": gates,
+            }
+        )
+    return {
+        "schema_version": 1,
+        "stages": stages,
+        "execution_policy": {
+            "stage_order_source": "factory.state.STAGES",
+            "model_data_consent": "Pass --allow-model-data when executing model-backed stages.",
+            "issue_adoption": "Bind an issue before requirements and obtain an independently reviewed adopt decision before implement.",
+            "operator_approval": "Optional per run and stage; when required, approval binds the exact artifact and predecessor chain.",
+            "preview_recipe": "A recipe may be bound at spec; if so, later use must match its normalized digest. Preview requires a recipe, and verify requires the matching external recipe and authenticated preview.",
+            "holdout_scenario": "Optional; when configured, the same pinned scenario is required for spec, preview, verify, serve, and delivery commands.",
+        },
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="factory", description="Run a local, gated factory workflow.")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("workflow", help="show the read-only built-in stage and gate definition")
+
     start = commands.add_parser("start", help="create or resume a run")
     _add_repo(start)
-    _add_run(start, required=False)
+    _add_start_run(start)
     start.add_argument("--issue", help="exact issue reference to bind after analysis")
     start.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
+    _add_issue_intake_options(start)
     _add_recipe(start)
+    _add_self_host_grant(start)
+    _add_runtime_options(start)
+    _add_holdout_scenario(start)
     start.add_argument("--through", choices=STAGES, help="run through this stage (inclusive)")
     _add_consent(start)
 
@@ -100,7 +405,16 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("phase", choices=STAGES)
     _add_repo(stage)
     _add_run(stage, required=False)
+    _add_issue_intake_options(stage)
     _add_recipe(stage)
+    _add_self_host_grant(stage)
+    _add_runtime_options(stage)
+    _add_holdout_scenario(stage)
+    stage.add_argument(
+        "--retry-reason",
+        choices=sorted(RETRY_REASON_CODES),
+        help="fixed operator rationale required after a prior BLOCK and changed artifact",
+    )
     _add_consent(stage)
 
     issue = commands.add_parser("issue", help="bind one issue and resume the workflow")
@@ -108,7 +422,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run(issue)
     issue.add_argument("--issue", required=True, help="exact issue reference")
     issue.add_argument("--issue-fixture", type=Path, help="local JSON issue fixture")
+    _add_issue_intake_options(issue)
     _add_recipe(issue)
+    _add_self_host_grant(issue)
+    _add_runtime_options(issue)
+    _add_holdout_scenario(issue)
     issue.add_argument("--through", choices=STAGES, help="resume through this stage (inclusive)")
     issue.add_argument(
         "--allow-model-data",
@@ -116,9 +434,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly permit sending bounded stage data to the configured model",
     )
 
+    issue_release = commands.add_parser(
+        "issue-release",
+        help="record an operator release for the current issue HOLD",
+    )
+    _add_repo(issue_release)
+    _add_run(issue_release)
+    issue_release.add_argument("--decision-id", required=True)
+    issue_release.add_argument("--actor", required=True)
+    issue_release.add_argument("--basis", required=True)
+
     status = commands.add_parser("status", help="show safe run status")
     _add_repo(status)
     _add_run(status)
+    _add_recipe(status)
+    _add_self_host_grant(status)
+
+    clarify = commands.add_parser(
+        "clarify", help="show or answer one saved requirements clarification"
+    )
+    clarify_actions = clarify.add_subparsers(dest="clarify_action", required=True)
+    clarify_show = clarify_actions.add_parser("show", help="show the current safe question")
+    _add_repo(clarify_show)
+    _add_run(clarify_show)
+    _add_recipe(clarify_show)
+    _add_self_host_grant(clarify_show)
+    clarify_answer = clarify_actions.add_parser(
+        "answer", help="save one answer read from stdin without calling a model"
+    )
+    _add_repo(clarify_answer)
+    _add_run(clarify_answer)
+    _add_recipe(clarify_answer)
+    _add_self_host_grant(clarify_answer)
+    clarify_answer.add_argument(
+        "--question", required=True, type=_clarification_id, help="exact current question ID"
+    )
 
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
@@ -133,18 +483,121 @@ def build_parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve", help="serve a verified local review preview")
     _add_repo(serve)
     _add_run(serve)
-    _add_recipe(serve)
+    serve.add_argument(
+        "--recipe",
+        type=Path,
+        required=True,
+        help="operator-authored preview recipe JSON stored outside the target repository",
+    )
+    _add_self_host_grant(serve)
+    _add_holdout_scenario(serve)
     serve.add_argument("--port", type=_port, default=0, help="loopback port (0 chooses an ephemeral port)")
+    serve.add_argument(
+        "--ttl-seconds",
+        type=_serve_ttl,
+        default=3_600,
+        help="stop the run-owned preview after this many seconds (1 to 86400; default 3600)",
+    )
+
+    approval = commands.add_parser("approval", help="manage optional operator approval gates")
+    approval_actions = approval.add_subparsers(dest="approval_action", required=True)
+    for action, help_text in (
+        ("require", "require an operator approval after the independent review"),
+        ("approve", "approve the exact current reviewed artifact and prerequisite chain"),
+    ):
+        action_parser = approval_actions.add_parser(action, help=help_text)
+        _add_repo(action_parser)
+        _add_run(action_parser)
+        action_parser.add_argument("--stage", choices=STAGES, required=True)
+        _add_recipe(action_parser)
+        _add_self_host_grant(action_parser)
+        if action == "approve":
+            action_parser.add_argument(
+                "--rollback-plan",
+                help="bounded operator rollback plan text; use '-' to read from stdin",
+            )
+
+    self_host = commands.add_parser("self-host", help="inspect the verified self-host runner")
+    self_host_commands = self_host.add_subparsers(dest="self_host_command", required=True)
+    self_host_commands.add_parser("identity", help="show the current runner fingerprint")
+    receipt = self_host_commands.add_parser("receipt", help="verify a completed scoped run")
+    _add_repo(receipt)
+    _add_run(receipt)
+    _add_self_host_grant(receipt, required=True)
+    receipt.add_argument(
+        "--recipe",
+        type=Path,
+        required=True,
+        help="operator-authored pinned preview recipe JSON",
+    )
+
+    delivery_commands = commands.add_parser(
+        "delivery", help="create and verify local delivery evidence"
+    )
+    delivery_actions = delivery_commands.add_subparsers(
+        dest="delivery_action", required=True
+    )
+    receipt_export = delivery_actions.add_parser(
+        "receipt", help="print a portable integrity-only verification receipt"
+    )
+    _add_repo(receipt_export)
+    _add_run(receipt_export)
+    _add_holdout_scenario(receipt_export)
+    receipt_verify = delivery_actions.add_parser(
+        "verify", help="verify a receipt against a local approved run"
+    )
+    _add_repo(receipt_verify)
+    _add_run(receipt_verify)
+    receipt_verify.add_argument("--receipt", type=Path, required=True)
+    _add_holdout_scenario(receipt_verify)
+    pr_plan = delivery_actions.add_parser(
+        "pr-plan", help="save an offline, idempotent Draft PR plan"
+    )
+    _add_repo(pr_plan)
+    _add_run(pr_plan)
+    pr_plan.add_argument("--target-repository", required=True)
+    pr_plan.add_argument("--target-ref", required=True)
+    pr_plan.add_argument("--target-sha", required=True)
+    pr_plan.add_argument("--receipt", type=Path)
+    _add_holdout_scenario(pr_plan)
+    provider = delivery_actions.add_parser(
+        "provider", help="manage the offline local provider lifecycle"
+    )
+    provider_actions = provider.add_subparsers(dest="provider_action", required=True)
+    for action, help_text in (
+        ("start", "record a locally approved candidate with an expiry"),
+        ("validate", "re-read current candidate approval and expiry"),
+        ("stop", "record a stopped local provider lifecycle"),
+    ):
+        provider_action = provider_actions.add_parser(action, help=help_text)
+        _add_repo(provider_action)
+        _add_run(provider_action)
+        _add_holdout_scenario(provider_action)
+        if action == "start":
+            provider_action.add_argument("--expires-at", type=int, required=True)
 
     return parser
 
 
-def _default_factory_factory(repo: Repository, agents: CodexAgents, recipe: dict[str, Any] | None):
+def _default_factory_factory(
+    repo: Repository,
+    agents: CodexAgents,
+    recipe: dict[str, Any] | None,
+    *,
+    self_host: Any | None = None,
+    holdout_scenario: dict[str, Any] | None = None,
+):
     # Lazy import keeps help and argument validation independent of the workflow
     # implementation and also makes the factory dependency directly injectable.
     from .workflow import Factory
 
-    return Factory(repo, agents, recipe=recipe)
+    return Factory(
+        repo,
+        agents,
+        recipe=recipe,
+        self_host=self_host,
+        holdout_scenario=holdout_scenario,
+    )
 
 
 def _preflight_issue(repo: Repository, reference: str, fixture: Path | None) -> None:
@@ -160,12 +613,14 @@ def _preflight_issue(repo: Repository, reference: str, fixture: Path | None) -> 
         raise sources.SourceError("Live issue lookup requires a GitHub origin")
 
 
-def _load_inputs(args: argparse.Namespace) -> tuple[Repository, dict[str, Any] | None]:
+def _load_inputs(
+    args: argparse.Namespace, *, preflight_issue: bool = True
+) -> tuple[Repository, dict[str, Any] | None]:
     repo = Repository(args.repo)
     recipe = load_recipe(args.recipe, repo.root) if getattr(args, "recipe", None) else None
-    if getattr(args, "issue", None):
+    if getattr(args, "issue", None) and preflight_issue:
         _preflight_issue(repo, args.issue, getattr(args, "issue_fixture", None))
-    elif getattr(args, "issue_fixture", None):
+    elif getattr(args, "issue_fixture", None) and not getattr(args, "issue", None):
         raise ValueError("--issue-fixture requires --issue")
     return repo, recipe
 
@@ -175,10 +630,158 @@ def _factory(
     repo: Repository,
     recipe: dict[str, Any] | None,
     factory_factory: Callable[..., Any] | None,
+    self_host: Any | None = None,
+    holdout_scenario: dict[str, Any] | None = None,
 ) -> Any:
     builder = factory_factory or _default_factory_factory
-    agents = CodexAgents(bool(getattr(args, "allow_model_data", False)))
-    return builder(repo, agents, recipe)
+    timeout_overrides: dict[tuple[str, str], int] = {}
+    for key, seconds in getattr(args, "agent_timeout", []) or []:
+        if key in timeout_overrides:
+            raise ValueError("Agent timeout for a stage/role may be specified only once")
+        timeout_overrides[key] = seconds
+    agents = CodexAgents(
+        bool(getattr(args, "allow_model_data", False)),
+        timeout_overrides=timeout_overrides,
+    )
+    if self_host is None:
+        # Keep the established injectable factory ABI for ordinary runs.
+        if holdout_scenario is not None:
+            return builder(repo, agents, recipe, holdout_scenario=holdout_scenario)
+        return builder(repo, agents, recipe)
+    if holdout_scenario is not None:
+        return builder(
+            repo,
+            agents,
+            recipe,
+            self_host=self_host,
+            holdout_scenario=holdout_scenario,
+        )
+    return builder(repo, agents, recipe, self_host=self_host)
+
+
+def _run_stage(
+    factory: Any,
+    run_id: str,
+    stage: str,
+    event_sink: Callable[[dict[str, Any]], Any] | None,
+    retry_reason: str | None = None,
+) -> Any:
+    kwargs: dict[str, Any] = {}
+    if event_sink is not None:
+        kwargs["event_sink"] = event_sink
+    if retry_reason is not None:
+        kwargs["retry_reason"] = retry_reason
+    if not kwargs:
+        return factory.run_stage(run_id, stage)
+    return factory.run_stage(run_id, stage, **kwargs)
+
+
+def _emit_waiting_event(
+    status: Any,
+    event_sink: Callable[[dict[str, Any]], Any] | None,
+) -> None:
+    if event_sink is None or not isinstance(status, dict):
+        return
+    run_id = status.get("run_id")
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        return
+    stop_gate = status.get("stop_gate")
+    stages = status.get("stages")
+    if not isinstance(stages, dict):
+        return
+    if isinstance(stop_gate, dict):
+        stage = stop_gate.get("stage")
+        gate_status = stop_gate.get("status")
+        if gate_status not in {"pending", "waiting"}:
+            return
+    else:
+        stage = next(
+            (
+                name
+                for name in STAGES
+                if isinstance(stages.get(name), dict)
+                and stages[name].get("status") == "pending"
+            ),
+            None,
+        )
+    if not isinstance(stage, str) or stage not in STAGES:
+        return
+    record = stages.get(stage)
+    attempts = record.get("attempts", 0) if isinstance(record, dict) else 0
+    if type(attempts) is not int or not 0 <= attempts < 100_000:
+        return
+    event_sink(make_event(run_id, stage, attempts + 1, "waiting"))
+
+
+def _load_scoped_inputs(args: argparse.Namespace) -> tuple[Repository, dict[str, Any], Any]:
+    """Load and validate scoped inputs before any run or issue mutation."""
+    from . import self_host
+
+    if not self_host.is_isolated_runner():
+        raise ValueError("Scoped self-host operations require the isolated Factory launcher")
+    grant_path = getattr(args, "self_host_grant", None)
+    if not isinstance(grant_path, Path) or not grant_path.is_absolute():
+        raise ValueError("--self-host-grant must be an absolute path")
+    if getattr(args, "recipe", None) is None:
+        raise ValueError("--recipe is required with --self-host-grant")
+    repo = Repository(args.repo)
+    from .workflow import validate_self_host_recipe
+
+    grant = self_host.load_grant(grant_path, repo)
+    grant.check(repo, repo.revision)
+    recipe = load_recipe(args.recipe, repo.root)
+    validate_self_host_recipe(recipe, grant)
+    reference = getattr(args, "issue", None)
+    if reference:
+        if reference != grant.issue:
+            raise ValueError("Issue reference does not match the self-host grant")
+        issue = sources.read_issue(repo, reference, getattr(args, "issue_fixture", None))
+        if (
+            self_host.issue_reference(issue) != grant.issue
+            or self_host.issue_digest(issue, grant.base_revision) != grant.issue_sha256
+        ):
+            raise ValueError("Approved issue content does not match the self-host grant")
+    elif getattr(args, "issue_fixture", None):
+        raise ValueError("--issue-fixture requires --issue")
+    return repo, recipe, grant
+
+
+def _read_clarification_answer(stream: Any) -> str:
+    """Read one bounded UTF-8 line without echoing it or accepting extra lines."""
+    byte_stream = getattr(stream, "buffer", None)
+    if byte_stream is not None:
+        raw = byte_stream.read(_MAX_CLARIFICATION_INPUT_BYTES + 1)
+        if len(raw) > _MAX_CLARIFICATION_INPUT_BYTES:
+            raise ValueError("Clarification answer exceeds the input limit")
+        try:
+            value = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Clarification answer must be UTF-8 text") from exc
+    else:
+        value = stream.read(clarification.MAX_ANSWER_CHARS + 2)
+        if not isinstance(value, str) or len(value.encode("utf-8", "strict")) > _MAX_CLARIFICATION_INPUT_BYTES:
+            raise ValueError("Clarification answer exceeds the input limit")
+    if value.endswith("\r\n"):
+        value = value[:-2]
+    elif value.endswith("\n"):
+        value = value[:-1]
+    if "\n" in value or "\r" in value:
+        raise ValueError("Clarification answer must be one line")
+    try:
+        return clarification.validate_answer(value)
+    except clarification.ClarificationError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _receipt_factory(repo: Repository, recipe: dict[str, Any], grant: Any) -> Any:
+    from .workflow import Factory
+
+    class _NoModelAgents:
+        @staticmethod
+        def respond(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("Self-host receipt verification must not invoke model agents")
+
+    return Factory(repo, _NoModelAgents(), recipe=recipe, self_host=grant)
 
 
 def _safe_issue(issue: Any) -> dict[str, Any] | None:
@@ -192,8 +795,255 @@ def _safe_issue(issue: Any) -> dict[str, Any] | None:
     return result
 
 
+def _safe_verification_recovery(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    classification = value.get("classification")
+    if (
+        not isinstance(classification, str)
+        or classification not in _VERIFICATION_RECOVERY_REASONS
+        or value.get("reason_code") != _VERIFICATION_RECOVERY_REASONS[classification]
+    ):
+        return None
+    result: dict[str, str] = {
+        "classification": classification,
+        "reason_code": _VERIFICATION_RECOVERY_REASONS[classification],
+        "action": _VERIFICATION_RECOVERY_ACTIONS[classification],
+    }
+    candidate_commit = value.get("candidate_commit")
+    if isinstance(candidate_commit, str) and _OBJECT_ID_RE.fullmatch(candidate_commit):
+        result["candidate_commit"] = candidate_commit
+    check_id = value.get("check_id")
+    if isinstance(check_id, str) and _STATUS_CHECK_ID_RE.fullmatch(check_id):
+        result["check_id"] = check_id
+    return result
+
+
+def _safe_acceptance_mapping(value: Any) -> dict[str, Any] | None:
+    """Whitelist the bounded public REQ -> AC -> acceptance check projection."""
+    if not isinstance(value, dict):
+        return None
+    status = value.get("status")
+    approval = value.get("approval")
+    mapping_status = value.get("mapping_status")
+    plan_status = value.get("plan_status")
+    allowed_status = {"approved", "proposed", "unevaluated", "unavailable"}
+    allowed_approval = {"approved", "not_approved", "unavailable"}
+    allowed_mapping = {"evaluated", "unevaluated", "unavailable"}
+    allowed_plan = {"bound", "not_assessed", "unavailable"}
+    if (
+        not isinstance(status, str)
+        or status not in allowed_status
+        or not isinstance(approval, str)
+        or approval not in allowed_approval
+        or not isinstance(mapping_status, str)
+        or mapping_status not in allowed_mapping
+        or not isinstance(plan_status, str)
+        or plan_status not in allowed_plan
+    ):
+        return None
+    result: dict[str, Any] = {
+        "status": status,
+        "approval": approval,
+        "mapping_status": mapping_status,
+        "plan_status": plan_status,
+    }
+    reason = value.get("reason")
+    if isinstance(reason, str) and reason in {
+        "approved_spec_mapping_invalid",
+        "blocked_spec_mapping_unavailable",
+        "spec_not_completed",
+        "spec_in_progress",
+        "spec_candidate_unavailable",
+    }:
+        result["reason"] = reason
+    if status == "unavailable":
+        if set(result) - {"status", "approval", "mapping_status", "plan_status", "reason"}:
+            return None
+        return result
+    attempt = value.get("attempt")
+    artifact_digest = value.get("artifact_sha256")
+    recipe_digest = value.get("recipe_digest")
+    plan_digest = value.get("plan_sha256")
+    if (
+        type(attempt) is not int
+        or not 1 <= attempt <= MAX_STAGE_ATTEMPTS
+        or not isinstance(artifact_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", artifact_digest)
+        or (
+            recipe_digest is not None
+            and (
+                not isinstance(recipe_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", recipe_digest)
+            )
+        )
+        or (
+            plan_digest is not None
+            and (
+                not isinstance(plan_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", plan_digest)
+            )
+        )
+    ):
+        return None
+    if status == "proposed":
+        projection_digest = value.get("projection_sha256")
+        if not isinstance(projection_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", projection_digest
+        ):
+            return None
+        result["projection_sha256"] = projection_digest
+    check_ids = value.get("acceptance_check_ids")
+    rows = value.get("requirements")
+    unmapped_requirements = value.get("unmapped_requirement_ids")
+    unmapped_criteria = value.get("unmapped_criterion_ids")
+    if (
+        not isinstance(check_ids, list)
+        or len(check_ids) > 100
+        or not isinstance(rows, list)
+        or not 1 <= len(rows) <= 20
+        or not isinstance(unmapped_requirements, list)
+        or len(unmapped_requirements) > 12
+        or not isinstance(unmapped_criteria, list)
+        or len(unmapped_criteria) > 20
+    ):
+        return None
+    if any(
+        not isinstance(identifier, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", identifier)
+        for identifier in check_ids
+    ) or len(set(check_ids)) != len(check_ids):
+        return None
+    if check_ids != sorted(check_ids):
+        return None
+    if any(
+        not isinstance(identifier, str) or not re.fullmatch(r"REQ-[0-9]{3}", identifier)
+        for identifier in unmapped_requirements
+    ) or len(set(unmapped_requirements)) != len(unmapped_requirements):
+        return None
+    if any(
+        not isinstance(identifier, str) or not re.fullmatch(r"AC-[0-9]{3}", identifier)
+        for identifier in unmapped_criteria
+    ) or len(set(unmapped_criteria)) != len(unmapped_criteria):
+        return None
+    safe_rows: list[dict[str, Any]] = []
+    criterion_ids: set[str] = set()
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"requirement_id", "criterion_id", "check_ids"}
+            or not isinstance(row.get("requirement_id"), str)
+            or not re.fullmatch(r"REQ-[0-9]{3}", row["requirement_id"])
+            or not isinstance(row.get("criterion_id"), str)
+            or not re.fullmatch(r"AC-[0-9]{3}", row["criterion_id"])
+            or row["criterion_id"] in criterion_ids
+            or not isinstance(row.get("check_ids"), list)
+            or len(row["check_ids"]) > 100
+        ):
+            return None
+        criterion_ids.add(row["criterion_id"])
+        row_checks = row["check_ids"]
+        if (
+            any(
+                not isinstance(identifier, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", identifier)
+                or identifier not in check_ids
+                for identifier in row_checks
+            )
+            or len(set(row_checks)) != len(row_checks)
+        ):
+            return None
+        safe_rows.append(
+            {
+                "requirement_id": row["requirement_id"],
+                "criterion_id": row["criterion_id"],
+                "check_ids": list(row_checks),
+            }
+        )
+    if status == "proposed" and (approval != "not_approved" or mapping_status != "evaluated"):
+        return None
+    if status == "approved" and (approval != "approved" or mapping_status != "evaluated"):
+        return None
+    if status in {"approved", "proposed"} and (
+        not isinstance(plan_digest, str) or plan_status != "bound"
+    ):
+        return None
+    if status == "unevaluated" and (
+        approval != "approved"
+        or mapping_status != "unevaluated"
+        or plan_status != "not_assessed"
+        or recipe_digest is not None
+        or plan_digest is not None
+        or check_ids
+        or any(row["check_ids"] for row in safe_rows)
+    ):
+        return None
+    result.update(
+        {
+            "attempt": attempt,
+            "artifact_sha256": artifact_digest,
+            "recipe_digest": recipe_digest,
+            "plan_sha256": plan_digest,
+            "acceptance_check_ids": list(check_ids),
+            "requirements": safe_rows,
+            "unmapped_requirement_ids": list(unmapped_requirements),
+            "unmapped_criterion_ids": list(unmapped_criteria),
+        }
+    )
+    return result
+
+
+def _safe_recovery(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    from_run = value.get("from_run")
+    classification = value.get("classification")
+    if (
+        not isinstance(from_run, str)
+        or not _RUN_ID_RE.fullmatch(from_run)
+        or not isinstance(classification, str)
+        or classification not in _VERIFICATION_RECOVERY_REASONS
+        or value.get("reason_code") != _VERIFICATION_RECOVERY_REASONS[classification]
+    ):
+        return None
+    result = {
+        "from_run": from_run,
+        "classification": classification,
+        "reason_code": _VERIFICATION_RECOVERY_REASONS[classification],
+    }
+    candidate_commit = value.get("candidate_commit")
+    if isinstance(candidate_commit, str) and _OBJECT_ID_RE.fullmatch(candidate_commit):
+        result["candidate_commit"] = candidate_commit
+    else:
+        return None
+    for key in (
+        "verify_artifact_sha256",
+        "verify_review_sha256",
+        "snapshot_digest",
+        "recipe_digest",
+    ):
+        digest = value.get(key)
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+            result[key] = digest
+        else:
+            return None
+    image_id = value.get("image_id")
+    if isinstance(image_id, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        result["image_id"] = image_id
+    else:
+        return None
+    return result
+
+
 def _safe_status(value: Any) -> dict[str, Any]:
     """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
+    from .workflow import (
+        PUBLIC_REVIEW_REASON_CODES,
+        SPEC_RECIPE_APPROVAL_RECOVERY,
+        SPEC_RECIPE_APPROVAL_STOP_REASON,
+        _canonical_review_reason_code,
+    )
+
     if not isinstance(value, dict):
         raise ValueError("Factory returned invalid status data")
     summary: dict[str, Any] = {}
@@ -206,6 +1056,27 @@ def _safe_status(value: Any) -> dict[str, Any]:
         summary.pop("revision", None)
     if "issue" in value:
         summary["issue"] = _safe_issue(value.get("issue"))
+    if "issue_intake" in value:
+        safe_intake = _safe_issue_triage(value.get("issue_intake"))
+        if len(safe_intake) > 1:
+            summary["issue_intake"] = safe_intake
+    clarification_status = value.get("clarification")
+    if isinstance(clarification_status, dict):
+        status_value = clarification_status.get("status")
+        round_number = clarification_status.get("round")
+        question_id = clarification_status.get("question_id")
+        if (
+            status_value in {"pending", "answered"}
+            and type(round_number) is int
+            and 1 <= round_number <= clarification.MAX_QUESTIONS
+            and isinstance(question_id, str)
+            and _CLARIFICATION_ID_RE.fullmatch(question_id)
+        ):
+            summary["clarification"] = {
+                "status": status_value,
+                "question_id": question_id,
+                "round": round_number,
+            }
     branch = value.get("branch")
     if isinstance(branch, dict):
         safe_branch: dict[str, str] = {}
@@ -237,10 +1108,62 @@ def _safe_status(value: Any) -> dict[str, Any]:
         summary["preview"] = safe_preview or None
     elif "preview" in value and preview is None:
         summary["preview"] = None
+    trust = value.get("preview_trust")
+    if isinstance(trust, dict):
+        summary["preview_trust"] = {
+            "external_recipe": trust.get("external_recipe")
+            if trust.get("external_recipe") in {"matched", "mismatch", "not_supplied", "not_approved"}
+            else "unknown",
+            "authorization": trust.get("authorization")
+            if trust.get("authorization") in {"verified", "missing", "invalid", "not_approved"}
+            else "unknown",
+        }
+    for field in ("branch_residue", "preview_residue", "snapshot_residue"):
+        residue = value.get(field)
+        if isinstance(residue, dict):
+            safe_residue: dict[str, Any] = {}
+            status_value = residue.get("status")
+            allowed_statuses = (
+                {"absent", "adopted", "unadopted_candidate", "unavailable", "invalid"}
+                if field == "branch_residue"
+                else (
+                    {"absent", "present", "unavailable", "invalid"}
+                    if field == "preview_residue"
+                    else {"absent", "present", "missing_approved_snapshot", "unavailable", "invalid"}
+                )
+            )
+            if status_value in allowed_statuses:
+                safe_residue["status"] = status_value
+            if field == "preview_residue":
+                for count_name in ("active", "expired"):
+                    count = residue.get(count_name)
+                    if type(count) is int and 0 <= count <= 10_000:
+                        safe_residue[count_name] = count
+            elif field == "snapshot_residue":
+                count = residue.get("orphaned")
+                if type(count) is int and 0 <= count <= 10_000:
+                    safe_residue["orphaned"] = count
+            summary[field] = safe_residue
     stages = value.get("stages")
     if isinstance(stages, dict):
         safe_stages: dict[str, Any] = {}
         stop_gate = None
+        raw_checks = value.get("checks")
+        emitted_by_stage: dict[str, list[str]] = {}
+        if isinstance(raw_checks, dict):
+            for check_stage, items in raw_checks.items():
+                if check_stage not in STAGES or not isinstance(items, list):
+                    continue
+                emitted: list[str] = []
+                for item in items[:512]:
+                    identifier = item.get("id") if isinstance(item, dict) else None
+                    if (
+                        isinstance(identifier, str)
+                        and _STATUS_CHECK_ID_RE.fullmatch(identifier)
+                        and identifier not in emitted
+                    ):
+                        emitted.append(identifier)
+                emitted_by_stage[check_stage] = emitted[:MAX_REVIEW_CHECK_IDS]
         for name in STAGES:
             stage = stages.get(name)
             if not isinstance(stage, dict):
@@ -248,12 +1171,148 @@ def _safe_status(value: Any) -> dict[str, Any]:
             safe_stage: dict[str, Any] = {}
             status = stage.get("status")
             attempts = stage.get("attempts")
-            if isinstance(status, str):
+            if isinstance(status, str) and status in {
+                "pending", "running", "passed", "failed", "blocked", "interrupted"
+            }:
                 safe_stage["status"] = status
-                if stop_gate is None and status in {"blocked", "failed"}:
-                    stop_gate = name
+                if stop_gate is None and status in {"blocked", "failed", "interrupted", "running"}:
+                    stop_gate = {"stage": name, "status": status}
             if isinstance(attempts, int) and not isinstance(attempts, bool):
                 safe_stage["attempts"] = attempts
+            operator_approval = stage.get("operator_approval")
+            if isinstance(operator_approval, dict):
+                approval_status = operator_approval.get("status")
+                if approval_status in {"pending", "approved", "stale"}:
+                    safe_approval: dict[str, Any] = {"status": approval_status}
+                    approved_at = operator_approval.get("approved_at_ms")
+                    if type(approved_at) is int and 1_500_000_000_000 <= approved_at <= 9_999_999_999_999:
+                        safe_approval["approved_at_ms"] = approved_at
+                    safe_stage["operator_approval"] = safe_approval
+            change_risk = stage.get("change_risk")
+            if isinstance(change_risk, dict):
+                risk_status = change_risk.get("status")
+                if risk_status in {"not_ready", "not_assessed", "invalid", "valid"}:
+                    safe_risk: dict[str, Any] = {"status": risk_status}
+                    band = change_risk.get("band")
+                    if band in {"low", "medium", "high", "unknown"}:
+                        safe_risk["band"] = band
+                    reasons = change_risk.get("reasons")
+                    if isinstance(reasons, list):
+                        safe_risk["reasons"] = [
+                            item for item in reasons[:20]
+                            if isinstance(item, str) and _STATUS_RISK_REASON_RE.fullmatch(item)
+                        ]
+                    omissions = change_risk.get("omissions")
+                    if isinstance(omissions, list):
+                        safe_omissions = []
+                        for item in omissions[:32]:
+                            if (
+                                isinstance(item, dict)
+                                and isinstance(item.get("reason"), str)
+                                and _STATUS_RISK_REASON_RE.fullmatch(item["reason"])
+                                and type(item.get("count")) is int
+                                and 1 <= item["count"] <= 2_147_483_647
+                            ):
+                                safe_omission: dict[str, Any] = {
+                                    "reason": item["reason"],
+                                    "count": item["count"],
+                                }
+                                omission_paths = item.get("paths")
+                                paths_truncated = item.get("paths_truncated")
+                                if (
+                                    isinstance(omission_paths, list)
+                                    and len(omission_paths) <= 12
+                                    and all(_safe_status_path(path) for path in omission_paths)
+                                    and omission_paths == sorted(set(omission_paths))
+                                    and item["count"] >= len(omission_paths)
+                                    and type(paths_truncated) is bool
+                                    and (paths_truncated or item["count"] == len(omission_paths))
+                                ):
+                                    safe_omission["paths"] = omission_paths
+                                    safe_omission["paths_truncated"] = paths_truncated
+                                safe_omissions.append(safe_omission)
+                        safe_risk["omissions"] = safe_omissions
+                    investigation = change_risk.get("investigation")
+                    if isinstance(investigation, dict):
+                        safe_investigation: dict[str, list[str]] = {}
+                        for field in ("initial_reasons", "final_reasons"):
+                            values = investigation.get(field)
+                            if isinstance(values, list):
+                                safe_investigation[field] = [
+                                    item for item in values[:20]
+                                    if isinstance(item, str)
+                                    and _STATUS_RISK_REASON_RE.fullmatch(item)
+                                ]
+                        if safe_investigation:
+                            safe_risk["investigation"] = safe_investigation
+                    affected_paths = change_risk.get("affected_paths")
+                    if isinstance(affected_paths, list):
+                        safe_paths = []
+                        for path in affected_paths[:256]:
+                            if not isinstance(path, str) or len(path) > 1_024 or "\\" in path or path.startswith("/"):
+                                continue
+                            parts = path.split("/")
+                            if any(
+                                not part
+                                or part in {".", ".."}
+                                or part.rstrip(" .") != part
+                                or any(char in '<>:"\\|?*' or ord(char) < 32 for char in part)
+                                or re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?", part)
+                                for part in parts
+                            ):
+                                continue
+                            safe_paths.append(path)
+                        safe_risk["affected_paths"] = safe_paths[:32]
+                        if len(safe_paths) > 32:
+                            safe_risk["affected_paths_omitted"] = len(safe_paths) - 32
+                    risk_digest = change_risk.get("sha256")
+                    if isinstance(risk_digest, str) and _OBJECT_ID_RE.fullmatch(risk_digest):
+                        safe_risk["sha256"] = risk_digest
+                    safe_stage["change_risk"] = safe_risk
+            risk_approval = stage.get("change_risk_approval")
+            if isinstance(risk_approval, dict):
+                approval_status = risk_approval.get("status")
+                allowed_risk_approval = {
+                    "not_ready", "not_assessed", "invalid", "review_required",
+                    "pending", "approved", "stale",
+                }
+                if approval_status in allowed_risk_approval:
+                    safe_risk_approval: dict[str, Any] = {"status": approval_status}
+                    approved_at = risk_approval.get("approved_at_ms")
+                    if type(approved_at) is int and 1_500_000_000_000 <= approved_at <= 9_999_999_999_999:
+                        safe_risk_approval["approved_at_ms"] = approved_at
+                    for field in ("rollback_plan_sha256", "change_risk_sha256"):
+                        digest = risk_approval.get(field)
+                        if isinstance(digest, str) and _OBJECT_ID_RE.fullmatch(digest):
+                            safe_risk_approval[field] = digest
+                    safe_stage["change_risk_approval"] = safe_risk_approval
+            change_risk_reviews = stage.get("change_risk_reviews")
+            if isinstance(change_risk_reviews, list):
+                safe_risk_reviews = []
+                for item in change_risk_reviews[:2]:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("verdict") in {"PASS", "BLOCK"}
+                        and isinstance(item.get("session_sha256"), str)
+                        and _OBJECT_ID_RE.fullmatch(item["session_sha256"])
+                        and isinstance(item.get("evidence_sha256"), str)
+                        and _OBJECT_ID_RE.fullmatch(item["evidence_sha256"])
+                    ):
+                        safe_risk_reviews.append(
+                            {
+                                "verdict": item["verdict"],
+                                "session_sha256": item["session_sha256"],
+                                "evidence_sha256": item["evidence_sha256"],
+                            }
+                        )
+                safe_stage["change_risk_reviews"] = safe_risk_reviews
+            if status == "failed":
+                failure_class = stage.get("failure_class")
+                safe_stage["failure_class"] = (
+                    failure_class
+                    if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
+                    else "unknown"
+                )
             review = stage.get("review")
             if isinstance(review, dict):
                 safe_review: dict[str, Any] = {}
@@ -268,24 +1327,287 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 ):
                     safe_review["session_id"] = session_id
                 reason_code = review.get("reason_code")
-                if isinstance(reason_code, str) and reason_code in _REVIEW_REASON_CODES:
+                if isinstance(reason_code, str) and reason_code in PUBLIC_REVIEW_REASON_CODES:
                     safe_review["reason_code"] = reason_code
+                reviewer_verdict = review.get("reviewer_verdict")
+                checks_verdict = review.get("checks_verdict")
+                if isinstance(reviewer_verdict, str) and reviewer_verdict in {"PASS", "BLOCK"}:
+                    safe_review["reviewer_verdict"] = reviewer_verdict
+                if isinstance(checks_verdict, str) and checks_verdict in {"PASS", "BLOCK"}:
+                    safe_review["checks_verdict"] = checks_verdict
+                feedback_status = review.get("feedback_status")
+                if feedback_status in {"identified", "unidentified", "not_applicable"}:
+                    safe_review["feedback_status"] = feedback_status
+                expected_source = None
+                if (
+                    isinstance(reviewer_verdict, str)
+                    and reviewer_verdict in {"PASS", "BLOCK"}
+                    and isinstance(checks_verdict, str)
+                    and checks_verdict in {"PASS", "BLOCK"}
+                ):
+                    if reviewer_verdict == "BLOCK" and checks_verdict == "BLOCK":
+                        expected_source = "both"
+                    elif reviewer_verdict == "BLOCK":
+                        expected_source = "reviewer_only"
+                    elif checks_verdict == "BLOCK":
+                        expected_source = "deterministic_only"
+                    else:
+                        expected_source = "none"
+                if expected_source is not None and review.get("stop_source") == expected_source:
+                    safe_review["stop_source"] = expected_source
                 for key in ("feedback_ids", "failed_check_ids"):
                     identifiers = review.get(key)
                     if isinstance(identifiers, list):
+                        identifier_pattern = (
+                            _STATUS_CHECK_ID_RE
+                            if key == "failed_check_ids"
+                            or (
+                                key == "feedback_ids"
+                                and review.get("reviewer_verdict") == "PASS"
+                                and review.get("checks_verdict") == "BLOCK"
+                            )
+                            else _STATUS_ID_RE
+                        )
                         safe_identifiers = [
                             identifier
                             for identifier in identifiers[:10]
-                            if isinstance(identifier, str) and _STATUS_ID_RE.fullmatch(identifier)
+                            if isinstance(identifier, str) and identifier_pattern.fullmatch(identifier)
                         ]
                         if safe_identifiers:
                             safe_review[key] = safe_identifiers
                 if safe_review:
                     safe_stage["review"] = safe_review
+            history = stage.get("history")
+            if isinstance(history, list):
+                safe_history: list[dict[str, Any]] = []
+                for ordinal, entry in enumerate(history, start=1):
+                    if not isinstance(entry, dict):
+                        continue
+                    attempt = entry.get("attempt")
+                    attempt_status = entry.get("status")
+                    if (
+                        not isinstance(attempt, int)
+                        or isinstance(attempt, bool)
+                        or attempt != ordinal
+                        or not isinstance(attempt_status, str)
+                        or attempt_status not in {"passed", "failed", "blocked", "running", "interrupted"}
+                    ):
+                        continue
+                    safe_attempt: dict[str, Any] = {
+                        "attempt": attempt,
+                        "status": attempt_status,
+                    }
+                    if attempt_status == "interrupted":
+                        interruption_reason = entry.get("cause_code")
+                        safe_attempt["interruption_reason"] = (
+                            interruption_reason
+                            if interruption_reason in {"orphaned_process", "keyboard_interrupt", "system_exit"}
+                            else "unknown"
+                        )
+                    if attempt_status == "failed":
+                        failure_class = entry.get("failure_class")
+                        safe_attempt["failure_class"] = (
+                            failure_class
+                            if isinstance(failure_class, str)
+                            and failure_class in FAILURE_CLASS_CODES
+                            else "unknown"
+                        )
+                    raw_reviewer = entry.get("reviewer_verdict")
+                    raw_checks = entry.get("checks_verdict")
+                    raw_source = entry.get("stop_source")
+                    reviewer_verdict = (
+                        raw_reviewer
+                        if isinstance(raw_reviewer, str) and raw_reviewer in {"PASS", "BLOCK"}
+                        else "unrecorded"
+                    )
+                    checks_verdict = (
+                        raw_checks
+                        if isinstance(raw_checks, str) and raw_checks in {"PASS", "BLOCK"}
+                        else "unrecorded"
+                    )
+                    expected_source = None
+                    if reviewer_verdict != "unrecorded" and checks_verdict != "unrecorded":
+                        if reviewer_verdict == "BLOCK" and checks_verdict == "BLOCK":
+                            expected_source = "both"
+                        elif reviewer_verdict == "BLOCK":
+                            expected_source = "reviewer_only"
+                        elif checks_verdict == "BLOCK":
+                            expected_source = "deterministic_only"
+                        else:
+                            expected_source = "none"
+                    if expected_source != raw_source or (
+                        (attempt_status == "passed") != (expected_source == "none")
+                    ):
+                        expected_source = "unrecorded"
+                    if expected_source is None:
+                        expected_source = "unrecorded"
+                    safe_attempt.update(
+                        {
+                            "reviewer_verdict": reviewer_verdict,
+                            "checks_verdict": checks_verdict,
+                            "stop_source": expected_source,
+                        }
+                    )
+                    raw_reason = entry.get("reason_code")
+                    if raw_reason == "unrecorded":
+                        reason_code = "unrecorded"
+                    elif raw_reason == "none" and attempt_status == "passed":
+                        reason_code = "none"
+                    elif isinstance(raw_reason, str) and raw_reason in PUBLIC_REVIEW_REASON_CODES:
+                        reason_code = _canonical_review_reason_code(name, raw_reason) or "unrecorded"
+                        if reason_code == "other" and raw_reason == "none":
+                            reason_code = "unrecorded"
+                    else:
+                        reason_code = "unrecorded"
+                    safe_attempt["reason_code"] = reason_code
+
+                    feedback_status = entry.get("feedback_status")
+                    if feedback_status in {"identified", "unidentified", "not_applicable"}:
+                        safe_attempt["feedback_status"] = feedback_status
+
+                    raw_feedback = entry.get("feedback_ids")
+                    if raw_feedback == "unrecorded":
+                        feedback_ids: Any = "unrecorded"
+                    elif isinstance(raw_feedback, list):
+                        feedback_ids = [
+                            item
+                            for item in raw_feedback[:256]
+                            if isinstance(item, str) and _STATUS_ID_RE.fullmatch(item)
+                        ][:10]
+                    else:
+                        feedback_ids = "unrecorded"
+                    safe_attempt["feedback_ids"] = feedback_ids
+
+                    raw_emitted = entry.get("emitted_check_ids")
+                    if raw_emitted == "unrecorded":
+                        emitted_ids: Any = "unrecorded"
+                    elif isinstance(raw_emitted, list):
+                        emitted_ids = [
+                            item
+                            for item in raw_emitted[:512]
+                            if isinstance(item, str) and _STATUS_CHECK_ID_RE.fullmatch(item)
+                        ][:MAX_REVIEW_CHECK_IDS]
+                    elif all(
+                        entry.get(key) == "unrecorded"
+                        for key in (
+                            "reviewer_verdict",
+                            "checks_verdict",
+                            "stop_source",
+                            "reason_code",
+                            "feedback_ids",
+                            "failed_check_ids",
+                        )
+                    ):
+                        emitted_ids = "unrecorded"
+                    else:
+                        emitted_ids = list(emitted_by_stage.get(name, []))
+                    safe_attempt["emitted_check_ids"] = emitted_ids
+                    allowed_ids = set(
+                        emitted_ids
+                        if isinstance(emitted_ids, list)
+                        else emitted_by_stage.get(name, [])
+                    )
+
+                    raw_failed = entry.get("failed_check_ids")
+                    if raw_failed == "unrecorded":
+                        failed_ids: Any = "unrecorded"
+                    elif isinstance(raw_failed, list):
+                        failed_ids = [
+                            item
+                            for item in raw_failed[:512]
+                            if isinstance(item, str)
+                            and _STATUS_CHECK_ID_RE.fullmatch(item)
+                            and item in allowed_ids
+                        ][:10]
+                    else:
+                        failed_ids = "unrecorded"
+                    safe_attempt["failed_check_ids"] = failed_ids
+                    runtime_records = project_call_records(entry.get("runtime"), stage=name)
+                    if runtime_records:
+                        safe_attempt["runtime"] = runtime_records
+                    prior_block = entry.get("prior_block")
+                    if isinstance(prior_block, dict):
+                        prior_attempt = prior_block.get("attempt")
+                        prior_digest = prior_block.get("review_sha256")
+                        prior_feedback = prior_block.get("feedback_ids")
+                        prior_failed = prior_block.get("failed_check_ids")
+                        prior_feedback_values = prior_feedback if isinstance(prior_feedback, list) else []
+                        prior_failed_values = prior_failed if isinstance(prior_failed, list) else []
+                        if (
+                            type(prior_attempt) is int
+                            and 1 <= prior_attempt <= MAX_STAGE_ATTEMPTS
+                            and isinstance(prior_digest, str)
+                            and re.fullmatch(r"[0-9a-f]{64}", prior_digest)
+                        ):
+                            safe_attempt["prior_block"] = {
+                                "attempt": prior_attempt,
+                                "review_sha256": prior_digest,
+                                "reason_code": (
+                                    prior_block.get("reason_code")
+                                    if prior_block.get("reason_code") in PUBLIC_REVIEW_REASON_CODES
+                                    else "unrecorded"
+                                ),
+                                "feedback_status": (
+                                    prior_block.get("feedback_status")
+                                    if prior_block.get("feedback_status") in {"identified", "unidentified"}
+                                    else "unidentified"
+                                ),
+                                "feedback_ids": [
+                                    item for item in prior_feedback_values[:10]
+                                    if isinstance(item, str)
+                                    and _STATUS_CHECK_ID_RE.fullmatch(item)
+                                ],
+                                "failed_check_ids": [
+                                    item for item in prior_failed_values[:10]
+                                    if isinstance(item, str)
+                                    and _STATUS_CHECK_ID_RE.fullmatch(item)
+                                ],
+                            }
+                    regeneration = entry.get("regeneration")
+                    if isinstance(regeneration, dict):
+                        prior_attempt = regeneration.get("prior_block_attempt")
+                        prior_digest = regeneration.get("prior_review_sha256")
+                        stable_digest = regeneration.get("artifact_stable_sha256")
+                        reason_code = regeneration.get("reason_code")
+                        if (
+                            type(prior_attempt) is int
+                            and 1 <= prior_attempt <= MAX_STAGE_ATTEMPTS
+                            and isinstance(prior_digest, str)
+                            and re.fullmatch(r"[0-9a-f]{64}", prior_digest)
+                            and isinstance(stable_digest, str)
+                            and re.fullmatch(r"[0-9a-f]{64}", stable_digest)
+                            and reason_code in {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
+                        ):
+                            safe_attempt["regeneration"] = {
+                                "prior_block_attempt": prior_attempt,
+                                "prior_review_sha256": prior_digest,
+                                "artifact_stable_sha256": stable_digest,
+                                "reason_code": reason_code,
+                            }
+                    safe_history.append(safe_attempt)
+                safe_stage["history"] = safe_history
             if safe_stage:
                 safe_stages[name] = safe_stage
         summary["stages"] = safe_stages
         if stop_gate is not None:
+            gate_stage = stop_gate["stage"]
+            gate_status = stop_gate["status"]
+            if gate_status == "blocked":
+                reason = "spec_review_blocked" if gate_stage == "spec" else "review_blocked"
+            elif gate_status == "interrupted":
+                reason = (
+                    "verification_interrupted"
+                    if gate_stage == "verify"
+                    else "stage_interrupted"
+                )
+            elif gate_status == "running":
+                reason = "stage_running"
+            else:
+                reason = "stage_failed"
+            stop_gate["reason"] = reason
+            stop_gate["next_action"] = _stop_gate_next_action(
+                reason, stage=gate_stage, run_id=summary.get("run_id")
+            ) or _STATUS_STOP_ACTIONS["gate_blocked"]
             summary["stop_gate"] = stop_gate
     if "stop_gate" in value:
         stop_gate = value.get("stop_gate")
@@ -295,22 +1617,27 @@ def _safe_status(value: Any) -> dict[str, Any]:
             safe_gate: dict[str, str] = {}
             if isinstance(stage, str) and stage in STAGES:
                 safe_gate["stage"] = stage
-            if isinstance(status, str) and status in {"pending", "running", "passed", "failed", "blocked"}:
+            if isinstance(status, str) and status in {"pending", "running", "passed", "failed", "blocked", "interrupted"}:
                 safe_gate["status"] = status
             reason = stop_gate.get("reason")
-            safe_gate["reason"] = _STOP_REASONS.get(reason, "gate_blocked") if isinstance(reason, str) else "gate_blocked"
+            if reason == SPEC_RECIPE_APPROVAL_STOP_REASON:
+                safe_gate["reason"] = "fresh_spec_approval_required"
+                safe_gate["recovery"] = SPEC_RECIPE_APPROVAL_RECOVERY
+            else:
+                safe_gate["reason"] = _STOP_REASONS.get(
+                    reason if isinstance(reason, str) else None, "gate_blocked"
+                )
+            reason_code = safe_gate.get("reason")
+            next_action = _stop_gate_next_action(
+                reason_code,
+                stage=safe_gate.get("stage"),
+                run_id=summary.get("run_id"),
+            )
+            if next_action is not None and len(next_action) <= 1_024:
+                safe_gate["next_action"] = next_action
             summary["stop_gate"] = safe_gate
         else:
             summary["stop_gate"] = None
-    elif "stop_gate" not in summary:
-        for name, stage in summary.get("stages", {}).items():
-            if stage.get("status") in {"blocked", "failed"}:
-                summary["stop_gate"] = {
-                    "stage": name,
-                    "status": stage["status"],
-                    "reason": "review_blocked" if stage["status"] == "blocked" else "stage_failed",
-                }
-                break
     checks = value.get("checks")
     if isinstance(checks, dict):
         safe_checks: dict[str, list[dict[str, Any]]] = {}
@@ -326,10 +1653,12 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     for key in ("id", "category", "status", "verdict")
                     if isinstance(item.get(key), str)
                     and len(item[key]) <= 128
-                    and (key != "id" or _STATUS_ID_RE.fullmatch(item[key]))
+                    and (key != "id" or _STATUS_CHECK_ID_RE.fullmatch(item[key]))
                 }
                 if type(item.get("passed")) is bool:
                     safe_item["passed"] = item["passed"]
+                safe_item.update(safe_check_metadata(item))
+                safe_item.update(safe_diagnostic_fields(item))
                 if safe_item:
                     safe_items.append(safe_item)
             safe_checks[stage] = safe_items
@@ -343,10 +1672,22 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 for item in safe_checks.get(stage, [])
                 if item.get("passed") is False
                 and isinstance(item.get("id"), str)
-                and _STATUS_ID_RE.fullmatch(item["id"])
+                and _STATUS_CHECK_ID_RE.fullmatch(item["id"])
             ][:10]
             if failed_check_ids:
                 review["failed_check_ids"] = failed_check_ids
+    if "verification_recovery" in value:
+        verification_recovery = _safe_verification_recovery(value.get("verification_recovery"))
+        if verification_recovery is not None:
+            summary["verification_recovery"] = verification_recovery
+    if "acceptance_mapping" in value:
+        acceptance_mapping = _safe_acceptance_mapping(value.get("acceptance_mapping"))
+        if acceptance_mapping is not None:
+            summary["acceptance_mapping"] = acceptance_mapping
+    if "recovery" in value:
+        recovery = _safe_recovery(value.get("recovery"))
+        if recovery is not None:
+            summary["recovery"] = recovery
     return summary
 
 
@@ -359,7 +1700,9 @@ def _safe_query(value: Any) -> dict[str, Any]:
         if isinstance(item, (str, int)) and not isinstance(item, bool):
             result[key] = item
     graph_schema_version = value.get("graph_schema_version")
-    if type(graph_schema_version) is int and graph_schema_version in {1, sources.GRAPH_SCHEMA_VERSION}:
+    if type(graph_schema_version) is int and graph_schema_version in {
+        1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+    }:
         result["graph_schema_version"] = graph_schema_version
     hits = value.get("hits")
     safe_hits: list[dict[str, Any]] = []
@@ -390,7 +1733,13 @@ def _safe_query(value: Any) -> dict[str, Any]:
                                 safe_evidence[key] = item
                         raw_provenance = evidence.get("provenance")
                         provenance = sources.graph_provenance(raw_provenance)
-                        if provenance is not None and set(raw_provenance) == {"classification", "method"}:
+                        if (
+                            result.get("graph_schema_version") in {
+                                2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+                            }
+                            and provenance is not None
+                            and set(raw_provenance) == {"classification", "method"}
+                        ):
                             safe_evidence["provenance"] = provenance
                     safe_edges.append(
                         {
@@ -432,8 +1781,14 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
     if graph_schema_version is None and "schema_version" not in value:
         graph_schema_version = 1
         expected_keys = {"revision", "nodes", "edges", "summary", "producer"}
-    elif type(graph_schema_version) is int and graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+    elif type(graph_schema_version) is int and graph_schema_version == 1:
         expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
+    elif type(graph_schema_version) is int and graph_schema_version in {
+        2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+    }:
+        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
+        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+            expected_keys.add("symbol_graph")
     else:
         raise ValueError("Factory returned an unsupported graph schema")
     if (
@@ -448,21 +1803,91 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
     edges = value.get("edges")
     if not isinstance(revision, str) or not _OBJECT_ID_RE.fullmatch(revision):
         raise ValueError("Factory returned an invalid graph revision")
+    expected_summary_keys = {"node_count", "edge_count", "omitted_edges"}
+    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+        expected_summary_keys.add("python_omissions")
+    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        expected_summary_keys.add("python_symbols")
     if (
         not isinstance(summary, dict)
-        or set(summary) != {"node_count", "edge_count", "omitted_edges"}
+        or set(summary) != expected_summary_keys
         or not isinstance(nodes, list)
         or not isinstance(edges, list)
         or len(nodes) > sources.MAX_SOURCE_FILES
         or len(edges) > sources.MAX_GRAPH_EDGES
     ):
         raise ValueError("Factory returned invalid graph counts or collections")
-    safe_summary: dict[str, int] = {}
+    safe_summary: dict[str, Any] = {}
     for key in ("node_count", "edge_count", "omitted_edges"):
         count = summary.get(key)
         if type(count) is not int or not 0 <= count <= 2_147_483_647:
             raise ValueError("Factory returned invalid graph counts")
         safe_summary[key] = count
+    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+        omissions = summary.get("python_omissions")
+        if (
+            not isinstance(omissions, dict)
+            or set(omissions) != {"total", "counts", "details", "details_truncated"}
+            or type(omissions.get("total")) is not int
+            or not 0 <= omissions["total"] <= 2_147_483_647
+            or not isinstance(omissions.get("counts"), dict)
+            or not isinstance(omissions.get("details"), list)
+            or len(omissions["details"]) > sources.MAX_PYTHON_OMISSION_DETAILS
+            or type(omissions.get("details_truncated")) is not int
+            or omissions["details_truncated"] != max(0, omissions["total"] - len(omissions["details"]))
+        ):
+            raise ValueError("Factory returned invalid Python graph omissions")
+        omission_counts: dict[str, int] = {}
+        for reason, count in omissions["counts"].items():
+            if (
+                not isinstance(reason, str)
+                or not re.fullmatch(r"python_[a-z_]{1,63}", reason)
+                or type(count) is not int
+                or not 0 <= count <= 2_147_483_647
+            ):
+                raise ValueError("Factory returned invalid Python graph omission counts")
+            omission_counts[reason] = count
+        if sum(omission_counts.values()) != omissions["total"]:
+            raise ValueError("Factory Python graph omission counts do not reconcile")
+        omission_details = []
+        for item in omissions["details"]:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"path", "reason"}
+                or not _valid_graph_export_path(item.get("path"))
+                or item.get("reason") not in omission_counts
+            ):
+                raise ValueError("Factory returned invalid Python graph omission detail")
+            omission_details.append({"path": item["path"], "reason": item["reason"]})
+        safe_summary["python_omissions"] = {
+            "total": omissions["total"],
+            "counts": dict(sorted(omission_counts.items())),
+            "details": omission_details,
+            "details_truncated": omissions["details_truncated"],
+        }
+    safe_symbol_graph = None
+    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        try:
+            safe_symbol_graph = knowledge.validate_symbol_graph(value.get("symbol_graph"), revision)
+        except knowledge.KnowledgeError as exc:
+            raise ValueError("Factory returned an invalid Python symbol graph") from exc
+        raw_symbol_summary = summary.get("python_symbols")
+        symbol_summary = safe_symbol_graph["summary"]
+        expected_symbol_summary = {
+            key: symbol_summary[key]
+            for key in ("node_count", "edge_count", "definition_count", "reference_count")
+        }
+        if (
+            not isinstance(raw_symbol_summary, dict)
+            or set(raw_symbol_summary) != set(expected_symbol_summary) | {"omissions"}
+            or any(raw_symbol_summary.get(key) != item for key, item in expected_symbol_summary.items())
+            or raw_symbol_summary.get("omissions") != safe_symbol_graph["omissions"]
+        ):
+            raise ValueError("Factory Python symbol graph summary does not reconcile")
+        safe_summary["python_symbols"] = {
+            **expected_symbol_summary,
+            "omissions": safe_symbol_graph["omissions"],
+        }
     if safe_summary["node_count"] != len(nodes) or safe_summary["edge_count"] != len(edges):
         raise ValueError("Factory graph counts do not match the graph collections")
 
@@ -504,7 +1929,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
     edge_ids: set[str] = set()
     expected_edge_keys = {"id", "kind", "source", "target", "revision", "evidence"}
     expected_evidence_keys = {"revision", "path", "line", "text"}
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+    if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
         expected_evidence_keys.add("provenance")
     for edge in edges:
         if not isinstance(edge, dict) or set(edge) != expected_edge_keys:
@@ -539,7 +1964,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
         ):
             raise ValueError("Factory returned an invalid graph edge")
         safe_evidence: dict[str, Any] = {"revision": revision, "path": evidence_path, "line": line}
-        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
             raw_provenance = evidence.get("provenance")
             provenance = sources.graph_provenance(raw_provenance)
             if provenance is None or set(raw_provenance) != {"classification", "method"}:
@@ -557,7 +1982,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
             }
         )
 
-    return {
+    result = {
         "schema_version": 1,
         "graph_schema_version": graph_schema_version,
         "run_id": run_id,
@@ -566,6 +1991,9 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
         "nodes": safe_nodes,
         "edges": safe_edges,
     }
+    if safe_symbol_graph is not None:
+        result["symbol_graph"] = safe_symbol_graph
+    return result
 
 
 def _emit(value: Any, stream: Any = None) -> None:
@@ -600,10 +2028,571 @@ def _stage_summary(factory: Any, run_id: str, stage: str) -> dict[str, Any]:
     return result
 
 
+def _safe_status_path(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= 1_024
+        and sources._safe_relative_path(value)
+        and len(value.split("/")) <= 32
+        and all(
+            len(component) <= 255
+            and not sources._windows_component_violations(component)
+            for component in value.split("/")
+        )
+    )
+
+
+def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
+    if reason == "change_risk_approval_required":
+        safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
+        return (
+            "Only after the user explicitly authorizes rollback approval, pass a concrete rollback plan on stdin: "
+            "cat <rollback-plan-file> | factory approval approve --repo <PATH> --run "
+            f"{safe_run_id} --stage implement --rollback-plan -"
+        )
+    if reason in _CHANGE_RISK_NEXT_ACTIONS:
+        return _CHANGE_RISK_NEXT_ACTIONS[reason]
+    return None
+
+
+def _stop_gate_next_action(
+    reason: Any, *, stage: Any, run_id: Any
+) -> str | None:
+    if reason in _STATUS_STOP_ACTIONS:
+        return _STATUS_STOP_ACTIONS[reason]
+    recovery_class = {
+        "verification_candidate_revision_required": "candidate_revision_required",
+        "verification_retry_environment": "retry_environment",
+        "verification_unknown": "unknown",
+    }.get(reason)
+    if recovery_class is not None:
+        return _VERIFICATION_RECOVERY_ACTIONS[recovery_class]
+    change_risk_action = _change_risk_next_action(reason, run_id)
+    if change_risk_action is not None:
+        return change_risk_action
+    if reason == "change_risk_assessment_invalid":
+        return _CHANGE_RISK_NEXT_ACTIONS[reason]
+    return None
+
+
+def _is_clarification_wait(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("state") == "waiting_for_clarification"
+
+
+def _clarification_resume_guidance(run_id: str) -> str:
+    return (
+        f"Resume run {run_id} with the original command and original --through target, "
+        "using --run and the same repository, recipe, grant, and scope. If the original "
+        "invocation was `stage requirements`, resume that same stage only. Include "
+        "--allow-model-data only when the existing consent covers this same operation."
+    )
+
+
+def _emit_clarification_wait(
+    factory: Any,
+    run_id: str,
+    result: Any,
+) -> None:
+    """Emit only the question ID and safe status when a stage is paused."""
+    status = factory.status(run_id)
+    question_id = result.get("question_id") if isinstance(result, dict) else None
+    if not isinstance(question_id, str) or not _CLARIFICATION_ID_RE.fullmatch(question_id):
+        clarification_status = status.get("clarification") if isinstance(status, dict) else None
+        question_id = (
+            clarification_status.get("question_id")
+            if isinstance(clarification_status, dict)
+            else None
+        )
+    output: dict[str, Any] = {
+        "run_id": run_id,
+        "state": "waiting_for_clarification",
+        "status": _safe_status(status),
+        "next_action": f"factory clarify show --repo <PATH> --run {run_id}",
+    }
+    if isinstance(question_id, str) and _CLARIFICATION_ID_RE.fullmatch(question_id):
+        output["question_id"] = question_id
+    _emit(output)
+
+
+def _safe_issue_triage(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("Factory returned invalid issue triage evidence")
+    result: dict[str, Any] = {"candidate_check_id": "triage-pilot"}
+    for key in (
+        "decision_id",
+        "release_id",
+        "run_id",
+        "issue_sha256",
+        "input_sha256",
+        "decision_sha256",
+    ):
+        item = value.get(key)
+        if key in {"issue_sha256", "input_sha256", "decision_sha256"}:
+            if isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item):
+                result[key] = item
+        elif key in {"decision_id", "release_id", "run_id"}:
+            if isinstance(item, str) and _RUN_ID_RE.fullmatch(item):
+                result[key] = item
+    if value.get("schema_version") == 1:
+        result["schema_version"] = 1
+    if value.get("decision") in {"adopt", "hold", "reject"}:
+        result["decision"] = value["decision"]
+    if value.get("status") in {
+        "reviewed", "provisional", "operator_hold", "awaiting_operator_input", "not_started", "unavailable"
+    }:
+        result["status"] = value["status"]
+    if value.get("required_operator_choice") == "additional_bounded_range_or_hold":
+        result["required_operator_choice"] = value["required_operator_choice"]
+    if value.get("review_verdict") in {None, "PASS", "BLOCK"}:
+        result["review_verdict"] = value.get("review_verdict")
+    if value.get("review_decision") in {None, "adopt", "hold", "reject"}:
+        result["review_decision"] = value.get("review_decision")
+    if type(value.get("review_match")) is bool:
+        result["review_match"] = value["review_match"]
+    for key in ("rationale", "review_rationale", "reconsideration"):
+        item = value.get(key)
+        if item is None or (isinstance(item, str) and len(item) <= 1_200):
+            result[key] = item
+    for key, limit in (("reasons", 8), ("dependencies", 32)):
+        items = value.get(key)
+        if isinstance(items, list) and len(items) <= limit and all(
+            isinstance(item, str) and len(item) <= 240 for item in items
+        ):
+            result[key] = items
+    estimate = value.get("estimate_minutes")
+    if estimate is None or type(estimate) is int and 0 <= estimate <= 10_080:
+        result["estimate_minutes"] = estimate
+    provenance = value.get("provenance")
+    if isinstance(provenance, dict):
+        safe_provenance: dict[str, Any] = {}
+        for key in ("issue_sha256", "body_sha256", "comments_sha256"):
+            item = provenance.get(key)
+            if item is None or isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item):
+                safe_provenance[key] = item
+        body_length = provenance.get("body_length")
+        if type(body_length) is int and 0 <= body_length <= 1_000_000:
+            safe_provenance["body_length"] = body_length
+        automatic_limit = provenance.get("automatic_intake_limit")
+        if type(automatic_limit) is int and 0 <= automatic_limit <= 1_000_000:
+            safe_provenance["automatic_intake_limit"] = automatic_limit
+        if type(provenance.get("body_truncated")) is bool:
+            safe_provenance["body_truncated"] = provenance["body_truncated"]
+        ranges = provenance.get("included_ranges", provenance.get("default_included_ranges"))
+        if type(body_length) is int and isinstance(ranges, list) and len(ranges) <= 9 and all(
+            isinstance(item, dict)
+            and type(item.get("start")) is int
+            and type(item.get("end")) is int
+            and 0 <= item["start"] <= item["end"] <= body_length
+            for item in ranges
+        ):
+            safe_provenance["included_ranges"] = ranges
+        elif isinstance(ranges, list) and len(ranges) <= 9 and all(
+            isinstance(item, dict)
+            and type(item.get("start")) is int
+            and type(item.get("end")) is int
+            and 0 <= item["start"] <= item["end"]
+            for item in ranges
+        ):
+            safe_provenance["included_ranges"] = ranges
+        comment_ids = provenance.get("comment_ids")
+        if isinstance(comment_ids, list) and len(comment_ids) <= 10 and all(
+            type(item) is int and item > 0 for item in comment_ids
+        ):
+            safe_provenance["comment_ids"] = comment_ids
+        retrieved_at = provenance.get("comments_retrieved_at")
+        if retrieved_at is None or isinstance(retrieved_at, str) and len(retrieved_at) <= 40:
+            safe_provenance["comments_retrieved_at"] = retrieved_at
+        result["provenance"] = safe_provenance
+    if type(value.get("created_at_ms")) is int:
+        result["created_at_ms"] = value["created_at_ms"]
+    if type(value.get("reused")) is bool:
+        result["reused"] = value["reused"]
+    if type(value.get("release_available")) is bool:
+        result["release_available"] = value["release_available"]
+    if type(value.get("release_count")) is int and 0 <= value["release_count"] <= 100_000:
+        result["release_count"] = value["release_count"]
+    gate = value.get("gate")
+    if isinstance(gate, dict) and type(gate.get("allowed")) is bool:
+        reason = gate.get("reason")
+        if isinstance(reason, str) and reason in {
+            "independently_reviewed_adopt",
+            "issue_not_adopted",
+            "issue_decision_required",
+            "independent_issue_review_required",
+            "hold_release_history_missing",
+            "issue_input_snapshot_missing",
+            "issue_input_snapshot_invalid",
+            "issue_intake_unavailable",
+        }:
+            result["gate"] = {"allowed": gate["allowed"], "reason": reason}
+    return result
+
+
+def _triage_bound_issue(factory: Any, repo: Repository, run_id: str, args: argparse.Namespace) -> dict[str, Any]:
+    comment_ids = getattr(args, "issue_comment_id", []) or []
+    comment_fixture = getattr(args, "issue_comments_fixture", None)
+    if comment_fixture is not None and not comment_ids:
+        raise ValueError("--issue-comments-fixture requires at least one --issue-comment-id")
+    comments = None
+    if comment_ids:
+        if hasattr(factory, "store"):
+            state = factory.store.load(run_id)
+            issue = state.get("issue")
+        else:
+            issue = getattr(factory, "issue", None)
+        if not isinstance(issue, dict):
+            raise ValueError("A bound issue is required before selecting comments")
+        comments = issue_intake.read_selected_comments(
+            repo,
+            issue,
+            comment_ids,
+            fixture=comment_fixture,
+        )
+    triage = getattr(factory, "triage_issue_intake", None)
+    if not callable(triage):
+        raise ValueError("Factory does not provide the issue intake decision contract")
+    try:
+        return triage(
+            run_id,
+            body_ranges=getattr(args, "issue_body_range", None),
+            comments=comments,
+            hold_truncated=bool(getattr(args, "issue_hold_truncated", False)),
+            redecision_after_release_id=getattr(args, "issue_redecision_after_release", None),
+        )
+    except issue_intake.IssueInputRequiresOperatorChoice as exc:
+        return {
+            "candidate_check_id": "triage-pilot",
+            "schema_version": 1,
+            "status": "awaiting_operator_input",
+            "required_operator_choice": "additional_bounded_range_or_hold",
+            "provenance": exc.metadata,
+        }
+
+
+def _issue_triage_allows_work(result: dict[str, Any]) -> bool:
+    return (
+        result.get("decision") == "adopt"
+        and result.get("status") == "reviewed"
+        and result.get("review_verdict") == "PASS"
+        and result.get("review_decision") == "adopt"
+        and result.get("review_match") is True
+    )
+
+
+def _pause_for_issue_triage(
+    result: dict[str, Any], repo: Repository, run_id: str, factory: Any, event_sink: Any
+) -> None:
+    safe_result = _safe_issue_triage(result)
+    next_step = None
+    if result.get("decision") == "hold" and result.get("decision_id"):
+        release_command = " ".join(
+            shlex.quote(item)
+            for item in (
+                "factory",
+                "issue-release",
+                "--repo",
+                str(repo.root),
+                "--run",
+                run_id,
+                "--decision-id",
+                result["decision_id"],
+                "--actor",
+                "OPERATOR",
+                "--basis",
+                "RELEASE REASON",
+            )
+        )
+        resume_parts = [
+            "factory",
+            "start",
+            "--repo",
+            str(repo.root),
+            "--run",
+            run_id,
+            "--through",
+            "requirements",
+            "--allow-model-data",
+            "--issue-redecision-after-release",
+            "RELEASE_ID",
+        ]
+        provenance = safe_result.get("provenance")
+        if isinstance(provenance, dict) and type(provenance.get("body_length")) is int and provenance["body_length"] > issue_intake.MAX_ISSUE_CHARS:
+            ranges = provenance.get("included_ranges", [])
+            tail_ranges = [
+                item for item in ranges
+                if isinstance(item, dict) and item.get("end", 0) > issue_intake.MAX_ISSUE_CHARS
+            ] if isinstance(ranges, list) else []
+            if tail_ranges:
+                for item in tail_ranges:
+                    resume_parts.extend(
+                        ["--issue-body-range", f"{item['start']}:{item['end']}"]
+                    )
+            elif provenance["body_length"] > issue_intake.MAX_SELECTED_BODY_CHARS:
+                resume_parts.extend(["--issue-body-range", "START:END"])
+        resume_command = " ".join(shlex.quote(item) for item in resume_parts)
+        next_step = {
+            "release_command": release_command,
+            "fresh_review_command": resume_command,
+        }
+    elif result.get("status") == "awaiting_operator_input":
+        retry_parts = [
+            "factory",
+            "start",
+            "--repo",
+            str(repo.root),
+            "--run",
+            run_id,
+            "--through",
+            "requirements",
+            "--allow-model-data",
+            "--issue-body-range",
+            "START:END",
+        ]
+        hold_parts = [
+            "factory",
+            "start",
+            "--repo",
+            str(repo.root),
+            "--run",
+            run_id,
+            "--through",
+            "requirements",
+            "--allow-model-data",
+            "--issue-hold-truncated",
+        ]
+        next_step = {
+            "retry_command": " ".join(shlex.quote(item) for item in retry_parts),
+            "hold_command": " ".join(shlex.quote(item) for item in hold_parts),
+        }
+    elif result.get("decision") == "reject":
+        next_step = {"action": "review the recorded reasons, then use a fresh run if the scope changes"}
+    else:
+        next_step = {"action": "review the provisional evidence; a new run is required for a new decision"}
+    progress = factory.status(run_id)
+    _emit_waiting_event(progress, event_sink)
+    _emit(
+        {
+            "run_id": run_id,
+            "state": "paused_for_issue_decision",
+            "issue_intake": safe_result,
+            "next_step": next_step,
+            "status": _safe_status(progress),
+        }
+    )
+
+
+def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
+    """Whitelist evidence fields returned by read-only scoped receipt verification."""
+    if not isinstance(value, dict):
+        raise ValueError("Factory returned invalid self-host receipt evidence")
+    allowed = {
+        "schema_version",
+        "run_id",
+        "base_revision",
+        "commit",
+        "tree",
+        "delta_sha256",
+        "scope_sha256",
+        "issue_sha256",
+        "recipe_sha256",
+        "snapshot_sha256",
+        "runner_sha256",
+        "image_id",
+    }
+    result: dict[str, Any] = {}
+    for key in allowed:
+        item = value.get(key)
+        if key == "schema_version" and type(item) is int and item == 1:
+            result[key] = item
+        elif key == "run_id" and isinstance(item, str) and _RUN_ID_RE.fullmatch(item):
+            result[key] = item
+        elif key in {"base_revision", "commit", "tree"} and isinstance(item, str) and _OBJECT_ID_RE.fullmatch(item):
+            result[key] = item
+        elif key.endswith("_sha256") and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item):
+            result[key] = item
+        elif key == "image_id" and isinstance(item, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", item):
+            result[key] = item
+    if set(result) != allowed:
+        raise ValueError("Factory returned incomplete self-host receipt evidence")
+    checks = value.get("verify_checks")
+    if not isinstance(checks, list) or not checks or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("id"), str)
+        or not _STATUS_CHECK_ID_RE.fullmatch(item["id"])
+        or item.get("passed") is not True
+        for item in checks
+    ):
+        raise ValueError("Factory returned invalid self-host verification checks")
+    result["verify_checks"] = [
+        {"id": item["id"], "passed": True} for item in checks
+    ]
+    return result
+
+
 def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
     run_id: str | None = getattr(args, "run", None)
     current_stage: str | None = args.phase if args.command == "stage" else None
     try:
+        if args.command == "workflow":
+            _emit(_workflow_definition())
+            return 0
+
+        if args.command == "clarify":
+            if args.self_host_grant is not None:
+                repo, _recipe, scoped_grant = _load_scoped_inputs(args)
+                scope_record = scoped_grant.record()
+            else:
+                if args.recipe is not None:
+                    raise ValueError("--recipe is accepted only with --self-host-grant")
+                repo = Repository(args.repo)
+                scope_record = None
+            store = Store(repo.state_dir)
+            state = store.load(run_id)
+            store._check_self_host_scope(state, scope_record)
+            record = state.get("clarification")
+            if not isinstance(record, dict):
+                raise ValueError("This run has no saved requirements clarification")
+            from .workflow import build_clarification_binding
+
+            current_binding = build_clarification_binding(repo, run_id, state)
+            if current_binding != record.get("binding"):
+                raise ValueError("Saved clarification is stale for the current issue intake")
+            if args.clarify_action == "show":
+                if record.get("status") == "pending":
+                    _emit(clarification.pending_view(record, run_id))
+                else:
+                    _emit(
+                        {
+                            "run_id": run_id,
+                            "status": "answered",
+                            "question_id": record["question"]["id"],
+                            "round": record["round"],
+                            "next_action": _clarification_resume_guidance(run_id),
+                        }
+                    )
+                return 0
+            if args.clarify_action == "answer":
+                if (
+                    record.get("status") != "pending"
+                    or record.get("question", {}).get("id") != args.question
+                ):
+                    raise ValueError("Question ID is stale, already answered, or belongs to another run")
+                answer = _read_clarification_answer(sys.stdin)
+                result = store.record_clarification_answer(
+                    run_id,
+                    args.question,
+                    answer,
+                    current_binding,
+                )
+                _emit(
+                    {
+                        **result,
+                        "next_action": _clarification_resume_guidance(run_id),
+                    }
+                )
+                return 0
+            raise ValueError("Unsupported clarification action")
+
+        if args.command == "delivery":
+            repo = Repository(args.repo)
+            store = Store(repo.state_dir)
+            scenario_sha256 = None
+            scenario_path = getattr(args, "holdout_scenario", None)
+            if scenario_path is not None:
+                scenario_sha256 = delivery.load_holdout_scenario(
+                    scenario_path, repo.root
+                )["sha256"]
+            if args.delivery_action == "receipt":
+                _emit(delivery.create_receipt(
+                    repo, store, run_id, scenario_sha256=scenario_sha256
+                ))
+                return 0
+            if args.delivery_action == "verify":
+                receipt_value = delivery.load_receipt(args.receipt)
+                verified_receipt = delivery.verify_receipt_against_run(
+                    receipt_value,
+                    repo,
+                    store,
+                    scenario_sha256=scenario_sha256,
+                    expected_run_id=run_id,
+                )
+                _emit({
+                    "valid": True,
+                    "trust": "local_integrity_only",
+                    "receipt_sha256": verified_receipt["receipt_sha256"],
+                })
+                return 0
+            if args.delivery_action == "pr-plan":
+                receipt_value = (
+                    delivery.load_receipt(args.receipt)
+                    if args.receipt is not None
+                    else None
+                )
+                plan = delivery.create_draft_pr_plan(
+                    repo,
+                    store,
+                    run_id,
+                    target_repository=args.target_repository,
+                    target_ref=args.target_ref,
+                    target_sha=args.target_sha,
+                    receipt=receipt_value,
+                    scenario_sha256=scenario_sha256,
+                )
+                _emit(plan)
+                return 0
+            if args.delivery_action == "provider":
+                adapter = delivery.LocalProviderAdapter(repo, store, run_id)
+                if args.provider_action == "start":
+                    result = adapter.start(
+                        expires_at=args.expires_at,
+                        scenario_sha256=scenario_sha256,
+                    )
+                elif args.provider_action == "validate":
+                    result = adapter.validate(scenario_sha256=scenario_sha256)
+                elif args.provider_action == "stop":
+                    result = adapter.stop()
+                else:
+                    raise ValueError("Unsupported local provider action")
+                _emit(result)
+                return 0
+            raise ValueError("Unsupported delivery action")
+
+        if args.command == "self-host":
+            from . import self_host
+
+            if args.self_host_command == "identity":
+                if not self_host.is_isolated_runner():
+                    raise ValueError("Self-host identity requires the isolated Factory launcher")
+                runner_sha256 = self_host.runner_sha256()
+                if not isinstance(runner_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", runner_sha256):
+                    raise ValueError("Verified runner fingerprint is invalid")
+                _emit({
+                    "runner_sha256": runner_sha256,
+                    "python": self_host.runner_environment_summary(),
+                })
+                return 0
+            if args.self_host_command == "receipt":
+                repo, recipe, grant = _load_scoped_inputs(args)
+                factory = _receipt_factory(repo, recipe, grant)
+                _emit({"receipt": _safe_self_host_receipt(factory.self_host_receipt(run_id))})
+                return 0
+            raise ValueError("Unsupported self-host command")
+
+        if args.command == "issue-release":
+            repo = Repository(args.repo)
+            state = Store(repo.state_dir).load(run_id)
+            if not isinstance(state.get("issue"), dict):
+                raise ValueError("Run has no bound issue")
+            release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
+                run_id,
+                state["issue_sha256"],
+                args.decision_id,
+                args.actor,
+                args.basis,
+            )
+            _emit({"release": release})
+            return 0
+
         if args.command == "stage" and args.phase != "analyze" and run_id is None:
             raise ValueError("--run is required unless stage is analyze")
         if args.command == "issue" and args.through is not None and not args.allow_model_data:
@@ -614,8 +2603,16 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             raise ValueError("--through must be graph or later when binding an issue")
         if args.command == "stage" and args.phase == "preview" and args.recipe is None:
             raise ValueError("--recipe is required for the preview stage")
+        if args.command == "stage" and args.phase == "verify" and args.recipe is None:
+            raise ValueError("--recipe is required for the verify stage")
+        if args.command == "serve" and args.recipe is None:
+            raise ValueError("--recipe is required for serve")
 
-        repo, recipe = _load_inputs(args)
+        scoped_grant = None
+        if getattr(args, "self_host_grant", None) is not None:
+            repo, recipe, scoped_grant = _load_scoped_inputs(args)
+        else:
+            repo, recipe = _load_inputs(args)
         if (
             args.command == "start"
             and args.issue
@@ -630,12 +2627,32 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             and recipe is None
         ):
             raise ValueError("--recipe is required when running through preview or later")
-        factory = _factory(args, repo, recipe, factory_factory)
+        holdout_scenario = None
+        holdout_path = getattr(args, "holdout_scenario", None)
+        if holdout_path is not None:
+            holdout_scenario = delivery.load_holdout_scenario(holdout_path, repo.root)
+        factory = _factory(
+            args,
+            repo,
+            recipe,
+            factory_factory,
+            self_host=scoped_grant,
+            holdout_scenario=holdout_scenario,
+        )
+        event_sink = (
+            (lambda event: write_event(sys.stderr, event))
+            if getattr(args, "events", False)
+            else None
+        )
 
         if args.command == "start":
             current_stage = "analyze"
             if run_id is None:
-                run_id = factory.new_run()
+                recovery_from = getattr(args, "recover_from", None)
+                if recovery_from is None:
+                    run_id = factory.new_run()
+                else:
+                    run_id = factory.new_run(recovery_from=recovery_from)
                 bound_before = False
             else:
                 existing_status = factory.status(run_id)
@@ -645,7 +2662,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             through = args.through or ("report" if (args.issue or bound_before) else "graph")
             if (args.issue or bound_before) and _STAGE_INDEX[through] >= _STAGE_INDEX["preview"] and recipe is None:
                 raise ValueError("--recipe is required when running through preview or later")
-            factory.run_stage(run_id, "analyze")
+            analyze_result = _run_stage(factory, run_id, "analyze", event_sink)
+            if _is_clarification_wait(analyze_result):
+                _emit_clarification_wait(factory, run_id, analyze_result)
+                return 0
             state = factory.status(run_id)
             issue_bound = bool(state.get("issue")) if isinstance(state, dict) else False
             if args.issue:
@@ -655,7 +2675,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             if not issue_bound:
                 stages = ("graph",) if _STAGE_INDEX[through] >= _STAGE_INDEX["graph"] else ()
                 for current_stage in stages:
-                    factory.run_stage(run_id, current_stage)
+                    stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                    if _is_clarification_wait(stage_result):
+                        _emit_clarification_wait(factory, run_id, stage_result)
+                        return 0
 
                 progress = factory.status(run_id)
                 progress_stages = progress.get("stages", {}) if isinstance(progress, dict) else {}
@@ -668,6 +2691,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                         break
                     completed_through = stage_name
                     paused_at = STAGES[index + 1] if index + 1 < len(STAGES) else "requirements"
+                _emit_waiting_event(progress, event_sink)
                 _emit(
                     {
                         "run_id": run_id,
@@ -680,13 +2704,25 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                 return 0
             stages = _through_stages("graph", through)
             for current_stage in stages:
-                factory.run_stage(run_id, current_stage)
+                if current_stage == "requirements":
+                    saved_clarification = Store(repo.state_dir).load(run_id).get("clarification")
+                    if not isinstance(saved_clarification, dict):
+                        intake_result = _triage_bound_issue(factory, repo, run_id, args)
+                        if not _issue_triage_allows_work(intake_result):
+                            _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                            return 0
+                stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                if _is_clarification_wait(stage_result):
+                    _emit_clarification_wait(factory, run_id, stage_result)
+                    return 0
+            final_status = factory.status(run_id)
+            _emit_waiting_event(final_status, event_sink)
             _emit(
                 {
                     "run_id": run_id,
                     "state": "completed_through",
                     "completed_through": stages[-1] if stages else "analyze",
-                    "status": _safe_status(factory.status(run_id)),
+                    "status": _safe_status(final_status),
                 }
             )
             return 0
@@ -695,7 +2731,19 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             if run_id is None:
                 run_id = factory.new_run()
             current_stage = args.phase
-            factory.run_stage(run_id, args.phase)
+            pending_clarification = Store(repo.state_dir).load(run_id).get("clarification")
+            if args.phase == "implement" and not isinstance(pending_clarification, dict):
+                intake_result = _triage_bound_issue(factory, repo, run_id, args)
+                if not _issue_triage_allows_work(intake_result):
+                    _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                    return 0
+            stage_result = _run_stage(
+                factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None)
+            )
+            if _is_clarification_wait(stage_result):
+                _emit_clarification_wait(factory, run_id, stage_result)
+                return 0
+            _emit_waiting_event(factory.status(run_id), event_sink)
             _emit({"run_id": run_id, "result": _stage_summary(factory, run_id, args.phase)})
             return 0
 
@@ -703,29 +2751,63 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             current_stage = "issue"
             factory.bind_issue(run_id, args.issue, args.issue_fixture)
             if args.through is None:
+                issue_status = factory.status(run_id)
+                _emit_waiting_event(issue_status, event_sink)
                 _emit(
                     {
                         "run_id": run_id,
                         "state": "issue_bound",
-                        "status": _safe_status(factory.status(run_id)),
+                        "status": _safe_status(issue_status),
                     }
                 )
                 return 0
             stages = _through_stages("graph", args.through)
             for current_stage in stages:
-                factory.run_stage(run_id, current_stage)
+                if current_stage == "requirements":
+                    saved_clarification = Store(repo.state_dir).load(run_id).get("clarification")
+                    if not isinstance(saved_clarification, dict):
+                        intake_result = _triage_bound_issue(factory, repo, run_id, args)
+                        if not _issue_triage_allows_work(intake_result):
+                            _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                            return 0
+                stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                if _is_clarification_wait(stage_result):
+                    _emit_clarification_wait(factory, run_id, stage_result)
+                    return 0
+            final_status = factory.status(run_id)
+            _emit_waiting_event(final_status, event_sink)
             _emit(
                 {
                     "run_id": run_id,
                     "state": "completed_through",
                     "completed_through": stages[-1] if stages else None,
-                    "status": _safe_status(factory.status(run_id)),
+                    "status": _safe_status(final_status),
                 }
             )
             return 0
 
         if args.command == "status":
             _emit({"run_id": run_id, "status": _safe_status(factory.status(run_id))})
+            return 0
+
+        if args.command == "approval":
+            if args.approval_action == "require":
+                result = factory.require_operator_approval(run_id, args.stage)
+            elif args.approval_action == "approve":
+                rollback_plan = (
+                    _rollback_plan_input(args.rollback_plan)
+                    if args.rollback_plan is not None
+                    else None
+                )
+                if rollback_plan is None:
+                    result = factory.approve_stage(run_id, args.stage)
+                else:
+                    result = factory.approve_stage(
+                        run_id, args.stage, rollback_plan=rollback_plan
+                    )
+            else:
+                raise ValueError("Unsupported operator approval action")
+            _emit({"run_id": run_id, "result": result})
             return 0
 
         if args.command == "graph" and args.graph_command == "query":
@@ -737,10 +2819,14 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             return 0
 
         if args.command == "serve":
-            result = factory.serve(run_id, port=args.port)
+            result = factory.serve(
+                run_id,
+                port=args.port,
+                ttl_seconds=args.ttl_seconds,
+            )
             safe_result: dict[str, Any] = {}
             if isinstance(result, dict):
-                for key in ("status", "url", "active_while_command_ran"):
+                for key in ("status", "url", "active_while_command_ran", "cleanup_status", "ttl_seconds"):
                     value = result.get(key)
                     if isinstance(value, (str, bool)):
                         safe_result[key] = value
@@ -754,7 +2840,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
         diagnostic: dict[str, Any] = {
             "error": "operation_failed",
             "error_type": type(exc).__name__,
-            "message": "Inspect the run status for the recorded gate diagnostic.",
+            "message": "Inspect run status for the gate result and bounded failure_class.",
         }
         if run_id is not None:
             diagnostic["run_id"] = run_id

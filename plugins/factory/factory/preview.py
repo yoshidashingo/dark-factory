@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from . import sources
+
 
 MAX_RECIPE_BYTES = 64 * 1024
 MAX_SNAPSHOT_FILES = 20_000
@@ -34,11 +36,21 @@ MAX_ARGUMENT_LENGTH = 4_096
 MAX_ARGUMENT_BYTES = 16 * 1024
 MAX_CHECKS = 100
 MAX_DESCRIPTION_LENGTH = 500
+MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH = 1_024
+MAX_ACCEPTANCE_FORMAT_LENGTH = 128
+MAX_ACCEPTANCE_PROPERTIES = 32
+MAX_ACCEPTANCE_PROPERTY_ID_LENGTH = 64
+MAX_REGRESSION_PATHS_PER_CHECK = 64
+MAX_REGRESSION_PATHS_TOTAL = 512
 MAX_HEALTH_PATH_LENGTH = 2_048
 MAX_REQUEST_PATH_LENGTH = 4_096
 MAX_EVIDENCE_BYTES = 4_096
+MAX_REPORTED_CHECK_BYTES = 2_147_483_647
+MAX_REPORTED_CHECK_SECONDS = 3_600.0
 MAX_PROXY_BODY_BYTES = 1_048_576
 MAX_PROXY_OUTPUT_BYTES = 1_500_000
+MAX_SERVE_TTL_SECONDS = 86_400
+DEFAULT_SERVE_TTL_SECONDS = 3_600
 DEFAULT_CHECK_TIMEOUT = 30.0
 MAX_CHECK_TIMEOUT = 120.0
 HEALTH_TIMEOUT = 30.0
@@ -54,9 +66,47 @@ _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _CONTEXT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_CONTRACT_PROPERTY_ID_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
 _CATEGORIES = {"static", "acceptance", "red_team"}
+_BASELINE_MODES = frozenset({"compare", "not_applicable"})
+_BASELINE_COMPARISON_STATUSES = frozenset(
+    {
+        "comparison_absent",
+        "not_applicable",
+        "comparison_unknown",
+        "both_passed",
+        "both_failed",
+        "baseline_only_pass",
+        "candidate_only_pass",
+    }
+)
+_BASELINE_UNAVAILABLE_REASONS = frozenset(
+    {"snapshot_unavailable", "startup_unavailable", "image_unavailable", "result_unavailable"}
+)
+_CONDITION_DIAGNOSTIC_IDS = frozenset({"format_mismatch", "missing_expected_field"})
+_DIAGNOSTIC_PAIRS = frozenset(
+    {
+        ("reported", "exit_nonzero"),
+        ("reported", "timeout"),
+        ("suppressed", "diagnostic_suppressed"),
+        ("absent", "no_diagnostic"),
+    }
+    | {("reported", identifier) for identifier in _CONDITION_DIAGNOSTIC_IDS}
+)
+_DIAGNOSTIC_MARKER_PREFIX = "factory-diagnostic:"
 _RECIPE_KEYS = {"version", "image", "argv", "port", "health_path", "checks"}
-_CHECK_KEYS = {"id", "category", "description", "argv", "timeout_seconds"}
+_CHECK_KEYS = {
+    "id",
+    "category",
+    "description",
+    "argv",
+    "timeout_seconds",
+    "acceptance_contract",
+    "diagnostic_ids",
+    "baseline_mode",
+    "regression_paths",
+}
+_CONTRACT_SHELL_META = frozenset(";&|`$(){}[]!#'\"~%")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----.*?"
     r"-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
@@ -97,6 +147,163 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/@\s]*@")
 
 class PreviewError(ValueError):
     """Raised when a recipe, snapshot, or local preview cannot be handled safely."""
+
+
+def safe_diagnostic_fields(value: Any) -> dict[str, str]:
+    """Return only a recognized fixed diagnostic status and identifier pair."""
+    if not isinstance(value, dict):
+        return {}
+    status = value.get("diagnostic_status")
+    identifier = value.get("diagnostic_id")
+    if not isinstance(status, str) or not isinstance(identifier, str):
+        return {}
+    if (status, identifier) not in _DIAGNOSTIC_PAIRS:
+        return {}
+    return {"diagnostic_status": status, "diagnostic_id": identifier}
+
+
+def safe_check_metadata(value: Any) -> dict[str, Any]:
+    """Project fixed diagnostic, baseline, and bounded process metadata."""
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, Any] = {}
+    if "exit_code" in value:
+        exit_code = value["exit_code"]
+        if exit_code is None or (
+            type(exit_code) is int and -(2**31) <= exit_code < 2**31
+        ):
+            result["exit_code"] = exit_code
+    timed_out = value.get("timed_out")
+    if type(timed_out) is bool:
+        result["timed_out"] = timed_out
+    duration = value.get("duration_seconds")
+    if type(duration) is int and duration >= 0:
+        result["duration_seconds"] = float(min(duration, int(MAX_REPORTED_CHECK_SECONDS)))
+    elif type(duration) is float and math.isfinite(duration) and duration >= 0:
+        result["duration_seconds"] = min(float(duration), MAX_REPORTED_CHECK_SECONDS)
+    for stream in ("stdout", "stderr"):
+        byte_count = value.get(f"{stream}_bytes")
+        if type(byte_count) is int and byte_count >= 0:
+            result[f"{stream}_bytes"] = min(byte_count, MAX_REPORTED_CHECK_BYTES)
+        truncated = value.get(f"{stream}_truncated")
+        if type(truncated) is bool:
+            result[f"{stream}_truncated"] = truncated
+    comparison_status = value.get("comparison_status")
+    if isinstance(comparison_status, str) and comparison_status in _BASELINE_COMPARISON_STATUSES:
+        result["comparison_status"] = comparison_status
+    baseline_passed = value.get("baseline_passed")
+    if type(baseline_passed) is bool:
+        result["baseline_passed"] = baseline_passed
+    baseline_reason = value.get("baseline_reason")
+    if isinstance(baseline_reason, str) and baseline_reason in _BASELINE_UNAVAILABLE_REASONS:
+        result["baseline_reason"] = baseline_reason
+    for key in ("baseline_base_revision", "baseline_candidate_commit"):
+        digest = value.get(key)
+        if isinstance(digest, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", digest):
+            result[key] = digest
+    for key in (
+        "baseline_snapshot_digest",
+        "candidate_snapshot_digest",
+        "baseline_recipe_digest",
+        "baseline_runtime_recipe_sha256",
+        "candidate_runtime_recipe_sha256",
+    ):
+        digest = value.get(key)
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+            result[key] = digest
+    image_id = value.get("comparison_image_id")
+    if isinstance(image_id, str) and _IMAGE_ID_RE.fullmatch(image_id):
+        result["comparison_image_id"] = image_id
+    return result
+
+
+def _has_empty_check_output(result: dict[str, Any]) -> bool:
+    for stream in ("stdout", "stderr"):
+        if (
+            not isinstance(result.get(stream), str)
+            or result[stream] != ""
+            or type(result.get(f"{stream}_bytes")) is not int
+            or result[f"{stream}_bytes"] != 0
+            or type(result.get(f"{stream}_truncated")) is not bool
+            or result[f"{stream}_truncated"]
+        ):
+            return False
+    return True
+
+
+def _validated_check_output(result: dict[str, Any]) -> tuple[str, str] | None:
+    output: dict[str, str] = {}
+    for stream in ("stdout", "stderr"):
+        text = result.get(stream)
+        byte_count = result.get(f"{stream}_bytes")
+        truncated = result.get(f"{stream}_truncated")
+        if (
+            type(text) is not str
+            or type(byte_count) is not int
+            or type(truncated) is not bool
+            or truncated
+        ):
+            return None
+        try:
+            encoded = text.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            return None
+        if byte_count != len(encoded) or byte_count > MAX_EVIDENCE_BYTES:
+            return None
+        output[stream] = text
+    return output["stdout"], output["stderr"]
+
+
+def _approved_check_diagnostic(result: dict[str, Any], allowed_ids: Any) -> str | None:
+    if (
+        type(result.get("returncode")) is not int
+        or result["returncode"] == 0
+        or result.get("timed_out") is not False
+        or not isinstance(allowed_ids, list)
+        or not allowed_ids
+        or any(
+            type(identifier) is not str or identifier not in _CONDITION_DIAGNOSTIC_IDS
+            for identifier in allowed_ids
+        )
+        or len(set(allowed_ids)) != len(allowed_ids)
+    ):
+        return None
+    output = _validated_check_output(result)
+    if output is None:
+        return None
+    stdout, stderr = output
+    if bool(stdout) == bool(stderr):
+        return None
+    marker = stdout if stdout else stderr
+    for identifier in _CONDITION_DIAGNOSTIC_IDS:
+        if identifier in allowed_ids and marker == f"{_DIAGNOSTIC_MARKER_PREFIX}{identifier}\n":
+            return identifier
+    return None
+
+
+def _failed_check_diagnostic(
+    result: dict[str, Any], allowed_ids: Any = None
+) -> dict[str, str]:
+    empty_output = _has_empty_check_output(result)
+    if type(result.get("timed_out")) is bool and result["timed_out"]:
+        if empty_output:
+            return {"diagnostic_status": "reported", "diagnostic_id": "timeout"}
+        return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+    if type(result.get("timed_out")) is not bool:
+        if empty_output:
+            return {"diagnostic_status": "absent", "diagnostic_id": "no_diagnostic"}
+        return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+    return_code = result.get("returncode")
+    if type(return_code) is int and return_code != 0:
+        identifier = _approved_check_diagnostic(result, allowed_ids)
+        if identifier is not None:
+            return {"diagnostic_status": "reported", "diagnostic_id": identifier}
+        if not empty_output:
+            return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+        return {"diagnostic_status": "reported", "diagnostic_id": "exit_nonzero"}
+    if not empty_output:
+        return {"diagnostic_status": "suppressed", "diagnostic_id": "diagnostic_suppressed"}
+    return {"diagnostic_status": "absent", "diagnostic_id": "no_diagnostic"}
 
 
 class _DuplicateRecipeKey(ValueError):
@@ -212,6 +419,130 @@ def _health_path(value: Any) -> str:
     return path
 
 
+def _contract_text(value: Any, label: str, *, max_length: int) -> str:
+    text = _safe_text(value, label, max_length=max_length)
+    if text != text.strip() or any(char.isspace() and char != " " for char in text):
+        raise PreviewError(f"{label} must not have surrounding or non-space whitespace")
+    if any(unicodedata.category(char).startswith("C") for char in text):
+        raise PreviewError(f"{label} must not contain control or non-text characters")
+    if (
+        _SECRET_ASSIGNMENT_RE.search(text)
+        or _AUTH_CREDENTIAL_RE.search(text)
+        or _PRIVATE_KEY_RE.search(text)
+        or _URL_CREDENTIAL_RE.search(text)
+        or any(token_re.search(text) for token_re in _TOKEN_RES)
+        or sources._contains_obvious_secret(text)
+    ):
+        raise PreviewError(f"{label} must not contain credential-like data")
+    return text
+
+
+def _acceptance_contract(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"path", "expected_format", "properties"}:
+        raise PreviewError(
+            f"{label} must contain exactly path, expected_format, and properties"
+        )
+
+    path = _contract_text(
+        value["path"],
+        f"{label}.path",
+        max_length=MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH,
+    )
+    basename = path.rsplit("/", 1)[-1].casefold()
+    if (
+        not sources._safe_relative_path(path)
+        or sources._is_sensitive_path(path)
+        # Source analysis may inspect these exact templates after content
+        # scanning; public contract metadata must not point at credential files.
+        or basename in {".env.example", ".env.sample", ".env.template"}
+    ):
+        raise PreviewError(f"{label}.path must be a non-sensitive repository-relative path")
+    components = path.split("/")
+    if (
+        len(components) > 32
+        or any(len(component) > 255 for component in components)
+        or any(sources._windows_component_violations(component) for component in components)
+        or any(char in _CONTRACT_SHELL_META for char in path)
+        or any(component.startswith("-") for component in components)
+    ):
+        raise PreviewError(f"{label}.path contains an unsafe repository path component")
+
+    expected_format = _contract_text(
+        value["expected_format"],
+        f"{label}.expected_format",
+        max_length=MAX_ACCEPTANCE_FORMAT_LENGTH,
+    )
+    if not all(char.isalnum() or char in " ._:/,+()-" for char in expected_format):
+        raise PreviewError(f"{label}.expected_format must be bounded plain format text")
+
+    properties = value["properties"]
+    if (
+        not isinstance(properties, list)
+        or not properties
+        or len(properties) > MAX_ACCEPTANCE_PROPERTIES
+    ):
+        raise PreviewError(
+            f"{label}.properties must contain 1 to {MAX_ACCEPTANCE_PROPERTIES} property IDs"
+        )
+    normalized_properties = []
+    seen_properties: set[str] = set()
+    for index, item in enumerate(properties):
+        property_id = _contract_text(
+            item,
+            f"{label}.properties[{index}]",
+            max_length=MAX_ACCEPTANCE_PROPERTY_ID_LENGTH,
+        )
+        if not _CONTRACT_PROPERTY_ID_RE.fullmatch(property_id) or property_id in seen_properties:
+            raise PreviewError(
+                f"{label}.properties[{index}] must be a unique stable property ID"
+            )
+        seen_properties.add(property_id)
+        normalized_properties.append(property_id)
+    return {
+        "path": path,
+        "expected_format": expected_format,
+        "properties": normalized_properties,
+    }
+
+
+def _regression_paths(value: Any, label: str) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not 1 <= len(value) <= MAX_REGRESSION_PATHS_PER_CHECK
+    ):
+        raise PreviewError(
+            f"{label} must contain 1 to {MAX_REGRESSION_PATHS_PER_CHECK} exact repository paths"
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    collision_keys: set[str] = set()
+    for index, raw_path in enumerate(value):
+        path = _contract_text(
+            raw_path, f"{label}[{index}]", max_length=MAX_ACCEPTANCE_CONTRACT_PATH_LENGTH
+        )
+        components = path.split("/")
+        collision_key = unicodedata.normalize("NFC", path).casefold()
+        if (
+            not sources._safe_relative_path(path)
+            or sources._is_sensitive_path(path)
+            or path.rsplit("/", 1)[-1].casefold() in {".env.example", ".env.sample", ".env.template"}
+            or len(components) > 32
+            or any(len(component) > 255 for component in components)
+            or any(sources._windows_component_violations(component) for component in components)
+            or any(component.startswith("-") for component in components)
+            or any(char in path for char in "*?[]")
+            or path in seen
+            or collision_key in collision_keys
+        ):
+            raise PreviewError(
+                f"{label}[{index}] must be a unique, safe exact repository path without a glob"
+            )
+        seen.add(path)
+        collision_keys.add(collision_key)
+        normalized.append(path)
+    return sorted(normalized)
+
+
 def normalize_recipe(recipe: Any) -> dict[str, Any]:
     """Validate a recipe and return a stable JSON-ready normalized copy."""
     if not isinstance(recipe, dict) or set(recipe) != _RECIPE_KEYS:
@@ -229,6 +560,7 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         raise PreviewError(f"checks must be a list of at most {MAX_CHECKS} items")
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    regression_path_total = 0
     for index, check in enumerate(raw_checks):
         if not isinstance(check, dict):
             raise PreviewError(f"checks[{index}] must be an object")
@@ -241,6 +573,18 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         category = check["category"]
         if not isinstance(category, str) or category not in _CATEGORIES:
             raise PreviewError(f"checks[{index}].category must be static, acceptance, or red_team")
+        regression_paths = None
+        if "regression_paths" in check:
+            if category != "acceptance":
+                raise PreviewError(
+                    f"checks[{index}].regression_paths is only valid for acceptance checks"
+                )
+            regression_paths = _regression_paths(
+                check["regression_paths"], f"checks[{index}].regression_paths"
+            )
+            regression_path_total += len(regression_paths)
+            if regression_path_total > MAX_REGRESSION_PATHS_TOTAL:
+                raise PreviewError("recipe regression path mappings exceed the total path limit")
         description = _safe_text(
             check["description"], f"checks[{index}].description", max_length=MAX_DESCRIPTION_LENGTH
         )
@@ -252,6 +596,40 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         ):
             raise PreviewError(f"checks[{index}].description must not contain credential-like data")
         check_argv = _argv(check["argv"], f"checks[{index}].argv")
+        diagnostic_ids = None
+        if "diagnostic_ids" in check:
+            raw_diagnostic_ids = check["diagnostic_ids"]
+            if (
+                not isinstance(raw_diagnostic_ids, list)
+                or not 1 <= len(raw_diagnostic_ids) <= len(_CONDITION_DIAGNOSTIC_IDS)
+                or any(
+                    type(identifier) is not str
+                    or identifier not in _CONDITION_DIAGNOSTIC_IDS
+                    for identifier in raw_diagnostic_ids
+                )
+                or len(set(raw_diagnostic_ids)) != len(raw_diagnostic_ids)
+            ):
+                raise PreviewError(
+                    f"checks[{index}].diagnostic_ids must list unique supported condition IDs"
+                )
+            diagnostic_ids = sorted(raw_diagnostic_ids)
+        baseline_mode = check.get("baseline_mode")
+        if "baseline_mode" in check and (
+            not isinstance(baseline_mode, str) or baseline_mode not in _BASELINE_MODES
+        ):
+            raise PreviewError(
+                f"checks[{index}].baseline_mode must be compare or not_applicable"
+            )
+        contract_value = check.get("acceptance_contract")
+        contract = None
+        if contract_value is not None:
+            if category != "acceptance":
+                raise PreviewError(
+                    f"checks[{index}].acceptance_contract is only valid for acceptance checks"
+                )
+            contract = _acceptance_contract(
+                contract_value, f"checks[{index}].acceptance_contract"
+            )
         timeout = check.get("timeout_seconds", DEFAULT_CHECK_TIMEOUT)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise PreviewError(f"checks[{index}].timeout_seconds must be a finite number")
@@ -261,15 +639,22 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
             raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}") from exc
         if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_CHECK_TIMEOUT:
             raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}")
-        checks.append(
-            {
-                "id": check_id,
-                "category": category,
-                "description": description,
-                "argv": check_argv,
-                "timeout_seconds": numeric_timeout,
-            }
-        )
+        normalized_check = {
+            "id": check_id,
+            "category": category,
+            "description": description,
+            "argv": check_argv,
+            "timeout_seconds": numeric_timeout,
+        }
+        if contract is not None:
+            normalized_check["acceptance_contract"] = contract
+        if diagnostic_ids is not None:
+            normalized_check["diagnostic_ids"] = diagnostic_ids
+        if baseline_mode is not None:
+            normalized_check["baseline_mode"] = baseline_mode
+        if regression_paths is not None:
+            normalized_check["regression_paths"] = regression_paths
+        checks.append(normalized_check)
     return {
         "version": 1,
         "image": image,
@@ -412,13 +797,16 @@ def _bounded_process(
     timeout: float,
     output_limit: int = MAX_EVIDENCE_BYTES,
     environment: dict[str, str] | None = None,
+    input_data: bytes | None = None,
 ) -> dict[str, Any]:
     """Run a vector command while continuously draining bounded captured output."""
+    if input_data is not None and (not isinstance(input_data, bytes) or len(input_data) > 64 * 1024):
+        raise PreviewError("local preview input exceeds its byte limit")
     started = time.monotonic()
     try:
         process = subprocess.Popen(
             command,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
@@ -435,9 +823,30 @@ def _bounded_process(
     assert process.stdout is not None and process.stderr is not None
     selector.register(process.stdout, selectors.EVENT_READ, "stdout")
     selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+    input_thread: threading.Thread | None = None
+    if input_data is not None:
+        assert process.stdin is not None
+
+        def send_input() -> None:
+            try:
+                process.stdin.write(input_data)
+                process.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+
+        input_thread = threading.Thread(target=send_input, name="dark-factory-preview-input", daemon=True)
     deadline = started + timeout
     timed_out = False
+    input_thread_started = False
     try:
+        if input_thread is not None:
+            input_thread.start()
+            input_thread_started = True
         while selector.get_map() or process.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0 and not timed_out:
@@ -479,6 +888,14 @@ def _bounded_process(
                 stream.close()
             except OSError:
                 pass
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        if input_thread_started:
+            assert input_thread is not None
+            input_thread.join(timeout=0.2)
 
     def decode(name: str) -> str:
         return bytes(captured[name]).decode("utf-8", "replace")
@@ -698,12 +1115,43 @@ _CSP = (
 class PreviewDeployment:
     """A scoped Docker preview with unconditional stop/remove cleanup."""
 
-    def __init__(self, snapshot: Path | str, recipe: dict[str, Any]):
+    def __init__(
+        self,
+        snapshot: Path | str,
+        recipe: dict[str, Any],
+        *,
+        holdout_snapshot: Path | str | None = None,
+        run_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ):
         self.snapshot = _snapshot_path(snapshot)
+        self.holdout_snapshot = (
+            None if holdout_snapshot is None else _snapshot_path(holdout_snapshot)
+        )
+        if self.holdout_snapshot is not None and (
+            self.holdout_snapshot == self.snapshot
+            or self.holdout_snapshot in self.snapshot.parents
+            or self.snapshot in self.holdout_snapshot.parents
+        ):
+            raise PreviewError("operator scenario mount must be separate from the candidate snapshot")
         self.recipe = normalize_recipe(recipe)
+        if run_id is not None and (
+            not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None
+        ):
+            raise PreviewError("preview owner run ID is invalid")
+        if ttl_seconds is not None and (
+            type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_SERVE_TTL_SECONDS
+        ):
+            raise PreviewError("preview TTL must be from 1 through 86400 seconds")
+        self.run_id = run_id
+        self.ttl_seconds = ttl_seconds
+        self.expires_at = (
+            int(time.time()) + ttl_seconds if ttl_seconds is not None else None
+        )
         self.context: str | None = None
         self._docker_host: str | None = None
-        self.container_name = f"dark-factory-preview-{uuid.uuid4().hex}"
+        owner_suffix = f"-{run_id}" if run_id is not None else ""
+        self.container_name = f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
         self.container_id: str | None = None
         self.image_id: str | None = None
         self.health: dict[str, Any] = {
@@ -778,7 +1226,13 @@ class PreviewDeployment:
                 pass
         return False
 
-    def _docker(self, *args: str, timeout: float = _DOCKER_TIMEOUT, output_limit: int = MAX_EVIDENCE_BYTES) -> dict[str, Any]:
+    def _docker(
+        self,
+        *args: str,
+        timeout: float = _DOCKER_TIMEOUT,
+        output_limit: int = MAX_EVIDENCE_BYTES,
+        input_data: bytes | None = None,
+    ) -> dict[str, Any]:
         if self.context is None or self._docker_host is None or self._environment is None:
             raise PreviewError("preview Docker context is not initialized")
         return _bounded_process(
@@ -786,6 +1240,7 @@ class PreviewDeployment:
             timeout=timeout,
             output_limit=output_limit,
             environment=self._environment,
+            input_data=input_data,
         )
 
     def _start_container(self) -> None:
@@ -793,6 +1248,13 @@ class PreviewDeployment:
         if "," in str(self.snapshot):
             raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
         mount = f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate"
+        mounts = ["--mount", mount]
+        if self.holdout_snapshot is not None:
+            holdout_mount = (
+                f"type=bind,src={self.holdout_snapshot},dst=/factory-holdout,"
+                "readonly,bind-propagation=rprivate"
+            )
+            mounts.extend(["--mount", holdout_mount])
         self._start_attempted = True
         command = [
             "run",
@@ -813,14 +1275,18 @@ class PreviewDeployment:
             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
             "--log-driver=none",
             "--workdir=/workspace",
-            "--mount",
-            mount,
+            *mounts,
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
             f"--entrypoint={self.recipe['argv'][0]}",
-            self.image_id,
-            *self.recipe["argv"][1:],
         ]
+        if self.run_id is not None:
+            command.extend(["--label", f"dark-factory.run_id={self.run_id}"])
+            if self.expires_at is not None:
+                command.extend(
+                    ["--label", f"dark-factory.expires_at={self.expires_at}"]
+                )
+        command.extend([self.image_id, *self.recipe["argv"][1:]])
         result = self._docker(*command, timeout=60.0)
         container_id = result["stdout"].strip()
         if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
@@ -896,10 +1362,41 @@ class PreviewDeployment:
 
     def run_checks(self) -> list[dict[str, Any]]:
         """Run recipe checks in order and return bounded evidence for every check."""
+        return self._run_checks(self.recipe["checks"])
+
+    def run_regression_checks(self, check_ids: list[str]) -> list[dict[str, Any]]:
+        """Rerun only frozen operator acceptance checks selected by their IDs."""
+        if (
+            not isinstance(check_ids, list)
+            or len(check_ids) > MAX_CHECKS
+            or any(
+                not isinstance(identifier, str)
+                or not _CHECK_ID_RE.fullmatch(identifier)
+                for identifier in check_ids
+            )
+            or len(check_ids) != len(set(check_ids))
+        ):
+            raise PreviewError("regression check IDs are invalid")
+        by_id = {item["id"]: item for item in self.recipe["checks"]}
+        selected: list[dict[str, Any]] = []
+        for identifier in check_ids:
+            check = by_id.get(identifier)
+            if (
+                check is None
+                or check.get("category") != "acceptance"
+                or not isinstance(check.get("regression_paths"), list)
+                or not check["regression_paths"]
+            ):
+                raise PreviewError("regression check ID is not mapped by the pinned acceptance recipe")
+            selected.append(check)
+        return self._run_checks(selected)
+
+    def _run_checks(self, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Run an explicit selection of checks from the normalized operator recipe."""
         if self._closed or self.container_id is None:
             raise PreviewError("preview deployment is not running")
         evidence: list[dict[str, Any]] = []
-        for check in self.recipe["checks"]:
+        for check in checks:
             command = [
                 "exec",
                 "--workdir",
@@ -919,30 +1416,202 @@ class PreviewDeployment:
                     "returncode": None,
                     "timed_out": False,
                     "stdout": "",
-                    "stderr": "local preview command could not be completed",
+                    "stderr": "",
                     "stdout_bytes": 0,
                     "stderr_bytes": 0,
                     "stdout_truncated": False,
                     "stderr_truncated": False,
                     "duration_seconds": round(time.monotonic() - started, 3),
                 }
-            passed = result["returncode"] == 0 and not result["timed_out"]
-            evidence.append(
-                {
-                    "id": check["id"],
-                    "category": check["category"],
-                    "description": check["description"],
-                    "argv": list(check["argv"]),
-                    "exit_code": result["returncode"],
-                    "timed_out": result["timed_out"],
-                    "duration_seconds": result["duration_seconds"],
-                    "passed": passed,
-                    "stdout_bytes": result["stdout_bytes"],
-                    "stderr_bytes": result["stderr_bytes"],
-                    "stdout_truncated": result["stdout_truncated"],
-                    "stderr_truncated": result["stderr_truncated"],
-                }
+            return_code = result.get("returncode")
+            timed_out = result.get("timed_out")
+            passed = type(return_code) is int and return_code == 0 and timed_out is False
+            check_result = {
+                "id": check["id"],
+                "category": check["category"],
+                "description": check["description"],
+                "argv": list(check["argv"]),
+                "passed": passed,
+            }
+            check_result.update(
+                safe_check_metadata(
+                    {
+                        "exit_code": return_code,
+                        "timed_out": timed_out,
+                        "duration_seconds": result.get("duration_seconds"),
+                        "stdout_bytes": result.get("stdout_bytes"),
+                        "stderr_bytes": result.get("stderr_bytes"),
+                        "stdout_truncated": result.get("stdout_truncated"),
+                        "stderr_truncated": result.get("stderr_truncated"),
+                    }
+                )
             )
+            if not passed:
+                check_result.update(
+                    _failed_check_diagnostic(result, check.get("diagnostic_ids"))
+                )
+            evidence.append(check_result)
+        return evidence
+
+    def run_business_rule_observer(
+        self, check_id: str, cases: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Feed structured single-event cases to one frozen recipe acceptance check.
+
+        The configured recipe-pinned `python3 -I -c` argv is executed unchanged
+        in the existing isolated container. Input contains IDs, amounts, and
+        an operator-pinned per-case ledger seed; no shell is generated and no
+        expected outcomes are passed to the check. A candidate snapshot path cannot
+        supply or replace the observer code.
+        """
+        from .business_rules import (
+            MAX_INITIAL_LEDGER_ENTRIES, MAX_MINOR_UNITS,
+            MAX_OBSERVER_CASES, MAX_OBSERVER_OUTPUT_BYTES,
+        )
+
+        if self._closed or self.container_id is None:
+            raise PreviewError("preview deployment is not running")
+        if (
+            not isinstance(check_id, str) or not isinstance(cases, list)
+            or not 1 <= len(cases) <= MAX_OBSERVER_CASES
+        ):
+            raise PreviewError("business rule observer identity or case count is invalid")
+        configured = [item for item in self.recipe["checks"] if item["id"] == check_id]
+        if len(configured) != 1 or configured[0]["category"] != "acceptance":
+            raise PreviewError("business rule observer must use one configured acceptance check")
+        argv = configured[0]["argv"]
+        if len(argv) != 4 or argv[:3] != ["python3", "-I", "-c"] or not argv[3]:
+            raise PreviewError("business rule observer must use the recipe-pinned python3 -I -c adapter")
+        normalized_cases: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in cases:
+            if (
+                not isinstance(item, dict)
+                or set(item) not in (
+                    {"case_id", "amount_minor"},
+                    {"case_id", "amount_minor", "initial_ledger"},
+                )
+                or not isinstance(item.get("case_id"), str)
+                or re.fullmatch(r"[a-z][a-z0-9_]{0,31}", item["case_id"]) is None
+                or item["case_id"] in seen
+                or type(item.get("amount_minor")) is not int
+                or not -1 <= item["amount_minor"] <= MAX_MINOR_UNITS + 1
+            ):
+                raise PreviewError("business rule observer case input is invalid")
+            initial_ledger = item.get("initial_ledger", [])
+            if (
+                not isinstance(initial_ledger, list)
+                or len(initial_ledger) > MAX_INITIAL_LEDGER_ENTRIES
+                or any(type(value) is not int or not 0 <= value <= MAX_MINOR_UNITS for value in initial_ledger)
+                or sum(initial_ledger) > MAX_MINOR_UNITS
+            ):
+                raise PreviewError("business rule observer initial ledger is invalid")
+            seen.add(item["case_id"])
+            normalized_cases.append({
+                "case_id": item["case_id"],
+                "amount_minor": item["amount_minor"],
+                "initial_ledger": list(initial_ledger),
+            })
+        payload = json.dumps(
+            {"schema_version": 1, "cases": normalized_cases},
+            allow_nan=False, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+        ).encode("ascii", "strict")
+        if len(payload) > 4_096:
+            raise PreviewError("business rule observer input exceeds its byte limit")
+        command = [
+            "exec", "-i", "--workdir", "/workspace", self.container_id,
+            *configured[0]["argv"],
+        ]
+        result = self._docker(
+            *command,
+            timeout=configured[0]["timeout_seconds"],
+            output_limit=MAX_OBSERVER_OUTPUT_BYTES,
+            input_data=payload,
+        )
+        return {
+            "returncode": result.get("returncode"),
+            "timed_out": result.get("timed_out"),
+            "stdout": result.get("stdout", ""),
+            "stdout_truncated": result.get("stdout_truncated"),
+        }
+
+    def run_holdout_checks(self, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Run externally pinned Python checks from their separate read-only mount."""
+        if self._closed or self.container_id is None or self.holdout_snapshot is None:
+            raise PreviewError("operator scenario is not mounted in this preview")
+        if not isinstance(checks, list) or not checks or len(checks) > MAX_CHECKS:
+            raise PreviewError("operator scenario checks are invalid")
+        evidence: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for check in checks:
+            if not isinstance(check, dict):
+                raise PreviewError("operator scenario check is malformed")
+            try:
+                normalized = normalize_recipe(
+                    {**self.recipe, "checks": [check]}
+                )["checks"][0]
+            except PreviewError as exc:
+                raise PreviewError("operator scenario check identity is invalid") from exc
+            identifier = normalized["id"]
+            if identifier in seen:
+                raise PreviewError("operator scenario check identity is invalid")
+            argv = normalized["argv"]
+            script_index = (
+                2
+                if len(argv) >= 3 and argv[:2] == ["python3", "-I"]
+                else 1
+                if len(argv) >= 2 and argv[0] in {"node", "sh", "bash", "ruby", "perl", "php", "lua"}
+                else None
+            )
+            script = argv[script_index] if script_index is not None else None
+            relative = (
+                script.removeprefix("/factory-holdout/")
+                if isinstance(script, str) and script.startswith("/factory-holdout/")
+                else ""
+            )
+            if (
+                not relative
+                or not sources._safe_relative_path(relative)
+                or not (self.holdout_snapshot / relative).is_file()
+            ):
+                raise PreviewError("operator scenario script is not present in its separate mount")
+            seen.add(identifier)
+            command = [
+                "exec",
+                "--workdir",
+                "/workspace",
+                self.container_id,
+                *normalized["argv"],
+            ]
+            started = time.monotonic()
+            try:
+                result = self._docker(
+                    *command,
+                    timeout=normalized["timeout_seconds"],
+                    output_limit=MAX_EVIDENCE_BYTES,
+                )
+            except PreviewError:
+                result = {
+                    "returncode": None,
+                    "timed_out": False,
+                    "stdout_bytes": 0,
+                    "stderr_bytes": 0,
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                    "duration_seconds": round(time.monotonic() - started, 3),
+                }
+            passed = (
+                type(result.get("returncode")) is int
+                and result["returncode"] == 0
+                and result.get("timed_out") is False
+            )
+            item = {
+                "id": identifier,
+                "category": normalized["category"],
+                "passed": passed,
+            }
+            item.update(safe_check_metadata(result))
+            evidence.append(item)
         return evidence
 
     def start_proxy(self, port: int = 0) -> str:
@@ -984,14 +1653,29 @@ class PreviewDeployment:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
 
-    def serve(self, port: int = 0) -> str:
+    def serve(
+        self,
+        port: int = 0,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> str:
         """Serve a loopback-only preview in the foreground until interrupted."""
+        ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
+        if ttl is not None and (type(ttl) is not int or not 1 <= ttl <= MAX_SERVE_TTL_SECONDS):
+            raise PreviewError("preview TTL must be from 1 through 86400 seconds")
         url = self.start_proxy(port)
         assert self._proxy_thread is not None
         print(f"Review URL: {url}", flush=True)
+        deadline = None if ttl is None else time.monotonic() + ttl
         try:
             while self._proxy_thread.is_alive():
-                self._proxy_thread.join(timeout=0.25)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._proxy_thread.join(timeout=min(0.25, remaining))
+                else:
+                    self._proxy_thread.join(timeout=0.25)
         finally:
             self.stop_proxy()
         return url
@@ -1055,9 +1739,71 @@ class PreviewDeployment:
                 raise PreviewError("preview container cleanup could not be confirmed")
 
 
-def deployment(snapshot: Path | str, recipe: dict[str, Any]) -> PreviewDeployment:
+def deployment(
+    snapshot: Path | str,
+    recipe: dict[str, Any],
+    *,
+    holdout_snapshot: Path | str | None = None,
+    run_id: str | None = None,
+    ttl_seconds: int | None = None,
+) -> PreviewDeployment:
     """Construct a context-managed Docker preview deployment."""
-    return PreviewDeployment(snapshot, recipe)
+    return PreviewDeployment(
+        snapshot,
+        recipe,
+        holdout_snapshot=holdout_snapshot,
+        run_id=run_id,
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def run_residue(run_id: str) -> dict[str, Any]:
+    """Read-only count of containers explicitly labeled as owned by one run."""
+    if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+        raise PreviewError("preview owner run ID is invalid")
+    environment = _docker_environment()
+    _context, endpoint, environment = _check_local_docker(environment)
+    result = _bounded_process(
+        [
+            "docker",
+            "--host",
+            endpoint,
+            "ps",
+            "--all",
+            "--filter",
+            f"label=dark-factory.run_id={run_id}",
+            "--format",
+            '{{.ID}} {{.Label "dark-factory.run_id"}} {{.Label "dark-factory.expires_at"}}',
+        ],
+        timeout=8.0,
+        output_limit=8_192,
+        environment=environment,
+    )
+    if result["timed_out"] or result["returncode"] != 0 or result["stdout_truncated"]:
+        return {"status": "unavailable"}
+    active = 0
+    expired = 0
+    for line in result["stdout"].splitlines():
+        fields = line.split()
+        if (
+            len(fields) != 3
+            or re.fullmatch(r"[0-9a-f]{12,64}", fields[0]) is None
+        ):
+            return {"status": "invalid"}
+        if fields[1] != run_id:
+            continue
+        if fields[2] == "<no value>":
+            active += 1
+        elif re.fullmatch(r"[0-9]{1,12}", fields[2]) is not None:
+            if int(fields[2], 10) <= int(time.time()):
+                expired += 1
+            else:
+                active += 1
+        else:
+            return {"status": "invalid"}
+    if active == 0 and expired == 0:
+        return {"status": "absent", "active": 0, "expired": 0}
+    return {"status": "present", "active": active, "expired": expired}
 
 
 def serve(snapshot: Path | str, recipe: dict[str, Any], *, port: int = 0) -> str:

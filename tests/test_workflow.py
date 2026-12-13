@@ -1,14 +1,23 @@
+import copy
+import hashlib
 import json
 import io
+import contextlib
+import os
 import sqlite3
 import subprocess
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import workflow
+from factory import agents as agent_module
+from factory import cli, workflow
+from factory import self_host
+from factory import runtime_profile
+from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, CodexAgents
 from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -31,6 +40,7 @@ def recipe(*, include_red_team=True):
             "category": "acceptance",
             "description": "Check the approved heading change.",
             "argv": ["python3", "-I", "-c", "pass"],
+            "regression_paths": ["index.html"],
         },
     ]
     if include_red_team:
@@ -117,6 +127,7 @@ class FixtureAgents:
         self.sequence = 0
 
     def respond(self, stage, role, instructions, data, schema):
+        source_path = getattr(self, "scoped_source_path", "index.html")
         self.sequence += 1
         session = f"fixture-session-{self.sequence}"
         self.calls.append(
@@ -134,6 +145,27 @@ class FixtureAgents:
             "requested_model": "gpt-6-luna",
             "requested_effort": "max",
         }
+        if stage == "issue_triage":
+            if role == "worker":
+                return (
+                    {
+                        "decision": "adopt",
+                        "rationale": "The fixture issue describes a bounded heading change.",
+                        "reasons": ["fixture acceptance details are actionable"],
+                        "dependencies": [],
+                        "estimate_minutes": 30,
+                        "reconsideration": "Revisit if the issue snapshot changes.",
+                    },
+                    metadata,
+                )
+            return (
+                {
+                    "verdict": "PASS",
+                    "decision": "adopt",
+                    "rationale": "Independently checked the fixture issue and worker decision.",
+                },
+                metadata,
+            )
         if role == "reviewer":
             if stage in self.block_once and stage not in self.blocked:
                 self.blocked.add(stage)
@@ -164,7 +196,7 @@ class FixtureAgents:
                             "id": "REQ-001",
                             "text": "Change the checkout page heading.",
                             "source": "issue",
-                            "evidence_paths": ["index.html"],
+                            "evidence_paths": [source_path],
                         }
                     ],
                     "open_questions": [],
@@ -189,7 +221,7 @@ class FixtureAgents:
                         "decision": "not_applicable",
                         "property": "No nontrivial state invariant is introduced.",
                         "rationale": "This scoped change replaces static page text.",
-                        "scope": "The visible text in index.html.",
+                        "scope": f"The visible text in {source_path}.",
                     },
                 },
                 metadata,
@@ -198,11 +230,34 @@ class FixtureAgents:
             return (
                 {
                     "summary": "Update the checkout page heading.",
-                    "edits": [{"path": "index.html", "content": "<h1>Checkout review</h1>\n"}],
+                    "edits": [{"path": source_path, "content": "<h1>Checkout review</h1>\n"}],
                 },
                 metadata,
             )
         raise AssertionError(f"Unexpected worker stage: {stage}")
+
+
+class GraphReviewSequenceAgents(FixtureAgents):
+    """Use fixed synthetic graph reviewer outputs while retaining local call logs."""
+
+    def __init__(self, graph_reviews):
+        super().__init__()
+        self.graph_reviews = list(graph_reviews)
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage != "graph" or role != "reviewer":
+            return response, metadata
+        if not self.graph_reviews:
+            raise AssertionError("Unexpected graph reviewer call")
+        queued = self.graph_reviews.pop(0)
+        if isinstance(queued, BaseException):
+            raise queued
+        if isinstance(queued, tuple):
+            queued, session_id = queued
+            metadata["session_id"] = session_id
+            self.calls[-1]["session_id"] = session_id
+        return copy.deepcopy(queued), metadata
 
 
 class _DeadThread:
@@ -215,9 +270,11 @@ class FakeDeployment:
     checks_pass = True
     instances = []
 
-    def __init__(self, snapshot, recipe_value):
+    def __init__(self, snapshot, recipe_value, *, run_id=None, ttl_seconds=None):
         self.snapshot = Path(snapshot)
         self.recipe = recipe_value
+        self.run_id = run_id
+        self.ttl_seconds = ttl_seconds
         self.health = {
             "status": "healthy",
             "image": recipe_value["image"],
@@ -227,6 +284,7 @@ class FakeDeployment:
         }
         self._proxy_thread = _DeadThread()
         self.proxy_stopped = False
+        self.cleanup_status = {"status": "removed"}
         self.instances.append(self)
 
     def __enter__(self):
@@ -242,6 +300,13 @@ class FakeDeployment:
         self.proxy_stopped = True
 
     def run_checks(self):
+        return self._run_checks(self.recipe["checks"])
+
+    def run_regression_checks(self, check_ids):
+        by_id = {item["id"]: item for item in self.recipe["checks"]}
+        return self._run_checks([by_id[identifier] for identifier in check_ids])
+
+    def _run_checks(self, checks):
         return [
             {
                 "id": item["id"],
@@ -257,7 +322,7 @@ class FakeDeployment:
                 "stdout_truncated": False,
                 "stderr_truncated": False,
             }
-            for item in self.recipe["checks"]
+            for item in checks
         ]
 
 
@@ -271,6 +336,24 @@ class WorkflowTests(unittest.TestCase):
         self.preview_patch.start()
         self.addCleanup(self.preview_patch.stop)
         self.root = Path(self.temporary.name)
+        self.snapshot_root_patch = patch(
+            "factory.workflow._default_snapshot_root",
+            return_value=self.root / "persistent-snapshots",
+        )
+        self.snapshot_root_patch.start()
+        self.addCleanup(self.snapshot_root_patch.stop)
+        self.auth_patch = patch(
+            "factory.runtime_auth.default_key_path",
+            return_value=self.root / "operator-config" / "runtime-auth.key",
+        )
+        self.auth_patch.start()
+        self.addCleanup(self.auth_patch.stop)
+        self.residue_patch = patch(
+            "factory.workflow.preview.run_residue",
+            return_value={"status": "absent", "active": 0, "expired": 0},
+        )
+        self.residue_patch.start()
+        self.addCleanup(self.residue_patch.stop)
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
@@ -314,15 +397,398 @@ class WorkflowTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def scoped_factory(self, *, paths=("README.md",)):
+        scoped_recipe = recipe()
+        scoped_recipe["image"] = _IMAGE_ID
+        self.agent.scoped_source_path = paths[0]
+        issue = workflow.sources.read_issue(
+            self.repo, "example/project#7", self.fixture
+        )
+        grant_payload = {
+            "schema_version": 1,
+            "repo_root": str(self.repo.root),
+            "git_common_dir": str(self.repo.state_dir.parent),
+            "base_revision": self.repo.revision,
+            "issue": "example/project#7",
+            "issue_sha256": self_host.issue_digest(issue, self.repo.revision),
+            "paths": list(paths),
+            "runner_sha256": self_host.runner_sha256(),
+            "recipe_sha256": self_host.recipe_digest(scoped_recipe),
+            "image_id": _IMAGE_ID,
+        }
+        grant_path = self.root.resolve() / f"grant-{len(paths)}.json"
+        grant_path.write_text(json.dumps(grant_payload), encoding="utf-8")
+        grant_path.chmod(0o600)
+        grant = self_host.load_grant(grant_path, self.repo)
+        return Factory(self.repo, self.agent, scoped_recipe, self_host=grant), grant
+
     def run_before_issue(self, run_id):
         self.factory.run_stage(run_id, "analyze")
         self.factory.run_stage(run_id, "graph")
 
+    def _synthetic_graph_run(self, graph_reviews):
+        agents = GraphReviewSequenceAgents(graph_reviews)
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        return factory, agents, run_id
+
+    def triage_bound_issue(self, factory, run_id):
+        result = factory.triage_issue_intake(run_id)
+        self.assertEqual(result["status"], "reviewed")
+        self.assertEqual(result["decision"], "adopt")
+        self.assertEqual(result["review_verdict"], "PASS")
+        self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
+        return result
+
     def run_through_implementation(self, run_id):
         self.run_before_issue(run_id)
         self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
         for stage in ("requirements", "spec", "implement"):
             self.factory.run_stage(run_id, stage)
+
+    def run_through_preview(self, run_id):
+        self.run_through_implementation(run_id)
+        self.factory.run_stage(run_id, "preview")
+
+    def _runtime_record(self, stage, role, *, outcome="completed"):
+        return runtime_profile.make_call_record(
+            stage=stage,
+            role=role,
+            requested_timeout_seconds=180,
+            effective_timeout_seconds=180,
+            elapsed_ms=25,
+            outcome=outcome,
+        )
+
+    def test_runtime_records_are_persisted_per_attempt_without_retry_bleed(self):
+        class TimeoutOnceAgents(FixtureAgents):
+            failed_once = False
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker" and not inner_self.failed_once:
+                    inner_self.failed_once = True
+                    error = AgentTimeoutError("bounded request timed out")
+                    error.runtime_record = self._runtime_record(
+                        stage, role, outcome="timed_out"
+                    )
+                    raise error
+                response, metadata = super(TimeoutOnceAgents, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+                metadata["runtime_record"] = self._runtime_record(stage, role)
+                return response, metadata
+
+        agents = TimeoutOnceAgents()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        factory.run_stage(run_id, "requirements")
+        history = factory.store.load(run_id)["stages"]["requirements"]["history"]
+        self.assertEqual([entry["status"] for entry in history], ["failed", "passed"])
+        self.assertEqual([item["observed"]["outcome"] for item in history[0]["runtime"]], ["timed_out"])
+        self.assertEqual(
+            [item["role"] for item in history[1]["runtime"]], ["worker", "reviewer"]
+        )
+        status = factory.status(run_id)
+        self.assertEqual(status["stages"]["requirements"]["history"][0]["failure_class"], "model_timeout")
+        self.assertEqual(
+            [entry["attempt"] for entry in history],
+            [1, 2],
+        )
+        self.assertEqual(len(status["stages"]["requirements"]["history"][1]["runtime"]), 2)
+
+    def test_auto_retry_requires_fresh_same_stage_attempt_receipt(self):
+        run_id = self.factory.new_run()
+
+        def timeout(_state):
+            raise AgentTimeoutError("synthetic prior timeout")
+
+        with self.assertRaises(StateError):
+            self.factory.store.run_stage(
+                run_id,
+                "analyze",
+                timeout,
+                lambda _artifact, _state: {},
+            )
+
+        seeded = self.factory.store.load(run_id)
+        self.assertEqual(seeded["stages"]["analyze"]["attempts"], 1)
+        self.assertEqual(
+            seeded["stages"]["analyze"]["history"][0]["failure_class"],
+            "model_timeout",
+        )
+
+        original_run_stage = self.factory.store.run_stage
+        store_calls = []
+
+        def stop_if_retried(*args, **kwargs):
+            store_calls.append((args, kwargs))
+            if len(store_calls) > 1:
+                raise AssertionError("unrelated pre-attempt error triggered a stale auto-retry")
+            return original_run_stage(*args, **kwargs)
+
+        events = []
+        with patch.object(self.factory.store, "run_stage", new=stop_if_retried):
+            with self.assertRaisesRegex(StateError, "retry_reason must use a fixed operator reason code"):
+                self.factory.run_stage(
+                    run_id,
+                    "analyze",
+                    retry_reason="not-a-fixed-code",
+                    event_sink=events.append,
+                )
+
+        self.assertEqual(len(store_calls), 1)
+        self.assertEqual(events, [])
+        after = self.factory.store.load(run_id)
+        self.assertEqual(after, seeded)
+
+    def test_auto_retry_does_not_reuse_timeout_receipt_after_pre_attempt_error(self):
+        class TimeoutRequirementsWorker(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.worker_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker":
+                    inner_self.worker_timeouts += 1
+                    raise AgentTimeoutError("synthetic first-attempt timeout")
+                return super(TimeoutRequirementsWorker, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agents = TimeoutRequirementsWorker()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+
+        original_run_stage = factory.store.run_stage
+        store_calls = []
+
+        def invalidate_only_the_auto_retry(*args, **kwargs):
+            store_calls.append((args, kwargs))
+            if len(store_calls) == 1:
+                return original_run_stage(*args, **kwargs)
+            if len(store_calls) == 2:
+                kwargs["retry_reason"] = "not-a-fixed-code"
+                return original_run_stage(*args, **kwargs)
+            raise AssertionError("pre-attempt StateError reused a stale timeout receipt")
+
+        events = []
+        with patch.object(factory.store, "run_stage", new=invalidate_only_the_auto_retry):
+            with self.assertRaisesRegex(
+                StateError, "retry_reason must use a fixed operator reason code"
+            ):
+                factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        self.assertEqual(len(store_calls), 2)
+        self.assertEqual(agents.worker_timeouts, 1)
+        stage = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(stage["attempts"], 1)
+        self.assertEqual(len(stage["history"]), 1)
+        self.assertEqual(stage["history"][0]["failure_class"], "model_timeout")
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "failed")],
+        )
+
+    def test_auto_retry_stops_after_maximum_fresh_timeout_attempts(self):
+        class TimeoutEveryRequirementsWorker(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.worker_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker":
+                    inner_self.worker_timeouts += 1
+                    raise AgentTimeoutError("synthetic repeated timeout")
+                return super(TimeoutEveryRequirementsWorker, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agents = TimeoutEveryRequirementsWorker()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        events = []
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        stage = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(workflow.MAX_STAGE_ATTEMPTS, 3)
+        self.assertEqual(stage["attempts"], workflow.MAX_STAGE_ATTEMPTS)
+        self.assertEqual(len(stage["history"]), workflow.MAX_STAGE_ATTEMPTS)
+        self.assertEqual(
+            [entry["attempt"] for entry in stage["history"]],
+            [1, 2, 3],
+        )
+        self.assertTrue(
+            all(
+                entry["status"] == "failed"
+                and entry["failure_class"] == "model_timeout"
+                for entry in stage["history"]
+            )
+        )
+        self.assertEqual(agents.worker_timeouts, workflow.MAX_STAGE_ATTEMPTS)
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "failed"), (2, "started"), (2, "failed"), (3, "started"), (3, "failed")],
+        )
+
+    def test_auto_retry_does_not_retry_blocked_review(self):
+        blocked = {
+            "verdict": "BLOCK",
+            "evidence": ["The synthetic graph review retains a known concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([blocked])
+        events = []
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph", event_sink=events.append)
+
+        stage = factory.store.load(run_id)["stages"]["graph"]
+        reviewer_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(stage["status"], "blocked")
+        self.assertEqual(stage["attempts"], 1)
+        self.assertEqual(len(stage["history"]), 1)
+        self.assertEqual(len(reviewer_calls), 1)
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "blocked")],
+        )
+
+    def test_auto_retry_finalization_race_does_not_allocate_losing_attempt(self):
+        class TimeoutRequirementsWorker(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.worker_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker":
+                    inner_self.worker_timeouts += 1
+                    raise AgentTimeoutError("synthetic outer-attempt timeout")
+                return super(TimeoutRequirementsWorker, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agents = TimeoutRequirementsWorker()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        competitor_store = state_module.Store(factory.store.state_dir)
+        lock_path = factory.store.run_dir(run_id) / "stage.lock"
+        events = []
+        lock_enters = 0
+        competitor_completed = False
+        competitor_state = None
+
+        def competitor_timeout(_state):
+            raise AgentTimeoutError("synthetic competing attempt timeout")
+
+        original_enter = state_module._RunFileLock.__enter__
+
+        def interleave_before_outer_retry(lock):
+            nonlocal lock_enters, competitor_completed, competitor_state
+            if lock.path == lock_path:
+                lock_enters += 1
+                if lock_enters == 2:
+                    competitor_completed = True
+                    with self.assertRaises(StateError):
+                        competitor_store.run_stage(
+                            run_id,
+                            "requirements",
+                            competitor_timeout,
+                            lambda _artifact, _state: {},
+                        )
+                    competitor_state = competitor_store.load(run_id)
+                    competing = competitor_state["stages"]["requirements"]
+                    self.assertEqual(competing["attempts"], 2)
+                    self.assertEqual(competing["history"][-1]["failure_class"], "model_timeout")
+            return original_enter(lock)
+
+        with patch.object(
+            state_module._RunFileLock,
+            "__enter__",
+            new=interleave_before_outer_retry,
+        ):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        self.assertTrue(competitor_completed)
+        self.assertEqual(agents.worker_timeouts, 1)
+        self.assertEqual(lock_enters, 3)  # First caller, outer retry, nested competitor.
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "failed")],
+        )
+        final_state = factory.store.load(run_id)
+        self.assertEqual(final_state, competitor_state)
+        stage = final_state["stages"]["requirements"]
+        self.assertEqual(stage["attempts"], 2)
+        self.assertEqual(len(stage["history"]), 2)
+        self.assertEqual(
+            [entry["attempt"] for entry in stage["history"]],
+            [1, 2],
+        )
+        self.assertEqual(
+            [entry["failure_class"] for entry in stage["history"]],
+            ["model_timeout", "model_timeout"],
+        )
+
+    def test_tampered_approved_preview_fails_keyed_auth_before_docker(self):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+        state = self.factory.store.load(run_id)
+        preview_record = state["stages"]["preview"]
+        preview_artifact = preview_record["artifact"]
+        preview_artifact["commit"] = "0" * 40
+        digest = state_module._digest(preview_artifact)
+        stable_digest = state_module._stable_artifact_digest(preview_artifact)
+        preview_record["artifact_sha256"] = digest
+        preview_record["history"][-1]["artifact_sha256"] = digest
+        preview_record["history"][-1]["artifact_stable_sha256"] = stable_digest
+        with closing(self.factory.store._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.factory.store._write_state(db, state)
+            db.commit()
+        self.factory.store.load(run_id)
+        with patch("factory.workflow._PreviewStartupBoundary") as deployment:
+            with self.assertRaisesRegex(StateError, "Preview authorization failed"):
+                self.factory.run_stage(run_id, "verify")
+        deployment.assert_not_called()
+
+    def test_missing_external_recipe_or_auth_key_stops_before_docker(self):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+        state = self.factory.store.load(run_id)
+        no_recipe = Factory(self.repo, FixtureAgents(), None)
+        with patch("factory.workflow._PreviewStartupBoundary") as deployment:
+            with self.assertRaises(WorkflowError):
+                no_recipe._verify(state)
+        deployment.assert_not_called()
+
+        missing_key = self.root / "missing-key-dir" / "runtime-auth.key"
+        with patch("factory.runtime_auth.default_key_path", return_value=missing_key):
+            with patch("factory.workflow._PreviewStartupBoundary") as deployment:
+                with self.assertRaisesRegex(WorkflowError, "authorization key is missing"):
+                    self.factory._verify(state)
+            deployment.assert_not_called()
 
     def test_analyze_review_summary_reports_full_bounded_inventory_and_excerpt_omissions(self):
         analysis = analysis_artifact("a" * 40, omitted=4)
@@ -469,12 +935,19 @@ class WorkflowTests(unittest.TestCase):
         legacy_state = factory.store.load(run_id)
         legacy_graph = legacy_state["stages"]["graph"]["artifact"]
         legacy_graph.pop("schema_version")
+        legacy_graph.pop("symbol_graph")
+        legacy_graph["summary"] = {
+            key: legacy_graph["summary"][key]
+            for key in ("node_count", "edge_count", "omitted_edges")
+        }
         for edge in legacy_graph["edges"]:
             edge["evidence"].pop("provenance")
         legacy_digest = state_module._digest(legacy_graph)
+        legacy_stable_digest = state_module._stable_artifact_digest(legacy_graph)
         graph_record = legacy_state["stages"]["graph"]
         graph_record["artifact_sha256"] = legacy_digest
         graph_record["history"][-1]["artifact_sha256"] = legacy_digest
+        graph_record["history"][-1]["artifact_stable_sha256"] = legacy_stable_digest
         with closing(sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")) as db:
             with db:
                 factory.store._write_state(db, legacy_state)
@@ -508,6 +981,368 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.agent.calls, [])
         self.assertEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "failed")
 
+    def test_ordinary_consumers_read_full_saved_revision_after_head_and_worktree_change(self):
+        original = (
+            "Pinned source beginning\n"
+            + "段落の本文と説明です。\n" * 900
+            + "PINNED_SOURCE_TAIL_726c1d\n"
+        )
+        self.assertGreater(len(original.encode("utf-8")), 4_000)
+        (self.repo_root / "README.md").write_text(original, encoding="utf-8")
+        self.git("add", "README.md")
+        self.git("commit", "-m", "pin long source fixture")
+
+        pinned_repo = Repository(self.repo_root)
+        pinned_revision = pinned_repo.revision
+        initial_factory = Factory(pinned_repo, self.agent, recipe())
+        run_id = initial_factory.new_run()
+        initial_factory.run_stage(run_id, "analyze")
+        initial_factory.run_stage(run_id, "graph")
+        initial_factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(initial_factory, run_id)
+        pinned_blob = self.git_text("rev-parse", f"{pinned_revision}:README.md")
+
+        (self.repo_root / "README.md").write_text(
+            "HEAD_ADVANCED_README_ONLY\n", encoding="utf-8"
+        )
+        self.git("add", "README.md")
+        self.git("commit", "-m", "advance head after approved analysis")
+        resumed_repo = Repository(self.repo_root)
+        self.assertNotEqual(resumed_repo.revision, pinned_revision)
+        (self.repo_root / "README.md").write_text(
+            "WORKTREE_DIRTY_README_ONLY\n", encoding="utf-8"
+        )
+        resumed_factory = Factory(resumed_repo, self.agent, recipe())
+        saved = resumed_factory.store.load(run_id)
+        self.assertEqual(saved["revision"], pinned_revision)
+
+        for stage in ("requirements", "spec", "implement"):
+            resumed_factory.run_stage(run_id, stage)
+
+        requirements_worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        requirements_reviewer = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        implementation_worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "implement" and call["role"] == "worker"
+        )
+        implementation_reviewer = next(
+            call for call in self.agent.calls
+            if call["stage"] == "implement" and call["role"] == "reviewer"
+        )
+        contexts = [
+            requirements_worker["data"]["source_files"],
+            requirements_reviewer["data"]["prerequisites"]["pinned_source_files"],
+            implementation_worker["data"]["source_files"],
+            implementation_reviewer["data"]["prerequisites"]["pinned_source_files"],
+        ]
+        self.assertTrue(all(context == contexts[0] for context in contexts[1:]))
+        readme = next(item for item in contexts[0] if item["path"] == "README.md")
+        self.assertEqual(readme["blob"], pinned_blob)
+        self.assertEqual(readme["content"], original)
+        self.assertEqual(readme["size"], len(original.encode("utf-8")))
+        self.assertNotIn("excerpt", readme)
+        for context in contexts:
+            serialized = json.dumps(context, ensure_ascii=False)
+            self.assertNotIn("HEAD_ADVANCED_README_ONLY", serialized)
+            self.assertNotIn("WORKTREE_DIRTY_README_ONLY", serialized)
+        for call in (
+            requirements_worker,
+            requirements_reviewer,
+            implementation_worker,
+            implementation_reviewer,
+        ):
+            self.assertIn("omission_reason", call["instructions"])
+            self.assertIn("unseen", call["instructions"].casefold())
+
+    def test_ordinary_context_byte_budget_omits_whole_files_and_fits_later_files(self):
+        synthetic_root = self.root / "budget-repo"
+        synthetic_root.mkdir()
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(synthetic_root), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+
+        git("init", "--initial-branch=main")
+        git("config", "user.email", "factory-tests@example.invalid")
+        git("config", "user.name", "Factory Tests")
+        original_files = {
+            "00-budget-large-a.md": "界" * 75_000 + "\nLARGE_A_TAIL\n",
+            "01-budget-large-b.md": "界" * 75_000 + "\nLARGE_B_TAIL\n",
+        }
+        original_files.update(
+            {
+                f"{index:02}-budget-small-{index}.md": "小さな資料の本文です。\n" * 80
+                for index in range(2, 8)
+            }
+        )
+        for path, content in original_files.items():
+            (synthetic_root / path).write_text(content, encoding="utf-8")
+        git("add", "--", *original_files)
+        git("commit", "-m", "add context budget fixtures")
+
+        repo = Repository(synthetic_root)
+        analysis = workflow.sources.analyze(repo, repo.revision)
+        context = workflow._source_context(
+            repo,
+            repo.revision,
+            analysis,
+            {"title": "Review budget documents"},
+        )
+        self.assertEqual([item["path"] for item in context], sorted(original_files))
+        self.assertLessEqual(
+            len(workflow._json_text(context).encode("utf-8")),
+            workflow.MAX_SOURCE_CONTEXT_JSON_BYTES,
+        )
+        self.assertEqual(context[0]["content"], original_files[context[0]["path"]])
+        omitted = context[1]
+        self.assertIsNone(omitted["content"])
+        self.assertEqual(
+            omitted["omission_reason"], "serialized_source_context_byte_limit"
+        )
+        self.assertNotIn("excerpt", omitted)
+        self.assertNotIn("界", json.dumps(omitted, ensure_ascii=False))
+        for item in context[2:]:
+            self.assertEqual(item["content"], original_files[item["path"]])
+            self.assertNotIn("omission_reason", item)
+
+    def test_scoped_model_payloads_omit_out_of_scope_source_text(self):
+        marker = "OUTSIDE_SCOPE_SENTINEL_7e42a91f"
+        (self.repo_root / "index.html").write_text(
+            marker + "\n<h1>Checkout</h1>\n", encoding="utf-8"
+        )
+        self.git("add", "index.html")
+        self.git("commit", "-m", "add distinct out-of-scope source marker")
+        self.repo = Repository(self.repo_root)
+        factory, _grant = self.scoped_factory(paths=("README.md",))
+        run_id = factory.new_run()
+
+        with patch("factory.workflow.tempfile.gettempdir", return_value=str(self.root)):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
+            for stage in ("requirements", "spec", "implement", "preview", "verify", "report"):
+                factory.run_stage(run_id, stage)
+
+        for call in self.agent.calls:
+            with self.subTest(stage=call["stage"], role=call["role"]):
+                self.assertNotIn(marker, json.dumps(call, ensure_ascii=False))
+
+        analyze_review = next(
+            call for call in self.agent.calls
+            if call["stage"] == "analyze" and call["role"] == "reviewer"
+        )
+        self.assertIn(
+            "README.md",
+            json.dumps(analyze_review["data"]["artifact"]["file_inventory"]),
+        )
+        self.assertEqual(
+            [item["path"] for item in analyze_review["data"]["artifact"]["file_details"]["items"]],
+            ["README.md"],
+        )
+
+        graph_review = next(
+            call for call in self.agent.calls
+            if call["stage"] == "graph" and call["role"] == "reviewer"
+        )
+        approved_analysis = graph_review["data"]["prerequisites"]["approved_analysis"]
+        self.assertEqual(
+            [item["path"] for item in approved_analysis["file_details"]["items"]],
+            ["README.md"],
+        )
+
+        requirements_worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        requirements_review = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        worker_context = requirements_worker["data"]["source_files"]
+        reviewer_context = requirements_review["data"]["prerequisites"]["pinned_source_files"]
+        self.assertEqual(worker_context, reviewer_context)
+        self.assertEqual([item["path"] for item in worker_context], ["README.md"])
+        self.assertEqual(worker_context[0]["content"], "A checkout page fixture for the workflow.\n")
+
+    def test_scoped_requirements_support_approved_new_file_evidence(self):
+        factory, _grant = self.scoped_factory(
+            paths=("README.md", "docs/self-hosting.md")
+        )
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+
+        original_respond = self.agent.respond
+
+        def cite_approved_new_path(stage, role, instructions, data, schema):
+            response, metadata = original_respond(stage, role, instructions, data, schema)
+            if stage == "requirements" and role == "worker":
+                response["requirements"][0]["evidence_paths"] = ["docs/self-hosting.md"]
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=cite_approved_new_path):
+            result = factory.run_stage(run_id, "requirements")
+
+        self.assertEqual(
+            result["requirements"][0]["evidence_paths"], ["docs/self-hosting.md"]
+        )
+        worker = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        reviewer = next(
+            call for call in self.agent.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        worker_context = worker["data"]["source_files"]
+        reviewer_context = reviewer["data"]["prerequisites"]["pinned_source_files"]
+        self.assertEqual(worker_context, reviewer_context)
+        self.assertEqual(
+            worker_context,
+            [
+                {
+                    "path": "README.md",
+                    "blob": self.git_text("rev-parse", "HEAD:README.md"),
+                    "content": "A checkout page fixture for the workflow.\n",
+                },
+                {"path": "docs/self-hosting.md", "blob": None, "content": None},
+            ],
+        )
+
+    def test_scoped_run_uses_one_exact_full_context_and_returns_read_only_receipt(self):
+        factory, grant = self.scoped_factory()
+        run_id = factory.new_run()
+        created = factory.store.load(run_id)
+        self.assertEqual(created["schema_version"], 2)
+        self.assertEqual(created["self_host_scope"], grant.record())
+
+        with (
+            patch("factory.workflow.tempfile.gettempdir", return_value=str(self.root)),
+            patch.object(
+                workflow.branch,
+                "scoped_source_context",
+                wraps=workflow.branch.scoped_source_context,
+            ) as scoped_context,
+        ):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
+            for stage in ("requirements", "spec", "implement", "preview", "verify"):
+                factory.run_stage(run_id, stage)
+            self.assertEqual(scoped_context.call_count, 1)
+
+            implementation_worker = next(
+                call
+                for call in self.agent.calls
+                if call["stage"] == "implement" and call["role"] == "worker"
+            )
+            implementation_review = next(
+                call
+                for call in self.agent.calls
+                if call["stage"] == "implement" and call["role"] == "reviewer"
+            )
+            worker_context = implementation_worker["data"]["source_files"]
+            reviewer_context = implementation_review["data"]["prerequisites"]["pinned_source_files"]
+            self.assertEqual(worker_context, reviewer_context)
+            self.assertEqual([item["path"] for item in worker_context], ["README.md"])
+            self.assertEqual(
+                worker_context[0]["content"],
+                "A checkout page fixture for the workflow.\n",
+            )
+            self.assertRegex(worker_context[0]["blob"], r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+            self.assertNotIn("index.html", json.dumps(worker_context))
+            self.assertNotIn("grant_path", json.dumps(implementation_worker["data"]))
+            self.assertNotIn("argv", json.dumps(implementation_worker["data"]))
+            scope_digest = workflow._canonical_digest(["README.md"])
+            self.assertEqual(implementation_worker["data"]["scope_sha256"], scope_digest)
+            self.assertEqual(
+                implementation_review["data"]["prerequisites"]["scope_sha256"],
+                scope_digest,
+            )
+
+            state = factory.store.load(run_id)
+            for stage in ("implement", "preview", "verify"):
+                self.assertEqual(state["stages"][stage]["status"], "passed")
+            preview_artifact = state["stages"]["preview"]["artifact"]
+            state_bytes_before = (factory.store.run_dir(run_id) / "state.sqlite3").read_bytes()
+            refs_before = self.git_text("for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/factory/")
+            deployments_before = len(FakeDeployment.instances)
+            receipt = factory.self_host_receipt(run_id)
+            self.assertEqual(receipt["base_revision"], self.repo.revision)
+            self.assertEqual(receipt["commit"], preview_artifact["commit"])
+            self.assertEqual(receipt["tree"], preview_artifact["tree"])
+            self.assertEqual(receipt["delta_sha256"], preview_artifact["scoped_delta_sha256"])
+            self.assertEqual(receipt["image_id"], _IMAGE_ID)
+            self.assertTrue(receipt["verify_checks"])
+            self.assertTrue(all(item["passed"] for item in receipt["verify_checks"]))
+            self.assertNotIn("README.md", json.dumps(receipt))
+            self.assertNotIn("snapshot_path", receipt)
+            self.assertEqual((factory.store.run_dir(run_id) / "state.sqlite3").read_bytes(), state_bytes_before)
+            self.assertEqual(
+                self.git_text("for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/factory/"),
+                refs_before,
+            )
+            self.assertEqual(len(FakeDeployment.instances), deployments_before)
+
+            served = factory.serve(run_id)
+            self.assertTrue(served["active_while_command_ran"])
+
+    def test_scoped_issue_and_stale_grant_fail_before_binding_or_cached_pass(self):
+        factory, grant = self.scoped_factory()
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        attempts_before = factory.store.load(run_id)["stages"]["analyze"]["attempts"]
+        stale_grant = replace(grant, runner_sha256="0" * 64)
+        factory._self_host_grant = stale_grant
+        with self.assertRaisesRegex(WorkflowError, "Self-host grant or runtime"):
+            factory.run_stage(run_id, "analyze")
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["attempts"], attempts_before)
+
+        factory._self_host_grant = grant
+        factory.run_stage(run_id, "graph")
+        self.write_issue(body="The approved body changed after the grant was pinned.")
+        with self.assertRaisesRegex(WorkflowError, "Issue content"):
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+        state = factory.store.load(run_id)
+        self.assertIsNone(state["issue"])
+
+    def test_scoped_implementation_rejects_unlisted_path_before_branch_creation(self):
+        factory, _grant = self.scoped_factory()
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        factory.run_stage(run_id, "requirements")
+        factory.run_stage(run_id, "spec")
+        original_respond = self.agent.respond
+
+        def out_of_scope(stage, role, instructions, data, schema):
+            response, metadata = original_respond(stage, role, instructions, data, schema)
+            if stage == "implement" and role == "worker":
+                response["edits"][0]["path"] = "index.html"
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=out_of_scope):
+            with patch.object(workflow.branch, "create_review_branch") as create_branch:
+                with self.assertRaisesRegex(StateError, "Stage implement failed"):
+                    factory.run_stage(run_id, "implement")
+                create_branch.assert_not_called()
+        self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["status"], "failed")
+
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -517,6 +1352,7 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(StateError, "issue"):
                 self.factory.run_stage(run_id, "requirements")
             self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(self.factory, run_id)
             for stage in STAGES[2:]:
                 self.factory.run_stage(run_id, stage)
 
@@ -524,6 +1360,27 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(
                 {stage: state["stages"][stage]["status"] for stage in STAGES},
                 {stage: "passed" for stage in STAGES},
+            )
+            normalized_recipe_digest = workflow._canonical_digest(
+                workflow.preview.normalize_recipe(self.factory.recipe)
+            )
+            spec_artifact = state["stages"]["spec"]["artifact"]
+            preview_artifact = state["stages"]["preview"]["artifact"]
+            verify_artifact = state["stages"]["verify"]["artifact"]
+            acceptance_plan_sha256 = spec_artifact["acceptance_plan_sha256"]
+            self.assertEqual(spec_artifact["recipe_digest"], normalized_recipe_digest)
+            self.assertEqual(preview_artifact["acceptance_plan_sha256"], acceptance_plan_sha256)
+            self.assertEqual(verify_artifact["acceptance_plan_sha256"], acceptance_plan_sha256)
+            self.assertIn(
+                "acceptance_plan_binding",
+                [item["id"] for item in state["checks"]["verify"]],
+            )
+            self.assertTrue(
+                next(
+                    item
+                    for item in state["checks"]["verify"]
+                    if item["id"] == "acceptance_plan_binding"
+                )["passed"]
             )
             self.assertEqual(len({review["session_id"] for review in state["reviews"].values()}), len(STAGES))
             self.assertEqual(self.git_text("rev-parse", "HEAD"), self.repo.revision)
@@ -547,6 +1404,43 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertIn("Please change the heading", req_review["data"]["prerequisites"]["issue"]["body_excerpt"])
             self.assertTrue(req_review["data"]["prerequisites"]["pinned_source_files"])
+            analysis_artifact = state["stages"]["analyze"]["artifact"]
+            requirements_worker = next(
+                call for call in self.agent.calls
+                if call["stage"] == "requirements" and call["role"] == "worker"
+            )
+            expected_source_context = requirements_worker["data"]["source_files"]
+            self.assertEqual(
+                req_review["data"]["prerequisites"]["pinned_source_files"],
+                expected_source_context,
+            )
+            for item in expected_source_context:
+                source = self.git("cat-file", "blob", item["blob"]).stdout.decode(
+                    "utf-8", "strict"
+                )
+                self.assertEqual(item["content"], source)
+                self.assertEqual(item["size"], len(source.encode("utf-8")))
+                self.assertEqual(
+                    item["blob"],
+                    self.git_text("rev-parse", f"{state['revision']}:{item['path']}"),
+                )
+                self.assertNotIn("excerpt", item)
+            analyze_review = next(
+                call for call in self.agent.calls
+                if call["stage"] == "analyze" and call["role"] == "reviewer"
+            )
+            self.assertEqual(
+                analyze_review["data"]["prerequisites"]["pinned_source_files"],
+                expected_source_context,
+            )
+            graph_review = next(
+                call for call in self.agent.calls
+                if call["stage"] == "graph" and call["role"] == "reviewer"
+            )
+            self.assertEqual(
+                graph_review["data"]["prerequisites"]["approved_analysis"],
+                workflow._review_summary("analyze", analysis_artifact),
+            )
             spec_review = next(
                 call for call in self.agent.calls
                 if call["stage"] == "spec" and call["role"] == "reviewer"
@@ -588,6 +1482,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("body_excerpt", status_json)
             self.assertNotIn("Please change the heading", status_json)
             self.assertNotIn("<h1>", status_json)
+            status_mapping = self.factory.status(run_id)["acceptance_mapping"]
+            self.assertEqual(status_mapping["plan_sha256"], acceptance_plan_sha256)
             self.assertEqual(self.factory.query(run_id, "index.html")["revision"], self.repo.revision)
 
             verified_deployments = list(FakeDeployment.instances)
@@ -604,8 +1500,28 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(FakeDeployment.instances[0].recipe["image"], _IMAGE_ID)
             self.assertTrue(all(item.proxy_stopped for item in FakeDeployment.instances))
 
-    def test_worker_retry_gets_safe_review_feedback_and_fresh_reviewer(self):
-        agent = FixtureAgents(block_once={"requirements"})
+    def test_worker_retry_preserves_block_feedback_across_failure_and_changed_artifact(self):
+        class FeedbackRetryAgents(FixtureAgents):
+            failed_after_block = False
+            feedback_payloads = []
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                feedback = data.get("prior_attempt_feedback") if isinstance(data, dict) else None
+                if stage == "requirements" and role == "worker" and feedback:
+                    inner_self.feedback_payloads.append(feedback)
+                    if not inner_self.failed_after_block:
+                        inner_self.failed_after_block = True
+                        raise AgentResponseContractError("fixture failure after BLOCK feedback")
+                    response, metadata = super(FeedbackRetryAgents, inner_self).respond(
+                        stage, role, instructions, data, schema
+                    )
+                    response["requirements"][0]["text"] += " New independent evidence was applied."
+                    return response, metadata
+                return super(FeedbackRetryAgents, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agent = FeedbackRetryAgents(block_once={"requirements"})
         factory = Factory(self.repo, agent, recipe())
         run_id = factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -614,24 +1530,46 @@ class WorkflowTests(unittest.TestCase):
             factory.bind_issue(run_id, "example/project#7", self.fixture)
             with self.assertRaisesRegex(StateError, "blocked by review"):
                 factory.run_stage(run_id, "requirements")
-            result = factory.run_stage(run_id, "requirements")
+            with self.assertRaisesRegex(StateError, "Stage requirements failed"):
+                factory.run_stage(
+                    run_id,
+                    "requirements",
+                    retry_reason="review_feedback_applied",
+                )
+            result = factory.run_stage(
+                run_id,
+                "requirements",
+                retry_reason="review_feedback_applied",
+            )
         self.assertEqual(result["requirements"][0]["id"], "REQ-001")
         worker_calls = [
             call for call in agent.calls
             if call["stage"] == "requirements" and call["role"] == "worker"
         ]
         self.assertIsNone(worker_calls[0]["data"]["prior_attempt_feedback"])
-        self.assertEqual(
-            worker_calls[1]["data"]["prior_attempt_feedback"],
-            {
+        expected_feedback = {
                 "attempt": 1,
                 "reason_code": "requirement_mismatch",
                 "feedback_ids": ["REQ-001"],
                 "failed_check_ids": [],
-            },
-        )
+                "feedback_status": "identified",
+                "feedback_evidence": [
+                    {"id": "REQ-001", "provenance": "candidate_requirement"}
+                ],
+                "review_sha256": factory.store.load(run_id)["stages"]["requirements"]["history"][0]["review_sha256"],
+        }
+        self.assertEqual(worker_calls[1]["data"]["prior_attempt_feedback"], expected_feedback)
+        self.assertEqual(agent.feedback_payloads, [expected_feedback, expected_feedback])
         state = factory.store.load(run_id)
-        self.assertEqual(state["stages"]["requirements"]["attempts"], 2)
+        self.assertEqual(state["stages"]["requirements"]["attempts"], 3)
+        self.assertEqual(
+            [entry["status"] for entry in state["stages"]["requirements"]["history"]],
+            ["blocked", "failed", "passed"],
+        )
+        self.assertEqual(
+            state["stages"]["requirements"]["history"][1]["prior_block"]["feedback_ids"],
+            ["REQ-001"],
+        )
         self.assertEqual(state["reviews"]["requirements"]["reason_code"], "none")
 
     def test_stage_gates_wrong_branch_sha_and_snapshot_orphan_retry(self):
@@ -639,6 +1577,7 @@ class WorkflowTests(unittest.TestCase):
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
             self.run_before_issue(run_id)
             self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(self.factory, run_id)
             self.factory.run_stage(run_id, "requirements")
             self.factory.run_stage(run_id, "spec")
             with self.assertRaises(StateError):
@@ -671,6 +1610,63 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(orphan.exists())
             self.assertNotEqual(Path(artifact["snapshot_path"]).name, orphan.name)
 
+    def _assert_preview_export_failure_residue(
+        self, *, preserve_candidate_ref: bool, expected_residue: str
+    ):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_implementation(run_id)
+            FakeDeployment.instances = []
+            ref_cleanup = (
+                patch.object(self.factory, "_delete_candidate_ref")
+                if preserve_candidate_ref
+                else contextlib.nullcontext()
+            )
+            with ref_cleanup:
+                with patch.object(
+                    workflow.branch,
+                    "export_snapshot",
+                    side_effect=workflow.branch.BranchError("synthetic fixture export failure"),
+                ):
+                    with self.assertRaisesRegex(StateError, "Stage preview failed"):
+                        self.factory.run_stage(run_id, "preview")
+
+        state_before_status = self.factory.store.load(run_id)
+        self.assertEqual(state_before_status["stages"]["preview"]["status"], "failed")
+        self.assertNotIn("artifact", state_before_status["stages"]["preview"])
+        self.assertEqual(FakeDeployment.instances, [])
+
+        real_status = self.factory.status(run_id)
+        self.assertEqual(real_status["branch_residue"]["status"], expected_residue)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args: self.factory,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        safe_status = json.loads(stdout.getvalue())["status"]
+        self.assertEqual(safe_status["branch_residue"]["status"], expected_residue)
+        self.assertEqual(safe_status["stages"]["preview"]["status"], "failed")
+        self.assertIsNone(safe_status["preview"])
+        self.assertIsNone(safe_status["branch"])
+        self.assertEqual(safe_status["preview_trust"]["external_recipe"], "not_approved")
+        self.assertEqual(safe_status["preview_trust"]["authorization"], "not_approved")
+        self.assertEqual(self.factory.store.load(run_id), state_before_status)
+
+    def test_preview_export_failure_reports_unadopted_branch_without_approval(self):
+        self._assert_preview_export_failure_residue(
+            preserve_candidate_ref=True,
+            expected_residue="unadopted_candidate",
+        )
+
+    def test_preview_export_failure_reports_cleaned_absence_without_approval(self):
+        self._assert_preview_export_failure_residue(
+            preserve_candidate_ref=False,
+            expected_residue="absent",
+        )
+
     def test_deterministic_test_failure_blocks_reviewer_pass_and_retry_reuses_branch(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -693,7 +1689,9 @@ class WorkflowTests(unittest.TestCase):
                     )
                 finally:
                     FakeDeployment.checks_pass = True
-                self.factory.run_stage(run_id, "verify")
+                self.factory.run_stage(
+                    run_id, "verify", retry_reason="environment_recovered"
+                )
             state = self.factory.store.load(run_id)
             self.assertEqual(state["stages"]["verify"]["status"], "passed")
             self.assertEqual(
@@ -701,7 +1699,7 @@ class WorkflowTests(unittest.TestCase):
                 f"refs/heads/factory/{run_id}",
             )
 
-    def test_blocked_preview_review_removes_only_its_candidate_and_retry_reuses_branch(self):
+    def test_blocked_preview_review_removes_its_candidate_and_rejects_exact_replay(self):
         agent = FixtureAgents(block_once={"preview"})
         factory = Factory(self.repo, agent, recipe())
         run_id = factory.new_run()
@@ -709,6 +1707,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "analyze")
             factory.run_stage(run_id, "graph")
             factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
             for stage in ("requirements", "spec", "implement"):
                 factory.run_stage(run_id, stage)
             parent = factory._snapshot_parent(run_id)
@@ -717,17 +1716,17 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(StateError, "blocked by review"):
                     factory.run_stage(run_id, "preview")
                 self.assertFalse(list(parent.glob("snapshot-*")))
-                passed = factory.run_stage(run_id, "preview")
-        self.assertEqual(passed["branch"], f"factory/{run_id}")
-        self.assertTrue(Path(passed["snapshot_path"]).is_dir())
+                with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
+                    factory.run_stage(run_id, "preview")
+        self.assertFalse(list(parent.glob("snapshot-*")))
         state = factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["preview"]["history"]],
-            ["blocked", "passed"],
+            ["blocked", "failed"],
         )
         self.assertEqual(
             self.git_text("for-each-ref", "--format=%(refname)", f"refs/heads/factory/{run_id}"),
-            f"refs/heads/factory/{run_id}",
+            "",
         )
 
     def test_missing_recipe_category_stops_before_branch_or_deploy(self):
@@ -737,6 +1736,7 @@ class WorkflowTests(unittest.TestCase):
             incomplete.run_stage(run_id, "analyze")
             incomplete.run_stage(run_id, "graph")
             incomplete.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(incomplete, run_id)
             for stage in ("requirements", "spec", "implement"):
                 incomplete.run_stage(run_id, stage)
             with patch.object(workflow.branch, "create_review_branch") as create_branch:
@@ -750,6 +1750,714 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "credential-like"):
             self.factory.bind_issue(run_id, "example/project#7", self.fixture)
         self.assertIsNone(self.factory.store.load(run_id)["issue"])
+
+    def test_graph_pass_feedback_contradiction_gets_fresh_typed_review(self):
+        invalid_marker = "SYNTHETIC_INVALID_GRAPH_REVIEW_91f8"
+        initial = {
+            "verdict": "PASS",
+            "evidence": [invalid_marker],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "PASS",
+            "evidence": ["The pinned graph and approved analysis revisions match."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision matches the approved analysis revision.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        self.assertEqual(state["stages"]["graph"]["status"], "passed")
+        self.assertEqual(review["verdict"], "PASS")
+        audit = review["graph_recheck"]
+        self.assertEqual(audit["ids"], ["graph_revision"])
+        self.assertEqual(audit["dispositions"][0]["id"], "graph_revision")
+        self.assertEqual(audit["dispositions"][0]["disposition"], "cleared")
+        self.assertRegex(audit["dispositions"][0]["evidence_sha256"], r"^[0-9a-f]{64}$")
+
+        graph_review_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_review_calls), 2)
+        self.assertNotEqual(graph_review_calls[0]["session_id"], graph_review_calls[1]["session_id"])
+        for key in ("artifact", "prerequisites", "feedback_registry"):
+            self.assertEqual(graph_review_calls[0]["data"][key], graph_review_calls[1]["data"][key])
+        self.assertEqual(
+            graph_review_calls[1]["data"]["prior_attempt_feedback"],
+            graph_review_calls[0]["data"]["prior_attempt_feedback"],
+        )
+        self.assertEqual(
+            graph_review_calls[1]["data"]["recheck_feedback_ids"], ["graph_revision"]
+        )
+        self.assertIn(
+            "PASS is allowed only",
+            graph_review_calls[0]["schema"]["properties"]["verdict"]["description"],
+        )
+        self.assertIn(
+            "PASS requires an empty list",
+            graph_review_calls[0]["schema"]["properties"]["feedback_ids"]["description"],
+        )
+        self.assertNotIn("rechecked_feedback", graph_review_calls[0]["schema"]["properties"])
+        followup_fields = graph_review_calls[1]["schema"]["properties"]["rechecked_feedback"]
+        self.assertEqual(
+            set(followup_fields["items"]["properties"]),
+            {"id", "disposition", "evidence"},
+        )
+        self.assertIn("rechecked_feedback", graph_review_calls[1]["schema"]["required"])
+        self.assertIn("every listed ID is cleared", graph_review_calls[1]["instructions"])
+        self.assertIn(
+            "prior_attempt_feedback is history only, not evidence",
+            graph_review_calls[1]["instructions"],
+        )
+        self.assertNotIn(invalid_marker, json.dumps(graph_review_calls[1], ensure_ascii=False))
+        self.assertNotIn(invalid_marker, json.dumps(state, ensure_ascii=False))
+        self.assertNotIn("graph", state.get("operator_approvals", {}))
+
+        analyze_review = next(
+            call for call in agents.calls if call["stage"] == "analyze" and call["role"] == "reviewer"
+        )
+        self.assertNotIn("rechecked_feedback", analyze_review["schema"]["properties"])
+        self.assertNotIn("recheck_feedback_ids", analyze_review["instructions"])
+
+    def test_graph_block_with_none_reason_and_known_id_stays_blocked_without_recheck(self):
+        blocked = {
+            "verdict": "BLOCK",
+            "evidence": ["The pinned graph revision does not match the reviewed input."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([blocked])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        graph_review_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_review_calls), 1)
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["reason_code"], "other")
+        self.assertEqual(review["feedback_ids"], ["graph_revision"])
+        self.assertNotIn("graph_recheck", review)
+
+    def test_graph_recheck_block_retains_unresolved_and_additional_registered_finding(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["The synthetic initial review contains a registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "BLOCK",
+            "evidence": ["The graph revision concern remains unresolved."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision", "file:index.html"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "unresolved",
+                    "evidence": "The reviewer cannot resolve the pinned revision comparison.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        registered_ids = {item["id"] for item in calls[0]["data"]["feedback_registry"]}
+        self.assertIn("file:index.html", registered_ids)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["graph_revision", "file:index.html"])
+        self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "unresolved")
+
+    def test_graph_recheck_unknown_new_finding_is_terminal_unidentified_block(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "BLOCK",
+            "evidence": ["A new finding cannot be resolved from the current registry."],
+            "reason_code": "other",
+            "feedback_ids": ["unregistered_fixture_finding"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision is now confirmed to match.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["reason_code"], "other")
+        self.assertEqual(review["feedback_status"], "unidentified")
+        self.assertEqual(review["feedback_ids"], [])
+        self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "cleared")
+        self.assertEqual(len(calls), 2)
+
+        with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
+            factory.run_stage(run_id, "graph", retry_reason="review_feedback_applied")
+        self.assertEqual(
+            len([
+                call for call in agents.calls
+                if call["stage"] == "graph" and call["role"] == "reviewer"
+            ]),
+            2,
+        )
+
+    def test_graph_recheck_mixed_unknown_preserves_registered_unresolved_id(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        followup = {
+            "verdict": "BLOCK",
+            "evidence": ["The registered concern remains unresolved."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision", "unregistered_fixture_finding"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "unresolved",
+                    "evidence": "The reviewer cannot resolve the graph revision concern.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["graph_revision"])
+        self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "unresolved")
+        self.assertEqual(len(calls), 2)
+
+    def test_graph_recheck_rejects_initial_and_failed_session_reuse_until_fresh_retry(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        cleared = {
+            "verdict": "PASS",
+            "evidence": ["The new reviewer verifies the graph revision."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision matches the approved analysis.",
+                }
+            ],
+        }
+        failed_recheck = {
+            "verdict": "PASS",
+            "evidence": ["This recheck intentionally omits typed per-ID results."],
+            "reason_code": "none",
+            "feedback_ids": [],
+        }
+
+        scenarios = (
+            (
+                "reuse_initial_session",
+                [
+                    (initial, "synthetic-initial-review-a"),
+                    (cleared, "synthetic-initial-review-a"),
+                    (cleared, "synthetic-initial-review-a"),
+                    (cleared, "synthetic-fresh-review-a"),
+                ],
+                ["synthetic-initial-review-a", "synthetic-initial-review-a"],
+            ),
+            (
+                "reuse_failed_recheck_session",
+                [
+                    (initial, "synthetic-initial-review-b"),
+                    (failed_recheck, "synthetic-failed-recheck-b"),
+                    (cleared, "synthetic-failed-recheck-b"),
+                    (cleared, "synthetic-fresh-review-b"),
+                ],
+                ["synthetic-initial-review-b", "synthetic-failed-recheck-b"],
+            ),
+        )
+        for name, sequence, excluded_session_ids in scenarios:
+            with self.subTest(case=name):
+                factory, agents, run_id = self._synthetic_graph_run(sequence)
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                failed_state = factory.store.load(run_id)
+                failed_pending = failed_state["stages"]["graph"]["history"][0][
+                    "graph_recheck_pending"
+                ]
+                excluded_hashes = set(failed_pending["excluded_session_sha256"])
+                self.assertTrue(
+                    {
+                        hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+                        for session_id in excluded_session_ids
+                    }.issubset(excluded_hashes)
+                )
+                for raw_session_id in excluded_session_ids:
+                    self.assertNotIn(raw_session_id, json.dumps(failed_state))
+
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                second_failed_state = factory.store.load(run_id)
+                self.assertEqual(
+                    second_failed_state["stages"]["graph"]["history"][-1]["status"],
+                    "failed",
+                )
+
+                result = factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                calls = [
+                    call for call in agents.calls
+                    if call["stage"] == "graph" and call["role"] == "reviewer"
+                ]
+                self.assertEqual(state["stages"]["graph"]["status"], "passed")
+                self.assertEqual(len(calls), 4)
+                self.assertEqual(result["revision"], state["revision"])
+                self.assertEqual(
+                    state["reviews"]["graph"]["graph_recheck"]["ids"], ["graph_revision"]
+                )
+                self.assertEqual(
+                    state["reviews"]["graph"]["graph_recheck"]["reviewer_session_sha256"],
+                    hashlib.sha256(calls[-1]["session_id"].encode("utf-8")).hexdigest(),
+                )
+
+    def test_real_codex_adapter_wire_failures_persist_hashes_and_reject_reuse(self):
+        valid_analyze = {
+            "verdict": "PASS",
+            "evidence": ["The synthetic pinned source audit is consistent."],
+            "reason_code": "none",
+            "feedback_ids": [],
+        }
+        initial_graph = {
+            "verdict": "PASS",
+            "evidence": ["A registered graph concern requires an independent check."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        typed_pass = {
+            "verdict": "PASS",
+            "evidence": ["The new reviewer confirms the graph revision."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The candidate graph revision equals the approved analysis revision.",
+                }
+            ],
+        }
+        cases = (
+            ("invalid_json", b"{synthetic invalid JSON"),
+            (
+                "schema_mismatch",
+                json.dumps({
+                    "verdict": "PASS",
+                    "evidence": ["Missing the required typed feedback array."],
+                    "reason_code": "none",
+                    "feedback_ids": [],
+                }).encode("utf-8"),
+            ),
+        )
+        fake_codex = self.root / "synthetic-bin" / "codex"
+        fake_codex.parent.mkdir()
+        fake_codex.write_text("synthetic adapter target; never executed\n", encoding="utf-8")
+
+        for case_name, wire_failure in cases:
+            with self.subTest(case=case_name):
+                failed_session = f"synthetic-{case_name}-failed-recheck"
+                initial_session = f"synthetic-{case_name}-initial-review"
+                fresh_session = f"synthetic-{case_name}-fresh-review"
+                script = [
+                    (f"synthetic-{case_name}-analyze-review", json.dumps(valid_analyze).encode("utf-8")),
+                    (initial_session, json.dumps(initial_graph).encode("utf-8")),
+                    (failed_session, wire_failure),
+                    (failed_session, json.dumps(typed_pass).encode("utf-8")),
+                    (fresh_session, json.dumps(typed_pass).encode("utf-8")),
+                ]
+                call_sessions = []
+                output_paths = []
+
+                def synthetic_run_bounded(argv, **_kwargs):
+                    if not script:
+                        raise AssertionError("Unexpected Codex adapter call")
+                    session_id, response_bytes = script.pop(0)
+                    response_path = Path(argv[argv.index("-o") + 1])
+                    self.assertFalse(response_path.is_symlink())
+                    self.assertNotIn(self.repo.root, response_path.resolve().parents)
+                    response_path.write_bytes(response_bytes)
+                    output_paths.append(response_path)
+                    call_sessions.append(session_id)
+                    events = b"".join(
+                        json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
+                        for event in (
+                            {"type": "thread.started", "thread_id": session_id},
+                            {"type": "turn.completed", "turn_id": "synthetic-turn"},
+                        )
+                    )
+                    return 0, events, b""
+
+                factory = Factory(self.repo, CodexAgents(allow_model_data=True), recipe())
+                run_id = factory.new_run()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "HOME": str(self.root),
+                            "PATH": str(fake_codex.parent)
+                            + os.pathsep
+                            + os.environ.get("PATH", os.defpath),
+                        },
+                    ),
+                    patch.object(agent_module.shutil, "which", return_value=str(fake_codex)),
+                    patch.object(
+                        agent_module,
+                        "_probe_codex_runtime",
+                        return_value={"version": "0.162.1", "version_source": "synthetic test"},
+                    ),
+                    patch.object(agent_module, "_run_bounded", side_effect=synthetic_run_bounded),
+                ):
+                    factory.run_stage(run_id, "analyze")
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, "graph")
+
+                    first_failure = factory.store.load(run_id)
+                    pending = first_failure["stages"]["graph"]["history"][0][
+                        "graph_recheck_pending"
+                    ]
+                    expected_failed_hashes = {
+                        hashlib.sha256(session.encode("utf-8")).hexdigest()
+                        for session in (initial_session, failed_session)
+                    }
+                    self.assertTrue(expected_failed_hashes.issubset(
+                        set(pending["excluded_session_sha256"])
+                    ))
+                    serialized_failure = json.dumps(first_failure, ensure_ascii=False)
+                    self.assertNotIn(initial_session, serialized_failure)
+                    self.assertNotIn(failed_session, serialized_failure)
+
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, "graph")
+                    second_failure = factory.store.load(run_id)
+                    self.assertEqual(
+                        second_failure["stages"]["graph"]["history"][-1]["status"],
+                        "failed",
+                    )
+                    self.assertIn(
+                        hashlib.sha256(failed_session.encode("utf-8")).hexdigest(),
+                        second_failure["stages"]["graph"]["history"][-1][
+                            "graph_recheck_pending"
+                        ]["excluded_session_sha256"],
+                    )
+
+                    factory.run_stage(run_id, "graph")
+                    final_state = factory.store.load(run_id)
+                    self.assertEqual(
+                        [item["status"] for item in final_state["stages"]["graph"]["history"]],
+                        ["failed", "failed", "passed"],
+                    )
+                    self.assertEqual(
+                        final_state["reviews"]["graph"]["graph_recheck"][
+                            "reviewer_session_sha256"
+                        ],
+                        hashlib.sha256(fresh_session.encode("utf-8")).hexdigest(),
+                    )
+                    self.assertEqual(script, [])
+                    self.assertEqual(len(output_paths), 5)
+
+    def test_failed_graph_recheck_persists_ids_for_explicit_typed_retry_and_replay_is_vetoed(self):
+        marker = "SYNTHETIC_RECHECK_CONTRADICTION_bf27"
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["The initial review found a registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        contradictory_followup = {
+            "verdict": "PASS",
+            "evidence": [marker],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "A synthetic, contradictory response must not pass.",
+                }
+            ],
+        }
+        retry_block = {
+            "verdict": "BLOCK",
+            "evidence": ["The pinned revision still needs a fresh resolution."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision"],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "confirmed",
+                    "evidence": "The approved and candidate graph revisions remain different.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run(
+            [initial, contradictory_followup, retry_block]
+        )
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "graph")
+
+        failed_state = factory.store.load(run_id)
+        failed_history = failed_state["stages"]["graph"]["history"]
+        self.assertEqual([item["status"] for item in failed_history], ["failed"])
+        pending = failed_history[0]["graph_recheck_pending"]
+        self.assertEqual(pending["ids"], ["graph_revision"])
+        failed_graph_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(failed_graph_calls), 2)
+        excluded = pending["excluded_session_sha256"]
+        self.assertEqual(len(excluded), 2)
+        self.assertEqual(
+            set(excluded),
+            {
+                hashlib.sha256(call["session_id"].encode("utf-8")).hexdigest()
+                for call in failed_graph_calls
+            },
+        )
+        self.assertNotIn(marker, json.dumps(failed_state, ensure_ascii=False))
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        graph_review_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_review_calls), 3)
+        self.assertEqual(
+            graph_review_calls[2]["data"]["recheck_feedback_ids"], ["graph_revision"]
+        )
+        self.assertEqual(
+            graph_review_calls[2]["schema"]["properties"]["rechecked_feedback"]["items"]["properties"]["id"]["type"],
+            "string",
+        )
+        self.assertIsNone(graph_review_calls[2]["data"]["prior_attempt_feedback"])
+        self.assertEqual(state["stages"]["graph"]["status"], "blocked")
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["graph_revision"])
+        self.assertEqual(review["graph_recheck"]["ids"], ["graph_revision"])
+        self.assertEqual(
+            review["graph_recheck"]["dispositions"][0]["disposition"], "confirmed"
+        )
+        self.assertIsNone(factory.store.pending_graph_recheck(state))
+
+        with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
+            factory.run_stage(run_id, "graph", retry_reason="review_feedback_applied")
+        self.assertEqual(
+            len([
+                call for call in agents.calls
+                if call["stage"] == "graph" and call["role"] == "reviewer"
+            ]),
+            3,
+        )
+
+    def test_mixed_or_duplicate_graph_ids_fail_closed_and_keep_only_known_pending_ids(self):
+        invalid_id_sets = (
+            ["graph_revision", "unregistered_fixture_id"],
+            ["graph_revision", "graph_revision"],
+        )
+        for index, feedback_ids in enumerate(invalid_id_sets):
+            with self.subTest(feedback_ids=feedback_ids):
+                initial = {
+                    "verdict": "PASS",
+                    "evidence": ["Synthetic invalid feedback set."],
+                    "reason_code": "none",
+                    "feedback_ids": feedback_ids,
+                }
+                factory, agents, run_id = self._synthetic_graph_run([initial])
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                history = state["stages"]["graph"]["history"]
+                graph_review_calls = [
+                    call for call in agents.calls
+                    if call["stage"] == "graph" and call["role"] == "reviewer"
+                ]
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["status"], "failed")
+                self.assertEqual(len(graph_review_calls), 1)
+                self.assertEqual(history[0]["graph_recheck_pending"]["ids"], ["graph_revision"])
+                self.assertNotIn("graph_recheck", state.get("reviews", {}).get("graph", {}))
+
+    def test_missing_blank_unresolved_or_repeated_graph_recheck_fails_closed(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        valid_entry = {
+            "id": "graph_revision",
+            "disposition": "cleared",
+            "evidence": "The pinned graph revision matches the approved analysis.",
+        }
+        cases = (
+            ("missing", {
+                "verdict": "PASS", "evidence": ["No typed result."],
+                "reason_code": "none", "feedback_ids": [],
+            }),
+            ("blank", {
+                "verdict": "PASS", "evidence": ["Blank per-ID evidence."],
+                "reason_code": "none", "feedback_ids": [],
+                "rechecked_feedback": [{**valid_entry, "evidence": "   "}],
+            }),
+            ("unresolved", {
+                "verdict": "PASS", "evidence": ["Unresolved issue cannot pass."],
+                "reason_code": "none", "feedback_ids": [],
+                "rechecked_feedback": [{**valid_entry, "disposition": "unresolved"}],
+            }),
+            ("repeated_contradiction", {
+                "verdict": "PASS", "evidence": ["The response repeats the contradiction."],
+                "reason_code": "none", "feedback_ids": ["graph_revision"],
+                "rechecked_feedback": [valid_entry],
+            }),
+        )
+        for name, followup in cases:
+            with self.subTest(case=name):
+                factory, agents, run_id = self._synthetic_graph_run([initial, followup])
+                try:
+                    factory.run_stage(run_id, "graph")
+                except StateError:
+                    pass
+                else:
+                    self.fail(f"{name} graph recheck incorrectly passed")
+                state = factory.store.load(run_id)
+                self.assertIn(state["stages"]["graph"]["status"], {"failed", "blocked"})
+                self.assertNotEqual(state["stages"]["graph"]["status"], "passed")
+                self.assertEqual(
+                    len([
+                        call for call in agents.calls
+                        if call["stage"] == "graph" and call["role"] == "reviewer"
+                    ]),
+                    2,
+                )
+
+    def test_graph_recheck_timeout_does_not_autoretry_the_stage(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        factory, agents, run_id = self._synthetic_graph_run(
+            [initial, AgentTimeoutError("synthetic graph recheck timeout")]
+        )
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        graph_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(len(graph_calls), 2)
+        self.assertEqual(state["stages"]["graph"]["attempts"], 1)
+        self.assertEqual(len(state["stages"]["graph"]["history"]), 1)
+        self.assertEqual(
+            state["stages"]["graph"]["history"][0]["graph_recheck_pending"]["ids"],
+            ["graph_revision"],
+        )
+
+    def test_graph_recheck_does_not_override_a_failed_deterministic_check(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        cleared = {
+            "verdict": "PASS",
+            "evidence": ["The typed review clears the registered concern."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The pinned graph revision matches the approved analysis.",
+                }
+            ],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([initial, cleared])
+        original_stage_checks = factory._stage_checks
+
+        def fail_separate_deterministic_check(stage, artifact, state):
+            if stage == "graph":
+                return original_stage_checks(stage, artifact, state) + [{
+                    "id": "test:fixture",
+                    "passed": False,
+                    "detail": "Synthetic deterministic veto.",
+                }]
+            return original_stage_checks(stage, artifact, state)
+
+        with patch.object(factory, "_stage_checks", side_effect=fail_separate_deterministic_check):
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        self.assertEqual(review["verdict"], "BLOCK")
+        self.assertEqual(review["checks_verdict"], "BLOCK")
+        self.assertEqual(review["feedback_ids"], ["test:fixture"])
 
 
 if __name__ == "__main__":

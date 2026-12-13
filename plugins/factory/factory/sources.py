@@ -14,7 +14,9 @@ import json
 import os
 import posixpath
 import re
+import stat
 import subprocess
+import tokenize
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,15 @@ MAX_FIXTURE_BYTES = 1_048_576
 MAX_GRAPH_EDGES = 20_000
 MAX_QUERY_HITS = 50
 MAX_OMISSION_DETAILS = 2_000
-GRAPH_SCHEMA_VERSION = 2
+GRAPH_FILE_SCHEMA_VERSION = 3
+GRAPH_SCHEMA_VERSION = 4
+PYTHON_PARSER_VERSION = 1
+MAX_AST_NODES = 100_000
+MAX_AST_DEPTH = 256
+MAX_AST_TOKEN_DEPTH = 64
+MAX_AST_OPERATOR_CHAIN = 64
+MAX_PYTHON_OMISSION_DETAILS = 2_000
+MAX_GRAPH_CACHE_BYTES = 4_194_304
 
 _GIT_OBJECT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _GITHUB_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -102,14 +112,38 @@ _SENSITIVE_SUFFIXES = {
     ".pfx",
     ".tfstate",
 }
+_SAFE_ENV_TEMPLATE_NAMES = {".env.example", ".env.sample", ".env.template"}
+_SHORT_NAME_COMPONENT_RE = re.compile(r"(?i)[A-Z0-9_-]{1,6}~[1-9][0-9]*(?:\.[A-Z0-9_-]{1,3})?\Z")
+_AGENT_CONTROL_NAMES = {
+    "agent.md", "agents.md", "claude.md", "claude.local.md", "codex.md", "gemini.md",
+    ".cursorrules", "copilot-instructions.md",
+}
+_AGENT_CONTROL_DIRS = {
+    ".agents", ".claude", ".codex", ".cursor", ".omc", ".vscode", ".idea",
+}
+_EXECUTABLE_CONTROL_NAMES = {
+    ".mcp.json", ".pre-commit-config.yaml", "devcontainer.json", "tasks.json",
+}
 
 
 class SourceError(ValueError):
     """Raised when a source reference is invalid or cannot be read safely."""
 
 
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise SourceError("JSON object contains a duplicate key")
+        result[key] = value
+    return result
+
+
 _PROVENANCE_CLASSIFICATIONS = {
     "python-import": "INFERRED",
+    "python-ast-definition": "EXTRACTED",
+    "python-ast-reference": "EXTRACTED",
+    "python-static-reference": "INFERRED",
     "markdown-link": "EXTRACTED",
     "markdown-directory-index": "INFERRED",
     "markdown-wiki-path": "EXTRACTED",
@@ -480,7 +514,89 @@ def validate_committed_paths(repo: Repository, revision: str) -> dict[str, Any]:
     }
 
 
-def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
+def read_pinned_blob(
+    repo: Repository,
+    revision: str,
+    path: str,
+    *,
+    expected_blob: str | None = None,
+    max_bytes: int = MAX_BLOB_BYTES,
+) -> dict[str, Any]:
+    """Read one regular UTF-8 blob from an exact committed tree entry."""
+
+    if not isinstance(repo, Repository):
+        raise SourceError("repo must be a Repository")
+    if not isinstance(revision, str) or not _GIT_OBJECT_RE.fullmatch(revision):
+        raise SourceError("revision must be a full lowercase Git object ID")
+    if not isinstance(path, str) or not _safe_relative_path(path):
+        raise SourceError("path must be a safe repository-relative path")
+    if any(_windows_component_violations(part) for part in path.split("/")):
+        raise SourceError("path is not Windows-compatible")
+    if _is_sensitive_path(path):
+        raise SourceError("path is classified as sensitive")
+    if (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool)
+        or not 0 <= max_bytes <= MAX_BLOB_BYTES
+    ):
+        raise SourceError("max_bytes is outside the supported bound")
+    commit_result = git_run(
+        repo.root, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"
+    )
+    try:
+        resolved = commit_result.stdout.decode("ascii", "strict").strip()
+    except UnicodeDecodeError as exc:
+        raise SourceError("Git returned an invalid revision") from exc
+    if resolved != revision:
+        raise SourceError("revision does not identify the exact pinned commit")
+    result = git_run(
+        repo.root,
+        "--literal-pathspecs", "ls-tree", "-r", "-l", "-z", "--full-tree", revision, "--", path,
+    )
+    records = [record for record in result.stdout.split(b"\0") if record]
+    if len(records) != 1:
+        raise SourceError("pinned path is missing or ambiguous")
+    metadata, separator, raw_path = records[0].partition(b"\t")
+    if not separator:
+        raise SourceError("Git returned an invalid tree entry")
+    try:
+        mode, kind, blob, size_text = metadata.decode("ascii", "strict").split()
+        actual_path = raw_path.decode("utf-8", "strict")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SourceError("Git returned invalid pinned path metadata") from exc
+    if (
+        actual_path != path or mode not in {"100644", "100755"} or kind != "blob"
+        or not _GIT_OBJECT_RE.fullmatch(blob) or not size_text.isdecimal()
+    ):
+        raise SourceError("pinned path is not a regular Git blob")
+    size = int(size_text)
+    if size > max_bytes:
+        raise SourceError("pinned blob exceeds the requested byte limit")
+    if expected_blob is not None and (not isinstance(expected_blob, str) or blob != expected_blob):
+        raise SourceError("pinned blob does not match the requested base identity")
+    raw = git_run(repo.root, "cat-file", "blob", blob).stdout
+    if len(raw) != size:
+        raise SourceError("Git blob size did not match its tree entry")
+    if b"\0" in raw:
+        raise SourceError("pinned blob is binary")
+    try:
+        content = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise SourceError("pinned blob is not UTF-8 text") from exc
+    if _contains_obvious_secret(content):
+        raise SourceError("pinned blob content matches a secret pattern")
+    return {
+        "revision": revision,
+        "path": path,
+        "blob": blob,
+        "size": size,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "content": content,
+    }
+
+
+def build_file_graph(
+    analysis: dict[str, Any], *, cache_dir: Path | str | None = None
+) -> dict[str, Any]:
     """Build a small evidence-backed file graph without executing source code.
 
     ``analysis`` is expected to be an integrity-checked artifact produced by
@@ -543,6 +659,21 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
         if total_size > MAX_TOTAL_BYTES:
             raise SourceError("analysis exceeds the total source size limit")
         files[path] = entry
+
+    cache_root = None
+    if cache_dir is not None:
+        try:
+            cache_root = _prepare_cache_dir(Path(cache_dir).expanduser())
+        except (OSError, RuntimeError) as exc:
+            raise SourceError("Graph cache directory is unavailable") from exc
+    pending_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    python_omission_counts: dict[str, int] = {}
+    python_omission_details: list[dict[str, str]] = []
+
+    def omit_python(path: str, reason: str) -> None:
+        _count(python_omission_counts, reason)
+        if len(python_omission_details) < MAX_PYTHON_OMISSION_DETAILS:
+            python_omission_details.append({"path": path, "reason": reason})
 
     nodes = [
         {
@@ -614,48 +745,52 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
 
     for path, entry in sorted(files.items()):
         text = entry["excerpt"]
-        if path.endswith((".py", ".pyi")) and not entry.get("excerpt_truncated", False):
-            try:
-                tree = ast.parse(text, filename=path)
-            except (SyntaxError, ValueError, TypeError):
-                tree = None
-            if tree is not None:
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            target = _resolve_module(alias.name, module_index)
-                            if target:
-                                line_text = _line_text(text, node.lineno)
-                                add_edge(
-                                    _python_edge_kind(path),
-                                    path,
-                                    target,
-                                    node.lineno,
-                                    line_text,
-                                    "python-import",
-                                )
-                    elif isinstance(node, ast.ImportFrom):
-                        base = _relative_import_base(path, node.module, node.level, files)
+        if path.endswith((".py", ".pyi")):
+            if entry.get("excerpt_truncated", False):
+                # A truncated excerpt cannot produce imports, but a visible
+                # unsafe nesting shape should retain its specific omission
+                # reason instead of disappearing behind the byte cap.
+                omit_python(
+                    path,
+                    _python_ast_preflight(text) or "python_excerpt_truncated",
+                )
+            else:
+                source_digest = hashlib.sha256(text.encode("utf-8", "strict")).hexdigest()
+                line_count = text.count("\n") + (1 if text else 0)
+                imports = (
+                    _read_import_cache(cache_root, entry["blob"], source_digest, line_count)
+                    if cache_root is not None else None
+                )
+                if imports is None:
+                    imports, omission = _extract_imports(text, path)
+                    if omission is not None:
+                        omit_python(path, omission)
+                    elif cache_root is not None and imports is not None:
+                        pending_cache[entry["blob"]] = (source_digest, imports)
+                if imports is not None:
+                    for fact in imports:
                         targets: list[str] = []
-                        if base:
-                            target = _resolve_module(base, module_index)
+                        if fact["kind"] == "import":
+                            target = _resolve_module(fact["module"], module_index)
                             if target:
                                 targets.append(target)
-                            for alias in node.names:
-                                if alias.name == "*":
-                                    continue
-                                child = _resolve_module(f"{base}.{alias.name}", module_index)
-                                if child and child not in targets:
-                                    targets.append(child)
+                        else:
+                            base = _relative_import_base(path, fact["module"], fact["level"], files)
+                            if base:
+                                target = _resolve_module(base, module_index)
+                                if target:
+                                    targets.append(target)
+                                for imported_name in fact["names"]:
+                                    if imported_name == "*":
+                                        continue
+                                    child = _resolve_module(f"{base}.{imported_name}", module_index)
+                                    if child and child not in targets:
+                                        targets.append(child)
                         for target in targets:
-                            line_text = _line_text(text, node.lineno)
+                            line = fact["line"]
                             add_edge(
-                                _python_edge_kind(path),
-                                path,
-                                target,
-                                node.lineno,
-                                line_text,
-                                "python-import",
+                                _python_edge_kind(path), path, target, line,
+                                _line_text(text, line), "python-import",
                             )
 
         if path.casefold().endswith((".md", ".markdown")):
@@ -692,8 +827,12 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
                     )
 
     edges.sort(key=lambda edge: (edge["kind"], edge["source"], edge["target"], edge["evidence"]["line"]))
+    if cache_root is not None:
+        for blob, (source_digest, imports) in pending_cache.items():
+            _write_import_cache(cache_root, blob, source_digest, imports)
+    python_omission_total = sum(python_omission_counts.values())
     return {
-        "schema_version": GRAPH_SCHEMA_VERSION,
+        "schema_version": GRAPH_FILE_SCHEMA_VERSION,
         "revision": revision,
         "nodes": nodes,
         "edges": edges,
@@ -701,8 +840,37 @@ def build_graph(analysis: dict[str, Any]) -> dict[str, Any]:
             "node_count": len(nodes),
             "edge_count": len(edges),
             "omitted_edges": omitted_edges,
+            "python_omissions": {
+                "total": python_omission_total,
+                "counts": dict(sorted(python_omission_counts.items())),
+                "details": python_omission_details,
+                "details_truncated": max(0, python_omission_total - len(python_omission_details)),
+            },
         },
     }
+
+
+def build_graph(
+    analysis: dict[str, Any], *, cache_dir: Path | str | None = None
+) -> dict[str, Any]:
+    """Build the pinned file graph plus its versioned Python symbol subgraph."""
+
+    graph = build_file_graph(analysis, cache_dir=cache_dir)
+    # Local import avoids a module cycle: knowledge uses the pinned Git helpers
+    # and parser in this module to derive path-independent facts.
+    from . import knowledge
+
+    symbol_graph = knowledge.build_symbol_graph(analysis, cache_dir=cache_dir)
+    graph["schema_version"] = GRAPH_SCHEMA_VERSION
+    graph["symbol_graph"] = symbol_graph
+    graph["summary"]["python_symbols"] = {
+        "node_count": symbol_graph["summary"]["node_count"],
+        "edge_count": symbol_graph["summary"]["edge_count"],
+        "definition_count": symbol_graph["summary"]["definition_count"],
+        "reference_count": symbol_graph["summary"]["reference_count"],
+        "omissions": symbol_graph["omissions"],
+    }
+    return graph
 
 
 def query_graph(graph: dict[str, Any], term: str) -> dict[str, Any]:
@@ -753,8 +921,9 @@ def query_graph(graph: dict[str, Any], term: str) -> dict[str, Any]:
         "hits": hits,
         "omitted_hits": omitted_hits,
     }
-    if type(graph.get("schema_version")) is int and graph["schema_version"] == GRAPH_SCHEMA_VERSION:
-        result["graph_schema_version"] = GRAPH_SCHEMA_VERSION
+    version = graph.get("schema_version")
+    if type(version) is int and version in {1, 2, GRAPH_FILE_SCHEMA_VERSION, GRAPH_SCHEMA_VERSION}:
+        result["graph_schema_version"] = version
     return result
 
 
@@ -853,6 +1022,8 @@ def _windows_component_violations(component: str) -> list[str]:
         reasons.append("windows_control_character")
     if component.endswith((" ", ".")):
         reasons.append("windows_trailing_space_or_period")
+    if _SHORT_NAME_COMPONENT_RE.fullmatch(component):
+        reasons.append("windows_short_name_component")
     reserved_base = component.rstrip(" .").split(".", 1)[0].rstrip(" .").casefold()
     reserved = {"con", "prn", "aux", "nul"}
     reserved.update(f"com{digit}" for digit in "123456789¹²³")
@@ -874,6 +1045,32 @@ def _safe_relative_path(path: str) -> bool:
     return all(component not in {"", ".", ".."} for component in components)
 
 
+def edit_control_path_reason(path: str) -> str | None:
+    """Return the stable reason for an edit path that controls agent execution.
+
+    Comparisons are Unicode-normalized and case-insensitive. ``.gitignore`` is
+    the sole Git metadata exception retained for ordinary repository changes.
+    """
+
+    if not isinstance(path, str) or not _safe_relative_path(path):
+        return "invalid_relative_path"
+    components = [unicodedata.normalize("NFC", part).casefold() for part in path.split("/")]
+    for index, component in enumerate(components):
+        if component == ".github":
+            return "hosting_control_path"
+        if component == ".gitignore" and index == len(components) - 1:
+            continue
+        if component == ".git" or (component.startswith(".git") and component != ".gitignore"):
+            return "git_control_path"
+        if component in _AGENT_CONTROL_DIRS or component in _AGENT_CONTROL_NAMES:
+            return "agent_control_path"
+        if component in _EXECUTABLE_CONTROL_NAMES:
+            return "integration_control_path"
+    if components[-1] in _EXECUTABLE_CONTROL_NAMES:
+        return "integration_control_path"
+    return None
+
+
 def _is_sensitive_path(path: str) -> bool:
     components = [part.casefold() for part in path.split("/")]
     basename = components[-1]
@@ -883,6 +1080,8 @@ def _is_sensitive_path(path: str) -> bool:
         return True
     if basename in _SENSITIVE_BASENAMES:
         return True
+    if basename in _SAFE_ENV_TEMPLATE_NAMES:
+        return False
     if basename == ".env" or basename.startswith(".env."):
         return True
     if basename == ".envrc" or basename.startswith(".envrc."):
@@ -1101,6 +1300,235 @@ def _module_index(files: dict[str, dict[str, Any]]) -> dict[str, set[str]]:
         for module in variants:
             result.setdefault(module, set()).add(path)
     return result
+
+
+def _bounded_ast_nodes(root: ast.AST):
+    """Yield AST nodes without recursive traversal or an unbounded queue."""
+
+    pending: list[tuple[ast.AST, int]] = [(root, 0)]
+    visited = 0
+    while pending:
+        node, depth = pending.pop()
+        visited += 1
+        if visited > MAX_AST_NODES or depth > MAX_AST_DEPTH:
+            raise OverflowError("python_ast_resource_limit")
+        yield node
+        children = list(ast.iter_child_nodes(node))
+        if len(pending) + len(children) > MAX_AST_NODES:
+            raise OverflowError("python_ast_resource_limit")
+        pending.extend((child, depth + 1) for child in reversed(children))
+
+
+def _python_ast_preflight(text: str) -> str | None:
+    """Reject syntax shapes known to exceed supported parser stack limits."""
+
+    nesting = 0
+    operator_run = 0
+    try:
+        tokens = tokenize.generate_tokens(iter(text.splitlines(keepends=True)).__next__)
+        for token in tokens:
+            if token.type == tokenize.OP and token.string in "([{":
+                nesting += 1
+                if nesting > MAX_AST_TOKEN_DEPTH:
+                    return "python_ast_depth_limit"
+            elif token.type == tokenize.OP and token.string in ")]}":
+                nesting = max(0, nesting - 1)
+            if (token.type == tokenize.OP and token.string in {"+", "-", "~"}) or (
+                token.type == tokenize.NAME and token.string == "not"
+            ):
+                operator_run += 1
+                if operator_run > MAX_AST_OPERATOR_CHAIN:
+                    return "python_ast_depth_limit"
+            else:
+                operator_run = 0
+    except (tokenize.TokenError, IndentationError, SyntaxError, StopIteration):
+        return None
+    return None
+
+
+def _cache_key(blob: str) -> str:
+    return hashlib.sha256(f"python-ast:{PYTHON_PARSER_VERSION}:{blob}".encode("ascii")).hexdigest()
+
+
+def _cache_canonical(value: dict[str, Any]) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8", "strict")
+
+
+def _cache_imports_valid(value: Any, blob: str, source_digest: str, line_count: int) -> list[dict[str, Any]] | None:
+    if not isinstance(value, dict) or set(value) != {
+        "schema_version", "parser_version", "blob", "source_sha256", "imports", "sha256"
+    }:
+        return None
+    if (
+        type(value.get("schema_version")) is not int or value["schema_version"] != 1
+        or type(value.get("parser_version")) is not int or value["parser_version"] != PYTHON_PARSER_VERSION
+        or value.get("blob") != blob or value.get("source_sha256") != source_digest
+    ):
+        return None
+    imports = value.get("imports")
+    if not isinstance(imports, list) or len(imports) > MAX_AST_NODES:
+        return None
+    normalized: list[dict[str, Any]] = []
+    for item in imports:
+        if not isinstance(item, dict) or set(item) != {"kind", "module", "level", "line", "names"}:
+            return None
+        kind, module, level, line, names = (
+            item.get("kind"), item.get("module"), item.get("level"), item.get("line"), item.get("names")
+        )
+        if (
+            kind not in {"import", "from"}
+            or (module is not None and (not isinstance(module, str) or len(module) > 500 or "\x00" in module))
+            or type(level) is not int or not 0 <= level <= 64
+            or type(line) is not int or not 1 <= line <= line_count
+            or not isinstance(names, list) or len(names) > 256
+            or any(not isinstance(name, str) or len(name) > 500 or "\x00" in name for name in names)
+        ):
+            return None
+        normalized.append({"kind": kind, "module": module, "level": level, "line": line, "names": list(names)})
+    expected = hashlib.sha256(_cache_canonical({
+        key: value[key] for key in ("schema_version", "parser_version", "blob", "source_sha256", "imports")
+    })).hexdigest()
+    if value.get("sha256") != expected:
+        return None
+    return normalized
+
+
+def _read_import_cache(cache_dir: Path, blob: str, source_digest: str, line_count: int) -> list[dict[str, Any]] | None:
+    path = cache_dir / f"{_cache_key(blob)}.json"
+    try:
+        before = path.lstat()
+        if (
+            not path.is_absolute() or not path.parent.samefile(cache_dir)
+            or not stat.S_ISREG(before.st_mode) or before.st_mode & 0o077
+            or (hasattr(os, "getuid") and before.st_uid != os.getuid())
+            or before.st_size > MAX_GRAPH_CACHE_BYTES
+        ):
+            return None
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino, opened.st_size) != (before.st_dev, before.st_ino, before.st_size):
+                return None
+            chunks: list[bytes] = []
+            remaining = MAX_GRAPH_CACHE_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, min(65_536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+            ):
+                return None
+        finally:
+            os.close(descriptor)
+        raw = b"".join(chunks)
+        if len(raw) > MAX_GRAPH_CACHE_BYTES:
+            return None
+        payload = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_object_without_duplicates)
+        return _cache_imports_valid(payload, blob, source_digest, line_count)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, SourceError, ValueError, TypeError):
+        return None
+
+
+def parse_python_ast(
+    text: str, path: str
+) -> tuple[ast.Module | None, list[ast.AST] | None, str | None]:
+    """Parse bounded Python source and return the checked iterative node list."""
+
+    if not isinstance(text, str) or not isinstance(path, str):
+        return None, None, "python_invalid_input"
+    preflight = _python_ast_preflight(text)
+    if preflight:
+        return None, None, preflight
+    try:
+        tree = ast.parse(text, filename=path)
+        nodes = list(_bounded_ast_nodes(tree))
+    except (SyntaxError, ValueError, TypeError):
+        return None, None, "python_syntax_error"
+    except (RecursionError, MemoryError):
+        return None, None, "python_ast_resource_limit"
+    except OverflowError:
+        return None, None, "python_ast_resource_limit"
+    return tree, nodes, None
+
+
+def _extract_imports(text: str, path: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    _tree, nodes, omission = parse_python_ast(text, path)
+    if omission is not None or nodes is None:
+        return None, omission or "python_ast_resource_limit"
+    imports: list[dict[str, Any]] = []
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            imports.extend(
+                {"kind": "import", "module": alias.name, "level": 0, "line": node.lineno, "names": [alias.name]}
+                for alias in node.names
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imports.append({
+                "kind": "from", "module": node.module, "level": node.level,
+                "line": node.lineno, "names": [alias.name for alias in node.names],
+            })
+    return imports, None
+
+
+def _prepare_cache_dir(path: Path) -> Path:
+    if not path.is_absolute():
+        raise SourceError("Graph cache directory must be absolute")
+    current = Path(path.anchor)
+    for component in path.parts[1:]:
+        current = current / component
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            try:
+                current.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            info = current.lstat()
+        except OSError as exc:
+            raise SourceError("Graph cache directory is unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise SourceError("Graph cache path contains a non-directory or symlink")
+    cache_dir = current.resolve(strict=True)
+    cache_info = cache_dir.stat()
+    if (
+        (hasattr(os, "getuid") and cache_info.st_uid != os.getuid())
+        or cache_info.st_mode & 0o077
+    ):
+        raise SourceError("Graph cache directory must be caller-owned and private")
+    return cache_dir
+
+
+def _write_import_cache(cache_dir: Path, blob: str, source_digest: str, imports: list[dict[str, Any]]) -> None:
+    value = {
+        "schema_version": 1,
+        "parser_version": PYTHON_PARSER_VERSION,
+        "blob": blob,
+        "source_sha256": source_digest,
+        "imports": imports,
+    }
+    value["sha256"] = hashlib.sha256(_cache_canonical(value)).hexdigest()
+    encoded = _cache_canonical(value)
+    if len(encoded) > MAX_GRAPH_CACHE_BYTES:
+        return
+    destination = cache_dir / f"{_cache_key(blob)}.json"
+    temporary = cache_dir / f".{os.urandom(16).hex()}.tmp"
+    try:
+        descriptor = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+    except OSError:
+        temporary.unlink(missing_ok=True)
 
 
 def _resolve_module(module: str, index: dict[str, set[str]]) -> str | None:

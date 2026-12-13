@@ -1,0 +1,52 @@
+# Runtime controls
+
+Runtime controls keep each model attempt bounded and make local preview use explicit.
+
+## Recipe authorization
+
+`verify` and `serve` require the operator-authored recipe again. The command normalizes it and compares it with the recipe bound to the approved specification and preview. Before starting Docker, Factory verifies a keyed MAC over the run, repository, base revision, candidate commit, preview attempt, artifact, recipe, snapshot, and image identities.
+
+```text
+factory stage verify --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json --allow-model-data
+factory serve --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json --ttl-seconds 3600
+factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
+```
+
+The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, the XDG configuration directory on Linux, or `%LOCALAPPDATA%\dark-factory\runtime-auth.key` on Windows. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
+
+## Timeouts, attempts, and progress
+
+Each agent call has a 180 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
+
+```text
+factory stage implement --repo . --run <RUN_ID> --agent-timeout implement:worker=300 --allow-model-data
+```
+
+Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. This prevents an intervening completion or failure from turning an old timeout into retry authorization.
+
+Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
+
+A prior `BLOCK` cannot be cleared by reviewing the same stable artifact again. A changed artifact needs a fixed retry reason:
+
+```text
+factory stage requirements --repo . --run <RUN_ID> --retry-reason review_feedback_applied --allow-model-data
+```
+
+Use `--events` to write content-free JSONL lifecycle events to stderr while the final command result remains one JSON object on stdout.
+
+## Human approval
+
+An operator may add an extra gate after an independent model PASS. The approval record binds the stage artifact digest, review digest, prerequisite chain, and timestamp. It does not come from issue text or a model response.
+
+```text
+factory approval require --repo . --run <RUN_ID> --stage spec
+factory approval approve --repo . --run <RUN_ID> --stage spec
+```
+
+Downstream use remains blocked until the current exact artifact chain is approved. A stale approval must be recorded again through the trusted CLI command.
+
+## Preview lifetime and residue
+
+`serve` starts a loopback-only preview owned by the run ID and stops it after the requested TTL, at most 24 hours. Container labels identify the exact owner and expiry. Cleanup status is returned by the command. `status` reports bounded branch, snapshot, and run-owned container residue; it never cleans up containers belonging to another run.
+
+Approved snapshots live in the private run directory under Git metadata so changing or cleaning the system temporary directory does not remove them. A missing approved snapshot is reported in status; rebuild preview in a fresh run rather than treating the missing bytes as approved.

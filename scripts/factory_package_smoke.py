@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""Validate a versioned Factory ZIP before extracting or installing it."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+try:  # Support both `python scripts/factory_package_smoke.py` and test imports.
+    from .package_factory import (
+        CLAUDE_MARKETPLACE,
+        CLAUDE_PLUGIN,
+        CODEX_MARKETPLACE,
+        CODEX_PLUGIN,
+        FORMAL_TEST_SUPPORT_PATHS,
+        SKILLS,
+        TARGETS,
+        VERSION,
+        PackageError,
+        _FULL_COMMIT,
+        _canonical_json,
+        _check_paths,
+        _sha256,
+        provenance_path,
+    )
+except ImportError:  # pragma: no cover - exercised by the command-line entry point
+    from package_factory import (
+        CLAUDE_MARKETPLACE,
+        CLAUDE_PLUGIN,
+        CODEX_MARKETPLACE,
+        CODEX_PLUGIN,
+        FORMAL_TEST_SUPPORT_PATHS,
+        SKILLS,
+        TARGETS,
+        VERSION,
+        PackageError,
+        _FULL_COMMIT,
+        _canonical_json,
+        _check_paths,
+        _sha256,
+        provenance_path,
+    )
+
+
+class SmokeError(ValueError):
+    """Raised when a ZIP or isolated CLI install does not pass smoke checks."""
+
+
+_README_DOC_LINK = re.compile(r"\]\((docs/[^)\s?#]+\.md)(?:#[^)]*)?\)")
+_LEAN_ROOT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_REQUIRED_FORMAL_ROOTS = {
+    "OrderModel",
+    "OrderInvariant",
+    "RecipeApproval",
+    "ReviewVerdicts",
+    "SelfHostPolicy",
+    "StageGate",
+    "BusinessRules",
+    "ChangeRisk",
+}
+
+
+def _formal_library_paths(lakefile: bytes) -> set[str]:
+    try:
+        config = tomllib.loads(lakefile.decode("utf-8", "strict"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise SmokeError("Formal lakefile is not valid UTF-8 TOML") from exc
+    libraries = config.get("lean_lib")
+    if not isinstance(libraries, list) or not libraries:
+        raise SmokeError("Formal lakefile must declare at least one Lean library")
+    roots: set[str] = set()
+    for library in libraries:
+        declared = library.get("roots") if isinstance(library, dict) else None
+        if not isinstance(declared, list) or not declared:
+            raise SmokeError("Every formal Lean library must declare its roots")
+        for root in declared:
+            if not isinstance(root, str) or not _LEAN_ROOT.fullmatch(root):
+                raise SmokeError("Formal lakefile contains an invalid Lean root")
+            roots.add(root)
+    missing_roots = sorted(_REQUIRED_FORMAL_ROOTS - roots)
+    if missing_roots:
+        raise SmokeError(f"Formal lakefile omits mandatory Lean roots: {missing_roots}")
+    return {f"formal/{root.replace('.', '/')}.lean" for root in roots}
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SmokeError(f"Could not read JSON: {path}") from exc
+    if not isinstance(value, dict):
+        raise SmokeError(f"JSON root must be an object: {path}")
+    return value
+
+
+def _validate_identity(
+    metadata: dict[str, Any],
+    *,
+    target: str,
+    zip_bytes: bytes,
+    expected_source_commit: str | None,
+) -> list[dict[str, Any]]:
+    if metadata.get("schema_version") != 1:
+        raise SmokeError("Unsupported provenance schema version")
+    if metadata.get("target") != target:
+        raise SmokeError("Provenance target does not match the requested target")
+    if metadata.get("version") != VERSION:
+        raise SmokeError(f"Package version must be {VERSION}")
+    source = metadata.get("source_commit")
+    if not isinstance(source, str) or not _FULL_COMMIT.fullmatch(source):
+        raise SmokeError("Provenance source commit is missing or not a full commit ID")
+    if expected_source_commit is not None:
+        if not _FULL_COMMIT.fullmatch(expected_source_commit) or source != expected_source_commit.lower():
+            raise SmokeError("Package source commit does not match the expected commit")
+    if metadata.get("zip_sha256") != _sha256(zip_bytes):
+        raise SmokeError("ZIP SHA-256 does not match detached provenance")
+    members = metadata.get("members")
+    if not isinstance(members, list) or not members:
+        raise SmokeError("Provenance member list is missing or empty")
+    for member in members:
+        if not isinstance(member, dict) or set(member) != {"path", "mode", "size", "sha256"}:
+            raise SmokeError("Provenance contains an invalid member record")
+        if (
+            not isinstance(member["path"], str)
+            or member["mode"] not in {"100644", "100755"}
+            or not isinstance(member["size"], int)
+            or member["size"] < 0
+            or not isinstance(member["sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", member["sha256"])
+        ):
+            raise SmokeError("Provenance contains invalid member metadata")
+    names = [member["path"] for member in members]
+    try:
+        _check_paths(names)
+    except PackageError as exc:
+        raise SmokeError(str(exc)) from exc
+    if names != sorted(names):
+        raise SmokeError("Provenance members must be sorted by path")
+    if _canonical_json(metadata) != _canonical_json({
+        "schema_version": metadata.get("schema_version"),
+        "target": metadata.get("target"),
+        "version": metadata.get("version"),
+        "source_commit": metadata.get("source_commit"),
+        "zip_sha256": metadata.get("zip_sha256"),
+        "members": metadata.get("members"),
+    }):
+        raise SmokeError("Provenance has unexpected fields")
+    return members
+
+
+def _validate_archive_manifests(contents: dict[str, bytes], target: str) -> None:
+    marketplace_path = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
+    plugin_path = CODEX_PLUGIN if target == "codex" else CLAUDE_PLUGIN
+    try:
+        marketplace = json.loads(contents[marketplace_path].decode("utf-8"))
+        manifest = json.loads(contents[plugin_path].decode("utf-8"))
+        runtime_manifest = json.loads(contents[CODEX_PLUGIN].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SmokeError("ZIP is missing valid target marketplace or plugin manifests") from exc
+    if not isinstance(marketplace, dict) or not isinstance(manifest, dict) or not isinstance(runtime_manifest, dict):
+        raise SmokeError("Marketplace and plugin manifests must be JSON objects")
+    if (
+        manifest.get("name") != "factory"
+        or manifest.get("version") != VERSION
+        or not isinstance(manifest.get("description"), str)
+        or not manifest.get("description")
+        or runtime_manifest.get("name") != "factory"
+        or runtime_manifest.get("version") != VERSION
+        or runtime_manifest.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+    ):
+        raise SmokeError("Plugin manifest identity or version is invalid")
+    plugins = marketplace.get("plugins")
+    if not isinstance(plugins, list) or len(plugins) != 1 or not isinstance(plugins[0], dict):
+        raise SmokeError("Marketplace must expose exactly one Factory plugin")
+    entry = plugins[0]
+    if entry.get("name") != "factory":
+        raise SmokeError("Marketplace plugin name is not factory")
+    if target == "codex":
+        if CLAUDE_MARKETPLACE in contents or CLAUDE_PLUGIN in contents:
+            raise SmokeError("Codex target must not include Claude Code manifests")
+        source = entry.get("source")
+        if (
+            marketplace.get("name") != "dark-factory"
+            or not isinstance(source, dict)
+            or source.get("source") != "local"
+            or source.get("path") != "./plugins/factory"
+        ):
+            raise SmokeError("Codex marketplace does not use its packaged relative plugin path")
+    else:
+        if CODEX_MARKETPLACE in contents:
+            raise SmokeError("Claude Code target must not include the Codex marketplace")
+        owner = marketplace.get("owner")
+        if (
+            marketplace.get("name") != "dark-factory"
+            or not isinstance(owner, dict)
+            or not isinstance(owner.get("name"), str)
+            or entry.get("source") != "./plugins/factory"
+            or entry.get("version") != VERSION
+        ):
+            raise SmokeError("Claude marketplace does not use its packaged relative plugin path")
+
+
+def inspect_package(
+    zip_path: Path,
+    *,
+    target: str,
+    expected_source_commit: str | None = None,
+) -> dict[str, Any]:
+    """Fully inspect the archive and detached identity without extracting files."""
+    if target not in TARGETS:
+        raise SmokeError(f"Target must be one of: {', '.join(TARGETS)}")
+    sidecar = provenance_path(zip_path)
+    try:
+        zip_bytes = zip_path.read_bytes()
+        sidecar_bytes = sidecar.read_bytes()
+        metadata = json.loads(sidecar_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SmokeError("ZIP or detached provenance is missing or invalid") from exc
+    if not isinstance(metadata, dict) or _canonical_json(metadata) != sidecar_bytes:
+        raise SmokeError("Detached provenance must be canonical JSON")
+    expected_members = _validate_identity(
+        metadata,
+        target=target,
+        zip_bytes=zip_bytes,
+        expected_source_commit=expected_source_commit,
+    )
+    try:
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            infos = archive.infolist()
+            names = [info.filename for info in infos]
+            try:
+                _check_paths(names)
+            except PackageError as exc:
+                raise SmokeError(str(exc)) from exc
+            expected_names = [member["path"] for member in expected_members]
+            if names != expected_names:
+                raise SmokeError("ZIP member order or paths differ from detached provenance")
+            if archive.testzip() is not None:
+                raise SmokeError("ZIP CRC check failed")
+            contents: dict[str, bytes] = {}
+            for info, member in zip(infos, expected_members, strict=True):
+                if info.is_dir() or info.flag_bits & 0x1:
+                    raise SmokeError(f"Directory or encrypted member is not allowed: {info.filename}")
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if not stat.S_ISREG(mode) or mode not in {0o100644, 0o100755}:
+                    raise SmokeError(f"Unsupported ZIP file mode: {info.filename}")
+                if f"{mode:o}" != member["mode"]:
+                    raise SmokeError(f"ZIP mode differs from provenance: {info.filename}")
+                if info.compress_type != zipfile.ZIP_STORED:
+                    raise SmokeError(f"Unexpected compression method: {info.filename}")
+                data = archive.read(info)
+                if len(data) != member["size"] or _sha256(data) != member["sha256"]:
+                    raise SmokeError(f"ZIP member digest differs from provenance: {info.filename}")
+                contents[info.filename] = data
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        if isinstance(exc, SmokeError):
+            raise
+        raise SmokeError("Could not safely read ZIP") from exc
+
+    marketplace_path = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
+    plugin_path = CODEX_PLUGIN if target == "codex" else CLAUDE_PLUGIN
+    required = {
+        marketplace_path,
+        CODEX_PLUGIN,
+        plugin_path,
+        "README.md",
+        "formal/lakefile.toml",
+        "formal/lean-toolchain",
+        *FORMAL_TEST_SUPPORT_PATHS,
+        "plugins/factory/factory/clarification.py",
+        "plugins/factory/factory/risk.py",
+        "plugins/factory/bin/factory",
+        "plugins/factory/factory/__init__.py",
+        "plugins/factory/factory/__main__.py",
+        *(f"plugins/factory/skills/{skill}/SKILL.md" for skill in SKILLS),
+    }
+    missing = sorted(required - set(contents))
+    if missing:
+        raise SmokeError(f"ZIP is missing required package members: {missing}")
+    try:
+        readme_text = contents["README.md"].decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise SmokeError("README is not valid UTF-8") from exc
+    linked_docs = set(_README_DOC_LINK.findall(readme_text))
+    try:
+        _check_paths(linked_docs)
+    except PackageError as exc:
+        raise SmokeError(str(exc)) from exc
+    missing_guides = sorted(linked_docs - set(contents))
+    if missing_guides:
+        raise SmokeError(f"README links to missing packaged guides: {missing_guides}")
+    missing_formal = sorted(_formal_library_paths(contents["formal/lakefile.toml"]) - set(contents))
+    if missing_formal:
+        raise SmokeError(f"ZIP is missing formal Lean roots declared by lakefile.toml: {missing_formal}")
+    python_modules = sorted(
+        name for name in contents
+        if name.startswith("plugins/factory/factory/") and name.endswith(".py")
+    )
+    if not python_modules:
+        raise SmokeError("ZIP has no Factory Python modules")
+    launcher = contents["plugins/factory/bin/factory"]
+    launcher_mode = next(member["mode"] for member in expected_members if member["path"] == "plugins/factory/bin/factory")
+    if launcher_mode != "100755" or not launcher.startswith(b"#!"):
+        raise SmokeError("Factory launcher must be an executable script")
+    for skill in SKILLS:
+        skill_path = f"plugins/factory/skills/{skill}/SKILL.md"
+        try:
+            text = contents[skill_path].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SmokeError(f"Skill is not valid UTF-8: {skill_path}") from exc
+        frontmatter = text.split("---", 2)
+        if len(frontmatter) != 3 or f"name: {skill}" not in frontmatter[1] or "description:" not in frontmatter[1]:
+            raise SmokeError(f"Skill frontmatter is incomplete: {skill_path}")
+    _validate_archive_manifests(contents, target)
+    return {
+        "target": target,
+        "version": metadata["version"],
+        "source_commit": metadata["source_commit"],
+        "zip_sha256": metadata["zip_sha256"],
+        "files": len(contents),
+        "skills": list(SKILLS),
+        "python_modules": python_modules,
+        "members": expected_members,
+        "contents": contents,
+    }
+
+
+def verify_loaded_payload(package: dict[str, Any], plugin_root: Path) -> int:
+    """Compare every installed plugin byte and mode with the inspected ZIP."""
+    prefix = "plugins/factory/"
+    members = package.get("members")
+    contents = package.get("contents")
+    if not isinstance(members, list) or not isinstance(contents, dict):
+        raise SmokeError("Inspected package member data is required")
+    expected: dict[str, dict[str, Any]] = {}
+    for member in members:
+        archive_path = member["path"]
+        if archive_path.startswith(prefix):
+            expected[archive_path[len(prefix):]] = member
+    if not expected:
+        raise SmokeError("Archive has no installed plugin payload")
+    root = plugin_root.resolve(strict=True)
+    for relative, member in expected.items():
+        path = root / PurePosixPath(relative)
+        if path.is_symlink():
+            raise SmokeError(f"Installed plugin path is a symlink: {relative}")
+        try:
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(root)
+            if not resolved.is_file():
+                raise SmokeError(f"Installed plugin member is not a regular file: {relative}")
+            data = resolved.read_bytes()
+            mode = stat.S_IMODE(resolved.stat().st_mode)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SmokeError(f"Could not verify installed plugin member: {relative}") from exc
+        expected_mode = int(member["mode"], 8) & 0o777
+        if data != contents[member["path"]] or mode != expected_mode:
+            raise SmokeError(f"Installed plugin bytes or mode differ from ZIP: {relative}")
+    actual: set[str] = set()
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise SmokeError(f"Installed plugin contains an unexpected symlink: {path.name}")
+        if path.is_file():
+            actual.add(path.relative_to(root).as_posix())
+    if actual != set(expected):
+        raise SmokeError(
+            f"Installed plugin inventory differs from ZIP: missing={sorted(set(expected) - actual)}, "
+            f"extra={sorted(actual - set(expected))}"
+        )
+    return len(expected)
+
+
+def extract_validated(package: dict[str, Any], destination: Path) -> Path:
+    """Extract only a previously inspected archive into an empty directory."""
+    if destination.is_symlink():
+        raise SmokeError("Extraction destination must not be a symlink")
+    if destination.exists():
+        if not destination.is_dir() or any(destination.iterdir()):
+            raise SmokeError("Extraction destination must be empty")
+    else:
+        destination.mkdir(parents=True)
+    root = destination.resolve()
+    contents = package.get("contents")
+    members = package.get("members")
+    if not isinstance(contents, dict) or not isinstance(members, list):
+        raise SmokeError("Package must be inspected before extraction")
+    try:
+        for member in members:
+            relative = PurePosixPath(member["path"])
+            target_path = root.joinpath(*relative.parts)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            if not target_path.resolve(strict=False).is_relative_to(root):
+                raise SmokeError(f"Extraction path escaped destination: {member['path']}")
+            with target_path.open("xb") as stream:
+                stream.write(contents[member["path"]])
+            os.chmod(target_path, 0o755 if member["mode"] == "100755" else 0o644)
+    except OSError as exc:
+        raise SmokeError("Could not extract inspected package") from exc
+    return root
+
+
+def _minimal_env(home: Path, target: str) -> dict[str, str]:
+    temporary = home / "tmp"
+    temporary.mkdir()
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "TMPDIR": str(temporary),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TERM": "dumb",
+        "CI": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "CODEX_DISABLE_AUTO_UPDATE": "1",
+    }
+    for key in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        Path(env[key]).mkdir(parents=True, exist_ok=True)
+    if target == "codex":
+        env["CODEX_HOME"] = str(home / ".codex")
+        Path(env["CODEX_HOME"]).mkdir()
+    else:
+        env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
+        Path(env["CLAUDE_CONFIG_DIR"]).mkdir()
+    return env
+
+
+def _run(command: list[str], env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SmokeError(f"Could not complete isolated CLI command: {command[0]}") from exc
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[-2000:]
+        raise SmokeError(f"Isolated CLI command failed ({result.returncode}): {detail}")
+    return result
+
+
+def _json_from_result(result: subprocess.CompletedProcess[str]) -> Any:
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    for line in reversed(lines):
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError:
+            continue
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def _walk_json(value: Any):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_json(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_json(child)
+
+
+def _factory_plugin_record(listing: Any) -> dict[str, Any] | None:
+    for value in _walk_json(listing):
+        plugin_id = value.get("pluginId") or value.get("id")
+        name = value.get("name")
+        marketplace = value.get("marketplaceName") or value.get("marketplace")
+        if plugin_id == "factory@dark-factory" or (
+            name == "factory" and marketplace == "dark-factory"
+        ):
+            return value
+    return None
+
+
+def _plugin_enabled(listing: Any) -> bool | None:
+    record = _factory_plugin_record(listing)
+    if record is None:
+        return None
+    for key in ("enabled", "isEnabled", "is_enabled", "active"):
+        enabled = record.get(key)
+        if isinstance(enabled, bool):
+            return enabled
+    return None
+
+
+def _reported_install_path(record: dict[str, Any]) -> Path | None:
+    for key in ("installedPath", "installPath"):
+        value = record.get(key)
+        if isinstance(value, str) and value:
+            return Path(value)
+    return None
+
+
+def _assert_installed_path(reported: Path | None, discovered: Path) -> None:
+    if reported is None:
+        raise SmokeError("Native CLI did not report the installed plugin path")
+    try:
+        if reported.resolve(strict=True) != discovered.resolve(strict=True):
+            raise SmokeError("Native CLI installed path differs from the inspected plugin path")
+    except (OSError, RuntimeError) as exc:
+        raise SmokeError("Native CLI installed path cannot be resolved") from exc
+
+
+def _find_installed_plugin(config_root: Path, target: str) -> Path:
+    candidates: list[Path] = []
+    if not config_root.exists():
+        raise SmokeError("Isolated CLI config directory was not created")
+    for manifest_path in config_root.rglob("plugin.json"):
+        try:
+            manifest = _read_json(manifest_path)
+        except SmokeError:
+            continue
+        if manifest.get("name") != "factory" or manifest.get("version") != VERSION:
+            continue
+        plugin_root = manifest_path.parent.parent if manifest_path.parent.name == ".claude-plugin" else manifest_path.parent
+        if (plugin_root / "plugins/factory/bin/factory").exists():
+            # A repository-root manifest is not the loaded plugin root.
+            continue
+        skills = {path.parent.name for path in plugin_root.glob("skills/*/SKILL.md")}
+        if skills == set(SKILLS):
+            candidates.append(plugin_root.resolve())
+    unique = sorted(set(candidates))
+    if len(unique) != 1:
+        raise SmokeError(f"Expected one installed Factory plugin, found {len(unique)}")
+    if target == "codex":
+        loaded_manifest = unique[0] / "plugin.json"
+    else:
+        loaded_manifest = unique[0] / ".claude-plugin/plugin.json"
+    if not loaded_manifest.is_file():
+        raise SmokeError("Installed plugin manifest is not at the expected loaded path")
+    return unique[0]
+
+
+def _cli_version(binary: str, env: dict[str, str], cwd: Path) -> str:
+    result = _run([binary, "--version"], env, cwd)
+    return (result.stdout or result.stderr).strip().splitlines()[0]
+
+
+def _python_version(binary: str, env: dict[str, str], cwd: Path) -> tuple[int, int, int]:
+    result = _run(
+        [binary, "-I", "-S", "-B", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
+        env,
+        cwd,
+    )
+    try:
+        return tuple(int(part) for part in result.stdout.strip().split(".", 2))  # type: ignore[return-value]
+    except ValueError as exc:
+        raise SmokeError(f"Could not parse Python version from {binary}") from exc
+
+
+def _fallback_launcher_env(env: dict[str, str], cwd: Path) -> tuple[dict[str, str], tuple[int, int, int]]:
+    """Put a pre-3.11 system Python first so self-host proves its safe re-exec."""
+    initial_python = Path("/usr/bin/python3")
+    if not initial_python.is_file():
+        raise SmokeError("Cannot exercise launcher fallback: /usr/bin/python3 is unavailable")
+    initial_version = _python_version(str(initial_python), env, cwd)
+    if initial_version >= (3, 11, 0):
+        raise SmokeError(
+            "Cannot exercise launcher fallback: the first system Python is already 3.11 or newer"
+        )
+    supported_dirs: list[str] = []
+    host_path = os.environ.get("PATH", "")
+    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
+        candidate = shutil.which(name, path=host_path)
+        if candidate:
+            version = _python_version(candidate, env, cwd)
+            if version >= (3, 11, 0):
+                directory = str(Path(candidate).resolve().parent)
+                if directory not in supported_dirs:
+                    supported_dirs.append(directory)
+    if not supported_dirs:
+        raise SmokeError("Cannot exercise launcher fallback: no trusted Python 3.11+ is installed")
+    entries = ["/usr/bin", "/bin", *supported_dirs]
+    launcher_env = dict(env)
+    launcher_env["PATH"] = os.pathsep.join(dict.fromkeys(entries))
+    return launcher_env, initial_version
+
+
+def _verify_self_host_identity(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    identity = _json_from_result(result)
+    if not isinstance(identity, dict) or not re.fullmatch(
+        r"[0-9a-f]{64}", str(identity.get("runner_sha256", ""))
+    ):
+        raise SmokeError("Self-host identity did not return a valid runner_sha256")
+    python = identity.get("python")
+    if not isinstance(python, dict):
+        raise SmokeError("Self-host identity omitted its Python environment record")
+    version_text = python.get("python_version")
+    if not isinstance(version_text, str):
+        raise SmokeError("Self-host identity omitted Python version")
+    match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", version_text)
+    if match is None or tuple(int(part or 0) for part in match.groups()) < (3, 11, 0):
+        raise SmokeError("Self-host launcher did not use Python 3.11 or newer")
+    for key in ("isolated", "no_site", "dont_write_bytecode"):
+        if python.get(key) is not True:
+            raise SmokeError(f"Self-host identity did not confirm {key}=true")
+    return identity
+
+
+def _verify_loaded_payload(package: dict[str, Any], plugin_root: Path) -> int:
+    return verify_loaded_payload(package, plugin_root)
+
+
+def _verify_installed_runner(
+    package: dict[str, Any],
+    plugin_root: Path,
+    env: dict[str, str],
+    cwd: Path,
+) -> dict[str, Any]:
+    byte_count = _verify_loaded_payload(package, plugin_root)
+    launcher = plugin_root / "bin/factory"
+    help_result = _run([str(launcher), "--help"], env, cwd)
+    if "usage:" not in help_result.stdout.casefold():
+        raise SmokeError("Installed launcher --help output did not contain usage")
+    fallback_env, original_version = _fallback_launcher_env(env, cwd)
+    identity_result = _run([str(launcher), "self-host", "identity"], fallback_env, cwd)
+    identity = _verify_self_host_identity(identity_result)
+    actual_version = tuple(
+        int(part) for part in identity["python"]["python_version"].split(".", 2)
+    )
+    if original_version >= actual_version:
+        raise SmokeError("Launcher identity did not demonstrate fallback to a newer Python")
+    return {
+        "installed_file_count": byte_count,
+        "installed_bytes_verified": True,
+        "launcher_help_exit_code": help_result.returncode,
+        "runner_identity": identity,
+        "fallback_from_python": ".".join(map(str, original_version)),
+        "fallback_to_python": ".".join(map(str, actual_version)),
+    }
+
+
+def _install_codex(
+    binary: str,
+    marketplace_root: Path,
+    home: Path,
+    workdir: Path,
+    package: dict[str, Any],
+) -> dict[str, Any]:
+    env = _minimal_env(home, "codex")
+    codex_home = Path(env["CODEX_HOME"])
+    version = _cli_version(binary, env, workdir)
+    add_market = _run([binary, "plugin", "marketplace", "add", str(marketplace_root)], env, workdir)
+    add_plugin = _run([binary, "plugin", "add", "factory@dark-factory", "--json"], env, workdir)
+    list_result = _run([binary, "plugin", "list", "--available", "--json"], env, workdir)
+    listing = _json_from_result(list_result)
+    install_record = _json_from_result(add_plugin)
+    plugin_record = _factory_plugin_record(listing)
+    if not isinstance(install_record, dict) or plugin_record is None:
+        raise SmokeError("Codex CLI did not return the installed Factory record")
+    if plugin_record.get("version") != VERSION:
+        raise SmokeError("Codex CLI lists a different Factory package version")
+    loaded = _find_installed_plugin(codex_home, "codex")
+    _assert_installed_path(_reported_install_path(install_record), loaded)
+    enabled = _plugin_enabled(listing)
+    if enabled is not True:
+        raise SmokeError(
+            "Codex plugin install did not expose enabled=true; observed list="
+            + list_result.stdout.strip()[-2000:]
+        )
+    runner = _verify_installed_runner(package, loaded, env, workdir)
+    cli_visible = sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md"))
+    return {
+        "cli_version": version,
+        "marketplace_result": add_market.stdout.strip(),
+        "install_result": add_plugin.stdout.strip(),
+        "list_result": list_result.stdout.strip(),
+        "loaded_path": str(loaded),
+        "enabled": enabled,
+        "skills": sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md")),
+        "cli_visible_skills": cli_visible,
+        "skill_visibility_evidence": "Codex CLI list confirms the plugin is installed and enabled; its reported installedPath contains the six loaded SKILL.md files.",
+        **runner,
+    }
+
+
+def _install_claude(
+    binary: str,
+    marketplace_root: Path,
+    home: Path,
+    workdir: Path,
+    package: dict[str, Any],
+) -> dict[str, Any]:
+    env = _minimal_env(home, "claude-code")
+    config_root = Path(env["CLAUDE_CONFIG_DIR"])
+    version = _cli_version(binary, env, workdir)
+    add_market = _run(
+        [binary, "plugin", "marketplace", "add", str(marketplace_root), "--scope", "user", "--json"],
+        env,
+        workdir,
+    )
+    add_plugin = _run(
+        [binary, "plugin", "install", "factory@dark-factory", "--scope", "user", "--yes", "--json"],
+        env,
+        workdir,
+    )
+    list_result = _run([binary, "plugin", "list", "--json"], env, workdir)
+    listing = _json_from_result(list_result)
+    plugin_record = _factory_plugin_record(listing)
+    if plugin_record is None or plugin_record.get("version") != VERSION:
+        raise SmokeError("Claude Code CLI did not list the expected Factory version")
+    loaded = _find_installed_plugin(config_root, "claude-code")
+    _assert_installed_path(_reported_install_path(plugin_record), loaded)
+    enabled = _plugin_enabled(listing)
+    if enabled is None:
+        enabled = _toml_plugin_enabled(config_root)
+    if enabled is not True:
+        raise SmokeError(
+            "Claude Code plugin install did not expose enabled=true; observed list="
+            + list_result.stdout.strip()[-2000:]
+        )
+    details = _run([binary, "plugin", "details", "factory@dark-factory"], env, workdir)
+    visible = sorted(skill for skill in SKILLS if skill in details.stdout.casefold())
+    if visible != sorted(SKILLS):
+        raise SmokeError(
+            "Claude plugin details did not list all six Factory skills; observed details="
+            + details.stdout.strip()[-2000:]
+        )
+    runner = _verify_installed_runner(package, loaded, env, workdir)
+    return {
+        "cli_version": version,
+        "marketplace_result": add_market.stdout.strip(),
+        "install_result": add_plugin.stdout.strip(),
+        "list_result": list_result.stdout.strip(),
+        "details_result": details.stdout.strip(),
+        "loaded_path": str(loaded),
+        "enabled": enabled,
+        "skills": sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md")),
+        "cli_visible_skills": visible,
+        **runner,
+    }
+
+
+def smoke(
+    zip_path: Path,
+    *,
+    target: str,
+    expected_source_commit: str | None = None,
+    static_only: bool = False,
+    codex_cli: str = "codex",
+    claude_cli: str = "claude",
+) -> dict[str, Any]:
+    package = inspect_package(
+        zip_path,
+        target=target,
+        expected_source_commit=expected_source_commit,
+    )
+    report = {key: value for key, value in package.items() if key not in {"members", "contents"}}
+    report["result"] = "static-validation-passed"
+    if static_only:
+        return report
+
+    with tempfile.TemporaryDirectory(prefix="factory-package-smoke-") as temporary:
+        root = Path(temporary)
+        home = root / "home"
+        home.mkdir()
+        marketplace = extract_validated(package, root / "marketplace")
+        if target == "codex":
+            install_result = _install_codex(codex_cli, marketplace, home, root, package)
+        else:
+            install_result = _install_claude(claude_cli, marketplace, home, root, package)
+        required_skills = sorted(SKILLS)
+        if install_result["skills"] != required_skills:
+            raise SmokeError("Installed plugin does not contain all six Factory skills")
+        if install_result["cli_visible_skills"] != required_skills:
+            raise SmokeError("Native CLI does not expose all six Factory skills")
+        if install_result["runner_identity"].get("runner_sha256") is None:
+            raise SmokeError("Installed Factory runner identity was not verified")
+        report["result"] = "isolated-install-passed"
+        report["install"] = install_result
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--zip", required=True, type=Path, dest="zip_path")
+    parser.add_argument("--target", required=True, choices=TARGETS)
+    parser.add_argument("--source-commit", help="Require this exact full source commit ID")
+    parser.add_argument("--static-only", action="store_true", help="Validate without installing a local CLI plugin")
+    parser.add_argument("--codex-cli", default="codex")
+    parser.add_argument("--claude-cli", default="claude")
+    args = parser.parse_args(argv)
+    try:
+        result = smoke(
+            args.zip_path,
+            target=args.target,
+            expected_source_commit=args.source_commit,
+            static_only=args.static_only,
+            codex_cli=args.codex_cli,
+            claude_cli=args.claude_cli,
+        )
+    except (OSError, SmokeError, PackageError) as exc:
+        print(f"factory_package_smoke: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

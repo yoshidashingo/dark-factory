@@ -9,7 +9,7 @@ Serve only a preview whose run has passed the required gates. The CLI runs a loc
 
 ## Run the CLI
 
-Resolve the absolute path of this loaded `SKILL.md`. Set the plugin root to `Path(skill_md).resolve().parents[2]`, the directory containing `plugin.json`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
+For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
 
 The target repository and 32-character run ID are required. Use a saved or user-supplied, approved operator recipe. Do not execute an unapproved recipe. If none exists, ask for one; you may draft one only if the user explicitly asks, and must get approval before using it. Run:
 

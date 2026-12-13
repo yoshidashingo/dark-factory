@@ -9,9 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli
+from factory import cli, issue_intake
 from factory.sources import Repository
-from factory.state import STAGES
+from factory.state import STAGES, Store
 from factory.workflow import Factory
 
 
@@ -19,9 +19,13 @@ RUN_ID = "0123456789abcdef0123456789abcdef"
 
 
 class FixtureFactory:
-    def __init__(self):
+    def __init__(self, state_dir):
+        self.store = Store(state_dir)
+        self.run_id = None
         self.calls = []
         self.issue = None
+        self.issue_body = "untrusted issue body"
+        self.triage_decision = "adopt"
         self.stages = {
             stage: {"status": "pending", "attempts": 0, "review": None}
             for stage in STAGES
@@ -34,18 +38,21 @@ class FixtureFactory:
 
     def new_run(self):
         self.calls.append(("new_run",))
-        return RUN_ID
+        self.run_id = self.store.create("a" * 40)
+        return self.run_id
 
     def bind_issue(self, run_id, reference, fixture=None):
         self.calls.append(("bind_issue", run_id, reference, fixture))
         self.issue = {
             "number": 9,
             "title": "untrusted issue title",
-            "body": "untrusted issue body",
+            "body": self.issue_body,
             "url": "https://github.com/example/repo/issues/9",
             "state": "open",
             "repository": "example/repo",
         }
+        if run_id == self.run_id:
+            self.store.bind_issue(run_id, self.issue)
         return self.issue
 
     def run_stage(self, run_id, stage):
@@ -56,6 +63,57 @@ class FixtureFactory:
             "review": {"verdict": "PASS", "session_id": f"session-{stage}"},
         }
         return {"artifact_secret": "untrusted artifact body"}
+
+    def triage_issue_intake(
+        self,
+        run_id,
+        *,
+        body_ranges=None,
+        comments=None,
+        hold_truncated=False,
+        redecision_after_release_id=None,
+    ):
+        self.calls.append(("triage_issue_intake", run_id, redecision_after_release_id))
+
+        class FixtureAgents:
+            def __init__(self):
+                self.sequence = 0
+
+            def respond(self, stage, role, _instructions, _data, _schema):
+                if stage != "issue_triage":
+                    raise AssertionError("unexpected stage")
+                self.sequence += 1
+                if role == "worker":
+                    response = {
+                        "decision": self_outer.triage_decision,
+                        "rationale": f"Fixture supports {self_outer.triage_decision}.",
+                        "reasons": ["fixture evidence"],
+                        "dependencies": [],
+                        "estimate_minutes": 30,
+                        "reconsideration": "Revisit if the fixture changes.",
+                    }
+                else:
+                    response = {
+                        "verdict": "PASS",
+                        "decision": self_outer.triage_decision,
+                        "rationale": "Independent fixture review passed.",
+                    }
+                return response, {"session_id": f"fixture-intake-{self.sequence}"}
+
+        if self.issue is None:
+            raise ValueError("issue must be bound before triage")
+        if hold_truncated:
+            return issue_intake.operator_truncation_hold(self.issue)
+        self_outer = self
+        result = issue_intake.triage_issue(
+            self.issue,
+            FixtureAgents(),
+            body_ranges=body_ranges,
+            comments=comments,
+        )
+        if result["decision"] == "hold":
+            result["decision_id"] = "e" * 32
+        return result
 
     def status(self, run_id):
         self.calls.append(("status", run_id))
@@ -188,7 +246,7 @@ class FixtureFactory:
             ],
         }
 
-    def serve(self, run_id, port=0):
+    def serve(self, run_id, port=0, ttl_seconds=3_600):
         self.calls.append(("serve", run_id, port))
         return {"status": "stopped", "url": "http://127.0.0.1:45678", "active_while_command_ran": True}
 
@@ -219,7 +277,10 @@ class FixtureReviewAgents:
 
 class CliTests(unittest.TestCase):
     def setUp(self):
-        self.factory = FixtureFactory()
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.state_dir = Path(self.temporary.name).resolve() / "state"
+        self.factory = FixtureFactory(self.state_dir)
         self.builder_calls = []
 
         def builder(repo, agents, recipe=None):
@@ -232,7 +293,10 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
-            patch("factory.cli.Repository", return_value=object()),
+            patch(
+                "factory.cli.Repository",
+                return_value=SimpleNamespace(root=Path("."), state_dir=self.state_dir),
+            ),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -246,7 +310,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
         output = json.loads(stdout)
-        self.assertEqual(output["run_id"], RUN_ID)
+        self.assertEqual(output["run_id"], self.factory.run_id)
         self.assertEqual(output["state"], "paused_for_issue")
         self.assertEqual(output["completed_through"], "graph")
         self.assertEqual(output["paused_at"], "requirements")
@@ -309,13 +373,76 @@ class CliTests(unittest.TestCase):
             [call[2] for call in self.factory.calls if call[0] == "run_stage"],
             ["analyze", "graph", "requirements"],
         )
+        calls = [call[0] for call in self.factory.calls]
+        self.assertLess(calls.index("triage_issue_intake"), calls.index("run_stage", calls.index("triage_issue_intake")))
         self.assertNotIn("untrusted issue body", stdout)
         self.assertNotIn("untrusted artifact body", stdout)
+
+    def test_start_holds_before_requirements_and_prints_operator_release_path(self):
+        self.factory.triage_decision = "hold"
+        with patch("factory.cli._preflight_issue"):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "start",
+                    "--repo",
+                    ".",
+                    "--issue",
+                    "example/repo#9",
+                    "--issue-fixture",
+                    "/tmp/issue.json",
+                    "--through",
+                    "requirements",
+                    "--allow-model-data",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        self.assertEqual(output["state"], "paused_for_issue_decision")
+        self.assertEqual(output["issue_intake"]["decision"], "hold")
+        self.assertIn("factory issue-release", output["next_step"]["release_command"])
+        self.assertIn("--issue-redecision-after-release", output["next_step"]["fresh_review_command"])
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_start_reports_long_issue_body_choice_before_triage(self):
+        self.factory.issue_body = "x" * (issue_intake.MAX_SELECTED_BODY_CHARS + 500)
+        with patch("factory.cli._preflight_issue"):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "start",
+                    "--repo",
+                    ".",
+                    "--issue",
+                    "example/repo#9",
+                    "--issue-fixture",
+                    "/tmp/issue.json",
+                    "--through",
+                    "requirements",
+                    "--allow-model-data",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr, "")
+        output = json.loads(stdout)
+        intake = output["issue_intake"]
+        self.assertEqual(intake["status"], "awaiting_operator_input")
+        self.assertEqual(
+            intake["required_operator_choice"], "additional_bounded_range_or_hold"
+        )
+        self.assertEqual(
+            intake["provenance"]["body_length"],
+            issue_intake.MAX_SELECTED_BODY_CHARS + 500,
+        )
+        self.assertRegex(intake["provenance"]["issue_sha256"], r"^[0-9a-f]{64}$")
+        self.assertFalse(any(call[0] == "respond" for call in self.factory.calls))
 
     def test_start_with_issue_defaults_through_report(self):
         stdout = io.StringIO()
         stderr = io.StringIO()
-        repo = SimpleNamespace(root=Path("/target/repo"))
+        repo = SimpleNamespace(root=Path("/target/repo"), state_dir=self.state_dir)
         with (
             patch("factory.cli.Repository", return_value=repo),
             patch("factory.cli.load_recipe", return_value={"version": 1}),
@@ -364,7 +491,7 @@ class CliTests(unittest.TestCase):
             ["stage", "analyze", "--repo", ".", "--allow-model-data"]
         )
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(stdout)["run_id"], RUN_ID)
+        self.assertEqual(json.loads(stdout)["run_id"], self.factory.run_id)
 
         self.factory.calls.clear()
         with patch("factory.cli.Repository") as repository:
@@ -467,7 +594,7 @@ class CliTests(unittest.TestCase):
             cli._safe_graph_export(duplicate, RUN_ID)
 
         unsupported = self.factory.export_graph(RUN_ID)
-        unsupported["schema_version"] = 3
+        unsupported["schema_version"] = 99
         with self.assertRaisesRegex(ValueError, "unsupported graph schema"):
             cli._safe_graph_export(unsupported, RUN_ID)
 
@@ -536,8 +663,10 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(export_code, 0, export_stderr)
             exported = json.loads(export_stdout)
-            self.assertEqual(exported["graph_schema_version"], 2)
+            self.assertEqual(exported["graph_schema_version"], cli.sources.GRAPH_SCHEMA_VERSION)
             self.assertEqual(exported["revision"], repo.revision)
+            self.assertIn("symbol_graph", exported)
+            self.assertTrue(exported["symbol_graph"]["nodes"])
             self.assertTrue(exported["edges"])
             self.assertTrue(
                 any(
@@ -570,7 +699,7 @@ class CliTests(unittest.TestCase):
             )
             self.assertEqual(query_code, 0, query_stderr)
             query = json.loads(query_stdout)["query"]
-            self.assertEqual(query["graph_schema_version"], 2)
+            self.assertEqual(query["graph_schema_version"], cli.sources.GRAPH_SCHEMA_VERSION)
             self.assertEqual(
                 query["hits"][0]["edges"][0]["evidence"]["provenance"]["method"],
                 "python-import",
@@ -661,21 +790,303 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("API_KEY", stdout)
         self.assertNotIn("free text with spaces", stdout)
         self.assertNotIn("untrusted check name", stdout)
-
         self.factory.stages["implement"]["review"]["reason_code"] = "unknown reason with secrets"
         code, stdout, _stderr = self.run_cli(["status", "--repo", ".", "--run", RUN_ID])
         self.assertEqual(code, 0)
         review = json.loads(stdout)["status"]["stages"]["implement"]["review"]
         self.assertNotIn("reason_code", review)
 
-    def test_serve_emits_json_lifecycle_status(self):
-        code, stdout, _stderr = self.run_cli(
-            ["serve", "--repo", ".", "--run", RUN_ID, "--port", "1234"]
+    def test_status_whitelists_acceptance_mapping_and_stop_recovery_guidance(self):
+        valid_mapping = {
+            "status": "proposed",
+            "approval": "not_approved",
+            "mapping_status": "evaluated",
+            "plan_status": "bound",
+            "attempt": 1,
+            "artifact_sha256": "a" * 64,
+            "projection_sha256": "b" * 64,
+            "recipe_digest": "c" * 64,
+            "plan_sha256": "d" * 64,
+            "acceptance_check_ids": ["acceptance-visible"],
+            "requirements": [
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-001",
+                    "check_ids": ["acceptance-visible"],
+                }
+            ],
+            "unmapped_requirement_ids": [],
+            "unmapped_criterion_ids": [],
+            "raw_task_text": "PRIVATE TASK TEXT",
+            "command": "PRIVATE COMMAND",
+        }
+        projected = cli._safe_status(
+            {
+                "acceptance_mapping": valid_mapping,
+                "stop_gate": {
+                    "stage": "spec",
+                    "status": "blocked",
+                    "reason": "spec_review_blocked",
+                    "raw_reason": "PRIVATE REASON",
+                },
+            }
         )
+        mapping = projected["acceptance_mapping"]
+        self.assertEqual(mapping["status"], "proposed")
+        self.assertEqual(mapping["approval"], "not_approved")
+        self.assertNotIn("raw_task_text", mapping)
+        self.assertNotIn("command", mapping)
+        self.assertEqual(projected["stop_gate"]["reason"], "spec_review_blocked")
+        self.assertIn("next_action", projected["stop_gate"])
+        self.assertNotIn("PRIVATE", str(projected))
+        self.assertNotIn("factory ", projected["stop_gate"]["next_action"])
+        self.assertNotIn("--", projected["stop_gate"]["next_action"])
+
+        invalid = dict(valid_mapping)
+        invalid["requirements"] = [
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_ids": ["not-issued"],
+            }
+        ]
+        malformed = cli._safe_status(
+            {
+                "acceptance_mapping": invalid,
+                "stop_gate": {"stage": "verify", "status": "failed", "reason": "secret"},
+            }
+        )
+        self.assertNotIn("acceptance_mapping", malformed)
+        self.assertEqual(malformed["stop_gate"]["reason"], "gate_blocked")
+        self.assertIn("next_action", malformed["stop_gate"])
+
+        malformed_reason = dict(valid_mapping, reason={"private": "unexpected"})
+        reason_status = cli._safe_status({"acceptance_mapping": malformed_reason})
+        self.assertIn("acceptance_mapping", reason_status)
+        self.assertNotIn("reason", reason_status["acceptance_mapping"])
+        self.assertNotIn("unexpected", str(reason_status))
+
+        for reason in (
+            "verification_candidate_revision_required",
+            "verification_retry_environment",
+            "verification_unknown",
+            "verification_interrupted",
+            "stage_failed",
+            "stage_interrupted",
+        ):
+            with self.subTest(reason=reason):
+                result = cli._safe_status(
+                    {
+                        "stop_gate": {
+                            "stage": "verify",
+                            "status": "failed",
+                            "reason": reason,
+                        }
+                    }
+                )
+                self.assertEqual(result["stop_gate"]["reason"], reason)
+                self.assertTrue(result["stop_gate"]["next_action"])
+                self.assertNotIn("factory ", result["stop_gate"]["next_action"])
+                if reason == "verification_candidate_revision_required":
+                    self.assertIn("--recover-from <RUN_ID>", result["stop_gate"]["next_action"])
+                    self.assertIn("--allow-model-data", result["stop_gate"]["next_action"])
+                elif reason == "verification_retry_environment":
+                    self.assertIn("--run <RUN_ID>", result["stop_gate"]["next_action"])
+                    self.assertIn("--allow-model-data", result["stop_gate"]["next_action"])
+
+        legacy_interrupted = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stages": {
+                    "verify": {"status": "interrupted", "attempts": 1},
+                },
+            }
+        )
+        self.assertEqual(
+            legacy_interrupted["stop_gate"]["reason"], "verification_interrupted"
+        )
+        self.assertIn("confirm the prior process has stopped", legacy_interrupted["stop_gate"]["next_action"])
+        self.assertNotIn("--", legacy_interrupted["stop_gate"]["next_action"])
+
+        legacy_failed = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stages": {
+                    "implement": {"status": "failed", "attempts": 1},
+                },
+            }
+        )
+        self.assertEqual(legacy_failed["stop_gate"]["reason"], "stage_failed")
+        self.assertIn("correct the cause", legacy_failed["stop_gate"]["next_action"])
+
+    def test_serve_emits_json_lifecycle_status(self):
+        with patch("factory.cli.load_recipe", return_value={"version": 1}):
+            code, stdout, _stderr = self.run_cli(
+                [
+                    "serve",
+                    "--repo",
+                    ".",
+                    "--run",
+                    RUN_ID,
+                    "--recipe",
+                    "/tmp/recipe.json",
+                    "--port",
+                    "1234",
+                ]
+            )
         self.assertEqual(code, 0)
         value = json.loads(stdout)
         self.assertEqual(value["result"]["status"], "stopped")
         self.assertEqual(value["result"]["url"], "http://127.0.0.1:45678")
+
+    def test_self_host_identity_reports_runner_and_safe_python_context(self):
+        fingerprint = "a" * 64
+        python_context = {
+            "python_implementation": "cpython",
+            "python_version": "3.14.2",
+            "isolated": True,
+            "no_site": True,
+            "dont_write_bytecode": True,
+            "import_path_sha256": "b" * 64,
+        }
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.self_host.is_isolated_runner", return_value=True),
+            patch("factory.self_host.runner_sha256", return_value=fingerprint),
+            patch("factory.self_host.runner_environment_summary", return_value=python_context),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(["self-host", "identity"])
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {"runner_sha256": fingerprint, "python": python_context},
+        )
+        self.assertNotIn("/Users/", stdout.getvalue())
+
+    def test_scoped_cli_passes_grant_by_keyword_and_keeps_recipe_consent(self):
+        repo = SimpleNamespace(root=Path("/target/repo"), revision="a" * 40)
+        recipe_value = {"normalized": "fixture"}
+        grant = SimpleNamespace(
+            check=lambda target, revision: self.assertEqual((target, revision), (repo, repo.revision)),
+        )
+        builder_calls = []
+
+        def builder(target, agents, recipe, *, self_host):
+            builder_calls.append((target, agents.allow_model_data, recipe, self_host))
+            return self.factory
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.self_host.is_isolated_runner", return_value=True),
+            patch("factory.cli.Repository", return_value=repo),
+            patch("factory.cli.load_recipe", return_value=recipe_value),
+            patch("factory.self_host.load_grant", return_value=grant),
+            patch("factory.workflow.validate_self_host_recipe"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "start",
+                    "--repo",
+                    "/target/repo",
+                    "--self-host-grant",
+                    "/tmp/grant.json",
+                    "--recipe",
+                    "/tmp/recipe.json",
+                    "--allow-model-data",
+                ],
+                factory_factory=builder,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(len(builder_calls), 1)
+        self.assertEqual(builder_calls[0], (repo, True, recipe_value, grant))
+        self.assertEqual(
+            [call[2] for call in self.factory.calls if call[0] == "run_stage"],
+            ["analyze", "graph"],
+        )
+
+    def test_scoped_issue_content_mismatch_is_rejected_before_factory_construction(self):
+        repo = SimpleNamespace(root=Path("/target/repo"), revision="a" * 40)
+        issue = {
+            "number": 9,
+            "title": "Approved title",
+            "body": "Changed issue body",
+            "url": "https://github.com/example/repo/issues/9",
+            "state": "open",
+            "repository": "example/repo",
+        }
+        grant = SimpleNamespace(
+            check=lambda _target, _revision: None,
+            base_revision=repo.revision,
+            issue="example/repo#9",
+            issue_sha256="0" * 64,
+        )
+        builder_calls = []
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("factory.self_host.is_isolated_runner", return_value=True),
+            patch("factory.cli.Repository", return_value=repo),
+            patch("factory.cli.load_recipe", return_value={"normalized": "fixture"}),
+            patch("factory.self_host.load_grant", return_value=grant),
+            patch("factory.workflow.validate_self_host_recipe"),
+            patch("factory.cli.sources.read_issue", return_value=issue),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "issue",
+                    "--repo",
+                    "/target/repo",
+                    "--run",
+                    RUN_ID,
+                    "--issue",
+                    "example/repo#9",
+                    "--self-host-grant",
+                    "/tmp/grant.json",
+                    "--recipe",
+                    "/tmp/recipe.json",
+                ],
+                factory_factory=lambda *_args, **_kwargs: builder_calls.append("called"),
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(builder_calls, [])
+        self.assertNotIn("Changed issue body", stderr.getvalue())
+
+    def test_self_host_receipt_projection_drops_paths_and_requires_passing_checks(self):
+        evidence = {
+            "schema_version": 1,
+            "run_id": RUN_ID,
+            "base_revision": "a" * 40,
+            "commit": "b" * 40,
+            "tree": "c" * 40,
+            "delta_sha256": "d" * 64,
+            "scope_sha256": "e" * 64,
+            "issue_sha256": "f" * 64,
+            "recipe_sha256": "1" * 64,
+            "snapshot_sha256": "2" * 64,
+            "runner_sha256": "3" * 64,
+            "image_id": "sha256:" + "4" * 64,
+            "verify_checks": [{"id": "test:html-structure", "passed": True}],
+            "grant_path": "/tmp/secret-grant.json",
+            "paths": ["plugins/factory/factory/workflow.py"],
+        }
+        projected = cli._safe_self_host_receipt(evidence)
+        self.assertNotIn("grant_path", projected)
+        self.assertNotIn("paths", projected)
+        self.assertEqual(projected["verify_checks"], [{"id": "test:html-structure", "passed": True}])
+        evidence["verify_checks"][0]["passed"] = False
+        with self.assertRaisesRegex(ValueError, "verification checks"):
+            cli._safe_self_host_receipt(evidence)
 
     def test_issue_can_bind_without_model_consent_and_resume_requires_it(self):
         with patch("factory.cli._preflight_issue"):

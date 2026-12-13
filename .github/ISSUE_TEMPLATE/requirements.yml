@@ -1,0 +1,94 @@
+name: 要件・実装依頼
+description: 対象、期待動作、受け入れ条件を記入します
+title: "要件・実装依頼: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        分からない項目には「未確認」、該当しない項目には「なし」と記入してください。
+
+  - type: textarea
+    id: target
+    attributes:
+      label: 対象
+      description: 変更したい機能、画面、ファイル、処理などを記入してください。
+      placeholder: 対象と、分かる場合は関連する場所を記入してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: current_behavior
+    attributes:
+      label: 現状
+      description: 現在の動作や困っていることを記入してください。
+      placeholder: 現在どうなっているかを記入してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: 期待する動作
+      description: 変更後にどう動作するかを記入してください。
+      placeholder: 期待する動作を記入してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: 受け入れ条件・確認方法
+      description: 完了を判断できる条件と、各条件の確認方法を記入してください。
+      placeholder: |
+        - 条件と確認方法を記入してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: 対象外・境界
+      description: 今回変更しない範囲を記入してください。対象外がなければ「なし」と記入してください。
+      placeholder: 今回変更しない範囲、または「なし」
+    validations:
+      required: true
+
+  - type: input
+    id: source_commit
+    attributes:
+      label: 元コミット
+      description: 調査や変更の基点となるコミットを記入してください。分からない場合は「未確認」、指定がなければ「なし」と記入してください。
+      placeholder: コミット SHA、または「なし／未確認」
+    validations:
+      required: true
+
+  - type: dropdown
+    id: test_status
+    attributes:
+      label: 試験状況
+      description: 現時点での試験状況を選択してください。
+      options:
+        - 実施済み
+        - 未実施
+        - 試験なし
+        - 未確認
+    validations:
+      required: true
+
+  - type: textarea
+    id: test_details
+    attributes:
+      label: 試験内容
+      description: 実施した試験と結果、または予定する試験を記入してください。試験なしなら「なし」、未確認なら「未確認」と記入してください。
+      placeholder: 実施内容・結果、予定する試験、または「なし／未確認」
+    validations:
+      required: true
+
+  - type: textarea
+    id: hold_conditions
+    attributes:
+      label: 保留条件・未確認事項
+      description: 判断や着手を保留する条件と未確認事項を記入してください。なければ「なし」と記入してください。
+      placeholder: 条件・事項、または「なし／未確認」
+    validations:
+      required: true

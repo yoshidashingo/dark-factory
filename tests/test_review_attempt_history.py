@@ -1,0 +1,885 @@
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import re
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from factory import agents, cli, risk, sources, state, workflow
+from factory.state import StateError
+
+
+REVISION = "34948b27973c53967d5029e033996daebd73a3c1"
+ISSUE_BODY = "ISSUE_BODY_SENTINEL_58"
+REVIEW_TEXT = "REVIEW_TEXT_SENTINEL_58"
+RAW_CAUSE = "RAW_CAUSE_SENTINEL_58"
+STATUS_FIELDS = (
+    "reviewer_verdict",
+    "checks_verdict",
+    "stop_source",
+    "reason_code",
+    "feedback_ids",
+    "failed_check_ids",
+)
+
+
+class ReviewAgents:
+    def __init__(self, rows: list[tuple[str, str, list[str]]]):
+        self.rows = iter(rows)
+        self.calls = 0
+
+    def respond(self, stage, role, instructions, data, schema):
+        if (stage, role) != ("analyze", "reviewer"):
+            raise AssertionError(f"unexpected agent call: {stage}/{role}")
+        verdict, reason_code, feedback_ids = next(self.rows)
+        self.calls += 1
+        return (
+            {
+                "verdict": verdict,
+                "evidence": [REVIEW_TEXT],
+                "reason_code": reason_code,
+                "feedback_ids": feedback_ids,
+            },
+            {
+                "session_id": f"review-{self.calls}",
+                "requested_model": "gpt-6-luna",
+                "requested_effort": "max",
+            },
+        )
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def make_factory(rows: list[tuple[str, str, list[str]]]):
+    temporary = tempfile.TemporaryDirectory(prefix="factory-review-history-")
+    repository = Path(temporary.name) / "repo"
+    repository.mkdir()
+    git(repository, "init", "-q")
+    git(repository, "config", "user.email", "fixture@example.invalid")
+    git(repository, "config", "user.name", "Review History Fixture")
+    (repository / "README.md").write_text("fixture\n", encoding="utf-8")
+    git(repository, "add", "README.md")
+    git(repository, "commit", "-qm", "fixture")
+
+    factory = workflow.Factory(workflow.Repository(repository), ReviewAgents(rows))
+    run_id = factory.new_run()
+    factory.store.bind_issue(
+        run_id,
+        {
+            "number": 58,
+            "title": "review history fixture",
+            "body": ISSUE_BODY,
+            "state": "OPEN",
+            "url": "https://github.com/example/repo/issues/58",
+        },
+    )
+    return temporary, factory, run_id
+
+
+def review_analyze(
+    factory: workflow.Factory,
+    run_id: str,
+    *,
+    fail_paths: bool = False,
+    retry_reason: str | None = None,
+):
+    before = factory.store.load(run_id)
+    artifact = factory._produce(run_id, "analyze", before)
+    if fail_paths:
+        artifact["path_validation"].update(
+            valid=False,
+            violations=[{"path": "fixture", "reason": "unsafe"}],
+        )
+    try:
+        factory.store.run_stage(
+            run_id,
+            "analyze",
+            lambda _state: artifact,
+            lambda value, saved: factory._review("analyze", value, saved, run_id),
+            retry_reason=retry_reason,
+        )
+    except StateError as exc:
+        if "blocked by review" not in str(exc):
+            raise
+    else:
+        raise AssertionError("fixture was expected to be blocked")
+    return factory.status(run_id), factory.store.load(run_id)
+
+
+def check_ids(value):
+    return isinstance(value, list) and len(value) <= state.MAX_REVIEW_CHECK_IDS and all(
+        isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}", item)
+        for item in value
+    )
+
+
+class ReviewAttemptHistoryTests(unittest.TestCase):
+    def test_preview_block_reason_is_retained_in_attempt_and_public_status(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            repo = factory.repo
+            store = factory.store
+            revision = repo.revision
+            analysis = sources.analyze(repo, revision)
+            graph = sources.build_graph(analysis)
+            recipe_digest = workflow._canonical_digest(None)
+            edits = [{"path": "README.md", "content": "synthetic candidate\n"}]
+            graph_digest = workflow._canonical_digest(graph)
+            edit_digest = workflow._canonical_digest(edits)
+            change_risk = risk.assess_change_risk(
+                graph,
+                analysis,
+                edits,
+                repo=repo,
+                base_revision=revision,
+                graph_digest=graph_digest,
+                edit_digest=edit_digest,
+                recipe_digest=recipe_digest,
+            )
+            artifacts = {
+                "analyze": analysis,
+                "graph": graph,
+                "requirements": {
+                    "summary": "Synthetic preview-reason fixture.",
+                    "requirements": [
+                        {
+                            "id": "REQ-001",
+                            "text": "Retain the preview stop reason.",
+                            "source": "issue",
+                            "evidence_paths": ["README.md"],
+                        }
+                    ],
+                },
+                "spec": {
+                    "recipe_digest": recipe_digest,
+                    "acceptance_mapping_status": "unevaluated",
+                },
+                "implement": {
+                    "base_revision": revision,
+                    "graph_digest": graph_digest,
+                    "edit_digest": edit_digest,
+                    "recipe_digest": recipe_digest,
+                    "change_risk": change_risk,
+                    "edits": edits,
+                },
+                "preview": {"revision": revision, "commit": revision},
+            }
+
+            def pass_review(stage):
+                return lambda _artifact, _state: {
+                    "verdict": "PASS",
+                    "session_id": f"fixture-review-{stage}",
+                    "evidence": ["synthetic stage evidence"],
+                    "checks": [],
+                }
+
+            for stage in ("analyze", "graph", "requirements", "spec", "implement"):
+                store.run_stage(
+                    run_id,
+                    stage,
+                    lambda _state, artifact=artifacts[stage]: artifact,
+                    pass_review(stage),
+                )
+
+            blocked_review = {
+                "verdict": "BLOCK",
+                "reviewer_verdict": "BLOCK",
+                "checks_verdict": "PASS",
+                "stop_source": "reviewer_only",
+                "session_id": "fixture-preview-review",
+                "evidence": ["Synthetic preview condition was not accepted."],
+                "checks": [],
+                "reason_code": "other",
+                "feedback_ids": [],
+                "feedback_status": "unidentified",
+                "feedback_registry": [],
+                "reviewer_feedback_ids": [],
+            }
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                store.run_stage(
+                    run_id,
+                    "preview",
+                    lambda _state: artifacts["preview"],
+                    lambda _artifact, _state: blocked_review,
+                )
+            status = factory.status(run_id)
+            row = status["stages"]["preview"]["history"][0]
+            self.assertEqual(
+                (
+                    row["status"],
+                    row["reviewer_verdict"],
+                    row["stop_source"],
+                    row["reason_code"],
+                    row["feedback_status"],
+                ),
+                ("blocked", "BLOCK", "reviewer_only", "other", "unidentified"),
+            )
+            self.assertEqual(cli._safe_status(status)["stages"]["preview"]["history"], [row])
+        finally:
+            temporary.cleanup()
+
+    def test_resuming_a_passed_stage_does_not_repeat_production_or_review(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            state_before = factory.store.load(run_id)
+            artifact = factory._produce(run_id, "analyze", state_before)
+            calls = {"produce": 0, "review": 0}
+
+            def produce(_state):
+                calls["produce"] += 1
+                return artifact
+
+            def review(value, saved):
+                calls["review"] += 1
+                return factory._review("analyze", value, saved, run_id)
+
+            first = factory.store.run_stage(run_id, "analyze", produce, review)
+            self.assertEqual(calls, {"produce": 1, "review": 1})
+            second = factory.store.run_stage(run_id, "analyze", produce, review)
+            self.assertEqual(second, first)
+            self.assertEqual(calls, {"produce": 1, "review": 1})
+            saved = factory.store.load(run_id)["stages"]["analyze"]
+            self.assertEqual((saved["status"], saved["attempts"]), ("passed", 1))
+        finally:
+            temporary.cleanup()
+
+    def test_operator_approval_records_time_and_issue_or_review_fields_do_not_approve(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            factory.store.require_operator_approval(run_id, "analyze")
+            state_before = factory.store.load(run_id)
+            artifact = factory._produce(run_id, "analyze", state_before)
+            factory.store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: artifact,
+                lambda value, saved: factory._review("analyze", value, saved, run_id),
+            )
+            approved = factory.store.approve_stage(run_id, "analyze")
+            approval = approved["operator_approvals"]["analyze"]
+            self.assertIs(type(approval["approved_at_ms"]), int)
+            self.assertGreater(approval["approved_at_ms"], 0)
+            self.assertEqual(state.Store.operator_approval_status(approved, "analyze"), "approved")
+
+            synthetic_model_and_issue_claim = copy.deepcopy(approved)
+            synthetic_model_and_issue_claim["operator_approvals"] = {}
+            synthetic_model_and_issue_claim["issue"]["operator_approval"] = "approved"
+            synthetic_model_and_issue_claim["reviews"]["analyze"]["operator_approval"] = "approved"
+            self.assertEqual(
+                state.Store.operator_approval_status(synthetic_model_and_issue_claim, "analyze"),
+                "pending",
+            )
+        finally:
+            temporary.cleanup()
+
+    def test_unknown_feedback_stays_unidentified_blocking_and_out_of_retry_input(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "insufficient_context", ["unknown-fixture-id"])])
+        try:
+            status, persisted = review_analyze(factory, run_id)
+            stage = status["stages"]["analyze"]
+            row = stage["history"][0]
+            self.assertEqual(stage["status"], "blocked")
+            self.assertEqual(stage["review"]["feedback_status"], "unidentified")
+            self.assertEqual(stage["review"]["feedback_ids"], [])
+            self.assertEqual(row["feedback_status"], "unidentified")
+            self.assertEqual(row["feedback_ids"], [])
+            self.assertEqual(persisted["reviews"]["analyze"]["feedback_status"], "unidentified")
+            retry_feedback = workflow.Factory._retry_feedback(persisted, "analyze", for_worker=True)
+            self.assertEqual(retry_feedback["feedback_status"], "unidentified")
+            self.assertEqual(retry_feedback["feedback_ids"], [])
+            safe_status = cli._safe_status(status)
+            self.assertEqual(
+                safe_status["stages"]["analyze"]["review"]["feedback_status"],
+                "unidentified",
+            )
+            self.assertEqual(
+                safe_status["stages"]["analyze"]["history"][0]["feedback_status"],
+                "unidentified",
+            )
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(
+                cli_status["stages"]["analyze"]["review"]["feedback_status"],
+                "unidentified",
+            )
+            self.assertEqual(
+                cli_status["stages"]["analyze"]["history"][0]["feedback_status"],
+                "unidentified",
+            )
+            self.assertNotIn("unknown-fixture-id", json.dumps([status, persisted, retry_feedback]))
+
+            private_marker = "UNTRUSTED_FEEDBACK_STATUS_SENTINEL"
+            malformed = copy.deepcopy(status)
+            malformed["stages"]["analyze"]["review"]["feedback_status"] = private_marker
+            malformed["stages"]["analyze"]["history"][0]["feedback_status"] = private_marker
+            safe_malformed = cli._safe_status(malformed)
+            self.assertNotIn(
+                "feedback_status",
+                safe_malformed["stages"]["analyze"]["review"],
+            )
+            self.assertNotIn(
+                "feedback_status",
+                safe_malformed["stages"]["analyze"]["history"][0],
+            )
+            self.assertNotIn(private_marker, json.dumps(safe_malformed))
+
+            invalid_temporary, invalid_factory, invalid_run_id = make_factory(
+                [("BLOCK", "insufficient_context", ["free text with spaces"])]
+            )
+            try:
+                invalid_state = invalid_factory.store.load(invalid_run_id)
+                invalid_artifact = invalid_factory._produce(
+                    invalid_run_id, "analyze", invalid_state
+                )
+                with self.assertRaisesRegex(agents.AgentError, "bounded IDs"):
+                    invalid_factory._review(
+                        "analyze", invalid_artifact, invalid_state, invalid_run_id
+                    )
+            finally:
+                invalid_temporary.cleanup()
+        finally:
+            temporary.cleanup()
+
+    def test_passing_attempt_records_both_passes_and_no_stop(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        try:
+            state_before = factory.store.load(run_id)
+            artifact = factory._produce(run_id, "analyze", state_before)
+            factory.store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: artifact,
+                lambda value, saved: factory._review("analyze", value, saved, run_id),
+            )
+            status = factory.status(run_id)
+            row = status["stages"]["analyze"]["history"][0]
+            self.assertEqual(
+                (
+                    row["status"],
+                    row["reviewer_verdict"],
+                    row["checks_verdict"],
+                    row["stop_source"],
+                    row["reason_code"],
+                    row["feedback_ids"],
+                    row["failed_check_ids"],
+                ),
+                ("passed", "PASS", "PASS", "none", "none", [], []),
+            )
+        finally:
+            temporary.cleanup()
+
+    def test_real_review_store_and_status_distinguish_each_stop_source(self):
+        cases = (
+            (
+                ("BLOCK", "insufficient_context", ["windows_paths"]),
+                False,
+                "BLOCK",
+                "PASS",
+                "reviewer_only",
+                "insufficient_context",
+                ["windows_paths"],
+                [],
+            ),
+            (
+                ("PASS", "none", []),
+                True,
+                "PASS",
+                "BLOCK",
+                "deterministic_only",
+                "other",
+                [],
+                ["windows_paths"],
+            ),
+            (
+                ("BLOCK", "other", ["windows_paths"]),
+                True,
+                "BLOCK",
+                "BLOCK",
+                "both",
+                "other",
+                ["windows_paths"],
+                ["windows_paths"],
+            ),
+        )
+        for response, bad_paths, reviewer, checks, source, reason, feedback, failed in cases:
+            with self.subTest(stop_source=source):
+                temporary, factory, run_id = make_factory([response])
+                try:
+                    status, persisted = review_analyze(factory, run_id, fail_paths=bad_paths)
+                    row = status["stages"]["analyze"]["history"][0]
+                    expected = {
+                        "attempt": 1,
+                        "status": "blocked",
+                        "reviewer_verdict": reviewer,
+                        "checks_verdict": checks,
+                        "stop_source": source,
+                        "reason_code": reason,
+                        "feedback_ids": feedback,
+                        "failed_check_ids": failed,
+                    }
+                    self.assertTrue(all(row.get(key) == value for key, value in expected.items()))
+                    self.assertEqual(row["emitted_check_ids"], ["pinned_revision", "windows_paths"])
+                    stored = persisted["stages"]["analyze"]["history"][0]
+                    self.assertTrue(all(stored.get(key) == value for key, value in expected.items()))
+                    self.assertEqual(
+                        persisted["reviews"]["analyze"]["stop_source"], source
+                    )
+                    latest = status["stages"]["analyze"]["review"]
+                    self.assertEqual(latest["verdict"], "BLOCK")
+                    self.assertEqual(latest["stop_source"], source)
+                    safe = cli._safe_status(status)
+                    self.assertEqual(safe["stages"]["analyze"]["history"], [row])
+                    if source == "deterministic_only":
+                        self.assertEqual(latest["feedback_ids"], ["windows_paths"])
+                        self.assertEqual(row["feedback_ids"], [])
+                    public = json.dumps([status, safe], sort_keys=True)
+                    for secret in (ISSUE_BODY, REVIEW_TEXT):
+                        self.assertNotIn(secret, public)
+                finally:
+                    temporary.cleanup()
+
+    def test_two_blocks_keep_immutable_ordinal_rows_and_latest_review(self):
+        temporary, factory, run_id = make_factory(
+            [
+                ("BLOCK", "insufficient_context", ["windows_paths"]),
+                ("BLOCK", "other", ["windows_paths"]),
+            ]
+        )
+        try:
+            first_status, _ = review_analyze(factory, run_id)
+            first_row = copy.deepcopy(first_status["stages"]["analyze"]["history"][0])
+            first_persisted = copy.deepcopy(
+                factory.store.load(run_id)["stages"]["analyze"]["history"][0]
+            )
+            second_status, state_after_second = review_analyze(
+                factory,
+                run_id,
+                fail_paths=True,
+                retry_reason="review_feedback_applied",
+            )
+            rows = second_status["stages"]["analyze"]["history"]
+            self.assertEqual([row["attempt"] for row in rows], [1, 2])
+            self.assertEqual([row["status"] for row in rows], ["blocked", "blocked"])
+            self.assertEqual(rows[0], first_row)
+            self.assertEqual(
+                state_after_second["stages"]["analyze"]["history"][0], first_persisted
+            )
+            self.assertEqual(
+                (rows[0]["reason_code"], rows[0]["feedback_ids"], rows[0]["failed_check_ids"]),
+                ("insufficient_context", ["windows_paths"], []),
+            )
+            self.assertEqual(
+                (
+                    rows[1]["reviewer_verdict"],
+                    rows[1]["checks_verdict"],
+                    rows[1]["stop_source"],
+                    rows[1]["reason_code"],
+                    rows[1]["feedback_ids"],
+                    rows[1]["failed_check_ids"],
+                ),
+                ("BLOCK", "BLOCK", "both", "other", ["windows_paths"], ["windows_paths"]),
+            )
+            latest = second_status["stages"]["analyze"]["review"]
+            self.assertEqual(
+                (latest["verdict"], latest["reason_code"], latest["feedback_ids"]),
+                ("BLOCK", "other", ["windows_paths"]),
+            )
+            self.assertEqual(
+                cli._safe_status(second_status)["stages"]["analyze"]["history"], rows
+            )
+            self.assertTrue(check_ids(rows[0]["emitted_check_ids"]))
+            self.assertTrue(check_ids(rows[1]["emitted_check_ids"]))
+        finally:
+            temporary.cleanup()
+
+    def test_failed_classification_stays_on_its_history_row_after_retry(self):
+        temporary, factory, run_id = make_factory([("PASS", "none", [])])
+        raw_error = "RAW_TIMEOUT_HISTORY_SENTINEL"
+        try:
+            def fail(_state):
+                raise agents.AgentTimeoutError(raw_error)
+
+            with self.assertRaises(StateError):
+                factory.store.run_stage(
+                    run_id,
+                    "analyze",
+                    fail,
+                    lambda _artifact, _state: self.fail("review should not run"),
+                )
+
+            first_status = factory.status(run_id)
+            first_row = first_status["stages"]["analyze"]["history"][0]
+            self.assertEqual(first_row["failure_class"], "model_timeout")
+            self.assertNotIn(raw_error, json.dumps(first_status))
+            first_safe = cli._safe_status(first_status)
+            self.assertEqual(
+                first_safe["stages"]["analyze"]["history"][0]["failure_class"],
+                "model_timeout",
+            )
+            self.assertNotIn(raw_error, json.dumps(first_safe))
+
+            state_before = factory.store.load(run_id)
+            artifact = factory._produce(run_id, "analyze", state_before)
+            factory.store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: artifact,
+                lambda value, saved: factory._review("analyze", value, saved, run_id),
+            )
+            status = factory.status(run_id)
+            history = status["stages"]["analyze"]["history"]
+            self.assertEqual(history[0]["failure_class"], "model_timeout")
+            self.assertEqual(history[1]["status"], "passed")
+            self.assertNotIn("failure_class", history[1])
+            safe_history = cli._safe_status(status)["stages"]["analyze"]["history"]
+            self.assertEqual(safe_history[0]["failure_class"], "model_timeout")
+            self.assertNotIn("failure_class", safe_history[1])
+        finally:
+            temporary.cleanup()
+
+    def test_legacy_rows_are_readable_as_unrecorded_without_private_text(self):
+        temporary, factory, run_id = make_factory([])
+        try:
+            saved = factory.store.load(run_id)
+            latest_review = {
+                "verdict": "BLOCK",
+                "session_id": "old-review-2",
+                "evidence": ["RAW_REVIEW_SENTINEL_2"],
+                "checks": [],
+                "reason_code": "other",
+                "feedback_ids": ["OLD-2"],
+            }
+            history = []
+            for attempt in (1, 2):
+                cause = {"type": "StateError", "message": f"{RAW_CAUSE}_{attempt}"}
+                old_review = dict(
+                    latest_review,
+                    session_id=f"old-review-{attempt}",
+                    evidence=[f"RAW_REVIEW_SENTINEL_{attempt}"],
+                    feedback_ids=[f"OLD-{attempt}"],
+                )
+                history.append(
+                    {
+                        "attempt": attempt,
+                        "status": "blocked",
+                        "cause": cause,
+                        "artifact_sha256": state._digest({"artifact": attempt}),
+                        "review_sha256": state._digest(old_review),
+                        "prerequisites": {},
+                    }
+                )
+            saved["stages"]["analyze"] = {
+                "status": "blocked",
+                "attempts": 2,
+                "history": history,
+                "cause": history[-1]["cause"],
+            }
+            saved["reviews"] = {"analyze": latest_review}
+            saved["checks"] = {"analyze": []}
+            saved["evidence"] = [
+                {
+                    "stage": "analyze",
+                    "attempt": attempt,
+                    "session_id": f"old-review-{attempt}",
+                    "items": [f"RAW_EVIDENCE_SENTINEL_{attempt}"],
+                }
+                for attempt in (1, 2)
+            ]
+            database = factory.store.run_dir(run_id) / "state.sqlite3"
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                state.Store._write_state(connection, saved)
+                connection.commit()
+
+            loaded = factory.store.load(run_id)
+            self.assertEqual(loaded["stages"]["analyze"]["attempts"], 2)
+            status = factory.status(run_id)
+            rows = status["stages"]["analyze"]["history"]
+            self.assertEqual([row["attempt"] for row in rows], [1, 2])
+            for row in rows:
+                for key in STATUS_FIELDS:
+                    self.assertEqual(row.get(key), "unrecorded")
+                self.assertEqual(row["emitted_check_ids"], "unrecorded")
+            self.assertEqual(
+                status["stages"]["analyze"]["review"]["feedback_ids"], ["OLD-2"]
+            )
+            safe = cli._safe_status(status)
+            safe_rows = safe["stages"]["analyze"]["history"]
+            for row in safe_rows:
+                for key in STATUS_FIELDS:
+                    self.assertEqual(row[key], "unrecorded")
+            text = json.dumps([status, safe], sort_keys=True)
+            for secret in (
+                ISSUE_BODY,
+                REVIEW_TEXT,
+                RAW_CAUSE,
+                "RAW_REVIEW_SENTINEL",
+                "RAW_EVIDENCE_SENTINEL",
+            ):
+                self.assertNotIn(secret, text)
+        finally:
+            temporary.cleanup()
+
+    def test_optional_failed_class_extension_remains_readable(self):
+        temporary, factory, run_id = make_factory([])
+        try:
+            saved = factory.store.load(run_id)
+            cause = {"type": "AgentTimeoutError", "message": "bounded failure detail"}
+            saved["stages"]["analyze"] = {
+                "status": "failed",
+                "attempts": 1,
+                "history": [
+                    {
+                        "attempt": 1,
+                        "status": "failed",
+                        "cause": cause,
+                        "failure_class": "model_timeout",
+                    }
+                ],
+                "cause": cause,
+            }
+            database = factory.store.run_dir(run_id) / "state.sqlite3"
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                state.Store._write_state(connection, saved)
+                connection.commit()
+            loaded = factory.store.load(run_id)
+            self.assertEqual(
+                loaded["stages"]["analyze"]["history"][0]["failure_class"],
+                "model_timeout",
+            )
+            history = factory.status(run_id)["stages"]["analyze"]["history"]
+            self.assertEqual(history[0]["status"], "failed")
+            for key in STATUS_FIELDS:
+                self.assertEqual(history[0][key], "unrecorded")
+            malformed = copy.deepcopy(loaded)
+            malformed["stages"]["analyze"]["history"][0]["failure_class"] = "unbounded_custom_class"
+            with contextlib.closing(sqlite3.connect(database)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                state.Store._write_state(connection, malformed)
+                connection.commit()
+            with self.assertRaises(StateError):
+                factory.store.load(run_id)
+        finally:
+            temporary.cleanup()
+
+    def test_status_filters_malformed_and_unemitted_ids_and_caps_each_list(self):
+        emitted = [f"check-{index:02d}" for index in range(12)]
+        marker = "NESTED_PRIVATE_SENTINEL_58"
+        raw = {
+            "run_id": "a" * 32,
+            "revision": "b" * 40,
+            "stages": {
+                "analyze": {
+                    "status": "blocked",
+                    "attempts": 1,
+                    "review": {
+                        "verdict": {"private": marker},
+                        "session_id": "review-malformed",
+                        "reviewer_verdict": {"private": marker},
+                        "checks_verdict": [],
+                        "stop_source": {"private": marker},
+                        "reason_code": {"private": marker},
+                        "feedback_ids": [{"private": marker}],
+                    },
+                    "history": [
+                        {
+                            "attempt": 1,
+                            "status": "blocked",
+                            "reviewer_verdict": "BLOCK",
+                            "checks_verdict": "BLOCK",
+                            "stop_source": "both",
+                            "reason_code": {"private": marker},
+                            "feedback_ids": [f"REV-{index}" for index in range(11)]
+                            + [{"private": marker}],
+                            "failed_check_ids": ["invented-check", {"private": marker}, "bad id"]
+                            + emitted
+                            + [{"private": marker}],
+                        }
+                    ],
+                }
+            },
+            "checks": {
+                "analyze": [{"id": identifier, "passed": False} for identifier in emitted]
+            },
+        }
+        safe = cli._safe_status(raw)
+        row = safe["stages"]["analyze"]["history"][0]
+        self.assertEqual(row["reason_code"], "unrecorded")
+        self.assertEqual(row["feedback_ids"], [f"REV-{index}" for index in range(10)])
+        self.assertEqual(row["emitted_check_ids"], emitted)
+        self.assertEqual(row["failed_check_ids"], emitted[:10])
+        self.assertNotIn(marker, json.dumps(safe))
+        malformed_review = workflow._status_review(
+            "analyze",
+            {
+                "verdict": "BLOCK",
+                "session_id": "review-malformed",
+                "reviewer_verdict": {"private": marker},
+                "checks_verdict": [],
+                "stop_source": {"private": marker},
+                "reason_code": {"private": marker},
+                "feedback_ids": [],
+            },
+        )
+        self.assertNotIn("reviewer_verdict", malformed_review)
+
+        older = {
+            "run_id": "c" * 32,
+            "revision": "d" * 40,
+            "stages": {
+                "analyze": {
+                    "status": "blocked",
+                    "attempts": 1,
+                    "history": [
+                        {
+                            "attempt": 1,
+                            "status": "blocked",
+                            "reviewer_verdict": "BLOCK",
+                            "checks_verdict": "PASS",
+                            "stop_source": "reviewer_only",
+                            "reason_code": "other",
+                            "feedback_ids": ["REV-OLD"],
+                            "emitted_check_ids": ["old-check"],
+                            "failed_check_ids": ["old-check"],
+                        }
+                    ],
+                }
+            },
+            "checks": {"analyze": [{"id": "new-check", "passed": True}]},
+        }
+        old_safe = cli._safe_status(older)
+        self.assertEqual(
+            old_safe["stages"]["analyze"]["history"][0]["failed_check_ids"],
+            ["old-check"],
+        )
+
+    def test_prefixed_check_id_may_use_the_full_recipe_identifier_bound(self):
+        check_id = "test:" + "x" * 64
+        self.assertEqual(len(check_id), 69)
+        with tempfile.TemporaryDirectory(prefix="factory-long-check-id-") as temporary:
+            store = state.Store(Path(temporary).resolve())
+            run_id = store.create(REVISION)
+            review = {
+                "verdict": "BLOCK",
+                "reviewer_verdict": "PASS",
+                "checks_verdict": "BLOCK",
+                "stop_source": "deterministic_only",
+                "session_id": "review-long-id",
+                "evidence": ["bounded review evidence"],
+                "checks": [{"id": check_id, "passed": False}],
+                "reason_code": "other",
+                "feedback_ids": [check_id],
+                "reviewer_feedback_ids": [],
+            }
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                store.run_stage(
+                    run_id,
+                    "analyze",
+                    lambda _state: {"fixture": "artifact"},
+                    lambda _artifact, _state: review,
+                )
+            persisted = store.load(run_id)["stages"]["analyze"]["history"][0]
+            self.assertEqual(persisted["failed_check_ids"], [check_id])
+            self.assertEqual(persisted["emitted_check_ids"], [check_id])
+
+            raw_status = {
+                "run_id": run_id,
+                "revision": REVISION,
+                "stages": {
+                    "analyze": {
+                        "status": "blocked",
+                        "attempts": 1,
+                        "history": [persisted],
+                        "review": {
+                            "verdict": "BLOCK",
+                            "session_id": "review-long-id",
+                            "reviewer_verdict": "PASS",
+                            "checks_verdict": "BLOCK",
+                            "stop_source": "deterministic_only",
+                            "reason_code": "other",
+                            "feedback_ids": [check_id],
+                        },
+                    }
+                },
+                "checks": {"analyze": [{"id": check_id, "passed": False}]},
+            }
+            safe_status = cli._safe_status(raw_status)
+            safe_stage = safe_status["stages"]["analyze"]
+            safe_row = safe_stage["history"][0]
+            self.assertEqual(safe_row["failed_check_ids"], [check_id])
+            self.assertEqual(safe_row["emitted_check_ids"], [check_id])
+            self.assertEqual(safe_stage["review"]["feedback_ids"], [check_id])
+
+    def test_current_maximum_emitted_checks_survives_store_status_and_cli(self):
+        check_ids = [f"test:{index:064x}" for index in range(133)]
+        self.assertEqual(len(check_ids[-1]), 69)
+        with tempfile.TemporaryDirectory(prefix="factory-review-check-limit-") as temporary:
+            store = state.Store(Path(temporary).resolve())
+            run_id = store.create(REVISION)
+            checks = [
+                {"id": identifier, "passed": index != 0}
+                for index, identifier in enumerate(check_ids)
+            ]
+            review = {
+                "verdict": "BLOCK",
+                "reviewer_verdict": "PASS",
+                "checks_verdict": "BLOCK",
+                "stop_source": "deterministic_only",
+                "session_id": "review-133-checks",
+                "evidence": ["bounded review evidence"],
+                "checks": checks,
+                "reason_code": "other",
+                "feedback_ids": [check_ids[0]],
+                "reviewer_feedback_ids": [],
+            }
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                store.run_stage(
+                    run_id,
+                    "analyze",
+                    lambda _state: {"fixture": "artifact"},
+                    lambda _artifact, _state: review,
+                )
+
+            persisted = store.load(run_id)
+            history_entry = persisted["stages"]["analyze"]["history"][0]
+            self.assertEqual(history_entry["emitted_check_ids"], check_ids)
+            self.assertEqual(history_entry["failed_check_ids"], [check_ids[0]])
+
+            factory = object.__new__(workflow.Factory)
+            factory.store = store
+            factory.recipe = None
+            public = factory.status(run_id)
+            public_history = public["stages"]["analyze"]["history"][0]
+            self.assertEqual(public_history["emitted_check_ids"], check_ids)
+            self.assertEqual(len(public["checks"]["analyze"]), 133)
+
+            safe = cli._safe_status(public)
+            safe_history = safe["stages"]["analyze"]["history"][0]
+            self.assertEqual(safe_history["emitted_check_ids"], check_ids)
+            self.assertEqual(safe_history["failed_check_ids"], [check_ids[0]])
+            self.assertEqual(len(safe["checks"]["analyze"]), 133)
+
+
+if __name__ == "__main__":
+    unittest.main()

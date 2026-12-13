@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
+import threading
+import time
 import uuid
 from contextlib import closing
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from . import clarification, retry_policy, self_host as _self_host
 
 
 STAGES = (
@@ -22,9 +30,47 @@ STAGES = (
     "verify",
     "report",
 )
+MAX_STAGE_ATTEMPTS = 3
+RETRY_REASON_CODES = frozenset(
+    {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
+)
+
+FAILURE_CLASS_CODES = frozenset(
+    {
+        "model_timeout",
+        "response_contract",
+        "edit_rejected",
+        "control_path",
+        "sensitive_path",
+        "git_index_rejected",
+        "git_tree_mismatch",
+        "preview_start_failed",
+        "blocked_artifact_replay",
+        "retry_reason_required",
+        "unknown_check_id",
+        "unknown",
+    }
+)
+DETERMINISTIC_REFUSAL_CODES = frozenset({"edit_rejected", "unknown_check_id"})
+MAX_FAILURE_REFERENCE_IDS = 10
+_MAX_FAILURE_REFERENCE_BYTES = 1_536
+MAX_RISK_ROLLBACK_PLAN_BYTES = 8_192
+_FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_SPEC_REQUIREMENT_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
+_SPEC_CRITERION_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
+_SPEC_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
+_EVIDENCE_ID_RE = re.compile(r"ev-[0-9a-f]{56}\Z")
+_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_RECOVERY_REASONS = {
+    "candidate_revision_required": "candidate_regression",
+    "retry_environment": "temporary_environment_failure",
+    "unknown": "insufficient_verification_evidence",
+}
 _GITHUB_ISSUE_URL_RE = re.compile(
     r"https://github\.com/"
     r"(?P<owner>[A-Za-z0-9][A-Za-z0-9_.-]*)/"
@@ -32,13 +78,237 @@ _GITHUB_ISSUE_URL_RE = re.compile(
     r"(?P<number>[0-9]+)\Z"
 )
 _SCHEMA_VERSION = 1
+_SELF_HOST_SCHEMA_VERSION = 2
 _DB_NAME = "state.sqlite3"
 _BUSY_TIMEOUT_MS = 30_000
 _MAX_CAUSE_LENGTH = 1_000
+_STAGE_LEASE_SECONDS = 180
+_STAGE_HEARTBEAT_SECONDS = 30
+_MAX_REVIEW_IDS = 10
+# Current maximum is 133: 100 configured checks, 20 acceptance criteria,
+# 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
+# round-number headroom while preserving every emitted check identifier.
+MAX_REVIEW_CHECK_IDS = 256
+_REVIEW_FEEDBACK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+_REVIEW_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
+_REVIEW_HISTORY_FIELDS = frozenset(
+    {
+        "reviewer_verdict",
+        "checks_verdict",
+        "stop_source",
+        "reason_code",
+        "feedback_ids",
+        "failed_check_ids",
+        "emitted_check_ids",
+    }
+)
+_REVIEW_HISTORY_EXTENDED_FIELDS = frozenset({"feedback_status", "feedback_registry"})
+_FEEDBACK_PROVENANCE_CODES = frozenset(
+    {
+        "approved_acceptance",
+        "approved_requirement",
+        "candidate_acceptance",
+        "candidate_edit",
+        "candidate_requirement",
+        "deterministic_check",
+        "pinned_graph",
+        "pinned_source",
+        "reviewed_edit",
+        "operator_recipe",
+    }
+)
+_REVIEW_METADATA_MARKERS = frozenset(
+    {"reviewer_verdict", "checks_verdict", "stop_source", "reviewer_feedback_ids"}
+)
+_REVIEW_HISTORY_REASON_CODES = frozenset(
+    {
+        "none",
+        "insufficient_context",
+        "requirement_mismatch",
+        "missing_acceptance_mapping",
+        "unsafe_edit",
+        "branch_mismatch",
+        "snapshot_mismatch",
+        "failed_check",
+        "report_mismatch",
+        "other",
+        "stage_inapplicable",
+    }
+)
+_GRAPH_RECHECK_PENDING_FIELDS = frozenset(
+    {
+        "run_id",
+        "stage",
+        "attempt",
+        "artifact_sha256",
+        "registry_sha256",
+        "ids",
+        "excluded_session_sha256",
+    }
+)
+_GRAPH_RECHECK_AUDIT_FIELDS = frozenset(
+    {
+        "ids",
+        "dispositions",
+        "excluded_session_sha256",
+        "reviewer_session_sha256",
+        "reviewer_evidence_sha256",
+    }
+)
+_GRAPH_RECHECK_DISPOSITIONS = frozenset({"cleared", "confirmed", "unresolved"})
+_GRAPH_RECHECK_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
+    "factory_graph_recheck_context", default=None
+)
 
 
 class StateError(ValueError):
     """Raised when a run state is invalid or a stage gate is not satisfied."""
+
+
+@dataclass
+class _StageRetry:
+    """Per-call receipt for one persisted transient-failure retry."""
+
+    expected_timeout_attempt: int | None = None
+    finalized_timeout_attempt: int | None = None
+
+
+class BlockedArtifactReplayError(StateError):
+    """Raised when an earlier terminal BLOCK covers the same stable artifact."""
+
+    factory_failure_class = "blocked_artifact_replay"
+
+    def __init__(self, artifact_digest: str, stable_digest: str):
+        super().__init__("The same stage artifact was already blocked; start a fresh run or change it")
+        self.factory_artifact_sha256 = artifact_digest
+        self.factory_stable_artifact_sha256 = stable_digest
+
+
+class RetryReasonRequiredError(StateError):
+    """Raised when a changed artifact is retried without an operator reason."""
+
+    factory_failure_class = "retry_reason_required"
+
+    def __init__(self, artifact_digest: str, stable_digest: str):
+        super().__init__("A fixed operator retry reason is required after a BLOCK")
+        self.factory_artifact_sha256 = artifact_digest
+        self.factory_stable_artifact_sha256 = stable_digest
+
+
+_LOCAL_STAGE_LOCKS: dict[Path, threading.Lock] = {}
+_LOCAL_STAGE_LOCKS_GUARD = threading.Lock()
+
+
+class _RunFileLock:
+    """Cross-process run lock paired with a same-process thread lock."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.local: threading.Lock | None = None
+        self.descriptor: int | None = None
+        with _LOCAL_STAGE_LOCKS_GUARD:
+            self.local = _LOCAL_STAGE_LOCKS.setdefault(path, threading.Lock())
+
+    def __enter__(self) -> "_RunFileLock":
+        assert self.local is not None
+        if not self.local.acquire(timeout=_BUSY_TIMEOUT_MS / 1_000):
+            raise StateError("Another stage attempt already owns this run")
+        try:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            self.descriptor = os.open(self.path, flags, 0o600)
+            info = os.fstat(self.descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise StateError("Run ownership lock is invalid")
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(self.descriptor, 0, os.SEEK_SET)
+                if os.fstat(self.descriptor).st_size == 0:
+                    os.write(self.descriptor, b"0")
+                    os.lseek(self.descriptor, 0, os.SEEK_SET)
+                deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1_000
+                while True:
+                    try:
+                        msvcrt.locking(self.descriptor, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.025)
+            else:
+                import fcntl
+
+                deadline = time.monotonic() + _BUSY_TIMEOUT_MS / 1_000
+                while True:
+                    try:
+                        fcntl.flock(self.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.025)
+            return self
+        except (BlockingIOError, OSError) as exc:
+            self._close()
+            raise StateError("Another stage attempt already owns this run") from exc
+        except Exception:
+            self._close()
+            raise
+
+    def _close(self) -> None:
+        if self.descriptor is not None:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(self.descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(self.descriptor, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self.descriptor, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self.descriptor)
+            except OSError:
+                pass
+            self.descriptor = None
+        if self.local is not None and self.local.locked():
+            self.local.release()
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self._close()
+
+
+class _LeaseHeartbeat:
+    """Renew an attempt lease while its callbacks run outside SQLite locks."""
+
+    def __init__(self, store: "Store", run_id: str, stage: str, token: str):
+        self.store = store
+        self.run_id = run_id
+        self.stage = stage
+        self.token = token
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self) -> "_LeaseHeartbeat":
+        self.thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self.stopped.wait(_STAGE_HEARTBEAT_SECONDS):
+            try:
+                self.store._renew_attempt(self.run_id, self.stage, self.token)
+            except Exception:
+                # Finalization still checks the fencing token. A heartbeat failure
+                # cannot grant a second process ownership while the OS lock is held.
+                return
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.stopped.set()
+        self.thread.join(timeout=_STAGE_HEARTBEAT_SECONDS + 1)
 
 
 def _json_text(value: Any, *, sort_keys: bool) -> str:
@@ -62,6 +332,377 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
 
 
+def _spec_plan_digest(
+    recipe_digest: str, acceptance_check_ids: list[str], rows: list[dict[str, Any]]
+) -> str:
+    return _digest(
+        {
+            "recipe_digest": recipe_digest,
+            "acceptance_check_ids": acceptance_check_ids,
+            "requirements": rows,
+        }
+    )
+
+
+def spec_acceptance_mapping_projection(
+    spec_artifact: Any, requirements_artifact: Any
+) -> dict[str, Any] | None:
+    """Project only validated REQ -> AC -> operator check IDs from a spec."""
+    if not isinstance(spec_artifact, dict) or not isinstance(requirements_artifact, dict):
+        return None
+    raw_requirements = requirements_artifact.get("requirements")
+    raw_criteria = spec_artifact.get("criteria")
+    raw_checks = spec_artifact.get("configured_acceptance_check_ids")
+    mapping_status = spec_artifact.get("acceptance_mapping_status")
+    recipe_digest = spec_artifact.get("recipe_digest")
+    if (
+        not isinstance(raw_requirements, list)
+        or not 1 <= len(raw_requirements) <= 12
+        or not isinstance(raw_criteria, list)
+        or not 1 <= len(raw_criteria) <= 20
+        or not isinstance(raw_checks, list)
+        or len(raw_checks) > 100
+        or not isinstance(mapping_status, str)
+        or mapping_status not in {"evaluated", "unevaluated"}
+    ):
+        return None
+
+    requirement_ids: list[str] = []
+    for item in raw_requirements:
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(identifier)
+            or identifier in requirement_ids
+        ):
+            return None
+        requirement_ids.append(identifier)
+
+    check_ids: list[str] = []
+    for identifier in raw_checks:
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+            or identifier in check_ids
+        ):
+            return None
+        check_ids.append(identifier)
+    if check_ids != sorted(check_ids):
+        return None
+
+    if mapping_status == "evaluated":
+        if (
+            not isinstance(recipe_digest, str)
+            or not _SHA256_RE.fullmatch(recipe_digest)
+            or not check_ids
+        ):
+            return None
+    elif recipe_digest is not None or check_ids:
+        return None
+
+    rows: list[dict[str, Any]] = []
+    criterion_ids: list[str] = []
+    covered_requirements: set[str] = set()
+    unmapped_criteria: list[str] = []
+    available = set(check_ids)
+    for item in raw_criteria:
+        if not isinstance(item, dict):
+            return None
+        criterion_id = item.get("id")
+        requirement_id = item.get("requirement_id")
+        mapped_checks = item.get("check_ids")
+        if (
+            not isinstance(criterion_id, str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(criterion_id)
+            or criterion_id in criterion_ids
+            or not isinstance(requirement_id, str)
+            or requirement_id not in requirement_ids
+            or not isinstance(mapped_checks, list)
+            or len(mapped_checks) > 100
+        ):
+            return None
+        normalized_checks: list[str] = []
+        for identifier in mapped_checks:
+            if (
+                not isinstance(identifier, str)
+                or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+                or identifier not in available
+                or identifier in normalized_checks
+            ):
+                return None
+            normalized_checks.append(identifier)
+        if mapping_status == "evaluated" and available and not normalized_checks:
+            return None
+        if mapping_status == "unevaluated" and normalized_checks:
+            return None
+        criterion_ids.append(criterion_id)
+        covered_requirements.add(requirement_id)
+        if not normalized_checks:
+            unmapped_criteria.append(criterion_id)
+        rows.append(
+            {
+                "requirement_id": requirement_id,
+                "criterion_id": criterion_id,
+                "check_ids": normalized_checks,
+            }
+        )
+    if not set(requirement_ids).issubset(covered_requirements):
+        return None
+
+    result = {
+        "mapping_status": mapping_status,
+        "plan_status": "bound" if mapping_status == "evaluated" else "not_assessed",
+        "recipe_digest": recipe_digest,
+        "plan_sha256": None,
+        "acceptance_check_ids": check_ids,
+        "requirements": rows,
+        "unmapped_requirement_ids": [],
+        "unmapped_criterion_ids": unmapped_criteria,
+    }
+    if mapping_status == "evaluated":
+        assert isinstance(recipe_digest, str)
+        result["plan_sha256"] = _spec_plan_digest(recipe_digest, check_ids, rows)
+    return result
+
+
+def spec_acceptance_plan_digest(
+    spec_artifact: Any, requirements_artifact: Any
+) -> str | None:
+    """Return the digest of a validated, recipe-bound spec acceptance plan."""
+    projection = spec_acceptance_mapping_projection(
+        spec_artifact, requirements_artifact
+    )
+    if not isinstance(projection, dict) or projection.get("mapping_status") != "evaluated":
+        return None
+    digest = projection.get("plan_sha256")
+    return digest if isinstance(digest, str) and _SHA256_RE.fullmatch(digest) else None
+
+
+def _build_blocked_spec_mapping_projection(
+    artifact: Any,
+    requirements_artifact: Any,
+    review_checks: Any,
+    *,
+    attempt: int,
+    artifact_digest: str,
+) -> dict[str, Any] | None:
+    """Retain a small unapproved ID trace for a BLOCK; never retain its artifact."""
+    projection = spec_acceptance_mapping_projection(artifact, requirements_artifact)
+    if (
+        projection is None
+        or projection["mapping_status"] != "evaluated"
+        or type(attempt) is not int
+        or attempt < 1
+        or not isinstance(artifact_digest, str)
+        or not _SHA256_RE.fullmatch(artifact_digest)
+        or not isinstance(review_checks, list)
+    ):
+        return None
+    by_id: dict[str, bool] = {}
+    for item in review_checks:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not isinstance(item.get("passed"), bool)
+            or item["id"] in by_id
+        ):
+            return None
+        by_id[item["id"]] = item["passed"]
+    required = ["stable_acceptance_ids", "acceptance_test_mapping"]
+    required.extend(
+        f"coverage:{item['id']}"
+        for item in requirements_artifact.get("requirements", [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    )
+    if any(by_id.get(identifier) is not True for identifier in required):
+        return None
+    result = {
+        "schema_version": 1,
+        "approval": "not_approved",
+        "attempt": attempt,
+        "artifact_sha256": artifact_digest,
+        **projection,
+    }
+    result["projection_sha256"] = _digest(result)
+    return result
+
+
+def _validate_blocked_spec_mapping_projection(
+    entry: dict[str, Any], value: Any, requirements_artifact: Any
+) -> None:
+    expected_fields = {
+        "schema_version",
+        "approval",
+        "attempt",
+        "artifact_sha256",
+        "projection_sha256",
+        "mapping_status",
+        "plan_status",
+        "recipe_digest",
+        "plan_sha256",
+        "acceptance_check_ids",
+        "requirements",
+        "unmapped_requirement_ids",
+        "unmapped_criterion_ids",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != expected_fields
+        or value.get("schema_version") != 1
+        or value.get("approval") != "not_approved"
+        or value.get("attempt") != entry.get("attempt")
+        or value.get("artifact_sha256") != entry.get("artifact_sha256")
+        or value.get("mapping_status") != "evaluated"
+        or value.get("plan_status") != "bound"
+        or not isinstance(value.get("recipe_digest"), str)
+        or not _SHA256_RE.fullmatch(value["recipe_digest"])
+        or not isinstance(value.get("plan_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["plan_sha256"])
+        or not isinstance(value.get("projection_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["projection_sha256"])
+    ):
+        raise StateError("Blocked specification mapping projection is invalid")
+    unsigned = dict(value)
+    projection_digest = unsigned.pop("projection_sha256")
+    if _digest(unsigned) != projection_digest:
+        raise StateError("Blocked specification mapping projection digest is invalid")
+    raw_requirements = (
+        requirements_artifact.get("requirements")
+        if isinstance(requirements_artifact, dict)
+        else None
+    )
+    raw_checks = value.get("acceptance_check_ids")
+    raw_rows = value.get("requirements")
+    if (
+        not isinstance(raw_requirements, list)
+        or not 1 <= len(raw_requirements) <= 12
+        or not isinstance(raw_checks, list)
+        or len(raw_checks) > 100
+        or not isinstance(raw_rows, list)
+        or not 1 <= len(raw_rows) <= 20
+    ):
+        raise StateError("Blocked specification mapping projection is unbounded")
+    requirement_ids: list[str] = []
+    for item in raw_requirements:
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(identifier)
+            or identifier in requirement_ids
+        ):
+            raise StateError("Blocked specification mapping requirement IDs are invalid")
+        requirement_ids.append(identifier)
+    check_ids: list[str] = []
+    for identifier in raw_checks:
+        if (
+            not isinstance(identifier, str)
+            or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+            or identifier in check_ids
+        ):
+            raise StateError("Blocked specification mapping check IDs are invalid")
+        check_ids.append(identifier)
+    if check_ids != sorted(check_ids):
+        raise StateError("Blocked specification mapping check IDs are not canonical")
+    seen_criteria: set[str] = set()
+    covered_requirements: set[str] = set()
+    unmapped_criteria: list[str] = []
+    for item in raw_rows:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"requirement_id", "criterion_id", "check_ids"}
+            or not isinstance(item.get("requirement_id"), str)
+            or item["requirement_id"] not in requirement_ids
+            or not isinstance(item.get("criterion_id"), str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(item["criterion_id"])
+            or item["criterion_id"] in seen_criteria
+            or not isinstance(item.get("check_ids"), list)
+            or len(item["check_ids"]) > 100
+        ):
+            raise StateError("Blocked specification mapping row is invalid")
+        seen_criteria.add(item["criterion_id"])
+        covered_requirements.add(item["requirement_id"])
+        if not item["check_ids"]:
+            unmapped_criteria.append(item["criterion_id"])
+        seen_checks: set[str] = set()
+        for identifier in item["check_ids"]:
+            if (
+                not isinstance(identifier, str)
+                or not _SPEC_CHECK_ID_RE.fullmatch(identifier)
+                or identifier not in check_ids
+                or identifier in seen_checks
+            ):
+                raise StateError("Blocked specification mapping row check IDs are invalid")
+            seen_checks.add(identifier)
+        if check_ids and not item["check_ids"]:
+            raise StateError("Blocked specification mapping row omits configured checks")
+    if (
+        not set(requirement_ids).issubset(covered_requirements)
+        or value.get("unmapped_requirement_ids") != []
+        or value.get("unmapped_criterion_ids") != unmapped_criteria
+        or value.get("plan_sha256")
+        != _spec_plan_digest(value["recipe_digest"], check_ids, raw_rows)
+    ):
+        raise StateError("Blocked specification mapping coverage is invalid")
+
+
+def _rollback_plan_digest(value: Any) -> str:
+    """Validate an operator-supplied rollback plan without persisting its text."""
+    if not isinstance(value, str):
+        raise StateError("An operator rollback plan is required for this change risk")
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    try:
+        raw = normalized.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise StateError("Rollback plan must be valid bounded text") from exc
+    if not raw or len(raw) > MAX_RISK_ROLLBACK_PLAN_BYTES:
+        raise StateError("Rollback plan must be nonempty and within the size limit")
+    if any(ord(char) < 32 and char not in "\n\t" for char in normalized):
+        raise StateError("Rollback plan contains unsafe control characters")
+    clauses = [
+        part.strip()
+        for part in re.split(r"[\n;.!?。！？]+", normalized)
+        if len(part.strip()) >= 8
+    ]
+    if len(raw) < 32 or len(clauses) < 2:
+        raise StateError("Rollback plan must describe a recovery action and a verification step")
+    return hashlib.sha256(raw).hexdigest()
+
+
+_VOLATILE_ARTIFACT_KEYS = frozenset(
+    {
+        "agent",
+        "created_at",
+        "docker_context",
+        "elapsed_ms",
+        "observed_url",
+        "preview_auth",
+        "request_settings",
+        "runtime",
+        "session_id",
+        "snapshot_path",
+        "timestamp",
+        "updated_at",
+    }
+)
+
+
+def _stable_artifact_digest(value: Any) -> str:
+    """Hash artifact substance while excluding known execution metadata."""
+    return _digest(_stable_artifact_value(value))
+
+
+def _stable_artifact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _stable_artifact_value(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_ARTIFACT_KEYS
+        }
+    if isinstance(value, list):
+        return [_stable_artifact_value(item) for item in value]
+    return value
+
+
 def _copy_json(value: Any) -> Any:
     return json.loads(_json_text(value, sort_keys=False))
 
@@ -78,6 +719,581 @@ def _cause(exc: BaseException) -> dict[str, str]:
         "type": type(exc).__name__,
         "message": message[:_MAX_CAUSE_LENGTH],
     }
+
+
+def _failure_class(exc: BaseException) -> str:
+    """Return only a trusted fixed classification carried by a typed error."""
+    value = getattr(type(exc), "factory_failure_class", None)
+    if not isinstance(value, str):
+        value = getattr(exc, "factory_failure_class", None)
+    if not isinstance(value, str):
+        value = getattr(exc, "reason_code", None)
+    return value if isinstance(value, str) and value in FAILURE_CLASS_CODES else "unknown"
+
+
+def _bounded_failure_reference_ids(value: Any) -> list[str]:
+    """Keep only short, unique reference tokens from a typed deterministic refusal."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or len(item) > 1_024
+            or _FAILURE_REFERENCE_ID_RE.fullmatch(item) is None
+            or item in seen
+        ):
+            continue
+        item_bytes = len(item.encode("ascii"))
+        if total_bytes + item_bytes > _MAX_FAILURE_REFERENCE_BYTES:
+            break
+        seen.add(item)
+        result.append(item)
+        total_bytes += item_bytes
+        if len(result) == MAX_FAILURE_REFERENCE_IDS:
+            break
+    return result
+
+
+def _failure_reference_ids(exc: BaseException, failure_class: str) -> list[str] | None:
+    if failure_class not in DETERMINISTIC_REFUSAL_CODES:
+        return None
+    references = _bounded_failure_reference_ids(
+        getattr(exc, "factory_reference_ids", None)
+    )
+    return references or None
+
+
+def _expected_stop_source(reviewer_verdict: str, checks_verdict: str) -> str:
+    if reviewer_verdict == "BLOCK" and checks_verdict == "BLOCK":
+        return "both"
+    if reviewer_verdict == "BLOCK":
+        return "reviewer_only"
+    if checks_verdict == "BLOCK":
+        return "deterministic_only"
+    return "none"
+
+
+def _bounded_review_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) -> list[str]:
+    if not isinstance(value, list) or len(value) > limit:
+        raise StateError(f"{label} must be a bounded list of identifiers")
+    if any(not isinstance(item, str) or not _REVIEW_FEEDBACK_ID_RE.fullmatch(item) for item in value):
+        raise StateError(f"{label} contains an invalid identifier")
+    return list(value)
+
+
+def _bounded_check_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) -> list[str]:
+    if not isinstance(value, list) or len(value) > limit:
+        raise StateError(f"{label} must be a bounded list of check IDs")
+    if any(not isinstance(item, str) or not _REVIEW_CHECK_ID_RE.fullmatch(item) for item in value):
+        raise StateError(f"{label} contains an invalid check ID")
+    return list(value)
+
+
+def _feedback_registry_record(value: Any, stage: str) -> list[dict[str, str]]:
+    if not isinstance(value, list) or len(value) > MAX_REVIEW_CHECK_IDS:
+        raise StateError(f"Feedback registry is invalid for stage {stage}")
+    result: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"id", "provenance"}
+            or not isinstance(item.get("id"), str)
+            or not _REVIEW_CHECK_ID_RE.fullmatch(item["id"])
+            or not isinstance(item.get("provenance"), str)
+            or item["provenance"] not in _FEEDBACK_PROVENANCE_CODES
+        ):
+            raise StateError(f"Feedback registry entry is invalid for stage {stage}")
+        pair = (item["id"], item["provenance"])
+        if pair in seen:
+            raise StateError(f"Feedback registry contains duplicates for stage {stage}")
+        seen.add(pair)
+        result.append({"id": pair[0], "provenance": pair[1]})
+    if result != sorted(result, key=lambda entry: (entry["id"], entry["provenance"])):
+        raise StateError(f"Feedback registry is not normalized for stage {stage}")
+    return result
+
+
+def _review_attempt_record(
+    review: dict[str, Any], stage: str | None = None
+) -> dict[str, Any] | None:
+    """Return the bounded independent/deterministic outcome saved for one attempt."""
+    has_graph_recheck = "graph_recheck" in review
+    if has_graph_recheck and stage != "graph":
+        raise StateError("Graph recheck audit is only valid for the graph stage")
+    present = _REVIEW_METADATA_MARKERS.intersection(review)
+    if not present:
+        if has_graph_recheck:
+            raise StateError("Graph recheck audit requires complete review metadata")
+        return None
+    if present != _REVIEW_METADATA_MARKERS:
+        raise StateError("Review attempt verdict metadata is incomplete")
+
+    reviewer_verdict = review["reviewer_verdict"]
+    checks_verdict = review["checks_verdict"]
+    if (
+        not isinstance(reviewer_verdict, str)
+        or reviewer_verdict not in {"PASS", "BLOCK"}
+        or not isinstance(checks_verdict, str)
+        or checks_verdict not in {"PASS", "BLOCK"}
+    ):
+        raise StateError("Review attempt verdict metadata is invalid")
+    stop_source = _expected_stop_source(reviewer_verdict, checks_verdict)
+    if review["stop_source"] != stop_source or review.get("verdict") != (
+        "PASS" if stop_source == "none" else "BLOCK"
+    ):
+        raise StateError("Review attempt stop source is inconsistent")
+
+    reason_code = review.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _REVIEW_HISTORY_REASON_CODES:
+        raise StateError("Review attempt reason code is invalid")
+    if (stop_source == "none") != (reason_code == "none"):
+        raise StateError("Review attempt reason code is inconsistent")
+
+    reviewer_feedback_ids = _bounded_review_ids(
+        review.get("reviewer_feedback_ids"), "reviewer feedback IDs"
+    )
+    if reviewer_verdict == "PASS" and reviewer_feedback_ids:
+        raise StateError("Passing reviewer must not include feedback IDs")
+    checks = review.get("checks")
+    if not isinstance(checks, list) or len(checks) > MAX_REVIEW_CHECK_IDS:
+        raise StateError("Review attempt checks exceed the bound")
+    emitted_check_ids: list[str] = []
+    failed_check_ids: list[str] = []
+    failed = False
+    for item in checks:
+        if not isinstance(item, dict) or type(item.get("passed")) is not bool:
+            raise StateError("Review attempt check is invalid")
+        identifier = item.get("id")
+        if not isinstance(identifier, str) or not _REVIEW_CHECK_ID_RE.fullmatch(identifier):
+            raise StateError("Review attempt check ID is invalid")
+        if identifier not in emitted_check_ids:
+            emitted_check_ids.append(identifier)
+        if item["passed"] is False:
+            failed = True
+            if identifier not in failed_check_ids and len(failed_check_ids) < _MAX_REVIEW_IDS:
+                failed_check_ids.append(identifier)
+    expected_checks_verdict = "BLOCK" if failed else "PASS"
+    if checks_verdict != expected_checks_verdict:
+        raise StateError("Review attempt deterministic verdict is inconsistent")
+
+    review_feedback_ids = _bounded_check_ids(
+        review.get("feedback_ids", []), "review feedback IDs"
+    )
+    expected_feedback_ids = (
+        failed_check_ids if reviewer_verdict == "PASS" else reviewer_feedback_ids
+    )
+    if review_feedback_ids != expected_feedback_ids:
+        raise StateError("Review attempt feedback IDs are inconsistent")
+    result = {
+        "reviewer_verdict": reviewer_verdict,
+        "checks_verdict": checks_verdict,
+        "stop_source": stop_source,
+        "reason_code": reason_code,
+        "feedback_ids": reviewer_feedback_ids,
+        "failed_check_ids": failed_check_ids,
+        "emitted_check_ids": emitted_check_ids,
+    }
+    extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(review)
+    if extended:
+        if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
+            raise StateError("Review feedback evidence metadata is incomplete")
+        registry = _feedback_registry_record(review["feedback_registry"], "review")
+        feedback_status = review["feedback_status"]
+        if feedback_status not in {"identified", "unidentified", "not_applicable"}:
+            raise StateError("Review feedback evidence status is invalid")
+        combined_feedback = (
+            failed_check_ids if reviewer_verdict == "PASS" else reviewer_feedback_ids
+        )
+        registry_ids = {item["id"] for item in registry}
+        expected_status = (
+            "not_applicable"
+            if stop_source == "none"
+            else (
+                "identified"
+                if combined_feedback and all(item in registry_ids for item in combined_feedback)
+                else "unidentified"
+            )
+        )
+        if feedback_status != expected_status:
+            raise StateError("Review feedback evidence is not in the approved registry")
+        result.update(
+            {
+                "feedback_status": feedback_status,
+                "feedback_registry": registry,
+            }
+        )
+    if has_graph_recheck:
+        result["graph_recheck"] = _graph_recheck_audit_record(
+            review["graph_recheck"], review
+        )
+    return result
+
+
+def _learned_prefetch_audit(review: dict[str, Any]) -> dict[str, Any] | None:
+    has_audit = "learned_prefetch_audit" in review
+    audit = review.get("learned_prefetch_audit")
+    evidence = review.get("evidence")
+    markers = [
+        item for item in evidence if isinstance(item, str) and item.startswith(_PREFETCH_AUDIT_PREFIX)
+    ] if isinstance(evidence, list) else []
+    if not has_audit and not markers:
+        return None
+    required = {
+        "schema_version",
+        "catalog_version",
+        "policy_sha256",
+        "run_id",
+        "attempt",
+        "pinned_revision",
+        "original_evidence",
+        "current_evidence",
+        "omitted_metadata_evidence",
+    }
+    if not isinstance(audit, dict) or set(audit) != required or len(markers) != 1:
+        raise StateError("Learned prefetch audit is incomplete")
+    if (
+        type(audit.get("schema_version")) is not int
+        or audit["schema_version"] != 1
+        or type(audit.get("catalog_version")) is not int
+        or audit["catalog_version"] != 1
+        or not isinstance(audit.get("policy_sha256"), str)
+        or not _SHA256_RE.fullmatch(audit["policy_sha256"])
+        or not isinstance(audit.get("run_id"), str)
+        or not _RUN_ID_RE.fullmatch(audit["run_id"])
+        or type(audit.get("attempt")) is not int
+        or audit["attempt"] < 1
+        or not isinstance(audit.get("pinned_revision"), str)
+        or not _REVISION_RE.fullmatch(audit["pinned_revision"])
+    ):
+        raise StateError("Learned prefetch audit identity is invalid")
+    from . import sources
+
+    def validate_evidence(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict) or set(value) != {"id", "path", "blob", "size"}:
+            raise StateError("Learned prefetch source evidence is invalid")
+        if (
+            not isinstance(value.get("id"), str)
+            or not _EVIDENCE_ID_RE.fullmatch(value["id"])
+            or not isinstance(value.get("path"), str)
+            or not sources._safe_relative_path(value["path"])
+            or sources._is_sensitive_path(value["path"])
+            or not isinstance(value.get("blob"), str)
+            or not _REVISION_RE.fullmatch(value["blob"])
+            or type(value.get("size")) is not int
+            or value["size"] < 0
+            or value["size"] > sources.MAX_BLOB_BYTES
+        ):
+            raise StateError("Learned prefetch source evidence metadata is invalid")
+        return value
+
+    original = validate_evidence(audit.get("original_evidence"))
+    current = validate_evidence(audit.get("current_evidence"))
+    if original != current:
+        raise StateError("Learned prefetch source changed during application")
+    omitted = audit.get("omitted_metadata_evidence")
+    if not isinstance(omitted, list) or len(omitted) > 8:
+        raise StateError("Learned prefetch omission metadata is invalid")
+    normalized = [validate_evidence(item) for item in omitted]
+    if (
+        normalized != sorted(normalized, key=lambda row: (row["id"], row["path"]))
+        or len({item["id"] for item in normalized}) != len(normalized)
+        or any(item["id"] == original["id"] for item in normalized)
+    ):
+        raise StateError("Learned prefetch omission metadata is not normalized")
+    encoded = markers[0][len(_PREFETCH_AUDIT_PREFIX) :]
+    if len(encoded.encode("utf-8", "strict")) > 4_096:
+        raise StateError("Learned prefetch audit exceeds its size limit")
+    try:
+        persisted = json.loads(encoded)
+    except json.JSONDecodeError as exc:
+        raise StateError("Learned prefetch audit marker is malformed") from exc
+    if persisted != audit or _json_text(audit, sort_keys=True) != encoded:
+        raise StateError("Learned prefetch audit marker does not match review metadata")
+    return audit
+
+
+def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
+    present = _REVIEW_HISTORY_FIELDS.intersection(entry)
+    if not present:
+        return False
+    if present != _REVIEW_HISTORY_FIELDS:
+        raise StateError(f"Invalid review attempt metadata for stage {stage}")
+    reviewer_verdict = entry.get("reviewer_verdict")
+    checks_verdict = entry.get("checks_verdict")
+    if (
+        not isinstance(reviewer_verdict, str)
+        or reviewer_verdict not in {"PASS", "BLOCK"}
+        or not isinstance(checks_verdict, str)
+        or checks_verdict not in {"PASS", "BLOCK"}
+    ):
+        raise StateError(f"Invalid review attempt verdicts for stage {stage}")
+    stop_source = entry.get("stop_source")
+    if stop_source != _expected_stop_source(reviewer_verdict, checks_verdict):
+        raise StateError(f"Invalid review attempt stop source for stage {stage}")
+    reason_code = entry.get("reason_code")
+    if not isinstance(reason_code, str) or reason_code not in _REVIEW_HISTORY_REASON_CODES or (
+        stop_source == "none"
+    ) != (reason_code == "none"):
+        raise StateError(f"Invalid review attempt reason for stage {stage}")
+    feedback_ids = _bounded_review_ids(entry.get("feedback_ids"), f"review feedback IDs for {stage}")
+    failed_ids = _bounded_check_ids(
+        entry.get("failed_check_ids"), f"failed check IDs for {stage}"
+    )
+    if reviewer_verdict == "PASS" and feedback_ids:
+        raise StateError(f"Passing reviewer has feedback IDs for stage {stage}")
+    if (checks_verdict == "BLOCK") != bool(failed_ids):
+        raise StateError(f"Review attempt failed checks are inconsistent for stage {stage}")
+    emitted_ids = entry.get("emitted_check_ids")
+    if (
+        not isinstance(emitted_ids, list)
+        or len(emitted_ids) > MAX_REVIEW_CHECK_IDS
+        or any(
+            not isinstance(item, str) or not _REVIEW_CHECK_ID_RE.fullmatch(item)
+            for item in emitted_ids
+        )
+        or len(set(emitted_ids)) != len(emitted_ids)
+        or any(item not in emitted_ids for item in failed_ids)
+    ):
+        raise StateError(f"Invalid emitted check IDs for stage {stage}")
+    if (entry.get("status") == "passed") != (stop_source == "none"):
+        raise StateError(f"Review attempt status is inconsistent for stage {stage}")
+    extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(entry)
+    if extended:
+        if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
+            raise StateError(f"Review feedback evidence metadata is incomplete for stage {stage}")
+        registry = _feedback_registry_record(entry["feedback_registry"], stage)
+        combined_feedback = failed_ids if reviewer_verdict == "PASS" else feedback_ids
+        registry_ids = {item["id"] for item in registry}
+        expected_status = (
+            "not_applicable"
+            if stop_source == "none"
+            else (
+                "identified"
+                if combined_feedback and all(item in registry_ids for item in combined_feedback)
+                else "unidentified"
+            )
+        )
+        if entry.get("feedback_status") != expected_status:
+            raise StateError(f"Review feedback evidence is not in the registry for stage {stage}")
+    return True
+
+
+def _graph_recheck_pending_record(
+    value: Any,
+    *,
+    run_id: str,
+    attempt: int,
+    candidate_digest: Any,
+) -> dict[str, Any]:
+    """Validate the bounded durable identity of an outstanding graph recheck."""
+    if not isinstance(value, dict) or set(value) != _GRAPH_RECHECK_PENDING_FIELDS:
+        raise StateError("Graph recheck checkpoint schema is invalid")
+    checkpoint_run_id = value.get("run_id")
+    if (
+        not isinstance(checkpoint_run_id, str)
+        or not _RUN_ID_RE.fullmatch(checkpoint_run_id)
+        or checkpoint_run_id != run_id
+        or value.get("stage") != "graph"
+        or type(value.get("attempt")) is not int
+        or value["attempt"] < 1
+        or value["attempt"] > MAX_STAGE_ATTEMPTS
+        or value["attempt"] != attempt
+        or not isinstance(value.get("artifact_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["artifact_sha256"])
+        or not isinstance(candidate_digest, str)
+        or not _SHA256_RE.fullmatch(candidate_digest)
+        or value["artifact_sha256"] != candidate_digest
+        or not isinstance(value.get("registry_sha256"), str)
+        or not _SHA256_RE.fullmatch(value["registry_sha256"])
+    ):
+        raise StateError("Graph recheck checkpoint identity is inconsistent")
+    identifiers = _bounded_review_ids(value.get("ids"), "graph recheck IDs")
+    if len(set(identifiers)) != len(identifiers):
+        raise StateError("Graph recheck IDs must be unique")
+    excluded = value.get("excluded_session_sha256")
+    if (
+        not isinstance(excluded, list)
+        or len(excluded) > MAX_STAGE_ATTEMPTS + 1
+        or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in excluded)
+        or len(set(excluded)) != len(excluded)
+        or not excluded
+    ):
+        raise StateError("Graph recheck excluded reviewer identities are invalid")
+    return {
+        "run_id": checkpoint_run_id,
+        "stage": "graph",
+        "attempt": attempt,
+        "artifact_sha256": value["artifact_sha256"],
+        "registry_sha256": value["registry_sha256"],
+        "ids": identifiers,
+        "excluded_session_sha256": list(excluded),
+    }
+
+
+def _graph_recheck_audit_record(value: Any, review: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate a hash-only summary of the independent graph recheck."""
+    if not isinstance(value, dict) or set(value) != _GRAPH_RECHECK_AUDIT_FIELDS:
+        raise StateError("Graph recheck audit schema is invalid")
+    identifiers = _bounded_review_ids(value.get("ids"), "graph recheck audit IDs")
+    if len(set(identifiers)) != len(identifiers):
+        raise StateError("Graph recheck audit IDs must be unique")
+    dispositions = value.get("dispositions")
+    if not isinstance(dispositions, list) or len(dispositions) != len(identifiers):
+        raise StateError("Graph recheck dispositions do not match the checkpoint IDs")
+    normalized_dispositions: list[dict[str, str]] = []
+    for identifier, item in zip(identifiers, dispositions):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"id", "disposition", "evidence_sha256"}
+            or item.get("id") != identifier
+            or not isinstance(item.get("disposition"), str)
+            or item["disposition"] not in _GRAPH_RECHECK_DISPOSITIONS
+            or not isinstance(item.get("evidence_sha256"), str)
+            or not _SHA256_RE.fullmatch(item["evidence_sha256"])
+        ):
+            raise StateError("Graph recheck disposition is invalid")
+        normalized_dispositions.append(
+            {
+                "id": identifier,
+                "disposition": item["disposition"],
+                "evidence_sha256": item["evidence_sha256"],
+            }
+        )
+    excluded = value.get("excluded_session_sha256")
+    if (
+        not isinstance(excluded, list)
+        or len(excluded) > MAX_STAGE_ATTEMPTS + 1
+        or any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item) for item in excluded)
+        or len(set(excluded)) != len(excluded)
+        or not excluded
+    ):
+        raise StateError("Graph recheck audit exclusions are invalid")
+    reviewer_session = value.get("reviewer_session_sha256")
+    reviewer_evidence = value.get("reviewer_evidence_sha256")
+    if (
+        not isinstance(reviewer_session, str)
+        or not _SHA256_RE.fullmatch(reviewer_session)
+        or reviewer_session in excluded
+        or not isinstance(reviewer_evidence, str)
+        or not _SHA256_RE.fullmatch(reviewer_evidence)
+    ):
+        raise StateError("Graph recheck final reviewer identity is invalid")
+    result = {
+        "ids": identifiers,
+        "dispositions": normalized_dispositions,
+        "excluded_session_sha256": list(excluded),
+        "reviewer_session_sha256": reviewer_session,
+        "reviewer_evidence_sha256": reviewer_evidence,
+    }
+    if review is not None:
+        session_id = review.get("session_id")
+        evidence = review.get("evidence")
+        evidence_markers = (
+            [
+                item.partition(":")[2]
+                for item in evidence
+                if isinstance(item, str) and item.startswith("reviewer_evidence_sha256:")
+            ]
+            if isinstance(evidence, list)
+            else []
+        )
+        if (
+            not isinstance(session_id, str)
+            or hashlib.sha256(session_id.encode("utf-8", "strict")).hexdigest()
+            != reviewer_session
+            or evidence_markers != [reviewer_evidence]
+        ):
+            raise StateError("Graph recheck audit does not match its final review")
+        registry = _feedback_registry_record(review.get("feedback_registry"), "graph")
+        registry_ids = {item["id"] for item in registry}
+        if any(identifier not in registry_ids for identifier in identifiers):
+            raise StateError("Graph recheck audit refers to IDs outside the feedback registry")
+        verdict = review.get("verdict")
+        reviewer_feedback_ids = review.get("reviewer_feedback_ids", [])
+        if (
+            verdict not in {"PASS", "BLOCK"}
+            or not isinstance(reviewer_feedback_ids, list)
+        ):
+            raise StateError("Graph recheck final verdict metadata is invalid")
+        for item in normalized_dispositions:
+            disposition = item["disposition"]
+            is_retained = item["id"] in reviewer_feedback_ids
+            if disposition in {"confirmed", "unresolved"} and (
+                verdict != "BLOCK" or not is_retained
+            ):
+                raise StateError("Confirmed or unresolved graph recheck finding is not retained")
+            if disposition == "cleared" and is_retained:
+                raise StateError("Cleared graph recheck finding remains in reviewer feedback")
+            if verdict == "PASS" and disposition != "cleared":
+                raise StateError("Passing graph recheck must clear every checkpoint ID")
+    return result
+
+
+def _graph_recheck_history_pending(state: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate graph recheck lineage and return its latest unresolved checkpoint."""
+    graph = state.get("stages", {}).get("graph")
+    history = graph.get("history") if isinstance(graph, dict) else None
+    if not isinstance(history, list):
+        return None
+    pending: dict[str, Any] | None = None
+    run_id = state.get("run_id")
+    for entry in history:
+        if not isinstance(entry, dict):
+            raise StateError("Graph recheck history entry is invalid")
+        status = entry.get("status")
+        checkpoint_value = entry.get("graph_recheck_pending")
+        audit_value = entry.get("graph_recheck")
+        checkpoint: dict[str, Any] | None = None
+        if checkpoint_value is not None:
+            candidate_digest = (
+                entry.get("artifact_sha256")
+                if status in {"passed", "blocked"}
+                else entry.get("candidate_artifact_sha256")
+            )
+            checkpoint = _graph_recheck_pending_record(
+                checkpoint_value,
+                run_id=run_id,
+                attempt=entry.get("attempt"),
+                candidate_digest=candidate_digest,
+            )
+            if status in {"passed", "blocked"} and audit_value is None:
+                raise StateError("Terminal graph checkpoint is missing its resolution audit")
+            if status not in {"running", "failed", "interrupted", "passed", "blocked"}:
+                raise StateError("Graph checkpoint is attached to an unsupported attempt")
+            if pending is not None:
+                if (
+                    checkpoint["run_id"] != pending["run_id"]
+                    or checkpoint["stage"] != pending["stage"]
+                    or checkpoint["artifact_sha256"] != pending["artifact_sha256"]
+                    or checkpoint["registry_sha256"] != pending["registry_sha256"]
+                    or checkpoint["ids"] != pending["ids"]
+                    or checkpoint["attempt"] <= pending["attempt"]
+                    or checkpoint["excluded_session_sha256"][: len(pending["excluded_session_sha256"])]
+                    != pending["excluded_session_sha256"]
+                    or len(checkpoint["excluded_session_sha256"])
+                    > len(pending["excluded_session_sha256"]) + 1
+                ):
+                    raise StateError("Graph recheck checkpoint changed its bound identity")
+            pending = checkpoint
+        elif status in {"passed", "blocked"} and pending is not None:
+            raise StateError("Graph review completed without resolving its pending recheck")
+
+        if audit_value is not None:
+            if status not in {"passed", "blocked"} or checkpoint is None:
+                raise StateError("Graph recheck audit is not bound to a terminal checkpoint")
+            audit = _graph_recheck_audit_record(audit_value)
+            if (
+                audit["ids"] != checkpoint["ids"]
+                or audit["excluded_session_sha256"]
+                != checkpoint["excluded_session_sha256"]
+            ):
+                raise StateError("Graph recheck audit differs from its checkpoint")
+            pending = None
+    return _copy_json(pending) if pending is not None else None
 
 
 def _revision(value: Any) -> str:
@@ -108,6 +1324,50 @@ def _issue_record(value: Any) -> dict[str, Any]:
     return issue
 
 
+def _recovery_record(value: Any) -> dict[str, Any]:
+    """Validate the immutable, bounded provenance saved on a derived run."""
+    fields = {
+        "from_run",
+        "classification",
+        "reason_code",
+        "candidate_commit",
+        "verify_artifact_sha256",
+        "verify_review_sha256",
+        "snapshot_digest",
+        "recipe_digest",
+        "image_id",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        raise StateError("Recovery provenance schema is invalid")
+    result = _copy_json(value)
+    if not isinstance(result["from_run"], str) or not _RUN_ID_RE.fullmatch(result["from_run"]):
+        raise StateError("Recovery source run ID is invalid")
+    classification = result["classification"]
+    if (
+        not isinstance(classification, str)
+        or classification not in _RECOVERY_REASONS
+        or result["reason_code"] != _RECOVERY_REASONS[classification]
+    ):
+        raise StateError("Recovery classification or reason code is invalid")
+    if not isinstance(result["candidate_commit"], str) or not _REVISION_RE.fullmatch(
+        result["candidate_commit"]
+    ):
+        raise StateError("Recovery candidate commit is invalid")
+    for key in (
+        "verify_artifact_sha256",
+        "verify_review_sha256",
+        "snapshot_digest",
+        "recipe_digest",
+    ):
+        if not isinstance(result[key], str) or not _SHA256_RE.fullmatch(result[key]):
+            raise StateError(f"Recovery {key} is invalid")
+    if not isinstance(result["image_id"], str) or not _IMAGE_ID_RE.fullmatch(
+        result["image_id"]
+    ):
+        raise StateError("Recovery image identity is invalid")
+    return result
+
+
 class Store:
     """Persist per-run state in SQLite with process-safe stage locking."""
 
@@ -117,9 +1377,24 @@ class Store:
         self.state_dir = state_dir
         self.runs_dir = state_dir / "runs"
 
-    def create(self, revision: str) -> str:
+    def create(
+        self,
+        revision: str,
+        *,
+        self_host: dict[str, Any] | None = None,
+        recovery: dict[str, Any] | None = None,
+    ) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
+        provenance = None if recovery is None else _recovery_record(recovery)
+        scope = None
+        if self_host is not None:
+            try:
+                scope = _self_host.validate_record(self_host)
+            except _self_host.SelfHostError as exc:
+                raise StateError(str(exc)) from exc
+            if scope["base_revision"] != revision:
+                raise StateError("Self-host scope base does not match the run revision")
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(8):
             run_id = uuid.uuid4().hex
@@ -129,7 +1404,7 @@ class Store:
             except FileExistsError:
                 continue
             state = {
-                "schema_version": _SCHEMA_VERSION,
+                "schema_version": _SELF_HOST_SCHEMA_VERSION if scope is not None else _SCHEMA_VERSION,
                 "run_id": run_id,
                 "revision": revision,
                 "issue": None,
@@ -141,7 +1416,14 @@ class Store:
                 "checks": {},
                 "reviews": {},
                 "evidence": [],
+                "approval_requirements": [],
+                "operator_approvals": {},
+                "risk_approvals": {},
             }
+            if scope is not None:
+                state["self_host_scope"] = scope
+            if provenance is not None:
+                state["recovery"] = provenance
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -170,12 +1452,108 @@ class Store:
 
     def load(self, run_id: str) -> dict[str, Any]:
         """Load and validate a run snapshot, including saved stage digests."""
-        with closing(self._connect(run_id)) as db:
+        with closing(self._connect(run_id, read_only=True)) as db:
             state = self._read_state(db, run_id)
         self._validate_state(state, run_id)
         return state
 
-    def bind_issue(self, run_id: str, issue: dict[str, Any]) -> dict[str, Any]:
+    def load_status(self, run_id: str) -> dict[str, Any]:
+        """Load history for status display, allowing only old mixed-scope records."""
+        with closing(self._connect(run_id, read_only=True)) as db:
+            state = self._read_state(db, run_id)
+        self._validate_state(state, run_id, allow_legacy_status_scope=True)
+        return state
+
+    @staticmethod
+    def pending_graph_recheck(state: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the latest durable graph recheck checkpoint, if one is outstanding."""
+        if not isinstance(state, dict) or not isinstance(state.get("run_id"), str):
+            raise StateError("Graph recheck state is invalid")
+        context = _GRAPH_RECHECK_CONTEXT.get()
+        if context is not None and context.get("stage") == "graph":
+            if context.get("run_id") != state.get("run_id"):
+                raise StateError("Graph recheck cannot cross run boundaries")
+        return _graph_recheck_history_pending(state)
+
+    def checkpoint_graph_recheck(self, pending: dict[str, Any]) -> None:
+        """Persist or extend a pending graph recheck under the active stage lease."""
+        context = _GRAPH_RECHECK_CONTEXT.get()
+        if (
+            not isinstance(context, dict)
+            or context.get("store") is not self
+            or context.get("stage") != "graph"
+            or not isinstance(context.get("run_id"), str)
+            or not isinstance(context.get("token"), str)
+            or type(context.get("attempt")) is not int
+            or not isinstance(context.get("callback_state"), dict)
+        ):
+            raise StateError("Graph recheck checkpoint requires the active graph review context")
+        run_id = context["run_id"]
+        attempt = context["attempt"]
+        callback_state = context["callback_state"]
+        callback_pending = _graph_recheck_history_pending(callback_state)
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                _record, entry, _lease = self._owned_attempt(
+                    state, "graph", context["token"]
+                )
+                if entry.get("attempt") != attempt:
+                    raise StateError("Graph recheck attempt binding changed")
+                candidate_digest = entry.get("candidate_artifact_sha256")
+                normalized = _graph_recheck_pending_record(
+                    pending,
+                    run_id=run_id,
+                    attempt=attempt,
+                    candidate_digest=candidate_digest,
+                )
+                existing = entry.get("graph_recheck_pending")
+                existing_normalized = (
+                    _graph_recheck_pending_record(
+                        existing,
+                        run_id=run_id,
+                        attempt=attempt,
+                        candidate_digest=candidate_digest,
+                    )
+                    if existing is not None
+                    else None
+                )
+                base = existing_normalized or callback_pending
+                if base is not None:
+                    if (
+                        normalized["run_id"] != base["run_id"]
+                        or normalized["stage"] != base["stage"]
+                        or normalized["artifact_sha256"] != base["artifact_sha256"]
+                        or normalized["registry_sha256"] != base["registry_sha256"]
+                        or normalized["ids"] != base["ids"]
+                        or normalized["attempt"] < base["attempt"]
+                        or normalized["excluded_session_sha256"][
+                            : len(base["excluded_session_sha256"])
+                        ]
+                        != base["excluded_session_sha256"]
+                        or len(normalized["excluded_session_sha256"])
+                        > len(base["excluded_session_sha256"]) + 1
+                    ):
+                        raise StateError("Graph recheck retry changed its bound identity")
+                elif _graph_recheck_history_pending(state) is not None:
+                    raise StateError("Graph recheck checkpoint omitted an earlier pending identity")
+                entry["graph_recheck_pending"] = normalized
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def bind_issue(
+        self,
+        run_id: str,
+        issue: dict[str, Any],
+        *,
+        self_host: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Bind an issue once, before the requirements stage is entered."""
         issue = _issue_record(issue)
         with closing(self._connect(run_id)) as db:
@@ -183,6 +1561,20 @@ class Store:
             try:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
+                scope = self._check_self_host_scope(state, self_host)
+                if scope is not None:
+                    try:
+                        actual_issue_ref = _self_host.issue_reference(issue)
+                        actual_issue_sha256 = _self_host.issue_digest(
+                            issue, state["revision"]
+                        )
+                    except _self_host.SelfHostError as exc:
+                        raise StateError(str(exc)) from exc
+                    if (
+                        actual_issue_ref != scope["issue"]
+                        or actual_issue_sha256 != scope["issue_sha256"]
+                    ):
+                        raise StateError("Issue content does not match the self-host grant")
                 if state["issue"] is not None:
                     if state["issue"] != issue:
                         raise StateError("Issue binding is immutable")
@@ -214,101 +1606,1243 @@ class Store:
         self._verify_passed_stage(state, stage)
         return _copy_json(state["stages"][stage]["artifact"])
 
+    def require_operator_approval(self, run_id: str, stage: str) -> dict[str, Any]:
+        """Require an explicit operator action before this passed stage is consumed."""
+        if stage not in STAGES:
+            raise StateError(f"Unknown stage: {stage!r}")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                requirements = state.setdefault("approval_requirements", [])
+                approvals = state.setdefault("operator_approvals", {})
+                if stage not in requirements:
+                    requirements.append(stage)
+                    requirements.sort(key=STAGES.index)
+                    # Existing approval data is retained as stale evidence only;
+                    # the exact current chain is checked at every use.
+                    self._write_state(db, state)
+                db.commit()
+                return state
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def approve_stage(
+        self,
+        run_id: str,
+        stage: str,
+        *,
+        rollback_plan: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve a current optional gate and, when required, change-risk gate."""
+        if stage not in STAGES:
+            raise StateError(f"Unknown stage: {stage!r}")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                risk_status = self.risk_approval_status(state)
+                risk_gate_active = risk_status not in {"not_required", "not_ready"}
+                risk_required = risk_status in {
+                    "not_assessed", "invalid", "review_required", "pending", "stale"
+                }
+                if risk_required and stage != "implement":
+                    raise StateError("Change-risk approval is bound to the implement stage")
+                if risk_status == "review_required":
+                    raise StateError(
+                        "Two independent passing change-risk reviews are required before approval"
+                    )
+                if rollback_plan is not None and risk_status not in {"pending", "stale"}:
+                    raise StateError("A rollback plan is accepted only for a required change-risk approval")
+                if (
+                    stage not in state.get("approval_requirements", [])
+                    and not (stage == "implement" and risk_gate_active)
+                ):
+                    raise StateError("Operator approval is not required for this stage")
+                if risk_gate_active and risk_status != "approved" and stage != "implement":
+                    raise StateError("Change-risk approval is bound to the implement stage")
+                for prior_stage in STAGES[: STAGES.index(stage)]:
+                    self._verify_passed_stage(state, prior_stage)
+                self._verify_passed_stage(state, stage, enforce_approval=False)
+                record = state["stages"][stage]
+                if risk_status in {"pending", "stale"}:
+                    plan_digest = _rollback_plan_digest(rollback_plan)
+                    assessment = self.change_risk_assessment(state)
+                    if assessment.get("status") != "valid" or assessment.get("band") not in {
+                        "high", "unknown"
+                    }:
+                        raise StateError("A validated high or unknown change-risk report is required")
+                    if not self._change_risk_reviews_valid(
+                        state.get("reviews", {}).get("implement"),
+                        state.get("stages", {}).get("implement", {}).get("artifact"),
+                    ):
+                        raise StateError("Two independent passing change-risk reviews are required")
+                    state.setdefault("risk_approvals", {})["implement"] = {
+                        "stage": "implement",
+                        "artifact_sha256": record["artifact_sha256"],
+                        "review_sha256": record["review_sha256"],
+                        "prerequisites": dict(record["prerequisites"]),
+                        "change_risk_sha256": assessment["sha256"],
+                        "rollback_plan_sha256": plan_digest,
+                        "approved_at_ms": int(time.time() * 1_000),
+                    }
+                elif risk_required:
+                    raise StateError(f"Change-risk approval is not current ({risk_status})")
+                if stage in state.get("approval_requirements", []):
+                    approval = {
+                        "stage": stage,
+                        "artifact_sha256": record["artifact_sha256"],
+                        "review_sha256": record["review_sha256"],
+                        "prerequisites": dict(record["prerequisites"]),
+                        "approved_at_ms": int(time.time() * 1_000),
+                    }
+                    state.setdefault("operator_approvals", {})[stage] = approval
+                self._write_state(db, state)
+                db.commit()
+                return state
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    @staticmethod
+    def operator_approval_status(state: dict[str, Any], stage: str) -> str:
+        """Return a bounded approval state after comparing the current chain."""
+        if stage not in state.get("approval_requirements", []):
+            return "not_required"
+        approval = state.get("operator_approvals", {}).get(stage)
+        record = state.get("stages", {}).get(stage)
+        if not isinstance(approval, dict) or not isinstance(record, dict):
+            return "pending"
+        expected = {
+            "stage": stage,
+            "artifact_sha256": record.get("artifact_sha256"),
+            "review_sha256": record.get("review_sha256"),
+            "prerequisites": record.get("prerequisites"),
+        }
+        if any(approval.get(key) != value for key, value in expected.items()):
+            return "stale"
+        return "approved"
+
+    @staticmethod
+    def _change_risk_reviews_valid(review: Any, artifact: Any = None) -> bool:
+        records = review.get("change_risk_reviews") if isinstance(review, dict) else None
+        evidence_items = review.get("evidence") if isinstance(review, dict) else None
+        if (
+            not isinstance(records, list)
+            or len(records) != 2
+            or not isinstance(evidence_items, list)
+        ):
+            return False
+        sessions: list[str] = []
+        for item in records:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"verdict", "session_sha256", "evidence_sha256"}
+                or item.get("verdict") != "PASS"
+                or not isinstance(item.get("session_sha256"), str)
+                or not _SHA256_RE.fullmatch(item["session_sha256"])
+                or not isinstance(item.get("evidence_sha256"), str)
+                or not _SHA256_RE.fullmatch(item["evidence_sha256"])
+                or f"change_risk_review_evidence_sha256:{item.get('evidence_sha256')}"
+                not in evidence_items
+            ):
+                return False
+            sessions.append(item["session_sha256"])
+        worker = artifact.get("agent") if isinstance(artifact, dict) else None
+        worker_session = worker.get("session_id") if isinstance(worker, dict) else None
+        if not isinstance(worker_session, str):
+            return False
+        worker_digest = (
+            hashlib.sha256(worker_session.encode("utf-8")).hexdigest()
+        )
+        return (
+            len(set(sessions)) == 2
+            and worker_digest not in sessions
+        )
+
+    @staticmethod
+    def change_risk_assessment(state: dict[str, Any]) -> dict[str, Any]:
+        """Return bounded validated risk metadata for status and approval checks."""
+        record = state.get("stages", {}).get("implement")
+        if not isinstance(record, dict) or record.get("status") != "passed":
+            return {"status": "not_ready"}
+        artifact = record.get("artifact")
+        report = artifact.get("change_risk") if isinstance(artifact, dict) else None
+        if report is None:
+            return {"status": "not_assessed"}
+        if not isinstance(artifact, dict) or not isinstance(report, dict):
+            return {"status": "invalid"}
+        graph_record = state.get("stages", {}).get("graph")
+        spec_record = state.get("stages", {}).get("spec")
+        graph_artifact = (
+            graph_record.get("artifact") if isinstance(graph_record, dict) else None
+        )
+        spec_artifact = spec_record.get("artifact") if isinstance(spec_record, dict) else None
+        if (
+            not isinstance(graph_record, dict)
+            or graph_record.get("status") != "passed"
+            or not isinstance(graph_artifact, dict)
+            or not isinstance(spec_record, dict)
+            or spec_record.get("status") != "passed"
+            or not isinstance(spec_artifact, dict)
+        ):
+            return {"status": "invalid"}
+        edits = artifact.get("edits")
+        if not isinstance(edits, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("path"), str)
+            for item in edits
+        ):
+            return {"status": "invalid"}
+        changed_paths = sorted(item["path"] for item in edits)
+        graph_digest = _digest(graph_artifact)
+        edit_digest = _digest(edits)
+        spec_recipe_digest = spec_artifact.get("recipe_digest")
+        if spec_recipe_digest is None:
+            if spec_artifact.get("acceptance_mapping_status") != "unevaluated":
+                return {"status": "invalid"}
+            recipe_digest = _digest(None)
+        elif isinstance(spec_recipe_digest, str) and _SHA256_RE.fullmatch(spec_recipe_digest):
+            recipe_digest = spec_recipe_digest
+        else:
+            return {"status": "invalid"}
+        if (
+            artifact.get("graph_digest") != graph_digest
+            or artifact.get("edit_digest") != edit_digest
+            or artifact.get("recipe_digest") != recipe_digest
+        ):
+            return {"status": "invalid"}
+        try:
+            from . import risk
+
+            valid = risk.validate_change_risk(
+                report,
+                base_revision=state.get("revision"),
+                graph_digest=graph_digest,
+                edit_digest=edit_digest,
+                recipe_digest=recipe_digest,
+                changed_paths=changed_paths,
+            )
+            digest = risk.change_risk_digest(report)
+        except Exception:
+            return {"status": "invalid"}
+        if (
+            valid is not True
+            or not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest)
+            or report.get("band") not in {"low", "medium", "high", "unknown"}
+        ):
+            return {"status": "invalid"}
+        reasons = report.get("reasons")
+        affected = report.get("affected_paths")
+        omissions = report.get("omissions")
+        if (
+            not isinstance(reasons, list)
+            or len(reasons) > 20
+            or any(not isinstance(item, str) or len(item) > 80 for item in reasons)
+            or not isinstance(affected, list)
+            or len(affected) > 512
+            or any(not isinstance(item, str) or len(item) > 1_024 for item in affected)
+            or not isinstance(omissions, list)
+            or len(omissions) > 32
+            or any(
+                not isinstance(item, dict)
+                or set(item) != {"reason", "count", "paths", "paths_truncated"}
+                or not isinstance(item.get("reason"), str)
+                or len(item["reason"]) > 80
+                or type(item.get("count")) is not int
+                or item["count"] < 1
+                or not isinstance(item.get("paths"), list)
+                or len(item["paths"]) > 12
+                or type(item.get("paths_truncated")) is not bool
+                for item in omissions
+            )
+        ):
+            return {"status": "invalid"}
+        investigation = report.get("investigation")
+        if not isinstance(investigation, dict):
+            return {"status": "invalid"}
+        return {
+            "status": "valid",
+            "band": report["band"],
+            "reasons": list(reasons),
+            "affected_paths": list(affected),
+            "omissions": [
+                {"reason": item["reason"], "count": item["count"]}
+                for item in omissions
+            ],
+            "investigation": {
+                "initial_reasons": list(investigation["initial_reasons"]),
+                "final_reasons": list(investigation["final_reasons"]),
+                "reread_paths": list(investigation["reread_paths"]),
+            },
+            "sha256": digest,
+        }
+
+    @staticmethod
+    def risk_approval_status(state: dict[str, Any]) -> str:
+        """Derive mandatory approval from the validated risk report, not optional settings."""
+        assessment = Store.change_risk_assessment(state)
+        if assessment["status"] != "valid":
+            return assessment["status"]
+        if assessment["band"] not in {"high", "unknown"}:
+            return "not_required"
+        artifact = state.get("stages", {}).get("implement", {}).get("artifact")
+        review = state.get("reviews", {}).get("implement")
+        if not Store._change_risk_reviews_valid(review, artifact):
+            return "review_required"
+        approval = state.get("risk_approvals", {}).get("implement")
+        if not isinstance(approval, dict):
+            return "pending"
+        record = state.get("stages", {}).get("implement", {})
+        expected = {
+            "stage": "implement",
+            "artifact_sha256": record.get("artifact_sha256"),
+            "review_sha256": record.get("review_sha256"),
+            "prerequisites": record.get("prerequisites"),
+            "change_risk_sha256": assessment["sha256"],
+        }
+        if any(approval.get(key) != value for key, value in expected.items()):
+            return "stale"
+        return "approved"
+
+    @staticmethod
+    def require_current_change_risk_approval(state: dict[str, Any]) -> str:
+        """Fail closed for consumers that require an assessed, current implementation."""
+        status = Store.risk_approval_status(state)
+        if status not in {"not_required", "approved"}:
+            raise StateError(f"Implementation change-risk approval is not current ({status})")
+        assessment = Store.change_risk_assessment(state)
+        if assessment.get("status") == "valid" and assessment.get("omissions"):
+            raise StateError(
+                "Change-risk coverage is unresolved; operator approval cannot waive it"
+            )
+        return status
+
+    def _validate_clarification_state(
+        self, state: dict[str, Any], expected_run_id: str
+    ) -> None:
+        """Validate clarification data and its pinned requirements inputs."""
+        try:
+            record = clarification.validate_record(
+                state.get("clarification"), expected_run_id
+            )
+        except clarification.ClarificationError as exc:
+            raise StateError("Clarification state is invalid") from exc
+        if (
+            record["binding"]["revision"] != state.get("revision")
+            or record["binding"]["issue_sha256"] != state.get("issue_sha256")
+            or state.get("issue") is None
+        ):
+            raise StateError("Clarification binding differs from the pinned run inputs")
+        stages = state.get("stages")
+        if not isinstance(stages, dict):
+            raise StateError("Clarification prerequisites are unavailable")
+        expected_prerequisites: dict[str, str] = {}
+        for prior_stage in STAGES[: STAGES.index("requirements")]:
+            prior = stages.get(prior_stage)
+            digest = prior.get("artifact_sha256") if isinstance(prior, dict) else None
+            if (
+                not isinstance(prior, dict)
+                or prior.get("status") != "passed"
+                or not isinstance(digest, str)
+                or not _SHA256_RE.fullmatch(digest)
+            ):
+                raise StateError("Clarification requires passed analyze and graph stages")
+            expected_prerequisites[prior_stage] = digest
+        if record["binding"]["prerequisites"] != expected_prerequisites:
+            raise StateError("Clarification prerequisites are stale")
+        if record != state.get("clarification"):
+            raise StateError("Clarification state is not normalized")
+
+    def record_clarification_answer(
+        self,
+        run_id: str,
+        question_id: str,
+        answer: str,
+        binding: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically save one answer for the exact current question and binding."""
+        try:
+            safe_answer = clarification.validate_answer(answer)
+        except clarification.ClarificationError as exc:
+            raise StateError(str(exc)) from exc
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                current = state.get("clarification")
+                if not isinstance(current, dict):
+                    raise StateError("There is no pending clarification question")
+                self._validate_clarification_state(state, run_id)
+                if current.get("status") != "pending":
+                    raise StateError("The clarification question is already answered")
+                try:
+                    supplied = clarification.make_binding(
+                        binding.get("run_id"),
+                        binding.get("revision"),
+                        binding.get("issue_sha256"),
+                        binding.get("intake_sha256"),
+                        binding.get("prerequisites"),
+                    )
+                except (AttributeError, TypeError, clarification.ClarificationError) as exc:
+                    raise StateError("Clarification binding is invalid") from exc
+                if supplied != current.get("binding"):
+                    raise StateError("Clarification binding is stale or belongs to another run")
+                try:
+                    updated = clarification.answer_record(current, question_id, safe_answer)
+                except clarification.ClarificationError as exc:
+                    raise StateError(str(exc)) from exc
+                state["clarification"] = updated
+                self._validate_state(state, run_id)
+                self._write_state(db, state)
+                db.commit()
+                return {
+                    "run_id": run_id,
+                    "status": "answered",
+                    "question_id": updated["question"]["id"],
+                    "round": updated["round"],
+                }
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    @staticmethod
+    def _clarification_binding_matches_state(
+        record: dict[str, Any], state: dict[str, Any]
+    ) -> bool:
+        binding = record.get("binding") if isinstance(record, dict) else None
+        if not isinstance(binding, dict):
+            return False
+        expected = {
+            "run_id": state.get("run_id"),
+            "revision": state.get("revision"),
+            "issue_sha256": state.get("issue_sha256"),
+            "prerequisites": {
+                stage: state.get("stages", {}).get(stage, {}).get("artifact_sha256")
+                for stage in STAGES[: STAGES.index("requirements")]
+            },
+        }
+        return all(binding.get(key) == value for key, value in expected.items())
+
+    def _pause_for_clarification(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        request: clarification.ClarificationRequest,
+        pre_attempt_state: dict[str, Any],
+    ) -> str:
+        if stage != "requirements":
+            raise StateError("Only requirements may request operator clarification")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                self._owned_attempt(state, stage, token)
+                if not self._clarification_binding_matches_state(
+                    {"binding": request.binding}, state
+                ):
+                    raise StateError("Clarification request is stale for this run")
+                existing = pre_attempt_state.get("clarification")
+                if isinstance(existing, dict) and existing.get("binding") != request.binding:
+                    raise StateError("Clarification request changed its pinned binding")
+                try:
+                    pending = clarification.make_pending_record(
+                        existing=existing,
+                        binding=request.binding,
+                        evidence=request.evidence,
+                        candidate=request.candidate,
+                        question=request.question,
+                    )
+                except clarification.ClarificationError as exc:
+                    raise StateError("Clarification request failed host validation") from exc
+
+                # Undo this unreviewed attempt exactly. A clarification pause
+                # consumes no retry budget and retains prior checks/reviews.
+                state["stages"][stage] = _copy_json(
+                    pre_attempt_state["stages"][stage]
+                )
+                for key in ("checks", "reviews"):
+                    before = pre_attempt_state.get(key, {})
+                    if stage in before:
+                        state[key][stage] = _copy_json(before[stage])
+                    else:
+                        state[key].pop(stage, None)
+                state["clarification"] = pending
+                self._validate_state(state, run_id)
+                self._write_state(db, state)
+                db.commit()
+                return pending["question"]["id"]
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
     def run_stage(
         self,
         run_id: str,
         stage: str,
         produce: Callable[[dict[str, Any]], dict[str, Any]],
         review: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+        *,
+        self_host: dict[str, Any] | None = None,
+        runtime_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        event_sink: Callable[[dict[str, Any]], Any] | None = None,
+        retry_reason: str | None = None,
+        stage_retry: _StageRetry | None = None,
     ) -> dict[str, Any]:
-        """Run one gated stage; same-run workers serialize for the full callback."""
+        """Run one gated stage with a durable attempt record and fenced ownership."""
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
         if not callable(produce) or not callable(review):
             raise StateError("produce and review must be callable")
+        if runtime_provider is not None and not callable(runtime_provider):
+            raise StateError("runtime_provider must be callable")
+        if event_sink is not None and not callable(event_sink):
+            raise StateError("event_sink must be callable")
+        if retry_reason is not None and retry_reason not in RETRY_REASON_CODES:
+            raise StateError("retry_reason must use a fixed operator reason code")
+        if stage_retry is not None:
+            if type(stage_retry) is not _StageRetry:
+                raise StateError("stage_retry must be a per-call retry context")
+            if stage_retry.finalized_timeout_attempt is not None:
+                raise StateError("stage_retry must be fresh for each call")
 
         index = STAGES.index(stage)
-        with closing(self._connect(run_id)) as db:
-            # SQLite drops this lock when the process exits, including a hard exit.
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                state = self._read_state(db, run_id)
-                self._validate_state(state, run_id)
-                stage_state = state["stages"][stage]
-
-                if stage_state["status"] == "passed":
-                    self._verify_passed_stage(state, stage)
-                    artifact = _copy_json(stage_state["artifact"])
-                    db.commit()
-                    return artifact
-
+        lock_path = self.run_dir(run_id) / "stage.lock"
+        token = uuid.uuid4().hex
+        token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        with _RunFileLock(lock_path):
+            with closing(self._connect(run_id)) as db:
+                db.execute("BEGIN IMMEDIATE")
                 try:
-                    prerequisites = self._prerequisite_digests(state, index)
-                    if index >= STAGES.index("requirements") and state["issue"] is None:
-                        raise StateError("An issue must be bound before requirements")
-                except StateError as exc:
-                    self._record_failure(state, stage, exc)
+                    state = self._read_state(db, run_id)
+                    self._validate_state(state, run_id)
+                    self._check_self_host_scope(state, self_host)
+                    if (
+                        stage_retry is not None
+                        and stage_retry.expected_timeout_attempt is not None
+                    ):
+                        expected_attempt = stage_retry.expected_timeout_attempt
+                        if not retry_policy.should_retry_transient(
+                            state,
+                            stage,
+                            max_stage_attempts=MAX_STAGE_ATTEMPTS,
+                            expected_attempt=expected_attempt,
+                        ):
+                            raise StateError("Transient timeout retry receipt is stale")
+                    if (
+                        index > STAGES.index("implement")
+                        and state["stages"]["implement"].get("status") == "passed"
+                    ):
+                        self.require_current_change_risk_approval(state)
+                    clarification_state = state.get("clarification")
+                    if isinstance(clarification_state, dict):
+                        status = clarification_state.get("status")
+                        already_passed_prerequisite = (
+                            status == "answered"
+                            and stage in STAGES[: STAGES.index("requirements")]
+                            and state["stages"][stage].get("status") == "passed"
+                        )
+                        if not already_passed_prerequisite and not (
+                            stage == "requirements" and status == "answered"
+                        ):
+                            raise clarification.ClarificationWait(
+                                "Requirements clarification must be answered and resumed first"
+                            )
+                    stage_state = state["stages"][stage]
+
+                    if stage_state["status"] == "passed":
+                        self._verify_passed_stage(state, stage)
+                        artifact = _copy_json(stage_state["artifact"])
+                        db.commit()
+                        return artifact
+
+                    if stage_state["status"] == "running":
+                        self._mark_interrupted(state, stage, "orphaned_process")
+
+                    if stage_state["attempts"] >= MAX_STAGE_ATTEMPTS:
+                        if stage_state["status"] == "interrupted":
+                            self._write_state(db, state)
+                            db.commit()
+                        raise StateError(
+                            f"Stage {stage} exhausted its {MAX_STAGE_ATTEMPTS}-attempt budget; start a fresh run"
+                        )
+
+                    try:
+                        prerequisites = self._prerequisite_digests(state, index)
+                        if index >= STAGES.index("requirements") and state["issue"] is None:
+                            raise StateError("An issue must be bound before requirements")
+                    except StateError as exc:
+                        self._record_failure(state, stage, exc)
+                        self._write_state(db, state)
+                        db.commit()
+                        self._emit_event(event_sink, run_id, stage, state["stages"][stage]["attempts"], "failed")
+                        raise
+
+                    callback_state = _copy_json(state)
+                    attempt = self._begin_attempt(
+                        state,
+                        stage,
+                        token,
+                        token_digest,
+                        prerequisites,
+                    )
                     self._write_state(db, state)
                     db.commit()
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
                     raise
 
-                callback_state = _copy_json(state)
+            self._emit_event(event_sink, run_id, stage, attempt, "started")
+            with _LeaseHeartbeat(self, run_id, stage, token):
+                artifact: dict[str, Any] | None = None
+                artifact_digest: str | None = None
+                stable_digest: str | None = None
+                regeneration: dict[str, Any] | None = None
                 try:
                     artifact = self._artifact(produce(_copy_json(callback_state)))
-                    review_state = self._review(
-                        review(_copy_json(artifact), _copy_json(callback_state)),
-                        artifact,
+                    artifact_digest = _digest(artifact)
+                    stable_digest = _stable_artifact_digest(artifact)
+                    blocked_artifacts = self._blocked_artifacts(callback_state, stage)
+                    prior_block = blocked_artifacts[-1] if blocked_artifacts else None
+                    if prior_block is not None:
+                        if any(
+                            item.get("artifact_stable_sha256") == stable_digest
+                            or (
+                                item.get("artifact_stable_sha256") is None
+                                and item.get("artifact_sha256") == artifact_digest
+                            )
+                            for item in blocked_artifacts
+                        ):
+                            raise BlockedArtifactReplayError(artifact_digest, stable_digest)
+                        if retry_reason is None:
+                            raise RetryReasonRequiredError(artifact_digest, stable_digest)
+                        if (
+                            retry_reason == "review_feedback_applied"
+                            and not (
+                                prior_block.get("feedback_ids")
+                                or prior_block.get("failed_check_ids")
+                            )
+                        ):
+                            raise RetryReasonRequiredError(artifact_digest, stable_digest)
+                        regeneration = {
+                            "prior_block_attempt": prior_block["attempt"],
+                            "prior_review_sha256": prior_block["review_sha256"],
+                            "prior_artifact_sha256": prior_block["artifact_sha256"],
+                            "prior_artifact_stable_sha256": prior_block.get("artifact_stable_sha256"),
+                            "artifact_sha256": artifact_digest,
+                            "artifact_stable_sha256": stable_digest,
+                            "reason_code": retry_reason,
+                        }
+                    self._record_candidate_identity(
+                        run_id,
+                        stage,
+                        token,
+                        artifact_digest,
+                        stable_digest,
+                        regeneration,
                     )
-                except Exception as exc:
-                    self._record_failure(state, stage, exc)
-                    self._write_state(db, state)
-                    db.commit()
+                    graph_context_token = None
+                    if stage == "graph":
+                        graph_context_token = _GRAPH_RECHECK_CONTEXT.set(
+                            {
+                                "store": self,
+                                "run_id": run_id,
+                                "stage": stage,
+                                "attempt": attempt,
+                                "token": token,
+                                "callback_state": _copy_json(callback_state),
+                            }
+                        )
+                    try:
+                        review_value = review(
+                            _copy_json(artifact), _copy_json(callback_state)
+                        )
+                    finally:
+                        if graph_context_token is not None:
+                            _GRAPH_RECHECK_CONTEXT.reset(graph_context_token)
+                    review_state = self._review(review_value, artifact)
+                    review_attempt = _review_attempt_record(review_state, stage)
+                except clarification.ClarificationRequest as exc:
+                    try:
+                        question_id_value = self._pause_for_clarification(
+                            run_id,
+                            stage,
+                            token,
+                            exc,
+                            callback_state,
+                        )
+                    except BaseException as pause_error:
+                        self._finalize_failed_attempt(
+                            run_id,
+                            stage,
+                            token,
+                            pause_error,
+                            [],
+                            interrupted=isinstance(pause_error, (KeyboardInterrupt, SystemExit)),
+                            artifact_digest=None,
+                            stable_digest=None,
+                            regeneration=None,
+                        )
+                        state = self.load(run_id)
+                        self._emit_event(
+                            event_sink,
+                            run_id,
+                            stage,
+                            attempt,
+                            "failed",
+                        )
+                        if isinstance(pause_error, StateError):
+                            raise pause_error
+                        raise StateError("Clarification pause could not be persisted") from pause_error
+                    self._emit_event(event_sink, run_id, stage, attempt, "waiting")
+                    raise clarification.ClarificationPaused(question_id_value)
+                except BaseException as exc:
+                    runtime_records = self._runtime_records(runtime_provider, stage)
+                    interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
+                    persisted_failure_class = self._finalize_failed_attempt(
+                        run_id,
+                        stage,
+                        token,
+                        exc,
+                        runtime_records,
+                        interrupted=interrupted,
+                        artifact_digest=artifact_digest,
+                        stable_digest=stable_digest,
+                        regeneration=regeneration,
+                    )
+                    state = self.load(run_id)
+                    terminal = state["stages"][stage]["status"]
+                    self._emit_event(
+                        event_sink,
+                        run_id,
+                        stage,
+                        attempt,
+                        "failed" if terminal == "interrupted" else terminal,
+                    )
+                    if interrupted:
+                        raise
+                    if (
+                        stage_retry is not None
+                        and persisted_failure_class == "model_timeout"
+                        and attempt < MAX_STAGE_ATTEMPTS
+                    ):
+                        stage_retry.finalized_timeout_attempt = attempt
                     if isinstance(exc, StateError):
                         raise
                     raise StateError(f"Stage {stage} failed: {_cause(exc)['message']}") from exc
 
-                artifact_digest = _digest(artifact)
-                review_digest = _digest(review_state)
-                evidence_record = {
-                    "stage": stage,
-                    "attempt": stage_state["attempts"] + 1,
-                    "session_id": review_state["session_id"],
-                    "items": list(review_state["evidence"]),
-                }
-                if review_state["verdict"] == "BLOCK":
-                    reason = str(review_state.get("reason", "Review blocked this stage"))
-                    blocked = StateError(reason[:_MAX_CAUSE_LENGTH])
-                    self._record_attempt(
-                        state,
-                        stage,
-                        "blocked",
-                        cause=_cause(blocked),
-                        artifact_sha256=artifact_digest,
-                        review_sha256=review_digest,
-                        prerequisites=prerequisites,
-                    )
-                    state["checks"][stage] = _copy_json(review_state.get("checks", []))
-                    state["reviews"][stage] = review_state
-                    state["evidence"].append(evidence_record)
-                    self._write_state(db, state)
-                    db.commit()
-                    raise StateError(f"Stage {stage} blocked by review: {reason}")
+            runtime_records = self._runtime_records(runtime_provider, stage)
+            assert artifact is not None and artifact_digest is not None and stable_digest is not None
+            review_digest = _digest(review_state)
+            evidence_record = {
+                "stage": stage,
+                "attempt": attempt,
+                "session_id": review_state["session_id"],
+                "items": list(review_state["evidence"]),
+            }
+            blocked = review_state["verdict"] == "BLOCK"
+            self._finalize_reviewed_attempt(
+                run_id,
+                stage,
+                token,
+                artifact,
+                review_state,
+                review_attempt,
+                artifact_digest,
+                stable_digest,
+                review_digest,
+                prerequisites,
+                runtime_records,
+                evidence_record,
+                regeneration,
+            )
+            self._emit_event(
+                event_sink,
+                run_id,
+                stage,
+                attempt,
+                "blocked" if blocked else "passed",
+            )
+            if blocked:
+                raise StateError(f"Stage {stage} blocked by review")
+            return _copy_json(artifact)
 
-                self._record_attempt(
-                    state,
-                    stage,
-                    "passed",
-                    artifact=artifact,
-                    artifact_sha256=artifact_digest,
-                    review_sha256=review_digest,
-                    prerequisites=prerequisites,
+    @staticmethod
+    def _runtime_records(
+        provider: Callable[[], list[dict[str, Any]]] | None, stage: str
+    ) -> list[dict[str, Any]]:
+        if provider is None:
+            return []
+        try:
+            from .runtime_profile import project_call_records
+
+            value = provider()
+            return project_call_records(value, stage=stage)
+        except Exception:
+            return []
+
+    @staticmethod
+    def _emit_event(
+        sink: Callable[[dict[str, Any]], Any] | None,
+        run_id: str,
+        stage: str,
+        attempt: int,
+        status: str,
+    ) -> None:
+        if sink is None:
+            return
+        try:
+            from .events import make_event
+
+            sink(make_event(run_id, stage, attempt, status))
+        except Exception:
+            # Optional operational output must not change any stage gate.
+            return
+
+    def _begin_attempt(
+        self,
+        state: dict[str, Any],
+        stage: str,
+        token: str,
+        token_digest: str,
+        prerequisites: dict[str, str],
+    ) -> int:
+        record = state["stages"][stage]
+        attempt = record["attempts"] + 1
+        started_at_ms = int(time.time() * 1_000)
+        history = list(record["history"])
+        entry: dict[str, Any] = {
+            "attempt": attempt,
+            "status": "running",
+            "started_at_ms": started_at_ms,
+            "token_sha256": token_digest,
+            "prerequisites": prerequisites,
+        }
+        prior_block = self._latest_block_feedback(state, stage)
+        if prior_block is not None:
+            entry["prior_block"] = prior_block
+        history.append(entry)
+        state["checks"].pop(stage, None)
+        state["reviews"].pop(stage, None)
+        record.clear()
+        record.update(
+            {
+                "status": "running",
+                "attempts": attempt,
+                "history": history,
+                "active_lease": {
+                    "token": token,
+                    "token_sha256": token_digest,
+                    "owner_pid": os.getpid(),
+                    "started_at_ms": started_at_ms,
+                    "expires_at_ms": started_at_ms + _STAGE_LEASE_SECONDS * 1_000,
+                },
+            }
+        )
+        return attempt
+
+    @staticmethod
+    def _latest_block_feedback(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
+        record = state.get("stages", {}).get(stage)
+        history = record.get("history") if isinstance(record, dict) else None
+        if not isinstance(history, list):
+            return None
+        latest = history[-1] if history and isinstance(history[-1], dict) else None
+        review = state.get("reviews", {}).get(stage)
+        if (
+            isinstance(latest, dict)
+            and latest.get("status") == "blocked"
+            and isinstance(review, dict)
+            and review.get("verdict") == "BLOCK"
+            and latest.get("review_sha256") == _digest(review)
+        ):
+            feedback = review.get("feedback_ids", [])
+            failed_ids = [
+                item.get("id")
+                for item in review.get("checks", [])
+                if isinstance(item, dict)
+                and item.get("passed") is False
+                and isinstance(item.get("id"), str)
+                and _REVIEW_CHECK_ID_RE.fullmatch(item["id"])
+            ][:10]
+            return {
+                "attempt": latest["attempt"],
+                "review_sha256": latest["review_sha256"],
+                "reason_code": review.get("reason_code", "other"),
+                "feedback_ids": (
+                    [
+                        item for item in failed_ids
+                    ]
+                    if review.get("reviewer_verdict") == "PASS"
+                    else list(feedback) if isinstance(feedback, list) else []
+                ),
+                "failed_check_ids": [
+                    item for item in failed_ids
+                ],
+                "feedback_status": review.get("feedback_status", "unidentified" if not feedback else "identified"),
+                "feedback_evidence": Store._feedback_evidence(
+                    review.get("feedback_registry", []),
+                    feedback if isinstance(feedback, list) else [],
+                ),
+            }
+        if isinstance(latest, dict) and latest.get("status") == "failed":
+            prior = latest.get("prior_block")
+            if isinstance(prior, dict):
+                return _copy_json(prior)
+        if isinstance(latest, dict) and latest.get("status") == "interrupted":
+            prior = latest.get("prior_block")
+            if isinstance(prior, dict):
+                return _copy_json(prior)
+        return None
+
+    @staticmethod
+    def _latest_block_artifact(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
+        blocked = Store._blocked_artifacts(state, stage)
+        return blocked[-1] if blocked else None
+
+    @staticmethod
+    def _feedback_evidence(registry: Any, feedback_ids: list[str]) -> list[dict[str, str]]:
+        if not isinstance(registry, list):
+            return []
+        by_id: dict[str, str] = {}
+        for item in sorted(
+            (entry for entry in registry if isinstance(entry, dict)),
+            key=lambda entry: (entry.get("id", ""), entry.get("provenance", "")),
+        ):
+            identifier = item.get("id")
+            provenance = item.get("provenance")
+            if (
+                isinstance(identifier, str)
+                and identifier in feedback_ids
+                and identifier not in by_id
+                and isinstance(provenance, str)
+                and provenance in _FEEDBACK_PROVENANCE_CODES
+            ):
+                by_id[identifier] = provenance
+        return [
+            {"id": identifier, "provenance": by_id[identifier]}
+            for identifier in feedback_ids
+            if identifier in by_id
+        ][: _MAX_REVIEW_IDS]
+
+    @staticmethod
+    def _blocked_artifacts(state: dict[str, Any], stage: str) -> list[dict[str, Any]]:
+        record = state.get("stages", {}).get(stage)
+        history = record.get("history") if isinstance(record, dict) else None
+        if not isinstance(history, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for entry in reversed(history):
+            if not isinstance(entry, dict) or entry.get("status") != "blocked":
+                continue
+            artifact_digest = entry.get("artifact_sha256")
+            review_digest = entry.get("review_sha256")
+            if not isinstance(artifact_digest, str) or not isinstance(review_digest, str):
+                continue
+            feedback = entry.get("feedback_ids", [])
+            failed = entry.get("failed_check_ids", [])
+            if entry.get("reviewer_verdict") == "PASS":
+                feedback = failed
+            result.append({
+                "attempt": entry["attempt"],
+                "artifact_sha256": artifact_digest,
+                "artifact_stable_sha256": entry.get("artifact_stable_sha256"),
+                "review_sha256": review_digest,
+                "reason_code": entry.get("reason_code", "other"),
+                "feedback_ids": list(feedback) if isinstance(feedback, list) else [],
+                "failed_check_ids": list(failed) if isinstance(failed, list) else [],
+            })
+        result.reverse()
+        return result
+
+    def _record_candidate_identity(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        artifact_digest: str,
+        stable_digest: str,
+        regeneration: dict[str, Any] | None,
+    ) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                _record, entry, _lease = self._owned_attempt(state, stage, token)
+                entry["candidate_artifact_sha256"] = artifact_digest
+                entry["candidate_stable_sha256"] = stable_digest
+                if regeneration is not None:
+                    entry["regeneration"] = regeneration
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def _renew_attempt(self, run_id: str, stage: str, token: str) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                record = state["stages"].get(stage)
+                lease = record.get("active_lease") if isinstance(record, dict) else None
+                if (
+                    not isinstance(lease, dict)
+                    or record.get("status") != "running"
+                    or lease.get("token") != token
+                ):
+                    raise StateError("Stage ownership lease was lost")
+                lease["expires_at_ms"] = int(time.time() * 1_000) + _STAGE_LEASE_SECONDS * 1_000
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def _mark_interrupted(self, state: dict[str, Any], stage: str, cause_code: str) -> None:
+        record = state["stages"][stage]
+        lease = record.get("active_lease")
+        history = record.get("history")
+        if not isinstance(lease, dict) or not isinstance(history, list) or not history:
+            raise StateError("Active stage lease is incomplete")
+        entry = history[-1]
+        if (
+            not isinstance(entry, dict)
+            or entry.get("status") != "running"
+            or entry.get("token_sha256") != lease.get("token_sha256")
+        ):
+            raise StateError("Active stage lease does not match its attempt")
+        entry.pop("token_sha256", None)
+        entry["status"] = "interrupted"
+        entry["finished_at_ms"] = int(time.time() * 1_000)
+        entry["cause_code"] = cause_code
+        record.pop("active_lease", None)
+        record["status"] = "interrupted"
+        record["cause"] = {
+            "type": "ProcessInterrupted",
+            "message": "The prior stage process ended before saving a result",
+        }
+        entry["cause"] = _copy_json(record["cause"])
+
+    def _finalize_failed_attempt(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        exc: BaseException,
+        runtime_records: list[dict[str, Any]],
+        *,
+        interrupted: bool,
+        artifact_digest: str | None = None,
+        stable_digest: str | None = None,
+        regeneration: dict[str, Any] | None = None,
+    ) -> str | None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                record, entry, lease = self._owned_attempt(state, stage, token)
+                status = "interrupted" if interrupted else "failed"
+                entry.pop("token_sha256", None)
+                entry["status"] = status
+                entry["finished_at_ms"] = int(time.time() * 1_000)
+                cause = (
+                    {
+                        "type": type(exc).__name__,
+                        "message": "Stage execution was interrupted",
+                    }
+                    if interrupted
+                    else _cause(exc)
                 )
+                entry["cause"] = cause
+                if interrupted:
+                    entry["cause_code"] = (
+                        "keyboard_interrupt" if isinstance(exc, KeyboardInterrupt) else "system_exit"
+                    )
+                    failure_class = None
+                else:
+                    failure_class = _failure_class(exc)
+                    entry["failure_class"] = failure_class
+                    refs = _failure_reference_ids(exc, failure_class)
+                    if refs is not None:
+                        entry["reference_ids"] = refs
+                if runtime_records:
+                    entry["runtime"] = runtime_records
+                candidate_digest = artifact_digest or getattr(exc, "factory_artifact_sha256", None)
+                candidate_stable = stable_digest or getattr(
+                    exc, "factory_stable_artifact_sha256", None
+                )
+                if isinstance(candidate_digest, str) and _SHA256_RE.fullmatch(candidate_digest):
+                    entry["candidate_artifact_sha256"] = candidate_digest
+                if isinstance(candidate_stable, str) and _SHA256_RE.fullmatch(candidate_stable):
+                    entry["candidate_stable_sha256"] = candidate_stable
+                if regeneration is not None:
+                    entry["regeneration"] = regeneration
+                record.pop("active_lease", None)
+                record["status"] = status
+                record["cause"] = cause
+                state["checks"].pop(stage, None)
+                state["reviews"].pop(stage, None)
+                self._write_state(db, state)
+                db.commit()
+                return failure_class
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    @staticmethod
+    def _owned_attempt(
+        state: dict[str, Any], stage: str, token: str
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        record = state["stages"].get(stage)
+        lease = record.get("active_lease") if isinstance(record, dict) else None
+        history = record.get("history") if isinstance(record, dict) else None
+        token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        if (
+            not isinstance(record, dict)
+            or record.get("status") != "running"
+            or not isinstance(lease, dict)
+            or lease.get("token") != token
+            or lease.get("token_sha256") != token_digest
+            or not isinstance(history, list)
+            or not history
+            or not isinstance(history[-1], dict)
+            or history[-1].get("status") != "running"
+            or history[-1].get("token_sha256") != token_digest
+        ):
+            raise StateError("Stage ownership lease was lost")
+        return record, history[-1], lease
+
+    def _finalize_reviewed_attempt(
+        self,
+        run_id: str,
+        stage: str,
+        token: str,
+        artifact: dict[str, Any],
+        review_state: dict[str, Any],
+        review_attempt: dict[str, Any] | None,
+        artifact_digest: str,
+        stable_digest: str,
+        review_digest: str,
+        prerequisites: dict[str, str],
+        runtime_records: list[dict[str, Any]],
+        evidence_record: dict[str, Any],
+        regeneration: dict[str, Any] | None,
+    ) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                record, entry, _lease = self._owned_attempt(state, stage, token)
+                blocked = review_state["verdict"] == "BLOCK"
+                checkpoint_value = entry.get("graph_recheck_pending")
+                audit_value = review_state.get("graph_recheck")
+                outstanding = _graph_recheck_history_pending(state)
+                if stage == "graph":
+                    if checkpoint_value is None:
+                        if audit_value is not None or outstanding is not None:
+                            raise StateError(
+                                "A pending graph recheck must be rebound before final review"
+                            )
+                    else:
+                        checkpoint = _graph_recheck_pending_record(
+                            checkpoint_value,
+                            run_id=run_id,
+                            attempt=entry["attempt"],
+                            candidate_digest=artifact_digest,
+                        )
+                        if audit_value is None:
+                            raise StateError("Graph recheck final review is missing its audit")
+                        audit = _graph_recheck_audit_record(audit_value, review_state)
+                        registry = _feedback_registry_record(
+                            review_state.get("feedback_registry"), "graph"
+                        )
+                        if (
+                            audit["ids"] != checkpoint["ids"]
+                            or audit["excluded_session_sha256"]
+                            != checkpoint["excluded_session_sha256"]
+                            or _digest(registry) != checkpoint["registry_sha256"]
+                            or outstanding != checkpoint
+                        ):
+                            raise StateError(
+                                "Graph recheck final review differs from its checkpoint"
+                            )
+                elif checkpoint_value is not None or audit_value is not None:
+                    raise StateError("Graph recheck metadata cannot be saved on this stage")
+                entry.pop("token_sha256", None)
+                entry["status"] = "blocked" if blocked else "passed"
+                entry["finished_at_ms"] = int(time.time() * 1_000)
+                entry["artifact_sha256"] = artifact_digest
+                entry["artifact_stable_sha256"] = stable_digest
+                entry["review_sha256"] = review_digest
+                entry["prerequisites"] = prerequisites
+                entry.pop("candidate_artifact_sha256", None)
+                entry.pop("candidate_stable_sha256", None)
+                if regeneration is not None:
+                    entry["regeneration"] = regeneration
+                if blocked:
+                    entry["cause"] = {
+                        "type": "ReviewBlocked",
+                        "message": "Independent review or deterministic gate blocked this stage",
+                    }
+                    if stage == "spec":
+                        requirements_artifact = (
+                            state.get("stages", {}).get("requirements", {}).get("artifact")
+                            if isinstance(state.get("stages", {}).get("requirements"), dict)
+                            else None
+                        )
+                        projection = _build_blocked_spec_mapping_projection(
+                            artifact,
+                            requirements_artifact,
+                            review_state.get("checks"),
+                            attempt=entry["attempt"],
+                            artifact_digest=artifact_digest,
+                        )
+                        if projection is not None:
+                            entry["spec_mapping_projection"] = projection
+                if review_attempt is not None:
+                    entry.update(_copy_json(review_attempt))
+                if runtime_records:
+                    entry["runtime"] = runtime_records
+                record.pop("active_lease", None)
+                record["status"] = "blocked" if blocked else "passed"
                 state["checks"][stage] = _copy_json(review_state.get("checks", []))
                 state["reviews"][stage] = review_state
+                if blocked:
+                    record["cause"] = entry["cause"]
+                else:
+                    record.pop("cause", None)
+                    record.update(
+                        {
+                            "artifact": artifact,
+                            "artifact_sha256": artifact_digest,
+                            "review_sha256": review_digest,
+                            "prerequisites": prerequisites,
+                        }
+                    )
+                    if stage == "requirements":
+                        state.pop("clarification", None)
                 state["evidence"].append(evidence_record)
                 self._write_state(db, state)
                 db.commit()
-                return _copy_json(artifact)
             except Exception:
                 if db.in_transaction:
                     db.rollback()
@@ -327,11 +2861,40 @@ class Store:
             raise StateError(f"Cannot resolve run directory: {exc}") from exc
         return run_dir
 
-    def _connect(self, run_id: str) -> sqlite3.Connection:
+    @staticmethod
+    def _check_self_host_scope(
+        state: dict[str, Any], supplied: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Check an immutable persisted scope before any operation can reuse it."""
+        if state["schema_version"] == _SCHEMA_VERSION:
+            if supplied is not None:
+                raise StateError("Cannot add a self-host scope to an existing v1 run")
+            return None
+        if supplied is None:
+            raise StateError("Self-host scope must be supplied for this run")
+        try:
+            expected = _self_host.validate_record(state["self_host_scope"])
+            actual = _self_host.validate_record(supplied)
+        except _self_host.SelfHostError as exc:
+            raise StateError(str(exc)) from exc
+        if actual != expected:
+            raise StateError("Self-host scope is immutable for this run")
+        return expected
+
+    def _connect(self, run_id: str, *, read_only: bool = False) -> sqlite3.Connection:
         run_dir = self.run_dir(run_id)
         db_path = run_dir / _DB_NAME
         try:
-            db = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_MS / 1_000)
+            if read_only:
+                # mode=ro prevents a vanished database from being recreated by
+                # a read-only receipt/status lookup after the path check.
+                db = sqlite3.connect(
+                    f"{db_path.as_uri()}?mode=ro",
+                    timeout=_BUSY_TIMEOUT_MS / 1_000,
+                    uri=True,
+                )
+            else:
+                db = sqlite3.connect(db_path, timeout=_BUSY_TIMEOUT_MS / 1_000)
             db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
             return db
         except sqlite3.Error as exc:
@@ -388,6 +2951,14 @@ class Store:
         checks = result.get("checks", [])
         if not isinstance(checks, list):
             raise StateError("Review checks must be a list")
+        failed_checks = []
+        for item in checks:
+            if not isinstance(item, dict) or type(item.get("passed")) is not bool:
+                raise StateError("Review check verdicts must be booleans")
+            if item["passed"] is False:
+                failed_checks.append(item)
+        if verdict == "PASS" and failed_checks:
+            raise StateError("A review with failed deterministic checks cannot PASS")
         if not isinstance(result.get("evidence"), list):
             raise StateError("Review evidence must be a list")
         agent = artifact.get("agent")
@@ -395,10 +2966,17 @@ class Store:
             worker_session = _nonempty_text(agent["session_id"], "artifact agent session_id")
             if worker_session == session_id:
                 raise StateError("Worker and reviewer session IDs must differ")
+        _learned_prefetch_audit(result)
         _json_bytes(result)
         return result
 
-    def _validate_state(self, state: dict[str, Any], expected_run_id: str) -> None:
+    def _validate_state(
+        self,
+        state: dict[str, Any],
+        expected_run_id: str,
+        *,
+        allow_legacy_status_scope: bool = False,
+    ) -> None:
         required = {
             "schema_version",
             "run_id",
@@ -410,16 +2988,119 @@ class Store:
             "reviews",
             "evidence",
         }
+        version = state.get("schema_version")
+        if type(version) is not int or version not in {
+            _SCHEMA_VERSION,
+            _SELF_HOST_SCHEMA_VERSION,
+        }:
+            raise StateError("Unsupported run state schema version")
+        if version == _SELF_HOST_SCHEMA_VERSION:
+            required.add("self_host_scope")
+        if "recovery" in state:
+            required.add("recovery")
+        if "clarification" in state:
+            required.add("clarification")
+            self._validate_clarification_state(state, expected_run_id)
+        if "risk_approvals" in state:
+            required.add("risk_approvals")
+        approval_keys = {"approval_requirements", "operator_approvals"}
+        present_approval_keys = approval_keys.intersection(state)
+        if present_approval_keys and present_approval_keys != approval_keys:
+            raise StateError("Operator approval state is incomplete")
+        if present_approval_keys:
+            required.update(approval_keys)
         if set(state) != required:
             raise StateError("Run state schema is invalid")
-        if (
-            isinstance(state["schema_version"], bool)
-            or state["schema_version"] != _SCHEMA_VERSION
-        ):
-            raise StateError("Unsupported run state schema version")
+        if present_approval_keys:
+            requirements = state["approval_requirements"]
+            approvals = state["operator_approvals"]
+            if (
+                not isinstance(requirements, list)
+                or len(requirements) > len(STAGES)
+                or any(not isinstance(item, str) or item not in STAGES for item in requirements)
+                or requirements != sorted(set(requirements), key=STAGES.index)
+                or not isinstance(approvals, dict)
+                or not set(approvals).issubset(requirements)
+            ):
+                raise StateError("Operator approval requirements are invalid")
+            for stage, approval in approvals.items():
+                if (
+                    not isinstance(approval, dict)
+                    or set(approval) != {
+                        "stage", "artifact_sha256", "review_sha256", "prerequisites", "approved_at_ms"
+                    }
+                    or approval.get("stage") != stage
+                    or not isinstance(approval.get("prerequisites"), dict)
+                ):
+                    raise StateError("Operator approval record is invalid")
+                self._validate_digest(approval.get("artifact_sha256"), stage)
+                self._validate_digest(approval.get("review_sha256"), stage)
+                self._validate_attempt_time(approval.get("approved_at_ms"), stage)
+                prereq = approval["prerequisites"]
+                if list(prereq) != list(STAGES[: STAGES.index(stage)]):
+                    raise StateError("Operator approval prerequisite chain is invalid")
+                for digest in prereq.values():
+                    self._validate_digest(digest, stage)
+        if "risk_approvals" in state:
+            risk_approvals = state["risk_approvals"]
+            if (
+                not isinstance(risk_approvals, dict)
+                or not set(risk_approvals).issubset({"implement"})
+            ):
+                raise StateError("Change-risk approval state is invalid")
+            for stage, approval in risk_approvals.items():
+                if (
+                    not isinstance(approval, dict)
+                    or set(approval) != {
+                        "stage",
+                        "artifact_sha256",
+                        "review_sha256",
+                        "prerequisites",
+                        "change_risk_sha256",
+                        "rollback_plan_sha256",
+                        "approved_at_ms",
+                    }
+                    or stage != "implement"
+                    or approval.get("stage") != stage
+                    or not isinstance(approval.get("prerequisites"), dict)
+                ):
+                    raise StateError("Change-risk approval record is invalid")
+                for field in (
+                    "artifact_sha256",
+                    "review_sha256",
+                    "change_risk_sha256",
+                    "rollback_plan_sha256",
+                ):
+                    self._validate_digest(approval.get(field), stage)
+                self._validate_attempt_time(approval.get("approved_at_ms"), stage)
+                prereq = approval["prerequisites"]
+                if list(prereq) != list(STAGES[: STAGES.index(stage)]):
+                    raise StateError("Change-risk approval prerequisite chain is invalid")
+                for digest in prereq.values():
+                    self._validate_digest(digest, stage)
+        if "recovery" in state:
+            recovery = _recovery_record(state["recovery"])
+            if recovery != state["recovery"] or recovery["from_run"] == expected_run_id:
+                raise StateError("Recovery provenance is not normalized or is self-referential")
         if state["run_id"] != expected_run_id:
             raise StateError("Run state ID does not match its directory")
         _revision(state["revision"])
+        if version == _SELF_HOST_SCHEMA_VERSION:
+            try:
+                scope = _self_host.validate_record(state["self_host_scope"])
+            except _self_host.SelfHostError as exc:
+                if not allow_legacy_status_scope:
+                    raise StateError(str(exc)) from exc
+                try:
+                    scope = _self_host.validate_legacy_record_for_status(
+                        state["self_host_scope"]
+                    )
+                except _self_host.SelfHostError as legacy_exc:
+                    raise StateError(str(legacy_exc)) from legacy_exc
+            if scope != state["self_host_scope"]:
+                raise StateError("Self-host scope is not normalized")
+            if scope["base_revision"] != state["revision"]:
+                raise StateError("Self-host scope base does not match the run revision")
         issue = state["issue"]
         if issue is None:
             if state["issue_sha256"] is not None:
@@ -430,6 +3111,19 @@ class Store:
                 raise StateError("Issue binding is not normalized")
             if state["issue_sha256"] != _digest(issue):
                 raise StateError("Issue binding digest is invalid")
+            if version == _SELF_HOST_SCHEMA_VERSION:
+                try:
+                    approved_issue_ref = _self_host.issue_reference(issue)
+                    approved_issue_sha256 = _self_host.issue_digest(
+                        issue, state["revision"]
+                    )
+                except _self_host.SelfHostError as exc:
+                    raise StateError(str(exc)) from exc
+                if (
+                    approved_issue_ref != scope["issue"]
+                    or approved_issue_sha256 != scope["issue_sha256"]
+                ):
+                    raise StateError("Bound issue content differs from the self-host grant")
 
         stages = state["stages"]
         if not isinstance(stages, dict) or set(stages) != set(STAGES):
@@ -455,6 +3149,8 @@ class Store:
                 "passed",
                 "failed",
                 "blocked",
+                "interrupted",
+                "running",
             }:
                 raise StateError(f"Invalid status for stage {stage}")
             if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
@@ -468,34 +3164,186 @@ class Store:
                     or isinstance(entry.get("attempt"), bool)
                     or entry.get("attempt") != number
                     or not isinstance(entry.get("status"), str)
-                    or entry.get("status") not in {"passed", "failed", "blocked"}
+                    or entry.get("status") not in {
+                        "passed",
+                        "failed",
+                        "blocked",
+                        "interrupted",
+                        "running",
+                    }
                 ):
                     raise StateError(f"Invalid attempt history for stage {stage}")
-                if entry["status"] in {"failed", "blocked"}:
+                if entry["status"] in {"failed", "blocked", "interrupted"}:
                     self._validate_cause(entry.get("cause"), stage)
                 if entry["status"] in {"passed", "blocked"}:
                     self._validate_digest(entry.get("artifact_sha256"), stage)
                     self._validate_digest(entry.get("review_sha256"), stage)
+                    if "artifact_stable_sha256" in entry:
+                        self._validate_digest(entry.get("artifact_stable_sha256"), stage)
                     if not isinstance(entry.get("prerequisites"), dict):
                         raise StateError(f"Invalid prerequisite history for stage {stage}")
-                allowed_history_keys = {
-                    "failed": {"attempt", "status", "cause"},
-                    "blocked": {
-                        "attempt",
-                        "status",
-                        "cause",
-                        "artifact_sha256",
-                        "review_sha256",
-                        "prerequisites",
-                    },
-                    "passed": {
-                        "attempt",
-                        "status",
-                        "artifact_sha256",
-                        "review_sha256",
-                        "prerequisites",
-                    },
-                }[entry["status"]]
+                has_review_history = _validate_review_history(entry, stage)
+                if entry["status"] == "failed" and has_review_history:
+                    raise StateError(f"Failed attempt unexpectedly has a review for stage {stage}")
+                if entry["status"] == "running":
+                    if number != len(history):
+                        raise StateError(f"Only the latest attempt may be running for stage {stage}")
+                    self._validate_attempt_time(entry.get("started_at_ms"), stage)
+                    self._validate_digest(entry.get("token_sha256"), stage)
+                    if not isinstance(entry.get("prerequisites"), dict):
+                        raise StateError(f"Running attempt prerequisites are invalid for stage {stage}")
+                for digest_key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
+                    if digest_key in entry:
+                        self._validate_digest(entry[digest_key], stage)
+                if entry["status"] in {"failed", "blocked", "passed", "interrupted"} and (
+                    "started_at_ms" in entry or "finished_at_ms" in entry
+                ):
+                    self._validate_attempt_time(entry.get("started_at_ms"), stage)
+                    self._validate_attempt_time(entry.get("finished_at_ms"), stage)
+                    if entry["finished_at_ms"] < entry["started_at_ms"]:
+                        raise StateError(f"Attempt times are inconsistent for stage {stage}")
+                if entry["status"] in {"blocked", "passed"} and "started_at_ms" in entry:
+                    if "artifact_stable_sha256" not in entry:
+                        raise StateError(f"Stable artifact digest is missing for stage {stage}")
+                if ("candidate_artifact_sha256" in entry) != ("candidate_stable_sha256" in entry):
+                    raise StateError(f"Candidate artifact digests are incomplete for stage {stage}")
+                if "graph_recheck_pending" in entry:
+                    if stage != "graph":
+                        raise StateError("Graph recheck checkpoint is attached to a non-graph stage")
+                    candidate_digest = (
+                        entry.get("artifact_sha256")
+                        if entry["status"] in {"passed", "blocked"}
+                        else entry.get("candidate_artifact_sha256")
+                    )
+                    normalized_checkpoint = _graph_recheck_pending_record(
+                        entry["graph_recheck_pending"],
+                        run_id=expected_run_id,
+                        attempt=number,
+                        candidate_digest=candidate_digest,
+                    )
+                    if normalized_checkpoint != entry["graph_recheck_pending"]:
+                        raise StateError("Graph recheck checkpoint is not normalized")
+                    if entry["status"] in {"passed", "blocked"} and "graph_recheck" not in entry:
+                        raise StateError("Resolved graph checkpoint is missing its audit")
+                    if entry["status"] not in {
+                        "running", "failed", "interrupted", "passed", "blocked"
+                    }:
+                        raise StateError("Graph recheck checkpoint has an invalid attempt status")
+                if "graph_recheck" in entry:
+                    if stage != "graph" or entry["status"] not in {"passed", "blocked"}:
+                        raise StateError("Graph recheck audit is attached to an invalid attempt")
+                    normalized_audit = _graph_recheck_audit_record(entry["graph_recheck"])
+                    if normalized_audit != entry["graph_recheck"]:
+                        raise StateError("Graph recheck audit is not normalized")
+                if entry["status"] == "interrupted" and entry.get("cause_code") not in {
+                    "orphaned_process",
+                    "keyboard_interrupt",
+                    "system_exit",
+                }:
+                    raise StateError(f"Invalid interruption reason for stage {stage}")
+                if "failure_class" in entry and (
+                    entry["status"] != "failed"
+                    or not isinstance(entry["failure_class"], str)
+                    or entry["failure_class"] not in FAILURE_CLASS_CODES
+                ):
+                    raise StateError(f"Invalid failure classification for stage {stage}")
+                if "reference_ids" in entry:
+                    references = entry["reference_ids"]
+                    if (
+                        entry["status"] != "failed"
+                        or entry.get("failure_class") not in DETERMINISTIC_REFUSAL_CODES
+                        or not isinstance(references, list)
+                        or not references
+                        or len(references) > MAX_FAILURE_REFERENCE_IDS
+                        or _bounded_failure_reference_ids(references) != references
+                    ):
+                        raise StateError(f"Invalid deterministic refusal references for stage {stage}")
+                status = entry["status"]
+                if status == "failed" and "started_at_ms" not in entry:
+                    allowed_history_keys = (
+                        {"attempt", "status", "cause", "failure_class"}
+                        if "failure_class" in entry
+                        else {"attempt", "status", "cause"}
+                    )
+                elif status == "running":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "token_sha256", "prerequisites"
+                    }
+                elif status == "interrupted":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms", "cause_code",
+                        "cause", "prerequisites"
+                    }
+                elif status == "failed":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms", "prerequisites",
+                        "cause", "failure_class"
+                    }
+                elif status in {"blocked", "passed"} and "started_at_ms" not in entry:
+                    allowed_history_keys = (
+                        {
+                            "attempt", "status", "cause", "artifact_sha256", "review_sha256",
+                            "prerequisites"
+                        }
+                        if status == "blocked"
+                        else {
+                            "attempt", "status", "artifact_sha256", "review_sha256", "prerequisites"
+                        }
+                    )
+                elif status == "blocked":
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms", "cause",
+                        "artifact_sha256", "review_sha256", "prerequisites"
+                    }
+                else:
+                    allowed_history_keys = {
+                        "attempt", "status", "started_at_ms", "finished_at_ms",
+                        "artifact_sha256", "review_sha256", "prerequisites"
+                    }
+                if "reference_ids" in entry:
+                    allowed_history_keys.add("reference_ids")
+                for key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
+                    if key in entry:
+                        allowed_history_keys.add(key)
+                if "artifact_stable_sha256" in entry:
+                    allowed_history_keys.add("artifact_stable_sha256")
+                if "graph_recheck_pending" in entry:
+                    allowed_history_keys.add("graph_recheck_pending")
+                if "graph_recheck" in entry:
+                    allowed_history_keys.add("graph_recheck")
+                if has_review_history:
+                    allowed_history_keys.update(_REVIEW_HISTORY_FIELDS)
+                    allowed_history_keys.update(
+                        _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(entry)
+                    )
+                if "prior_block" in entry:
+                    self._validate_prior_block(state, stage, number, entry["prior_block"])
+                    allowed_history_keys.add("prior_block")
+                if "regeneration" in entry:
+                    self._validate_regeneration(state, stage, number, entry, entry["regeneration"])
+                    allowed_history_keys.add("regeneration")
+                if "cause_code" in entry and status != "interrupted":
+                    raise StateError(f"Unexpected interruption reason for stage {stage}")
+                if "regeneration" in entry:
+                    self._validate_regeneration(state, stage, number, entry, entry["regeneration"])
+                    allowed_history_keys.add("regeneration")
+                if "runtime" in entry:
+                    self._validate_runtime_history(entry["runtime"], stage)
+                    allowed_history_keys.add("runtime")
+                if "spec_mapping_projection" in entry:
+                    if stage != "spec" or status != "blocked":
+                        raise StateError(
+                            "Specification mapping projection is only valid on a blocked spec attempt"
+                        )
+                    requirements_artifact = (
+                        stages["requirements"].get("artifact")
+                        if isinstance(stages.get("requirements"), dict)
+                        else None
+                    )
+                    _validate_blocked_spec_mapping_projection(
+                        entry, entry["spec_mapping_projection"], requirements_artifact
+                    )
+                    allowed_history_keys.add("spec_mapping_projection")
                 if set(entry) != allowed_history_keys:
                     raise StateError(f"Invalid attempt history schema for stage {stage}")
             if status == "pending":
@@ -503,6 +3351,28 @@ class Store:
                     raise StateError(f"Invalid pending state for stage {stage}")
             elif not attempts or history[-1]["status"] != status:
                 raise StateError(f"Invalid latest attempt for stage {stage}")
+            if status == "running":
+                if set(record) != {"status", "attempts", "history", "active_lease"}:
+                    raise StateError(f"Invalid running state schema for stage {stage}")
+                lease = record.get("active_lease")
+                if (
+                    not isinstance(lease, dict)
+                    or set(lease) != {
+                        "token", "token_sha256", "owner_pid", "started_at_ms", "expires_at_ms"
+                    }
+                    or not isinstance(lease.get("token"), str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", lease["token"])
+                    or lease.get("token_sha256")
+                    != hashlib.sha256(lease["token"].encode("ascii")).hexdigest()
+                    or type(lease.get("owner_pid")) is not int
+                    or lease["owner_pid"] < 1
+                    or lease.get("token_sha256") != history[-1].get("token_sha256")
+                ):
+                    raise StateError(f"Invalid active lease for stage {stage}")
+                self._validate_attempt_time(lease.get("started_at_ms"), stage)
+                self._validate_attempt_time(lease.get("expires_at_ms"), stage)
+                if lease["started_at_ms"] != history[-1].get("started_at_ms"):
+                    raise StateError(f"Active lease start time differs for stage {stage}")
             if status == "passed":
                 passed_keys = {
                     "status",
@@ -515,8 +3385,8 @@ class Store:
                 }
                 if set(record) != passed_keys:
                     raise StateError(f"Invalid passed state schema for stage {stage}")
-                self._verify_passed_stage(state, stage, index)
-            elif status in {"failed", "blocked"}:
+                self._verify_passed_stage(state, stage, index, enforce_approval=False)
+            elif status in {"failed", "blocked", "interrupted"}:
                 if set(record) != {"status", "attempts", "history", "cause"}:
                     raise StateError(f"Invalid failed state schema for stage {stage}")
                 self._validate_cause(record.get("cause"), stage)
@@ -533,8 +3403,84 @@ class Store:
                     raise StateError(f"Saved checks are inconsistent for stage {stage}")
                 if _digest(review) != history[-1]["review_sha256"]:
                     raise StateError(f"Latest review digest is inconsistent for stage {stage}")
+                if review.get("graph_recheck") != history[-1].get("graph_recheck"):
+                    raise StateError("Graph recheck audit differs between review and attempt history")
+                if "graph_recheck" in review:
+                    checkpoint = _graph_recheck_pending_record(
+                        history[-1].get("graph_recheck_pending"),
+                        run_id=expected_run_id,
+                        attempt=history[-1]["attempt"],
+                        candidate_digest=history[-1].get("artifact_sha256"),
+                    )
+                    registry = _feedback_registry_record(
+                        review.get("feedback_registry"), "graph"
+                    )
+                    if _digest(registry) != checkpoint["registry_sha256"]:
+                        raise StateError("Final graph recheck uses a different feedback registry")
+                prefetch_audit = _learned_prefetch_audit(review)
+                if prefetch_audit is not None:
+                    if (
+                        stage != "analyze"
+                        or prefetch_audit["run_id"] != state["run_id"]
+                        or prefetch_audit["attempt"] != history[-1]["attempt"]
+                        or prefetch_audit["pinned_revision"] != state["revision"]
+                    ):
+                        raise StateError("Learned prefetch audit is not bound to this attempt")
+                    analysis = record.get("artifact")
+                    metadata = {
+                        item.get("path"): item
+                        for item in analysis.get("files", [])
+                        if isinstance(item, dict)
+                    } if isinstance(analysis, dict) and isinstance(analysis.get("files"), list) else None
+                    artifact_digest = history[-1].get("artifact_sha256")
+                    audit_sources = [
+                        prefetch_audit["original_evidence"],
+                        *prefetch_audit["omitted_metadata_evidence"],
+                    ]
+                    for source in audit_sources:
+                        pinned = metadata.get(source["path"]) if metadata is not None else None
+                        if (
+                            (metadata is not None and (
+                                not isinstance(pinned, dict)
+                                or any(pinned.get(key) != source[key] for key in ("path", "blob", "size"))
+                            ))
+                            or not isinstance(artifact_digest, str)
+                            or not _SHA256_RE.fullmatch(artifact_digest)
+                            or source["id"]
+                            != "ev-"
+                            + _digest(
+                                {
+                                    "run_id": state["run_id"],
+                                    "artifact_sha256": artifact_digest,
+                                    "attempt": prefetch_audit["attempt"],
+                                    "path": source["path"],
+                                    "blob": source["blob"],
+                                }
+                            )[:56]
+                        ):
+                            raise StateError("Learned prefetch audit source is not pinned to the artifact")
+                    marker = _PREFETCH_AUDIT_PREFIX + _json_text(prefetch_audit, sort_keys=True)
+                    matching_evidence = [
+                        entry
+                        for entry in state["evidence"]
+                        if isinstance(entry, dict)
+                        and entry.get("stage") == "analyze"
+                        and entry.get("attempt") == prefetch_audit["attempt"]
+                    ]
+                    if (
+                        len(matching_evidence) != 1
+                        or matching_evidence[0].get("items", []).count(marker) != 1
+                    ):
+                        raise StateError("Learned prefetch audit is missing from the state evidence chain")
+                expected_history = _review_attempt_record(review, stage)
+                if expected_history is not None:
+                    if any(history[-1].get(key) != value for key, value in expected_history.items()):
+                        raise StateError(f"Latest review attempt history is inconsistent for stage {stage}")
+                elif _REVIEW_HISTORY_FIELDS.intersection(history[-1]):
+                    raise StateError(f"Unexpected review attempt history for stage {stage}")
             elif stage in state["reviews"]:
                 raise StateError(f"Unexpected review for stage {stage}")
+        _graph_recheck_history_pending(state)
         for entry in state["evidence"]:
             if not isinstance(entry, dict) or entry.get("stage") not in STAGES:
                 raise StateError("Invalid run evidence record")
@@ -559,7 +3505,12 @@ class Store:
         return prerequisites
 
     def _verify_passed_stage(
-        self, state: dict[str, Any], stage: str, index: int | None = None
+        self,
+        state: dict[str, Any],
+        stage: str,
+        index: int | None = None,
+        *,
+        enforce_approval: bool = True,
     ) -> None:
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
@@ -588,6 +3539,9 @@ class Store:
             prior = state["stages"][prior_stage]
             if prior.get("status") != "passed":
                 raise StateError(f"Stage {prior_stage} must pass before {stage}")
+            self._verify_passed_stage(
+                state, prior_stage, enforce_approval=enforce_approval
+            )
             expected[prior_stage] = prior.get("artifact_sha256")
         if record.get("prerequisites") != expected:
             raise StateError(f"Prerequisite digests are invalid for stage {stage}")
@@ -598,6 +3552,22 @@ class Store:
             or latest.get("prerequisites") != expected
         ):
             raise StateError(f"Passed attempt history is inconsistent for stage {stage}")
+        if latest.get("artifact_stable_sha256") is not None and latest.get(
+            "artifact_stable_sha256"
+        ) != _stable_artifact_digest(artifact):
+            raise StateError(f"Stable artifact digest is invalid for stage {stage}")
+        if enforce_approval:
+            approval_status = self.operator_approval_status(state, stage)
+            if approval_status != "not_required" and approval_status != "approved":
+                raise StateError(
+                    f"Stage {stage} requires current operator approval ({approval_status})"
+                )
+            if stage == "implement":
+                risk_status = self.risk_approval_status(state)
+                if risk_status not in {"not_required", "approved"}:
+                    raise StateError(
+                        f"Stage implement requires current change-risk approval ({risk_status})"
+                    )
 
     @staticmethod
     def _validate_digest(value: Any, stage: str) -> None:
@@ -616,10 +3586,168 @@ class Store:
         ):
             raise StateError(f"Invalid failure cause for stage {stage}")
 
+    @staticmethod
+    def _validate_attempt_time(value: Any, stage: str) -> None:
+        if type(value) is not int or not 1_500_000_000_000 <= value <= 9_999_999_999_999:
+            raise StateError(f"Invalid attempt timestamp for stage {stage}")
+
+    def _validate_prior_block(
+        self,
+        state: dict[str, Any],
+        stage: str,
+        attempt: int,
+        value: Any,
+    ) -> None:
+        expected_keys = {
+            "attempt",
+            "review_sha256",
+            "reason_code",
+            "feedback_ids",
+            "failed_check_ids",
+            "feedback_status",
+            "feedback_evidence",
+        }
+        if not isinstance(value, dict) or set(value) != expected_keys:
+            raise StateError(f"Invalid preserved BLOCK evidence for stage {stage}")
+        source_attempt = value.get("attempt")
+        if (
+            type(source_attempt) is not int
+            or source_attempt < 1
+            or source_attempt >= attempt
+        ):
+            raise StateError(f"Preserved BLOCK attempt is invalid for stage {stage}")
+        self._validate_digest(value.get("review_sha256"), stage)
+        reason = value.get("reason_code")
+        if not isinstance(reason, str) or reason not in _REVIEW_HISTORY_REASON_CODES:
+            raise StateError(f"Preserved BLOCK reason is invalid for stage {stage}")
+        feedback = _bounded_check_ids(value.get("feedback_ids"), "preserved feedback IDs")
+        failed = _bounded_check_ids(value.get("failed_check_ids"), "preserved failed check IDs")
+        evidence = value.get("feedback_evidence")
+        if not isinstance(evidence, list) or len(evidence) > _MAX_REVIEW_IDS:
+            raise StateError(f"Preserved BLOCK provenance is invalid for stage {stage}")
+        normalized_evidence: list[dict[str, str]] = []
+        for item in evidence:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"id", "provenance"}
+                or not isinstance(item.get("id"), str)
+                or not _REVIEW_CHECK_ID_RE.fullmatch(item["id"])
+                or not isinstance(item.get("provenance"), str)
+                or item["provenance"] not in _FEEDBACK_PROVENANCE_CODES
+                or item["id"] not in feedback
+            ):
+                raise StateError(f"Preserved BLOCK provenance is invalid for stage {stage}")
+            normalized_evidence.append({"id": item["id"], "provenance": item["provenance"]})
+        if len({item["id"] for item in normalized_evidence}) != len(normalized_evidence):
+            raise StateError(f"Preserved BLOCK provenance contains duplicates for stage {stage}")
+        status = value.get("feedback_status")
+        expected_status = "identified" if feedback else "unidentified"
+        if status != expected_status:
+            raise StateError(f"Preserved BLOCK feedback status is invalid for stage {stage}")
+        source_history = state["stages"][stage]["history"]
+        source = source_history[source_attempt - 1]
+        source_feedback = source.get("feedback_ids", [])
+        source_failed = source.get("failed_check_ids", [])
+        if (
+            source.get("status") != "blocked"
+            or source.get("review_sha256") != value.get("review_sha256")
+            or ("reason_code" in source and source.get("reason_code") != reason)
+            or not isinstance(source_feedback, list)
+            or not isinstance(source_failed, list)
+        ):
+            raise StateError(f"Preserved BLOCK evidence is not bound to its source attempt for stage {stage}")
+        if source.get("reviewer_verdict") == "PASS":
+            expected_feedback = list(source_failed)
+        elif source.get("reviewer_verdict") == "BLOCK":
+            expected_feedback = list(source_feedback)
+        else:
+            expected_feedback = feedback
+        if feedback != expected_feedback or failed != source_failed:
+            raise StateError(f"Preserved BLOCK IDs differ from their source attempt for stage {stage}")
+        source_registry = source.get("feedback_registry")
+        if isinstance(source_registry, list):
+            expected_evidence = self._feedback_evidence(source_registry, feedback)
+            if normalized_evidence != expected_evidence:
+                raise StateError(f"Preserved BLOCK provenance differs from its source attempt for stage {stage}")
+        elif normalized_evidence:
+            raise StateError(f"Legacy BLOCK evidence cannot add provenance for stage {stage}")
+
+    def _validate_regeneration(
+        self,
+        state: dict[str, Any],
+        stage: str,
+        attempt: int,
+        current: dict[str, Any],
+        value: Any,
+    ) -> None:
+        expected_keys = {
+            "prior_block_attempt",
+            "prior_review_sha256",
+            "prior_artifact_sha256",
+            "prior_artifact_stable_sha256",
+            "artifact_sha256",
+            "artifact_stable_sha256",
+            "reason_code",
+        }
+        if not isinstance(value, dict) or set(value) != expected_keys:
+            raise StateError(f"Invalid artifact regeneration record for stage {stage}")
+        source_attempt = value.get("prior_block_attempt")
+        if type(source_attempt) is not int or source_attempt < 1 or source_attempt >= attempt:
+            raise StateError(f"Invalid prior BLOCK attempt for stage {stage}")
+        prior = state["stages"][stage]["history"][source_attempt - 1]
+        if (
+            prior.get("status") != "blocked"
+            or prior.get("review_sha256") != value.get("prior_review_sha256")
+            or prior.get("artifact_sha256") != value.get("prior_artifact_sha256")
+            or prior.get("artifact_stable_sha256")
+            != value.get("prior_artifact_stable_sha256")
+        ):
+            raise StateError(f"Artifact regeneration is not bound to its prior BLOCK for stage {stage}")
+        self._validate_digest(value.get("prior_review_sha256"), stage)
+        self._validate_digest(value.get("prior_artifact_sha256"), stage)
+        prior_stable = value.get("prior_artifact_stable_sha256")
+        if prior_stable is not None:
+            self._validate_digest(prior_stable, stage)
+        self._validate_digest(value.get("artifact_sha256"), stage)
+        self._validate_digest(value.get("artifact_stable_sha256"), stage)
+        current_digest = current.get("artifact_sha256", current.get("candidate_artifact_sha256"))
+        current_stable = current.get(
+            "artifact_stable_sha256", current.get("candidate_stable_sha256")
+        )
+        if (
+            current_digest != value.get("artifact_sha256")
+            or current_stable != value.get("artifact_stable_sha256")
+            or (prior_stable is not None and prior_stable == current_stable)
+            or (prior_stable is None and value.get("prior_artifact_sha256") == current_digest)
+            or value.get("reason_code") not in RETRY_REASON_CODES
+        ):
+            raise StateError(f"Artifact regeneration identity is invalid for stage {stage}")
+
+    @staticmethod
+    def _validate_runtime_history(value: Any, stage: str) -> None:
+        try:
+            from .runtime_profile import RuntimeProfileError, validate_call_record
+
+            if not isinstance(value, list) or not 1 <= len(value) <= 16:
+                raise StateError(f"Runtime history is invalid for stage {stage}")
+            normalized = [validate_call_record(item, stage=stage) for item in value]
+            if normalized != value:
+                raise StateError(f"Runtime history is not normalized for stage {stage}")
+        except RuntimeProfileError as exc:
+            raise StateError(f"Runtime history is invalid for stage {stage}") from exc
+
     def _record_failure(
         self, state: dict[str, Any], stage: str, exc: BaseException
     ) -> None:
-        self._record_attempt(state, stage, "failed", cause=_cause(exc))
+        failure_class = _failure_class(exc)
+        self._record_attempt(
+            state,
+            stage,
+            "failed",
+            cause=_cause(exc),
+            failure_class=failure_class,
+            reference_ids=_failure_reference_ids(exc, failure_class),
+        )
 
     @staticmethod
     def _record_attempt(
@@ -632,19 +3760,47 @@ class Store:
         artifact_sha256: str | None = None,
         review_sha256: str | None = None,
         prerequisites: dict[str, str] | None = None,
+        failure_class: str | None = None,
+        reference_ids: list[str] | None = None,
+        review_attempt: dict[str, Any] | None = None,
     ) -> None:
+        if status == "failed":
+            if (
+                not isinstance(failure_class, str)
+                or failure_class not in FAILURE_CLASS_CODES
+            ):
+                raise StateError("Failed attempt requires a known failure classification")
+        elif failure_class is not None:
+            raise StateError("Only failed attempts may carry a failure classification")
+        if reference_ids is not None:
+            if (
+                status != "failed"
+                or failure_class not in DETERMINISTIC_REFUSAL_CODES
+                or not reference_ids
+                or len(reference_ids) > MAX_FAILURE_REFERENCE_IDS
+                or _bounded_failure_reference_ids(reference_ids) != reference_ids
+            ):
+                raise StateError("Only deterministic failures may carry bounded reference IDs")
         record = state["stages"][stage]
         attempt = record["attempts"] + 1
         history = list(record["history"])
         entry: dict[str, Any] = {"attempt": attempt, "status": status}
         if cause is not None:
             entry["cause"] = cause
+        if failure_class is not None:
+            entry["failure_class"] = failure_class
+        if reference_ids is not None:
+            entry["reference_ids"] = list(reference_ids)
         if artifact_sha256 is not None:
             entry["artifact_sha256"] = artifact_sha256
         if review_sha256 is not None:
             entry["review_sha256"] = review_sha256
         if prerequisites is not None:
             entry["prerequisites"] = prerequisites
+        if review_attempt is not None:
+            if status not in {"passed", "blocked"} or set(review_attempt) != _REVIEW_HISTORY_FIELDS:
+                raise StateError("Review attempt metadata cannot be recorded for this status")
+            entry.update(_copy_json(review_attempt))
         state["checks"].pop(stage, None)
         state["reviews"].pop(stage, None)
         record.clear()

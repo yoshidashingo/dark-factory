@@ -9,7 +9,7 @@ Use the factory CLI to create or resume a run. With no issue supplied, the defau
 
 ## Run the CLI
 
-Resolve the absolute path of this loaded `SKILL.md`. Set the plugin root to `Path(skill_md).resolve().parents[2]`, the directory containing `plugin.json`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument), including paths supplied by the user.
+For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument), including paths supplied by the user.
 
 Use the user's target repository path. If it is not stated, use the active workspace only when it is clearly the intended target; otherwise ask. This command requires `--allow-model-data`, which permits bounded stage data to be sent to the configured Codex model. Check whether the user has already explicitly authorized that data transfer; ask only if authorization is absent, and do not ask twice.
 
@@ -22,3 +22,30 @@ python3 <plugin-root>/bin/factory start --repo <target-repository> --allow-model
 Pass `--run <32-character-run-id>` only to resume a known run. Pass `--issue <exact-issue-reference>` only when the user supplied that exact issue, and `--issue-fixture <path>` only when using a supplied local fixture. `--through <stage>` bounds execution; use `--recipe <path>` when proceeding through preview or later. Do not construct or modify a recipe on the user's behalf.
 
 Report the CLI's run ID, completed stage, paused gate, and any diagnostic. If it pauses for an issue, explain that the run is waiting for an exact issue reference; leave it paused until the user supplies one.
+
+## Requirements clarification
+
+The requirements worker may pause the run for one material behavior, acceptance, product-permission, or conflicting-evidence question. When the result is `waiting_for_clarification`, stop the stage sequence and run:
+
+```text
+python3 <plugin-root>/bin/factory clarify show --repo <target-repository> --run <run-id>
+```
+
+Present the one saved question, its options, recommendation and rationale. The recommended option appears first. For a conflict, show both cited sources and their opposing claims. Accept an option ID or free text, then pass the answer through stdin; do not put answer text in a command argument. This command saves the answer locally and does not call a model or grant permissions.
+
+Use the full run-bound commands; for example:
+
+```text
+python3 <plugin-root>/bin/factory clarify show --repo <target-repository> --run <run-id>
+cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --repo <target-repository> --run <run-id> --question <question-id>
+```
+
+For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on both clarification commands.
+
+Resume the original start command with the same `--through` target and existing model-data consent, omitting `--issue` because the exact issue is already bound. This resumes requirements, then continues automatically through the authorized target after independent review passes:
+
+```text
+python3 <plugin-root>/bin/factory start --repo <target-repository> --run <run-id> --through <original-target> --allow-model-data
+```
+
+Keep the original recipe and self-host grant flags when applicable; preview or later still requires the same operator-authored recipe. If the requirements worker asks another material question, repeat the one-question handoff. Otherwise let independent review pass and the CLI continue. Minor uncertainties are recorded as assumptions and do not pause the run.
