@@ -303,6 +303,53 @@ def _check_schema(schema: Any, depth: int = 0, seen: set[int] | None = None) -> 
         active.remove(identity)
 
 
+def _check_provider_schema(schema: Any) -> None:
+    """Require the strict object contract used by Codex's structured outputs.
+
+    Keep ``_check_schema`` as the general supported-subset validator. Persisted
+    artifacts and injected agent implementations retain their existing
+    compatibility; only schemas crossing the Codex provider boundary need every
+    object property required and every object closed.
+    """
+
+    if not isinstance(schema, dict) or schema.get("type") != "object" or "anyOf" in schema:
+        raise AgentError("Response schema root must be a strict object")
+    _check_schema(schema)
+
+    def visit(node: dict[str, Any], depth: int = 0) -> None:
+        if depth > MAX_JSON_DEPTH:
+            raise AgentError("Response schema is invalid")
+        schema_type = node.get("type")
+        schema_types = schema_type if isinstance(schema_type, list) else [schema_type]
+        if "object" in schema_types or "properties" in node:
+            properties = node.get("properties")
+            required = node.get("required")
+            if (
+                schema_type != "object"
+                or not isinstance(properties, dict)
+                or not isinstance(required, list)
+                or len(required) != len(set(required))
+                or set(required) != set(properties)
+                or node.get("additionalProperties") is not False
+            ):
+                raise AgentError("Response schema is not strict")
+
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for child in properties.values():
+                visit(child, depth + 1)
+        if "items" in node:
+            visit(node["items"], depth + 1)
+        if isinstance(node.get("additionalProperties"), dict):
+            visit(node["additionalProperties"], depth + 1)
+        variants = node.get("anyOf")
+        if isinstance(variants, list):
+            for child in variants:
+                visit(child, depth + 1)
+
+    visit(schema)
+
+
 def _matches_type(value: Any, expected: str) -> bool:
     if expected == "null":
         return value is None
@@ -789,7 +836,7 @@ class CodexAgents:
         if not isinstance(data, dict):
             raise AgentError("Stage data must be a JSON object")
 
-        _check_schema(schema)
+        _check_provider_schema(schema)
         schema_bytes = _encode_json(schema)
         if len(schema_bytes) > MAX_SCHEMA_BYTES:
             raise AgentError("Response schema exceeds the configured limit")

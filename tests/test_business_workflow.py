@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from factory import agents as agent_adapter
 from factory import branch, business_rules, delivery, knowledge, preview, sources, workflow
 from factory.sources import Repository
 from factory.state import STAGES
@@ -142,6 +143,8 @@ class _Worker:
                         "evidence_paths": ["business.py"],
                     }],
                     "open_questions": [],
+                    "assumptions": [],
+                    "clarification_resolutions": [],
                 },
                 metadata,
             )
@@ -379,6 +382,24 @@ class BusinessWorkflowTests(unittest.TestCase):
         self.assertTrue(spec_check["passed"])
         self.assertIn("business_rule_plans", self.agent.calls[0][1])
         self.assertIn("typed_business_rules", self.agent.calls[1][1])
+
+        worker_schemas = {
+            stage: schema
+            for stage, _data, schema, _instructions, role in self.agent.calls
+            if role == "worker"
+        }
+        requirements_schema = worker_schemas["requirements"]
+        spec_schema = worker_schemas["spec"]
+        self.assertLess(
+            requirements_schema["properties"]["requirements"]["maxItems"],
+            workflow._REQUIREMENTS_SCHEMA["properties"]["requirements"]["maxItems"],
+        )
+        self.assertLess(
+            spec_schema["properties"]["criteria"]["maxItems"],
+            workflow._SPEC_SCHEMA["properties"]["criteria"]["maxItems"],
+        )
+        for schema in (requirements_schema, spec_schema):
+            agent_adapter._check_provider_schema(schema)
 
     def test_missing_requirement_or_miswired_rule_criterion_fails_coverage(self) -> None:
         requirements, spec = self.make_requirements_and_spec()

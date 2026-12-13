@@ -635,9 +635,8 @@ def _object(properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_REQUIREMENTS_SCHEMA = {
-    "type": "object",
-    "properties": {
+_REQUIREMENTS_SCHEMA = _object(
+    {
         "summary": _string(1_000),
         "requirements": _array(
             _object(
@@ -702,10 +701,8 @@ _REQUIREMENTS_SCHEMA = {
             ),
             clarification.MAX_QUESTIONS,
         ),
-    },
-    "required": ["summary", "requirements", "open_questions"],
-    "additionalProperties": False,
-}
+    }
+)
 
 _SPEC_SCHEMA = _object(
     {
@@ -4542,7 +4539,9 @@ class Factory:
             )
         requirements_instructions += (
             " Ask only when an important behavior, acceptance condition, product permission, or contradiction "
-            "is unresolved. Record minor uncertainty as an assumption with a reason and issued evidence IDs. "
+            "is unresolved. Record minor uncertainty as an assumption with a reason and issued evidence IDs; "
+            "return assumptions as an empty array when there are none. Return clarification_resolutions as an "
+            "empty array when no prior answers are present. "
             "Return at most one material open question, with two to four options, one recommended option, and "
             "a short rationale; otherwise return an empty open_questions array. Use only IDs in "
             "clarification_evidence. For kind conflict, provide exactly two distinct cited claims with positions "
