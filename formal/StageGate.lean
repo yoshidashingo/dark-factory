@@ -34,6 +34,31 @@ def MAX_STAGE_ATTEMPTS : Nat := 3
 def attemptWithinBudget (attempts : Nat) : Bool :=
   decide (attempts < MAX_STAGE_ATTEMPTS)
 
+structure AutoRetryContext where
+  /-- Present only after this Store call commits a model-timeout failure. -/
+  retryReceipt : Option Nat
+  /-- The one-based attempt number the caller expects to retry. -/
+  expectedAttempt : Nat
+  /-- The latest attempt number read from durable stage history. -/
+  latestPersistedAttempt : Nat
+  latestFailureWasModelTimeout : Bool
+  deriving DecidableEq, Repr
+
+/--
+Automatic retry requires a receipt for the expected attempt, that same attempt
+to remain the latest persisted model-timeout failure, and an unused stage slot.
+The runtime owns receipt provenance and atomic persistence.
+-/
+def mayAutoRetry (context : AutoRetryContext) : Bool :=
+  match context.retryReceipt with
+  | none => false
+  | some receiptAttempt =>
+      decide (receiptAttempt = context.expectedAttempt) &&
+      decide (context.expectedAttempt = context.latestPersistedAttempt) &&
+      context.latestFailureWasModelTimeout &&
+      decide (context.expectedAttempt > 0) &&
+      attemptWithinBudget context.expectedAttempt
+
 def natMember : List Nat → Nat → Bool
   | [], _ => false
   | candidate :: rest, digest => decide (candidate = digest) || natMember rest digest
@@ -96,6 +121,60 @@ theorem exhausted_attempt_budget_refuses_next_attempt :
 
 theorem an_attempt_below_budget_is_available :
     attemptWithinBudget 2 = true := by
+  decide
+
+theorem automatic_retry_accepts_fresh_failed_timeout_receipt :
+    mayAutoRetry {
+      retryReceipt := some 2
+      expectedAttempt := 2
+      latestPersistedAttempt := 2
+      latestFailureWasModelTimeout := true
+    } = true := by
+  decide
+
+theorem automatic_retry_requires_matching_receipt_ordinal :
+    mayAutoRetry {
+      retryReceipt := some 1
+      expectedAttempt := 2
+      latestPersistedAttempt := 2
+      latestFailureWasModelTimeout := true
+    } = false := by
+  decide
+
+theorem automatic_retry_requires_latest_persisted_timeout_ordinal :
+    mayAutoRetry {
+      retryReceipt := some 1
+      expectedAttempt := 1
+      latestPersistedAttempt := 2
+      latestFailureWasModelTimeout := true
+    } = false := by
+  decide
+
+theorem automatic_retry_refuses_non_timeout_failure :
+    mayAutoRetry {
+      retryReceipt := some 2
+      expectedAttempt := 2
+      latestPersistedAttempt := 2
+      latestFailureWasModelTimeout := false
+    } = false := by
+  decide
+
+theorem automatic_retry_refuses_exhausted_stage_budget :
+    mayAutoRetry {
+      retryReceipt := some 3
+      expectedAttempt := 3
+      latestPersistedAttempt := 3
+      latestFailureWasModelTimeout := true
+    } = false := by
+  decide
+
+theorem automatic_retry_refuses_zero_attempt_ordinal :
+    mayAutoRetry {
+      retryReceipt := some 0
+      expectedAttempt := 0
+      latestPersistedAttempt := 0
+      latestFailureWasModelTimeout := true
+    } = false := by
   decide
 
 theorem blocked_digest_cannot_be_passed
@@ -161,5 +240,11 @@ theorem issue_72_cannot_repeat_the_supplemental_review :
 #print axioms verify_requires_all_predecessor_approvals
 #print axioms verify_refuses_missing_predecessor_approval
 #print axioms exhausted_attempt_budget_refuses_next_attempt
+#print axioms automatic_retry_accepts_fresh_failed_timeout_receipt
+#print axioms automatic_retry_requires_matching_receipt_ordinal
+#print axioms automatic_retry_requires_latest_persisted_timeout_ordinal
+#print axioms automatic_retry_refuses_non_timeout_failure
+#print axioms automatic_retry_refuses_exhausted_stage_budget
+#print axioms automatic_retry_refuses_zero_attempt_ordinal
 #print axioms blocked_digest_cannot_be_passed
 #print axioms issue_72_supplemental_review_is_allowed_in_initial_attempt

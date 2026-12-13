@@ -495,7 +495,259 @@ class WorkflowTests(unittest.TestCase):
         )
         status = factory.status(run_id)
         self.assertEqual(status["stages"]["requirements"]["history"][0]["failure_class"], "model_timeout")
+        self.assertEqual(
+            [entry["attempt"] for entry in history],
+            [1, 2],
+        )
         self.assertEqual(len(status["stages"]["requirements"]["history"][1]["runtime"]), 2)
+
+    def test_auto_retry_requires_fresh_same_stage_attempt_receipt(self):
+        run_id = self.factory.new_run()
+
+        def timeout(_state):
+            raise AgentTimeoutError("synthetic prior timeout")
+
+        with self.assertRaises(StateError):
+            self.factory.store.run_stage(
+                run_id,
+                "analyze",
+                timeout,
+                lambda _artifact, _state: {},
+            )
+
+        seeded = self.factory.store.load(run_id)
+        self.assertEqual(seeded["stages"]["analyze"]["attempts"], 1)
+        self.assertEqual(
+            seeded["stages"]["analyze"]["history"][0]["failure_class"],
+            "model_timeout",
+        )
+
+        original_run_stage = self.factory.store.run_stage
+        store_calls = []
+
+        def stop_if_retried(*args, **kwargs):
+            store_calls.append((args, kwargs))
+            if len(store_calls) > 1:
+                raise AssertionError("unrelated pre-attempt error triggered a stale auto-retry")
+            return original_run_stage(*args, **kwargs)
+
+        events = []
+        with patch.object(self.factory.store, "run_stage", new=stop_if_retried):
+            with self.assertRaisesRegex(StateError, "retry_reason must use a fixed operator reason code"):
+                self.factory.run_stage(
+                    run_id,
+                    "analyze",
+                    retry_reason="not-a-fixed-code",
+                    event_sink=events.append,
+                )
+
+        self.assertEqual(len(store_calls), 1)
+        self.assertEqual(events, [])
+        after = self.factory.store.load(run_id)
+        self.assertEqual(after, seeded)
+
+    def test_auto_retry_does_not_reuse_timeout_receipt_after_pre_attempt_error(self):
+        class TimeoutRequirementsWorker(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.worker_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker":
+                    inner_self.worker_timeouts += 1
+                    raise AgentTimeoutError("synthetic first-attempt timeout")
+                return super(TimeoutRequirementsWorker, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agents = TimeoutRequirementsWorker()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+
+        original_run_stage = factory.store.run_stage
+        store_calls = []
+
+        def invalidate_only_the_auto_retry(*args, **kwargs):
+            store_calls.append((args, kwargs))
+            if len(store_calls) == 1:
+                return original_run_stage(*args, **kwargs)
+            if len(store_calls) == 2:
+                kwargs["retry_reason"] = "not-a-fixed-code"
+                return original_run_stage(*args, **kwargs)
+            raise AssertionError("pre-attempt StateError reused a stale timeout receipt")
+
+        events = []
+        with patch.object(factory.store, "run_stage", new=invalidate_only_the_auto_retry):
+            with self.assertRaisesRegex(
+                StateError, "retry_reason must use a fixed operator reason code"
+            ):
+                factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        self.assertEqual(len(store_calls), 2)
+        self.assertEqual(agents.worker_timeouts, 1)
+        stage = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(stage["attempts"], 1)
+        self.assertEqual(len(stage["history"]), 1)
+        self.assertEqual(stage["history"][0]["failure_class"], "model_timeout")
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "failed")],
+        )
+
+    def test_auto_retry_stops_after_maximum_fresh_timeout_attempts(self):
+        class TimeoutEveryRequirementsWorker(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.worker_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker":
+                    inner_self.worker_timeouts += 1
+                    raise AgentTimeoutError("synthetic repeated timeout")
+                return super(TimeoutEveryRequirementsWorker, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agents = TimeoutEveryRequirementsWorker()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        events = []
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        stage = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(workflow.MAX_STAGE_ATTEMPTS, 3)
+        self.assertEqual(stage["attempts"], workflow.MAX_STAGE_ATTEMPTS)
+        self.assertEqual(len(stage["history"]), workflow.MAX_STAGE_ATTEMPTS)
+        self.assertEqual(
+            [entry["attempt"] for entry in stage["history"]],
+            [1, 2, 3],
+        )
+        self.assertTrue(
+            all(
+                entry["status"] == "failed"
+                and entry["failure_class"] == "model_timeout"
+                for entry in stage["history"]
+            )
+        )
+        self.assertEqual(agents.worker_timeouts, workflow.MAX_STAGE_ATTEMPTS)
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "failed"), (2, "started"), (2, "failed"), (3, "started"), (3, "failed")],
+        )
+
+    def test_auto_retry_does_not_retry_blocked_review(self):
+        blocked = {
+            "verdict": "BLOCK",
+            "evidence": ["The synthetic graph review retains a known concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([blocked])
+        events = []
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "graph", event_sink=events.append)
+
+        stage = factory.store.load(run_id)["stages"]["graph"]
+        reviewer_calls = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ]
+        self.assertEqual(stage["status"], "blocked")
+        self.assertEqual(stage["attempts"], 1)
+        self.assertEqual(len(stage["history"]), 1)
+        self.assertEqual(len(reviewer_calls), 1)
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "blocked")],
+        )
+
+    def test_auto_retry_finalization_race_does_not_allocate_losing_attempt(self):
+        class TimeoutRequirementsWorker(FixtureAgents):
+            def __init__(inner_self):
+                super().__init__()
+                inner_self.worker_timeouts = 0
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                if stage == "requirements" and role == "worker":
+                    inner_self.worker_timeouts += 1
+                    raise AgentTimeoutError("synthetic outer-attempt timeout")
+                return super(TimeoutRequirementsWorker, inner_self).respond(
+                    stage, role, instructions, data, schema
+                )
+
+        agents = TimeoutRequirementsWorker()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        competitor_store = state_module.Store(factory.store.state_dir)
+        lock_path = factory.store.run_dir(run_id) / "stage.lock"
+        events = []
+        lock_enters = 0
+        competitor_completed = False
+        competitor_state = None
+
+        def competitor_timeout(_state):
+            raise AgentTimeoutError("synthetic competing attempt timeout")
+
+        original_enter = state_module._RunFileLock.__enter__
+
+        def interleave_before_outer_retry(lock):
+            nonlocal lock_enters, competitor_completed, competitor_state
+            if lock.path == lock_path:
+                lock_enters += 1
+                if lock_enters == 2:
+                    competitor_completed = True
+                    with self.assertRaises(StateError):
+                        competitor_store.run_stage(
+                            run_id,
+                            "requirements",
+                            competitor_timeout,
+                            lambda _artifact, _state: {},
+                        )
+                    competitor_state = competitor_store.load(run_id)
+                    competing = competitor_state["stages"]["requirements"]
+                    self.assertEqual(competing["attempts"], 2)
+                    self.assertEqual(competing["history"][-1]["failure_class"], "model_timeout")
+            return original_enter(lock)
+
+        with patch.object(
+            state_module._RunFileLock,
+            "__enter__",
+            new=interleave_before_outer_retry,
+        ):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        self.assertTrue(competitor_completed)
+        self.assertEqual(agents.worker_timeouts, 1)
+        self.assertEqual(lock_enters, 3)  # First caller, outer retry, nested competitor.
+        self.assertEqual(
+            [(event["attempt"], event["state"]) for event in events],
+            [(1, "started"), (1, "failed")],
+        )
+        final_state = factory.store.load(run_id)
+        self.assertEqual(final_state, competitor_state)
+        stage = final_state["stages"]["requirements"]
+        self.assertEqual(stage["attempts"], 2)
+        self.assertEqual(len(stage["history"]), 2)
+        self.assertEqual(
+            [entry["attempt"] for entry in stage["history"]],
+            [1, 2],
+        )
+        self.assertEqual(
+            [entry["failure_class"] for entry in stage["history"]],
+            ["model_timeout", "model_timeout"],
+        )
 
     def test_tampered_approved_preview_fails_keyed_auth_before_docker(self):
         run_id = self.factory.new_run()

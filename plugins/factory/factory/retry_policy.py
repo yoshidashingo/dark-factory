@@ -13,6 +13,7 @@ def should_retry_transient(
     stage: str,
     *,
     max_stage_attempts: int,
+    expected_attempt: Any,
 ) -> bool:
     """Retry only a newly recorded model timeout with budget left.
 
@@ -27,6 +28,8 @@ def should_retry_transient(
         or not isinstance(stage, str)
         or type(max_stage_attempts) is not int
         or max_stage_attempts < 1
+        or type(expected_attempt) is not int
+        or expected_attempt < 1
     ):
         return False
     stages = state.get("stages")
@@ -39,6 +42,7 @@ def should_retry_transient(
         type(attempts) is not int
         or attempts < 1
         or attempts >= max_stage_attempts
+        or attempts != expected_attempt
         or not isinstance(history, list)
         or len(history) != attempts
     ):
@@ -47,7 +51,8 @@ def should_retry_transient(
     failure_class = latest.get("failure_class") if isinstance(latest, dict) else None
     return bool(
         isinstance(latest, dict)
-        and latest.get("attempt") == attempts
+        and type(latest.get("attempt")) is int
+        and latest.get("attempt") == expected_attempt
         and latest.get("status") == "failed"
         and isinstance(failure_class, str)
         and failure_class in _RETRYABLE_FAILURE_CLASSES

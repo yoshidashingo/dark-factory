@@ -1,6 +1,6 @@
 # dark-factory
 
-dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.2** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
+dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.3** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
 
 外部サービスへのpull request作成やレビュー環境へのdeployは行いません。GitHub連携は指定Issueなどの読み取りに限り、IssueやPRの作成・更新・コメント・closeは行いません。配布用ZIPの作成、検証、tag付け、公開はそれぞれ別の操作です。
 
@@ -8,7 +8,7 @@ dark-factoryは、固定したGitコミットを入力に、要件整理、仕�
 
 Factoryには `analyze`、`graph`、`requirements`、`spec`、`implement`、`preview`、`verify`、`report` の8段階があります。各段階は固定した先行成果物、workerのartifact、独立review、決定的checkを検査します。実行前の構成は読み取り専用の `factory workflow` でJSON表示できます。
 
-- **レビュー拒否後の再試行:** 1段階の試行上限は、再開をまたいで合計3回です。自動再試行は保存済みの一時的なモデルtimeoutに限ります。#72では、analyzeの独立レビューが不足資料を示す有効なIDを返した場合だけ、固定commitの追加資料を使って新しいレビューを1回実行します。#76では、以前BLOCKされた成果物と同じ安定digestを再レビューしてPASSにできません。変更成果物の再試行には固定reason codeが必要で、試行予算はリセットされません。
+- **レビュー拒否後の再試行:** 1段階の試行上限は、再開をまたいで合計3回です。直前のStore呼び出しでモデルのタイムアウトを記録した場合に限り、自動で再試行します。次の試行を始める前に、保存済みの試行番号、失敗理由、残り回数をロック内で照合します。別の実行が先に進んでいた場合は、追加の試行回数を使わずに停止します。#72では、analyzeの独立レビューが不足資料を示す有効なIDを返した場合だけ、固定commitの追加資料を使って新しいレビューを1回実行します。#76では、以前BLOCKされた成果物と同じ安定digestを再レビューしてPASSにできません。変更成果物の再試行には固定reason codeが必要で、試行予算はリセットされません。
 - **graphレビューの矛盾した応答:** 独立reviewerが `PASS` / `none` と登録済み指摘IDを同時に返した場合、その応答を合格として使わず、同じ固定graph・根拠・registryを渡して新しいreviewerに指摘ごとの処置と根拠を確認します。全IDの処置が `cleared` で、個別根拠があり、決定的checkも通った場合だけPASSです。`confirmed` / `unresolved` と新しい指摘はBLOCKに残します。IDの混在・重複・不明、欠落・空欄・矛盾する再確認はfail closedで記録し、必要な次の明示的 `stage` 呼び出しで保留中IDだけを再確認します。承認gateは追加しません。
 - **段階的な変更リスクgate:** pinned baseと候補の両方から影響pathを調べ、`low`〜`unknown`を判定します。`high`と`unknown`は独立review 2件とrollback承認を要し、未解決のcoverage欠落は承認で免除できません。すべての非`low`変更はacceptance check mappingを要します。[変更リスク運用](docs/change-risk.md)を参照してください。
 - **要件の確認:** 重要な曖昧さや矛盾があれば一度に1問を保存して同じrunを止め、根拠・推奨案付きの選択肢を運用者に示します。軽微な曖昧さは仮定として残します。[質問への回答方法](docs/clarification.md)を参照してください。
@@ -172,24 +172,24 @@ python3 -I -S -B plugins/factory/bin/factory self-host receipt \
 
 Scoped runのgrantはcaller-owned regular JSON fileで、対象repositoryとGit common directoryの外に置きます。runner、issue、base、recipe、image、許可pathのdigestを照合します。execution pathと独立verification pathは同じgrantに含められません。詳細は[self-hosting guide](docs/self-hosting.md)と[self-host migration design](docs/self-host-migration.md)を参照してください。
 
-## 0.14.2配布物の作成と検査
+## 0.14.3配布物の作成と検査
 
-`0.14.2` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
+`0.14.3` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.2-codex.zip
+  --output dist/factory-0.14.3-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.2-claude-code.zip
+  --output dist/factory-0.14.3-claude-code.zip
 
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.2-codex.zip --target codex \
+  --zip dist/factory-0.14.3-codex.zip --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.2-claude-code.zip --target claude-code \
+  --zip dist/factory-0.14.3-claude-code.zip --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 ```
 

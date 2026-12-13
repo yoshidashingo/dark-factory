@@ -13,10 +13,11 @@ import time
 import uuid
 from contextlib import closing
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import clarification, self_host as _self_host
+from . import clarification, retry_policy, self_host as _self_host
 
 
 STAGES = (
@@ -162,6 +163,14 @@ _GRAPH_RECHECK_CONTEXT: ContextVar[dict[str, Any] | None] = ContextVar(
 
 class StateError(ValueError):
     """Raised when a run state is invalid or a stage gate is not satisfied."""
+
+
+@dataclass
+class _StageRetry:
+    """Per-call receipt for one persisted transient-failure retry."""
+
+    expected_timeout_attempt: int | None = None
+    finalized_timeout_attempt: int | None = None
 
 
 class BlockedArtifactReplayError(StateError):
@@ -2088,6 +2097,7 @@ class Store:
         runtime_provider: Callable[[], list[dict[str, Any]]] | None = None,
         event_sink: Callable[[dict[str, Any]], Any] | None = None,
         retry_reason: str | None = None,
+        stage_retry: _StageRetry | None = None,
     ) -> dict[str, Any]:
         """Run one gated stage with a durable attempt record and fenced ownership."""
         if stage not in STAGES:
@@ -2100,6 +2110,11 @@ class Store:
             raise StateError("event_sink must be callable")
         if retry_reason is not None and retry_reason not in RETRY_REASON_CODES:
             raise StateError("retry_reason must use a fixed operator reason code")
+        if stage_retry is not None:
+            if type(stage_retry) is not _StageRetry:
+                raise StateError("stage_retry must be a per-call retry context")
+            if stage_retry.finalized_timeout_attempt is not None:
+                raise StateError("stage_retry must be fresh for each call")
 
         index = STAGES.index(stage)
         lock_path = self.run_dir(run_id) / "stage.lock"
@@ -2112,6 +2127,18 @@ class Store:
                     state = self._read_state(db, run_id)
                     self._validate_state(state, run_id)
                     self._check_self_host_scope(state, self_host)
+                    if (
+                        stage_retry is not None
+                        and stage_retry.expected_timeout_attempt is not None
+                    ):
+                        expected_attempt = stage_retry.expected_timeout_attempt
+                        if not retry_policy.should_retry_transient(
+                            state,
+                            stage,
+                            max_stage_attempts=MAX_STAGE_ATTEMPTS,
+                            expected_attempt=expected_attempt,
+                        ):
+                            raise StateError("Transient timeout retry receipt is stale")
                     if (
                         index > STAGES.index("implement")
                         and state["stages"]["implement"].get("status") == "passed"
@@ -2283,7 +2310,7 @@ class Store:
                 except BaseException as exc:
                     runtime_records = self._runtime_records(runtime_provider, stage)
                     interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
-                    self._finalize_failed_attempt(
+                    persisted_failure_class = self._finalize_failed_attempt(
                         run_id,
                         stage,
                         token,
@@ -2305,6 +2332,12 @@ class Store:
                     )
                     if interrupted:
                         raise
+                    if (
+                        stage_retry is not None
+                        and persisted_failure_class == "model_timeout"
+                        and attempt < MAX_STAGE_ATTEMPTS
+                    ):
+                        stage_retry.finalized_timeout_attempt = attempt
                     if isinstance(exc, StateError):
                         raise
                     raise StateError(f"Stage {stage} failed: {_cause(exc)['message']}") from exc
@@ -2618,7 +2651,7 @@ class Store:
         artifact_digest: str | None = None,
         stable_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> str | None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -2642,6 +2675,7 @@ class Store:
                     entry["cause_code"] = (
                         "keyboard_interrupt" if isinstance(exc, KeyboardInterrupt) else "system_exit"
                     )
+                    failure_class = None
                 else:
                     failure_class = _failure_class(exc)
                     entry["failure_class"] = failure_class
@@ -2667,6 +2701,7 @@ class Store:
                 state["reviews"].pop(stage, None)
                 self._write_state(db, state)
                 db.commit()
+                return failure_class
             except Exception:
                 if db.in_transaction:
                     db.rollback()

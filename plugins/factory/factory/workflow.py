@@ -35,6 +35,7 @@ from .state import (
     MAX_STAGE_ATTEMPTS,
     MAX_REVIEW_CHECK_IDS,
     STAGES,
+    _StageRetry,
     StateError,
     Store,
     _bounded_failure_reference_ids,
@@ -42,7 +43,7 @@ from .state import (
     spec_acceptance_mapping_projection,
 )
 from .state import _FEEDBACK_PROVENANCE_CODES, _expected_stop_source
-from . import retry_policy, runtime_profile
+from . import runtime_profile
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -3315,8 +3316,13 @@ class Factory:
         collector_token = self._runtime_call_records.set(runtime_records)
         effective_provider = runtime_provider or (lambda: list(runtime_records))
         artifact = None
+        expected_timeout_attempt: int | None = None
         try:
             while True:
+                stage_retry = _StageRetry(
+                    expected_timeout_attempt=expected_timeout_attempt
+                )
+                expected_timeout_attempt = None
                 try:
                     artifact = self.store.run_stage(
                         run_id,
@@ -3326,6 +3332,7 @@ class Factory:
                         event_sink=event_sink,
                         runtime_provider=effective_provider,
                         retry_reason=retry_reason,
+                        stage_retry=stage_retry,
                         **run_stage_kwargs,
                     )
                     break
@@ -3337,11 +3344,14 @@ class Factory:
                 except clarification.ClarificationWait:
                     return {"state": "waiting_for_clarification"}
                 except StateError:
-                    persisted = self.store.load(run_id)
-                    if retry_policy.should_retry_transient(
-                        persisted, stage, max_stage_attempts=MAX_STAGE_ATTEMPTS
+                    retry_attempt = stage_retry.finalized_timeout_attempt
+                    stage_retry.finalized_timeout_attempt = None
+                    if (
+                        type(retry_attempt) is int
+                        and 1 <= retry_attempt < MAX_STAGE_ATTEMPTS
                     ):
                         runtime_records.clear()
+                        expected_timeout_attempt = retry_attempt
                         continue
                     raise
         except BaseException:

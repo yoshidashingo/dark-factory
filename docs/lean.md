@@ -28,14 +28,14 @@ rm -rf "$FORMAL_TMP"
 
 ## 検証対象と実装境界
 
-- [`StageGate.lean`](../formal/StageGate.lean) は、`verify` に入るには先行する6段階すべてに PASS 承認があること、3回の stage attempt 予算、過去に BLOCK した digest の再 PASS 拒否をモデル化します。#72 の追加証拠による再考は、最初の `analyze` attempt 内で、終端 BLOCK の保存前に、新しい独立 session で1回だけ認めます。その再考は attempt 数を増やしません。
+- [`StageGate.lean`](../formal/StageGate.lean) は、`verify` に入るには先行する6段階すべてに PASS 承認があること、3回の段階ごとの試行上限、過去に BLOCK した digest の再 PASS 拒否をモデル化します。#21 では、直前の `Store` 呼び出しが `model_timeout` を記録した場合だけ、自動再試行を認めます。再試行用の番号は、呼び出し側が期待する試行番号と保存済みの最新の失敗試行番号の両方に一致し、試行数が3回未満である必要があります。Leanではこの条件を `Option Nat` で表します。再試行用の番号がタイムアウトをcommitした同じ `Store` 呼び出しから発行されること、SQLite transaction とプロセス間の競合はLeanの外でruntimeが保証します。#72 の追加証拠による再考は、最初の `analyze` 試行内で、終端 BLOCK の保存前に、新しい独立 session で1回だけ認めます。その再考は試行数を増やしません。
 - [`SelfHostPolicy.lean`](../formal/SelfHostPolicy.lean) は、完全な固定 scope と exact path の一致、空・unknown・hard-denied path の拒否、`execution` と `verification` を同じ grant に含めないことを検証します。[`self_host_policy_vectors.json`](../formal/self_host_policy_vectors.json) の分類結果と `hard_denied` 値を Python テストが実 `classify_self_host_path`、`hard_denied_path`、`_validate_path` で確認し、同じ path 文字列と判定値を Lean に読み込んで全分類・grant set・単一路の認可をコンパイル時に照合します。NFC/casefold/無視文字/Windows short-name 処理の実装、Git index、ファイルシステムは Lean モデルの外側です。
 - [`RecipeApproval.lean`](../formal/RecipeApproval.lean) は preview が有効な recipe digest と完全一致することを形式化します。[`ReviewVerdicts.lean`](../formal/ReviewVerdicts.lean) は deterministic check の veto を reviewer の PASS が上書きできないことに加え、矛盾した graph PASS の回復に新しいreviewer、全指摘の `cleared`、個別根拠、決定的checkのPASSが必要なこと、BLOCKでは `confirmed` / `unresolved` を保持することをモデル化します。`tests/test_lean.py` は各条件を外す意味的 mutant が元の定理を破ることを確認します。実際のreviewer session、候補・registryへの束縛、保存と再開、応答schemaは Lean の外側で `tests/test_workflow.py` が検査します。
 - [`BusinessRules.lean`](../formal/BusinessRules.lean) は `Int` で単一イベントの minor-unit predicate をモデル化します。有効な bounds のもとで受理される条件が `0 ≤ amount ∧ amount ≤ limit` と同値であること、受理値が `0 ≤ amount ≤ limit ≤ maximum ≤ 2,147,483,647` を満たすこと、任意の ledger・値・predicate について拒否時に ledger と合計が不変であることを証明します。空の ledger から cap 超過、負値、maximum 超過、符号付き32-bit 上限を超える predicate を試します。`tests/test_lean.py` は同じ cap 比較を実際の Python `_expected` でも実行し、`<=` を `>=` に変えた mutant がこの性質を破ることを確認します。Python の `type(amount) is int` と I/O 境界は Lean の `Int` モデルの外側です。
 - [`ChangeRisk.lean`](../formal/ChangeRisk.lean) は既存ゲートを維持した上で、未回答の clarification 中は仕様作成と後続進行を止めること、回答だけでは high-risk の明示承認にならないこと、medium 以上は完全に対応付いた regression check が実際に PASS すること、high/unknown は独立した2件の PASS と人の承認・rollback plan を要することを表します。未解決 coverage は承認済み unknown report でも後続進行を止めます。`tests/test_lean.py` は各条件を落とす意味的 mutant を、元の定理を変えずに build して失敗することを確認します。値の束縛、実行結果、digest と履歴は Lean モデルの外側で、Python の runtime テストが検査します。
 - `Store` の SQLite、lease とプロセス間競合、digest の実計算、Docker、Git、外部プロセスは形式モデルに含めません。対応する runtime 検査は `tests/test_state.py`、`tests/test_analysis_evidence_retry.py`、`tests/test_workflow.py`、`tests/test_self_host_policy.py` です。Lean 証明だけでこれらの実装が正しいとは判定しません。
 
-`tests/test_lean.py` は正常 project を実際に build し、shared vector 用に生成した Lean theorem 群も同じ Lake 環境でコンパイルします。意味のある一箇所の mutant で、それぞれの元の対象定理が失敗することも確認します。モデルの構文エラー、import error、ツール不足は mutant の証拠に数えません。
+`tests/test_lean.py` は正常 project を実際に build し、shared vector 用に生成した Lean theorem 群も同じ Lake 環境でコンパイルします。#21 の durable ordinal 条件を外した場合を含め、意味のある一箇所の mutant で、それぞれの元の対象定理が失敗することも確認します。モデルの構文エラー、import error、ツール不足は mutant の証拠に数えません。
 
 ## 測定した `#print axioms` 出力
 
@@ -81,6 +81,12 @@ rm -rf "$FORMAL_TMP"
 | `verify_requires_all_predecessor_approvals` | `depends on axioms: [propext]` |
 | `verify_refuses_missing_predecessor_approval` | `does not depend on any axioms` |
 | `exhausted_attempt_budget_refuses_next_attempt` | `does not depend on any axioms` |
+| `automatic_retry_accepts_fresh_failed_timeout_receipt` | `does not depend on any axioms` |
+| `automatic_retry_requires_matching_receipt_ordinal` | `does not depend on any axioms` |
+| `automatic_retry_requires_latest_persisted_timeout_ordinal` | `does not depend on any axioms` |
+| `automatic_retry_refuses_non_timeout_failure` | `does not depend on any axioms` |
+| `automatic_retry_refuses_exhausted_stage_budget` | `does not depend on any axioms` |
+| `automatic_retry_refuses_zero_attempt_ordinal` | `does not depend on any axioms` |
 | `blocked_digest_cannot_be_passed` | `does not depend on any axioms` |
 | `issue_72_supplemental_review_is_allowed_in_initial_attempt` | `does not depend on any axioms` |
 | `hard_deny_overrides_a_matching_grant` | `does not depend on any axioms` |
