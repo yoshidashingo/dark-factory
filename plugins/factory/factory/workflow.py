@@ -35,10 +35,14 @@ from .state import (
     MAX_STAGE_ATTEMPTS,
     MAX_REVIEW_CHECK_IDS,
     STAGES,
+    MAX_SPEC_REPAIR_FINDINGS,
+    SPEC_REPAIR_GAP_KINDS,
     _StageRetry,
     StateError,
     Store,
     _bounded_failure_reference_ids,
+    normalize_spec_repair_findings,
+    spec_repair_context,
     spec_acceptance_plan_digest,
     spec_acceptance_mapping_projection,
 )
@@ -235,6 +239,10 @@ def _status_attempt(stage: str, entry: dict[str, Any]) -> dict[str, Any]:
     runtime = runtime_profile.project_call_records(entry.get("runtime"), stage=stage)
     if runtime:
         result["runtime"] = runtime
+    if stage == "spec":
+        repair_context = spec_repair_context(entry)
+        if repair_context is not None:
+            result["spec_repair"] = repair_context
     prior_block = entry.get("prior_block")
     if isinstance(prior_block, dict):
         digest = prior_block.get("review_sha256")
@@ -871,6 +879,109 @@ _REVIEW_SCHEMA = _object(
         },
     }
 )
+
+_SPEC_REPAIR_FINDING_SCHEMA = _object(
+    {
+        "requirement_id": {
+            **_string(16),
+            "description": "Exact approved REQ-NNN ID from the validated spec repair projection.",
+        },
+        "criterion_id": {
+            "anyOf": [_string(16), {"type": "null"}],
+            "description": "Exact mapped AC-NNN ID, or null only for a missing scenario.",
+        },
+        "check_id": {
+            "anyOf": [_string(64), {"type": "null"}],
+            "description": "Exact mapped check ID only for a check observation gap; otherwise null.",
+        },
+        "gap_kind": {
+            "type": "string",
+            "enum": list(SPEC_REPAIR_GAP_KINDS),
+        },
+    }
+)
+_SPEC_REVIEW_SCHEMA = _object(
+    {
+        **_REVIEW_SCHEMA["properties"],
+        "repair_findings": {
+            **_array(_SPEC_REPAIR_FINDING_SCHEMA, MAX_SPEC_REPAIR_FINDINGS),
+            "description": (
+                "For BLOCK, give only exact mapped structural gap IDs. Use an empty list when no valid "
+                "structured finding applies; PASS always requires an empty list."
+            ),
+        },
+    }
+)
+
+
+def _validated_spec_repair_findings(
+    response: dict[str, Any], projection: dict[str, Any]
+) -> list[dict[str, Any]] | None:
+    """Return only a whole, projection-consistent BLOCK repair set."""
+    raw_findings = response.get("repair_findings")
+    if response.get("verdict") == "PASS":
+        if raw_findings:
+            raise AgentResponseContractError(
+                "Passing specification review must not include repair findings"
+            )
+        return None
+    if response.get("reason_code") != "requirement_mismatch":
+        return None
+    normalized = normalize_spec_repair_findings(raw_findings, projection)
+    return normalized or None
+
+
+def _spec_repair_feedback_anchors(
+    findings: list[dict[str, Any]], registry: list[dict[str, str]]
+) -> list[str] | None:
+    """Project reviewer-emitted finding IDs to bounded registry-backed retry anchors."""
+    registered = {
+        (item.get("id"), item.get("provenance"))
+        for item in registry
+        if isinstance(item, dict)
+    }
+    anchors: list[str] = []
+    for finding in findings:
+        criterion_id = finding.get("criterion_id")
+        requirement_id = finding.get("requirement_id")
+        if isinstance(criterion_id, str):
+            anchor, provenance = criterion_id, "candidate_acceptance"
+        else:
+            anchor, provenance = requirement_id, "approved_requirement"
+        if not isinstance(anchor, str) or (anchor, provenance) not in registered:
+            return None
+        if anchor not in anchors:
+            anchors.append(anchor)
+    if not anchors:
+        return None
+    return anchors[:10]
+
+
+def _spec_repair_projection_for_review(
+    stage: str,
+    artifact: dict[str, Any],
+    requirements_artifact: Any,
+    current_recipe_digest: Any,
+    deterministic_checks: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Enable structured repair only for a mapped current recipe and all passing checks."""
+    if (
+        stage != "spec"
+        or not isinstance(current_recipe_digest, str)
+        or artifact.get("acceptance_mapping_status") != "evaluated"
+        or artifact.get("recipe_digest") != current_recipe_digest
+        or not deterministic_checks
+        or any(item.get("passed") is not True for item in deterministic_checks)
+    ):
+        return None
+    projection = spec_acceptance_mapping_projection(artifact, requirements_artifact)
+    if (
+        not isinstance(projection, dict)
+        or projection.get("mapping_status") != "evaluated"
+        or projection.get("recipe_digest") != current_recipe_digest
+    ):
+        return None
+    return projection
 
 _GRAPH_RECHECK_REVIEW_SCHEMA = _object(
     {
@@ -3557,6 +3668,43 @@ class Factory:
             ],
         }
 
+    @staticmethod
+    def _verified_spec_repair_for_retry(
+        state: dict[str, Any],
+        prior_feedback: dict[str, Any] | None,
+        current_recipe_digest: str | None,
+    ) -> dict[str, Any] | None:
+        """Bind retry guidance to the exact blocked history entry and current recipe."""
+        if (
+            not isinstance(prior_feedback, dict)
+            or not isinstance(current_recipe_digest, str)
+            or type(prior_feedback.get("attempt")) is not int
+            or not isinstance(prior_feedback.get("review_sha256"), str)
+            or not _SHA256_RE.fullmatch(prior_feedback["review_sha256"])
+        ):
+            return None
+        record = state.get("stages", {}).get("spec")
+        history = record.get("history") if isinstance(record, dict) else None
+        if not isinstance(history, list):
+            return None
+        matches = [
+            entry
+            for entry in history
+            if isinstance(entry, dict)
+            and entry.get("status") == "blocked"
+            and entry.get("attempt") == prior_feedback["attempt"]
+            and entry.get("review_sha256") == prior_feedback["review_sha256"]
+        ]
+        if len(matches) != 1:
+            return None
+        context = spec_repair_context(matches[0])
+        if (
+            context is None
+            or context.get("recipe_digest") != current_recipe_digest
+        ):
+            return None
+        return context
+
     def status(self, run_id: str) -> dict[str, Any]:
         state = self.store.load_status(run_id)
         acceptance_mapping = self._status_acceptance_mapping(state)
@@ -4972,6 +5120,19 @@ class Factory:
         approved_reference_ids = _approved_input_reference_id_candidates(
             state, [], acceptance_checks
         )
+        prior_attempt_feedback = self._retry_feedback(
+            state,
+            "spec",
+            for_worker=True,
+            approved_reference_ids=approved_reference_ids,
+        )
+        prior_block_feedback = self._retry_feedback(state, "spec")
+        prior_spec_repair_context = self._verified_spec_repair_for_retry(
+            state, prior_block_feedback or prior_attempt_feedback, recipe_digest
+        )
+        if prior_spec_repair_context is not None:
+            prior_attempt_feedback = dict(prior_attempt_feedback or {})
+            prior_attempt_feedback["spec_repair"] = prior_spec_repair_context
         spec_schema = {
             **_SPEC_SCHEMA,
             "properties": {
@@ -5021,12 +5182,7 @@ class Factory:
                 if run_id is not None
                 else None,
             ),
-            "prior_attempt_feedback": self._retry_feedback(
-                state,
-                "spec",
-                for_worker=True,
-                approved_reference_ids=approved_reference_ids,
-            ),
+            "prior_attempt_feedback": prior_attempt_feedback,
         }
         spec_instructions = (
             "Write concrete Given/When/Then acceptance criteria with stable AC-NNN IDs. "
@@ -5048,6 +5204,27 @@ class Factory:
             "Consider a narrowly scoped Lean formalization and record a decision, property, "
             "scope, and rationale; do not claim that a proof was run."
         )
+        if prior_spec_repair_context is not None:
+            spec_instructions += (
+                " prior_attempt_feedback.spec_repair contains a verified ID-only repair location from one "
+                "earlier blocked spec attempt, bound to that attempt's artifact, independent review, recipe, "
+                "and acceptance plan. Its AC and mapped_check_ids identify the prior candidate only; do not "
+                "assume an AC ID identifies the same condition in another attempt, and do not treat the "
+                "finding as current evidence. Re-read the current approved "
+                "requirements and configured checks, then repair the actual observable gap while preserving "
+                "coverage and exact check mappings for every requirement. Reassign unique AC IDs consistently "
+                "with the complete current candidate, including after reordering or splitting criteria."
+            )
+            if any(
+                item.get("gap_kind") == "requirement_link_mismatch"
+                for item in prior_spec_repair_context.get("findings", [])
+                if isinstance(item, dict)
+            ):
+                spec_instructions += (
+                    " For requirement_link_mismatch, the prior candidate text is not provided. Reconstruct a "
+                    "criterion only from the named approved requirement and configured public check contract, "
+                    "then verify its meaning matches that requirement. Do not guess a different requirement."
+                )
         if business_rule_bundle is not None:
             spec_data["business_rule_plans"] = business_rule_bundle
             spec_instructions += (
@@ -7634,6 +7811,13 @@ class Factory:
                     if isinstance(item, dict):
                         item["excerpt"] = ""
         deterministic_checks = self._stage_checks(stage, artifact, state)
+        spec_repair_projection = _spec_repair_projection_for_review(
+            stage,
+            artifact,
+            state.get("stages", {}).get("requirements", {}).get("artifact"),
+            prerequisites.get("recipe_digest"),
+            deterministic_checks,
+        )
         feedback_registry = _review_feedback_registry(
             stage, state, artifact, deterministic_checks, source_catalog
         )
@@ -7650,6 +7834,16 @@ class Factory:
                 "and do not quote source code or issue text."
             ),
         }
+        if spec_repair_projection is not None:
+            data["spec_repair_projection"] = {
+                "mapping_status": spec_repair_projection["mapping_status"],
+                "recipe_digest": spec_repair_projection["recipe_digest"],
+                "plan_sha256": spec_repair_projection["plan_sha256"],
+                "acceptance_check_ids": list(
+                    spec_repair_projection["acceptance_check_ids"]
+                ),
+                "requirements": copy.deepcopy(spec_repair_projection["requirements"]),
+            }
         graph_recheck_pending = (
             self.store.pending_graph_recheck(state) if stage == "graph" else None
         )
@@ -7749,6 +7943,25 @@ class Factory:
                 "when no recipe is configured, the mapping must be marked unevaluated. Assess requirement coverage "
                 "independently from recipe mapping: a passed mapping does not excuse missing or weak criteria."
             )
+            if spec_repair_projection is not None:
+                review_scope += (
+                    " The current recipe-bound spec_repair_projection is a validated ID-only mapping from "
+                    "each approved REQ to its candidate AC and configured check IDs; deterministic spec "
+                    "checks all passed. For a BLOCK with reason_code requirement_mismatch, return up to "
+                    f"{MAX_SPEC_REPAIR_FINDINGS} repair_findings rows that identify the current concrete gap. "
+                    "Use missing_scenario with only the approved requirement_id and null criterion_id and "
+                    "check_id when no substantive scenario represents that requirement. Use "
+                    "precondition_mismatch, trigger_mismatch, outcome_mismatch, or "
+                    "requirement_link_mismatch with the exact requirement_id and criterion_id from the same "
+                    "mapping row and null check_id. Use requirement_link_mismatch only when that candidate "
+                    "criterion's meaning does not correspond to the approved requirement it names; do not "
+                    "point to a different row. Use check_observation_mismatch with "
+                    "the exact requirement_id, criterion_id, and one check_id listed on that same mapping row. "
+                    "Do not report a row whose IDs cannot be matched to this projection. For PASS and for "
+                    "any BLOCK reason other than requirement_mismatch, return repair_findings as an empty "
+                    "list. These IDs locate repairs; the independent BLOCK decision and current evidence "
+                    "remain authoritative."
+                )
         elif stage == "implement":
             review_scope += (
                 " configured_acceptance_checks contains only the operator-controlled public non-executable "
@@ -7833,6 +8046,11 @@ class Factory:
             "evidence that refers to IDs, digests, or checks rather than quoting input text. "
             f"{review_scope} {_review_reason_guidance(stage)}"
         )
+        review_schema = (
+            _SPEC_REVIEW_SCHEMA
+            if stage == "spec" and spec_repair_projection is not None
+            else _REVIEW_SCHEMA
+        )
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
         graph_recheck_audit: dict[str, Any] | None = None
         if graph_recheck_pending is not None:
@@ -7853,7 +8071,7 @@ class Factory:
                 "reviewer",
                 base_instructions,
                 copy.deepcopy(frozen_review_data) if stage == "graph" else frozen_review_data,
-                _REVIEW_SCHEMA,
+                review_schema,
                 session_digest_sink=session_digest_sink,
             )
             self._assert_review_session_fresh(
@@ -7907,6 +8125,11 @@ class Factory:
                     raise AgentResponseContractError(
                         "Passing graph review feedback IDs are not a unique exact registry set"
                     )
+        spec_repair_findings = (
+            _validated_spec_repair_findings(response, spec_repair_projection)
+            if spec_repair_projection is not None
+            else None
+        )
         if response["verdict"] == "PASS" and any(
             not item.strip() for item in response["evidence"]
         ):
@@ -7931,6 +8154,27 @@ class Factory:
             normalized_feedback, feedback_status = _normalize_feedback_ids(
                 response["feedback_ids"], feedback_registry
             )
+        if (
+            stage == "spec"
+            and spec_repair_findings is not None
+            and response["verdict"] == "BLOCK"
+            and response["reason_code"] == "requirement_mismatch"
+            and not response["feedback_ids"]
+        ):
+            anchors = _spec_repair_feedback_anchors(
+                spec_repair_findings, feedback_registry
+            )
+            if anchors is None:
+                spec_repair_findings = None
+            else:
+                anchored_feedback, anchored_status = _normalize_feedback_ids(
+                    anchors, feedback_registry
+                )
+                if anchored_status != "identified":
+                    spec_repair_findings = None
+                else:
+                    normalized_feedback = anchored_feedback
+                    feedback_status = anchored_status
         if response["verdict"] == "PASS":
             feedback_status = "not_applicable"
         checks = deterministic_checks
@@ -7981,6 +8225,8 @@ class Factory:
             },
             "evidence_item_count": len(response["evidence"]),
         }
+        if spec_repair_findings is not None:
+            review["spec_repair_findings"] = spec_repair_findings
         if graph_recheck_audit is not None:
             review["graph_recheck"] = graph_recheck_audit
             for digest in graph_recheck_audit["excluded_session_sha256"]:

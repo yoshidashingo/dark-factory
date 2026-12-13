@@ -62,6 +62,15 @@ _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _SPEC_REQUIREMENT_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
 _SPEC_CRITERION_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
 _SPEC_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+SPEC_REPAIR_GAP_KINDS = (
+    "missing_scenario",
+    "precondition_mismatch",
+    "trigger_mismatch",
+    "outcome_mismatch",
+    "requirement_link_mismatch",
+    "check_observation_mismatch",
+)
+MAX_SPEC_REPAIR_FINDINGS = 32
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 _EVIDENCE_ID_RE = re.compile(r"ev-[0-9a-f]{56}\Z")
@@ -466,6 +475,373 @@ def spec_acceptance_mapping_projection(
     return result
 
 
+def _spec_repair_projection_rows(
+    projection: Any,
+) -> dict[tuple[str, str], list[str]] | None:
+    """Validate the bounded recipe-bound mapping used by repair findings."""
+    if not isinstance(projection, dict):
+        return None
+    checks = projection.get("acceptance_check_ids")
+    rows = projection.get("requirements")
+    recipe_digest = projection.get("recipe_digest")
+    plan_digest = projection.get("plan_sha256")
+    if (
+        projection.get("mapping_status") != "evaluated"
+        or projection.get("plan_status") != "bound"
+        or not isinstance(recipe_digest, str)
+        or not _SHA256_RE.fullmatch(recipe_digest)
+        or not isinstance(plan_digest, str)
+        or not _SHA256_RE.fullmatch(plan_digest)
+        or not isinstance(checks, list)
+        or not 1 <= len(checks) <= 100
+        or any(not isinstance(item, str) or not _SPEC_CHECK_ID_RE.fullmatch(item) for item in checks)
+        or len(checks) != len(set(checks))
+        or checks != sorted(checks)
+        or not isinstance(rows, list)
+        or not 1 <= len(rows) <= 20
+    ):
+        return None
+    available_checks = set(checks)
+    by_pair: dict[tuple[str, str], list[str]] = {}
+    covered_requirements: set[str] = set()
+    criterion_ids: set[str] = set()
+    projected_rows: list[dict[str, Any]] = []
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"requirement_id", "criterion_id", "check_ids"}
+            or not isinstance(row.get("requirement_id"), str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(row["requirement_id"])
+            or not isinstance(row.get("criterion_id"), str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(row["criterion_id"])
+            or not isinstance(row.get("check_ids"), list)
+            or not row["check_ids"]
+            or len(row["check_ids"]) > 100
+        ):
+            return None
+        pair = (row["requirement_id"], row["criterion_id"])
+        mapped_checks = row["check_ids"]
+        if (
+            pair in by_pair
+            or row["criterion_id"] in criterion_ids
+            or any(
+                not isinstance(item, str)
+                or not _SPEC_CHECK_ID_RE.fullmatch(item)
+                or item not in available_checks
+                for item in mapped_checks
+            )
+            or len(mapped_checks) != len(set(mapped_checks))
+        ):
+            return None
+        by_pair[pair] = list(mapped_checks)
+        criterion_ids.add(row["criterion_id"])
+        covered_requirements.add(row["requirement_id"])
+        projected_rows.append(
+            {
+                "requirement_id": pair[0],
+                "criterion_id": pair[1],
+                "check_ids": list(mapped_checks),
+            }
+        )
+    if not covered_requirements or projection.get("unmapped_requirement_ids") != []:
+        return None
+    if projection.get("unmapped_criterion_ids") != []:
+        return None
+    if _spec_plan_digest(recipe_digest, list(checks), projected_rows) != plan_digest:
+        return None
+    return by_pair
+
+
+def normalize_spec_repair_findings(
+    value: Any, projection: Any
+) -> list[dict[str, Any]]:
+    """Keep only bounded, ID-only findings proven against a recipe-bound spec map."""
+    mapped_rows = _spec_repair_projection_rows(projection)
+    if (
+        mapped_rows is None
+        or not isinstance(value, list)
+        or not 1 <= len(value) <= MAX_SPEC_REPAIR_FINDINGS
+    ):
+        return []
+    requirement_ids = {requirement_id for requirement_id, _ in mapped_rows}
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {
+            "requirement_id", "criterion_id", "check_id", "gap_kind"
+        }:
+            return []
+        requirement_id = item.get("requirement_id")
+        criterion_id = item.get("criterion_id")
+        check_id = item.get("check_id")
+        gap_kind = item.get("gap_kind")
+        if (
+            not isinstance(requirement_id, str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(requirement_id)
+            or requirement_id not in requirement_ids
+            or not isinstance(gap_kind, str)
+            or gap_kind not in SPEC_REPAIR_GAP_KINDS
+        ):
+            return []
+        if gap_kind == "missing_scenario":
+            if criterion_id is not None or check_id is not None:
+                return []
+        else:
+            if (
+                not isinstance(criterion_id, str)
+                or not _SPEC_CRITERION_ID_RE.fullmatch(criterion_id)
+                or (requirement_id, criterion_id) not in mapped_rows
+            ):
+                return []
+            if gap_kind == "check_observation_mismatch":
+                if (
+                    not isinstance(check_id, str)
+                    or not _SPEC_CHECK_ID_RE.fullmatch(check_id)
+                    or check_id not in mapped_rows[(requirement_id, criterion_id)]
+                ):
+                    return []
+            elif check_id is not None:
+                return []
+        normalized = {
+            "requirement_id": requirement_id,
+            "criterion_id": criterion_id,
+            "check_id": check_id,
+            "gap_kind": gap_kind,
+        }
+        key = (requirement_id, criterion_id, check_id, gap_kind)
+        if key in seen:
+            return []
+        seen.add(key)
+        result.append(normalized)
+    return result
+
+
+def safe_spec_repair_context(value: Any, attempt: Any) -> dict[str, Any] | None:
+    """Revalidate and copy only the small, non-prose repair context schema."""
+    expected_keys = {
+        "attempt",
+        "artifact_sha256",
+        "review_sha256",
+        "recipe_digest",
+        "plan_sha256",
+        "projection_sha256",
+        "findings",
+    }
+    if (
+        type(attempt) is not int
+        or not 1 <= attempt <= MAX_STAGE_ATTEMPTS
+        or not isinstance(value, dict)
+        or set(value) != expected_keys
+        or type(value.get("attempt")) is not int
+        or value.get("attempt") != attempt
+        or any(
+            not isinstance(value.get(key), str)
+            or not _SHA256_RE.fullmatch(value[key])
+            for key in (
+                "artifact_sha256",
+                "review_sha256",
+                "recipe_digest",
+                "plan_sha256",
+                "projection_sha256",
+            )
+        )
+    ):
+        return None
+    raw_findings = value.get("findings")
+    if (
+        not isinstance(raw_findings, list)
+        or not 1 <= len(raw_findings) <= MAX_SPEC_REPAIR_FINDINGS
+    ):
+        return None
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for item in raw_findings:
+        if not isinstance(item, dict) or set(item) != {
+            "requirement_id",
+            "criterion_id",
+            "check_id",
+            "gap_kind",
+            "mapped_check_ids",
+        }:
+            return None
+        requirement_id = item.get("requirement_id")
+        criterion_id = item.get("criterion_id")
+        check_id = item.get("check_id")
+        gap_kind = item.get("gap_kind")
+        mapped_checks = item.get("mapped_check_ids")
+        if (
+            not isinstance(requirement_id, str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(requirement_id)
+            or not isinstance(gap_kind, str)
+            or gap_kind not in SPEC_REPAIR_GAP_KINDS
+            or not isinstance(mapped_checks, list)
+            or len(mapped_checks) > 100
+            or any(
+                not isinstance(mapped, str) or not _SPEC_CHECK_ID_RE.fullmatch(mapped)
+                for mapped in mapped_checks
+            )
+            or len(mapped_checks) != len(set(mapped_checks))
+        ):
+            return None
+        if gap_kind == "missing_scenario":
+            if criterion_id is not None or check_id is not None or mapped_checks:
+                return None
+        elif (
+            not isinstance(criterion_id, str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(criterion_id)
+            or not mapped_checks
+        ):
+            return None
+        if gap_kind == "check_observation_mismatch":
+            if (
+                not isinstance(check_id, str)
+                or not _SPEC_CHECK_ID_RE.fullmatch(check_id)
+                or check_id not in mapped_checks
+            ):
+                return None
+        elif gap_kind != "missing_scenario" and check_id is not None:
+            return None
+        normalized = {
+            "requirement_id": requirement_id,
+            "criterion_id": criterion_id,
+            "check_id": check_id,
+            "gap_kind": gap_kind,
+            "mapped_check_ids": list(mapped_checks),
+        }
+        key = (
+            requirement_id,
+            criterion_id,
+            check_id,
+            gap_kind,
+            tuple(mapped_checks),
+        )
+        if key in seen:
+            return None
+        seen.add(key)
+        findings.append(normalized)
+    return {
+        "attempt": attempt,
+        "artifact_sha256": value["artifact_sha256"],
+        "review_sha256": value["review_sha256"],
+        "recipe_digest": value["recipe_digest"],
+        "plan_sha256": value["plan_sha256"],
+        "projection_sha256": value["projection_sha256"],
+        "findings": findings,
+    }
+
+
+def spec_repair_context(entry: Any) -> dict[str, Any] | None:
+    """Return verified ID-only repair context for one blocked spec history item."""
+    if not isinstance(entry, dict):
+        return None
+    findings_present = "spec_repair_findings" in entry
+    binding_present = "spec_repair_binding" in entry
+    if not findings_present and not binding_present:
+        return None
+    if not findings_present or not binding_present:
+        raise StateError("Specification repair finding and binding are incomplete")
+    projection = entry.get("spec_mapping_projection")
+    if (
+        entry.get("status") != "blocked"
+        or entry.get("reviewer_verdict") != "BLOCK"
+        or entry.get("checks_verdict") != "PASS"
+        or entry.get("stop_source") != "reviewer_only"
+        or entry.get("reason_code") != "requirement_mismatch"
+        or entry.get("failed_check_ids") != []
+        or type(entry.get("attempt")) is not int
+        or not 1 <= entry["attempt"] <= MAX_STAGE_ATTEMPTS
+        or not isinstance(entry.get("artifact_sha256"), str)
+        or not _SHA256_RE.fullmatch(entry["artifact_sha256"])
+        or not isinstance(entry.get("review_sha256"), str)
+        or not _SHA256_RE.fullmatch(entry["review_sha256"])
+        or not isinstance(projection, dict)
+        or set(projection)
+        != {
+            "schema_version",
+            "approval",
+            "attempt",
+            "artifact_sha256",
+            "projection_sha256",
+            "mapping_status",
+            "plan_status",
+            "recipe_digest",
+            "plan_sha256",
+            "acceptance_check_ids",
+            "requirements",
+            "unmapped_requirement_ids",
+            "unmapped_criterion_ids",
+        }
+        or type(projection.get("schema_version")) is not int
+        or projection.get("schema_version") != 1
+        or projection.get("approval") != "not_approved"
+        or type(projection.get("attempt")) is not int
+        or projection.get("attempt") != entry["attempt"]
+        or projection.get("artifact_sha256") != entry["artifact_sha256"]
+        or projection.get("mapping_status") != "evaluated"
+        or projection.get("plan_status") != "bound"
+    ):
+        raise StateError("Specification repair source attempt is invalid")
+    unsigned_projection = dict(projection)
+    projection_sha256 = unsigned_projection.pop("projection_sha256", None)
+    if (
+        not isinstance(projection_sha256, str)
+        or not _SHA256_RE.fullmatch(projection_sha256)
+        or _digest(unsigned_projection) != projection_sha256
+    ):
+        raise StateError("Specification repair source projection digest is invalid")
+    mapped_rows = _spec_repair_projection_rows(projection)
+    normalized = normalize_spec_repair_findings(entry.get("spec_repair_findings"), projection)
+    if not normalized or normalized != entry.get("spec_repair_findings"):
+        raise StateError("Specification repair findings do not match the source mapping")
+    binding = entry.get("spec_repair_binding")
+    binding_keys = {
+        "attempt",
+        "artifact_sha256",
+        "review_sha256",
+        "recipe_digest",
+        "plan_sha256",
+        "projection_sha256",
+        "findings_sha256",
+    }
+    if (
+        not isinstance(binding, dict)
+        or set(binding) != binding_keys
+        or type(binding.get("attempt")) is not int
+        or binding.get("attempt") != entry["attempt"]
+        or binding.get("artifact_sha256") != entry["artifact_sha256"]
+        or binding.get("review_sha256") != entry["review_sha256"]
+        or binding.get("recipe_digest") != projection.get("recipe_digest")
+        or binding.get("plan_sha256") != projection.get("plan_sha256")
+        or binding.get("projection_sha256") != projection_sha256
+        or not isinstance(binding.get("findings_sha256"), str)
+        or not _SHA256_RE.fullmatch(binding["findings_sha256"])
+        or binding.get("findings_sha256") != _digest(normalized)
+        or mapped_rows is None
+    ):
+        raise StateError("Specification repair binding is invalid")
+    findings = []
+    for item in normalized:
+        mapped_check_ids = (
+            []
+            if item["gap_kind"] == "missing_scenario"
+            else list(mapped_rows[(item["requirement_id"], item["criterion_id"])])
+        )
+        findings.append({**item, "mapped_check_ids": mapped_check_ids})
+    context = {
+        "attempt": entry["attempt"],
+        "artifact_sha256": entry["artifact_sha256"],
+        "review_sha256": entry["review_sha256"],
+        "recipe_digest": projection["recipe_digest"],
+        "plan_sha256": projection["plan_sha256"],
+        "projection_sha256": projection_sha256,
+        "findings": findings,
+    }
+    safe = safe_spec_repair_context(context, entry["attempt"])
+    if safe is None:
+        raise StateError("Specification repair context failed its safe projection")
+    return safe
+
+
 def spec_acceptance_plan_digest(
     spec_artifact: Any, requirements_artifact: Any
 ) -> str | None:
@@ -819,7 +1195,9 @@ def _feedback_registry_record(value: Any, stage: str) -> list[dict[str, str]]:
 
 
 def _review_attempt_record(
-    review: dict[str, Any], stage: str | None = None
+    review: dict[str, Any],
+    stage: str | None = None,
+    spec_repair_projection: Any = None,
 ) -> dict[str, Any] | None:
     """Return the bounded independent/deterministic outcome saved for one attempt."""
     has_graph_recheck = "graph_recheck" in review
@@ -827,8 +1205,8 @@ def _review_attempt_record(
         raise StateError("Graph recheck audit is only valid for the graph stage")
     present = _REVIEW_METADATA_MARKERS.intersection(review)
     if not present:
-        if has_graph_recheck:
-            raise StateError("Graph recheck audit requires complete review metadata")
+        if has_graph_recheck or "spec_repair_findings" in review:
+            raise StateError("Review audit requires complete review metadata")
         return None
     if present != _REVIEW_METADATA_MARKERS:
         raise StateError("Review attempt verdict metadata is incomplete")
@@ -898,6 +1276,21 @@ def _review_attempt_record(
         "failed_check_ids": failed_check_ids,
         "emitted_check_ids": emitted_check_ids,
     }
+    if "spec_repair_findings" in review:
+        findings = normalize_spec_repair_findings(
+            review.get("spec_repair_findings"), spec_repair_projection
+        )
+        if (
+            stage != "spec"
+            or reviewer_verdict != "BLOCK"
+            or checks_verdict != "PASS"
+            or stop_source != "reviewer_only"
+            or reason_code != "requirement_mismatch"
+            or not findings
+            or findings != review.get("spec_repair_findings")
+        ):
+            raise StateError("Specification repair findings are inconsistent with the review")
+        result["spec_repair_findings"] = findings
     extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(review)
     if extended:
         if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
@@ -2273,7 +2666,20 @@ class Store:
                         if graph_context_token is not None:
                             _GRAPH_RECHECK_CONTEXT.reset(graph_context_token)
                     review_state = self._review(review_value, artifact)
-                    review_attempt = _review_attempt_record(review_state, stage)
+                    repair_projection = None
+                    if stage == "spec" and "spec_repair_findings" in review_state:
+                        requirements_stage = callback_state.get("stages", {}).get("requirements", {})
+                        requirements_artifact = (
+                            requirements_stage.get("artifact")
+                            if isinstance(requirements_stage, dict)
+                            else None
+                        )
+                        repair_projection = spec_acceptance_mapping_projection(
+                            artifact, requirements_artifact
+                        )
+                    review_attempt = _review_attempt_record(
+                        review_state, stage, repair_projection
+                    )
                 except clarification.ClarificationRequest as exc:
                     try:
                         question_id_value = self._pause_for_clarification(
@@ -2821,6 +3227,22 @@ class Store:
                             entry["spec_mapping_projection"] = projection
                 if review_attempt is not None:
                     entry.update(_copy_json(review_attempt))
+                    if "spec_repair_findings" in review_attempt:
+                        projection = entry.get("spec_mapping_projection")
+                        if not isinstance(projection, dict):
+                            raise StateError(
+                                "Specification repair findings require a validated blocked mapping"
+                            )
+                        entry["spec_repair_binding"] = {
+                            "attempt": entry["attempt"],
+                            "artifact_sha256": entry["artifact_sha256"],
+                            "review_sha256": entry["review_sha256"],
+                            "recipe_digest": projection["recipe_digest"],
+                            "plan_sha256": projection["plan_sha256"],
+                            "projection_sha256": projection["projection_sha256"],
+                            "findings_sha256": _digest(entry["spec_repair_findings"]),
+                        }
+                        spec_repair_context(entry)
                 if runtime_records:
                     entry["runtime"] = runtime_records
                 record.pop("active_lease", None)
@@ -3345,6 +3767,15 @@ class Store:
                         entry, entry["spec_mapping_projection"], requirements_artifact
                     )
                     allowed_history_keys.add("spec_mapping_projection")
+                if "spec_repair_findings" in entry or "spec_repair_binding" in entry:
+                    if stage != "spec" or status != "blocked":
+                        raise StateError(
+                            "Specification repair context is only valid on a blocked spec attempt"
+                        )
+                    spec_repair_context(entry)
+                    allowed_history_keys.update(
+                        {"spec_repair_findings", "spec_repair_binding"}
+                    )
                 if set(entry) != allowed_history_keys:
                     raise StateError(f"Invalid attempt history schema for stage {stage}")
             if status == "pending":
@@ -3473,7 +3904,18 @@ class Store:
                         or matching_evidence[0].get("items", []).count(marker) != 1
                     ):
                         raise StateError("Learned prefetch audit is missing from the state evidence chain")
-                expected_history = _review_attempt_record(review, stage)
+                latest_entry = history[-1]
+                if ("spec_repair_findings" in review) != (
+                    "spec_repair_findings" in latest_entry
+                ):
+                    raise StateError(
+                        "Specification repair finding is inconsistent between review and history"
+                    )
+                expected_history = _review_attempt_record(
+                    review,
+                    stage,
+                    latest_entry.get("spec_mapping_projection") if stage == "spec" else None,
+                )
                 if expected_history is not None:
                     if any(history[-1].get(key) != value for key, value in expected_history.items()):
                         raise StateError(f"Latest review attempt history is inconsistent for stage {stage}")

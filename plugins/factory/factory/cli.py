@@ -24,6 +24,7 @@ from .state import (
     RETRY_REASON_CODES,
     STAGES,
     Store,
+    safe_spec_repair_context,
 )
 
 
@@ -1410,6 +1411,213 @@ def _safe_spec_diagnostics(value: dict[str, Any], safe_gate: Any) -> dict[str, A
     }
 
 
+def _safe_history_spec_repair(entry: Any) -> dict[str, Any] | None:
+    """Revalidate the bounded, attempt-specific repair IDs from status."""
+    if not isinstance(entry, dict) or "spec_repair" not in entry:
+        return None
+    if (
+        entry.get("status") != "blocked"
+        or entry.get("reviewer_verdict") != "BLOCK"
+        or entry.get("checks_verdict") != "PASS"
+        or entry.get("stop_source") != "reviewer_only"
+        or entry.get("reason_code") != "requirement_mismatch"
+        or entry.get("failed_check_ids") != []
+    ):
+        return None
+    return safe_spec_repair_context(entry.get("spec_repair"), entry.get("attempt"))
+
+
+def _spec_repair_matches_acceptance_mapping(
+    repair: Any, mapping: Any
+) -> bool:
+    """Bind the latest repair guidance to the same recipe-bound plan and IDs."""
+    if not isinstance(repair, dict) or not isinstance(mapping, dict):
+        return False
+    if (
+        mapping.get("status") != "proposed"
+        or mapping.get("approval") != "not_approved"
+        or mapping.get("mapping_status") != "evaluated"
+        or mapping.get("plan_status") != "bound"
+        or repair.get("attempt") != mapping.get("attempt")
+        or repair.get("artifact_sha256") != mapping.get("artifact_sha256")
+        or repair.get("recipe_digest") != mapping.get("recipe_digest")
+        or repair.get("plan_sha256") != mapping.get("plan_sha256")
+        or repair.get("projection_sha256") != mapping.get("projection_sha256")
+    ):
+        return False
+    raw_rows = mapping.get("requirements")
+    findings = repair.get("findings")
+    if not isinstance(raw_rows, list) or not isinstance(findings, list):
+        return False
+    rows_by_ids = {
+        (row.get("requirement_id"), row.get("criterion_id")): row
+        for row in raw_rows
+        if isinstance(row, dict)
+    }
+    requirements = {requirement_id for requirement_id, _criterion_id in rows_by_ids}
+    if len(rows_by_ids) != len(raw_rows):
+        return False
+    for finding in findings:
+        if not isinstance(finding, dict):
+            return False
+        requirement_id = finding.get("requirement_id")
+        criterion_id = finding.get("criterion_id")
+        check_id = finding.get("check_id")
+        gap_kind = finding.get("gap_kind")
+        mapped_check_ids = finding.get("mapped_check_ids")
+        if requirement_id not in requirements or not isinstance(mapped_check_ids, list):
+            return False
+        if gap_kind == "missing_scenario":
+            if criterion_id is not None or check_id is not None or mapped_check_ids:
+                return False
+            continue
+        row = rows_by_ids.get((requirement_id, criterion_id))
+        if not isinstance(row, dict) or mapped_check_ids != row.get("check_ids"):
+            return False
+        if gap_kind == "check_observation_mismatch":
+            if not isinstance(check_id, str) or check_id not in mapped_check_ids:
+                return False
+        elif gap_kind in {
+            "precondition_mismatch",
+            "trigger_mismatch",
+            "outcome_mismatch",
+            "requirement_link_mismatch",
+        }:
+            if check_id is not None:
+                return False
+        else:
+            return False
+    return bool(findings)
+
+
+def _latest_spec_repair_context(
+    value: Any,
+    safe_gate: Any,
+    acceptance_mapping: Any,
+    spec_diagnostics: Any,
+    safe_stages: Any,
+) -> dict[str, Any] | None:
+    """Return an actionable repair context only for the current reviewer-only spec BLOCK."""
+    if not (
+        isinstance(value, dict)
+        and isinstance(safe_gate, dict)
+        and safe_gate.get("stage") == "spec"
+        and safe_gate.get("status") == "blocked"
+        and safe_gate.get("reason") == "spec_review_blocked"
+        and isinstance(spec_diagnostics, dict)
+        and spec_diagnostics.get("acceptance_test_mapping") == "passed"
+        and spec_diagnostics.get("missing_requirement_ids") == []
+        and isinstance(safe_stages, dict)
+    ):
+        return None
+    raw_stages = value.get("stages")
+    spec_stage = raw_stages.get("spec") if isinstance(raw_stages, dict) else None
+    history = spec_stage.get("history") if isinstance(spec_stage, dict) else None
+    attempts = spec_stage.get("attempts") if isinstance(spec_stage, dict) else None
+    if (
+        not isinstance(spec_stage, dict)
+        or spec_stage.get("status") != "blocked"
+        or type(attempts) is not int
+        or not isinstance(history, list)
+        or len(history) != attempts
+        or not history
+        or not isinstance(history[-1], dict)
+        or history[-1].get("attempt") != attempts
+    ):
+        return None
+    latest = history[-1]
+    review = spec_stage.get("review")
+    if not (
+        isinstance(review, dict)
+        and review.get("verdict") == "BLOCK"
+        and review.get("reviewer_verdict") == "BLOCK"
+        and review.get("checks_verdict") == "PASS"
+        and review.get("stop_source") == "reviewer_only"
+        and review.get("reason_code") == "requirement_mismatch"
+        and review.get("failed_check_ids", []) == []
+        and latest.get("status") == "blocked"
+        and latest.get("reviewer_verdict") == "BLOCK"
+        and latest.get("checks_verdict") == "PASS"
+        and latest.get("stop_source") == "reviewer_only"
+        and latest.get("reason_code") == "requirement_mismatch"
+        and latest.get("failed_check_ids") == []
+    ):
+        return None
+    safe_spec_stage = safe_stages.get("spec")
+    safe_history = safe_spec_stage.get("history") if isinstance(safe_spec_stage, dict) else None
+    if not isinstance(safe_history, list) or len(safe_history) != len(history):
+        return None
+    safe_latest = safe_history[-1] if safe_history else None
+    repair = safe_latest.get("spec_repair") if isinstance(safe_latest, dict) else None
+    if not _spec_repair_matches_acceptance_mapping(repair, acceptance_mapping):
+        return None
+    return repair
+
+
+def _spec_repair_next_action(repair: dict[str, Any], *, exhausted: bool) -> str | None:
+    findings = repair.get("findings")
+    attempt = repair.get("attempt")
+    if (
+        type(attempt) is not int
+        or not isinstance(findings, list)
+        or not findings
+        or len(findings) > 32
+    ):
+        return None
+    actions: list[str] = []
+    guidance = {
+        "missing_scenario": "check whether an observable scenario is absent. If confirmed, add one anchored to the requirement",
+        "precondition_mismatch": "check whether the criterion precondition conflicts with the requirement. If confirmed, revise it and its verification",
+        "trigger_mismatch": "check whether the trigger conflicts with the requirement. If confirmed, revise it and its verification",
+        "outcome_mismatch": "check whether the observable outcome conflicts with the requirement. If confirmed, revise it and its verification",
+        "requirement_link_mismatch": "derive a new criterion from the named approved requirement and verify the link. Do not guess a different requirement",
+        "check_observation_mismatch": "check whether the observed behavior and evidence meet the configured check. If not, revise the criterion",
+    }
+    for finding in findings:
+        if not isinstance(finding, dict):
+            return None
+        requirement_id = finding.get("requirement_id")
+        criterion_id = finding.get("criterion_id")
+        check_id = finding.get("check_id")
+        gap_kind = finding.get("gap_kind")
+        if (
+            not isinstance(requirement_id, str)
+            or not _SPEC_DIAGNOSTIC_REQUIREMENT_ID_RE.fullmatch(requirement_id)
+            or gap_kind not in guidance
+        ):
+            return None
+        source_id = requirement_id
+        if isinstance(criterion_id, str):
+            if not re.fullmatch(r"AC-[0-9]{3}", criterion_id):
+                return None
+            source_id = f"{source_id}/{criterion_id}"
+        if isinstance(check_id, str):
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", check_id):
+                return None
+            source_id = f"{source_id}/{check_id}"
+        elif check_id is not None:
+            return None
+        actions.append(f"{source_id} ({gap_kind}): {guidance[gap_kind]}.")
+    if exhausted:
+        prefix = (
+            f"The {MAX_STAGE_ATTEMPTS}-attempt spec limit is exhausted. Do not retry this run. "
+            f"Review attempt {attempt} findings against the approved requirements and bound checks. "
+            "Start a fresh run only after an operator decides the next step. "
+        )
+    else:
+        prefix = (
+            f"Review the following findings from spec attempt {attempt} against the approved requirements. "
+            "Treat them as evidence pointers and make changes only when a mismatch is confirmed: "
+        )
+    suffix = (
+        f" Findings are in stages.spec.history[{attempt - 1}].spec_repair.findings. Use each row's "
+        "mapped_check_ids and do not reinterpret IDs against another attempt. Keep the specification "
+        "unapproved and request a fresh independent review. Operator approval is still required."
+    )
+    action = prefix + " ".join(actions) + suffix
+    return action if len(action) <= 8_192 else None
+
+
 def _spec_diagnostics_next_action(diagnostics: dict[str, Any]) -> str | None:
     missing_ids = diagnostics.get("missing_requirement_ids")
     mapping = diagnostics.get("acceptance_test_mapping")
@@ -2083,6 +2291,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                                 "artifact_stable_sha256": stable_digest,
                                 "reason_code": reason_code,
                             }
+                    if name == "spec":
+                        spec_repair = _safe_history_spec_repair(entry)
+                        if spec_repair is not None:
+                            safe_attempt["spec_repair"] = spec_repair
                     safe_history.append(safe_attempt)
                 safe_stage["history"] = safe_history
             if safe_stage:
@@ -2202,6 +2414,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
             unidentified_action = _UNIDENTIFIED_REQUIREMENTS_BLOCK_NEXT_ACTION
 
         spec_diagnostics = _safe_spec_diagnostics(value, safe_gate)
+        latest_spec_repair = _latest_spec_repair_context(
+            value,
+            safe_gate,
+            summary.get("acceptance_mapping"),
+            spec_diagnostics,
+            summary.get("stages"),
+        )
         if spec_diagnostics is not None:
             summary["spec_diagnostics"] = spec_diagnostics
             diagnostic_action = _spec_diagnostics_next_action(spec_diagnostics)
@@ -2278,6 +2497,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 verification_recovery["action"] = limit_action
         elif unidentified_action is not None:
             safe_gate["next_action"] = unidentified_action
+        if latest_spec_repair is not None and attempt_disposition in {"retryable", "limit"}:
+            repair_action = _spec_repair_next_action(
+                latest_spec_repair,
+                exhausted=attempt_disposition == "limit",
+            )
+            if repair_action is not None:
+                safe_gate["next_action"] = repair_action
     return summary
 
 

@@ -141,13 +141,16 @@ class _CapturingAgents:
             item["acceptance_contract"]["properties"][0] = "candidate-changed-property"
         metadata = {"session_id": f"acceptance-contract-session-{self.sequence}"}
         if role == "reviewer":
+            response = {
+                "verdict": "PASS",
+                "evidence": ["AC-001"],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
             return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["AC-001"],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
+                response,
                 metadata,
             )
         if stage == "spec":

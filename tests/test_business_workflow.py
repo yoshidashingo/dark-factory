@@ -120,15 +120,15 @@ class _Worker:
                     },
                     metadata,
                 )
-            return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["Reviewed the pinned artifact and deterministic checks."],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
-                metadata,
-            )
+            response = {
+                "verdict": "PASS",
+                "evidence": ["Reviewed the pinned artifact and deterministic checks."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
+            return response, metadata
         if role != "worker":
             raise AssertionError(f"Unexpected role: {role}")
         if stage == "requirements":

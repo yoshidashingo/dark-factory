@@ -149,15 +149,15 @@ class ClarificationAgents:
                         },
                         metadata,
                     )
-            return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["The pinned artifact and deterministic checks were reviewed."],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
-                metadata,
-            )
+            response = {
+                "verdict": "PASS",
+                "evidence": ["The pinned artifact and deterministic checks were reviewed."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
+            return (response, metadata)
         if stage == "requirements":
             self.requirements_workers += 1
             answer_context = data.get("clarification_answers")

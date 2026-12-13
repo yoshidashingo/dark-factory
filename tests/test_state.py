@@ -15,11 +15,17 @@ from factory.state import (
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
     MAX_STAGE_ATTEMPTS,
+    MAX_SPEC_REPAIR_FINDINGS,
     STAGES,
+    SPEC_REPAIR_GAP_KINDS,
     StateError,
     Store,
+    _build_blocked_spec_mapping_projection,
     _digest,
+    normalize_spec_repair_findings,
     spec_acceptance_mapping_projection,
+    safe_spec_repair_context,
+    spec_repair_context,
 )
 from factory import risk
 from factory.self_host import issue_digest
@@ -911,6 +917,366 @@ class SpecAcceptanceProjectionTests(unittest.TestCase):
             spec_acceptance_mapping_projection(empty_evaluated, requirements)
         )
         self.assertIsNone(spec_acceptance_mapping_projection(spec, malformed_requirement))
+
+    def test_spec_repair_findings_are_bounded_and_projection_bound(self):
+        requirements = {
+            "requirements": [
+                {"id": "REQ-001", "text": "first"},
+                {"id": "REQ-002", "text": "second"},
+            ]
+        }
+        spec = {
+            "recipe_digest": "a" * 64,
+            "acceptance_mapping_status": "evaluated",
+            "configured_acceptance_check_ids": ["acceptance-visible"],
+            "criteria": [
+                {
+                    "id": f"AC-{number:03d}",
+                    "requirement_id": "REQ-001",
+                    "check_ids": ["acceptance-visible"],
+                }
+                for number in range(1, 9)
+            ]
+            + [
+                {
+                    "id": "AC-009",
+                    "requirement_id": "REQ-002",
+                    "check_ids": ["acceptance-visible"],
+                }
+            ],
+        }
+        projection = spec_acceptance_mapping_projection(spec, requirements)
+        self.assertIsNotNone(projection)
+        self.assertEqual(MAX_SPEC_REPAIR_FINDINGS, 32)
+        self.assertEqual(
+            SPEC_REPAIR_GAP_KINDS,
+            (
+                "missing_scenario",
+                "precondition_mismatch",
+                "trigger_mismatch",
+                "outcome_mismatch",
+                "requirement_link_mismatch",
+                "check_observation_mismatch",
+            ),
+        )
+        findings = []
+        for number in range(1, 9):
+            for gap_kind in (
+                "precondition_mismatch",
+                "trigger_mismatch",
+                "outcome_mismatch",
+            ):
+                findings.append(
+                    {
+                        "requirement_id": "REQ-001",
+                        "criterion_id": f"AC-{number:03d}",
+                        "check_id": None,
+                        "gap_kind": gap_kind,
+                    }
+                )
+            findings.append(
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": f"AC-{number:03d}",
+                    "check_id": "acceptance-visible",
+                    "gap_kind": "check_observation_mismatch",
+                }
+            )
+        self.assertEqual(len(findings), MAX_SPEC_REPAIR_FINDINGS)
+        self.assertEqual(normalize_spec_repair_findings(findings, projection), findings)
+        link_mismatch = {
+            "requirement_id": "REQ-001",
+            "criterion_id": "AC-001",
+            "check_id": None,
+            "gap_kind": "requirement_link_mismatch",
+        }
+        self.assertEqual(
+            normalize_spec_repair_findings([link_mismatch], projection), [link_mismatch]
+        )
+        self.assertEqual(
+            normalize_spec_repair_findings(
+                [{**link_mismatch, "requirement_id": "REQ-002"}], projection
+            ),
+            [],
+        )
+        self.assertEqual(
+            normalize_spec_repair_findings(
+                findings
+                + [
+                    {
+                        "requirement_id": "REQ-002",
+                        "criterion_id": None,
+                        "check_id": None,
+                        "gap_kind": "missing_scenario",
+                    }
+                ],
+                projection,
+            ),
+            [],
+        )
+
+    def test_spec_repair_findings_reject_mixed_invalid_rows_and_bad_relationships(self):
+        requirements, spec = self.values()
+        projection = spec_acceptance_mapping_projection(spec, requirements)
+        valid = {
+            "requirement_id": "REQ-001",
+            "criterion_id": "AC-001",
+            "check_id": None,
+            "gap_kind": "outcome_mismatch",
+        }
+        malformed = [
+            {**valid, "criterion_id": "AC-002"},
+            {**valid, "check_id": "not-configured"},
+            {**valid, "gap_kind": "unknown"},
+            {**valid, "extra": "private text"},
+            {**valid, "requirement_id": True},
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_id": None,
+                "gap_kind": "missing_scenario",
+            },
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_id": None,
+                "gap_kind": "check_observation_mismatch",
+            },
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_id": "acceptance-visible",
+                "gap_kind": "trigger_mismatch",
+            },
+        ]
+        for invalid in malformed:
+            with self.subTest(invalid=invalid):
+                self.assertEqual(
+                    normalize_spec_repair_findings([valid, invalid], projection), []
+                )
+        self.assertEqual(normalize_spec_repair_findings([valid, valid], projection), [])
+        self.assertEqual(normalize_spec_repair_findings([], projection), [])
+        self.assertEqual(
+            normalize_spec_repair_findings([valid] * (MAX_SPEC_REPAIR_FINDINGS + 1), projection),
+            [],
+        )
+        unhashable_checks = json.loads(json.dumps(projection))
+        unhashable_checks["acceptance_check_ids"] = [[]]
+        self.assertEqual(normalize_spec_repair_findings([valid], unhashable_checks), [])
+        unhashable_row = json.loads(json.dumps(projection))
+        unhashable_row["requirements"][0]["check_ids"] = [[]]
+        self.assertEqual(normalize_spec_repair_findings([valid], unhashable_row), [])
+
+    def test_spec_repair_context_binds_findings_and_all_source_digests(self):
+        requirements, spec = self.values()
+        artifact_sha256 = _digest(spec)
+        checks = [
+            {"id": "stable_acceptance_ids", "passed": True},
+            {"id": "acceptance_test_mapping", "passed": True},
+            {"id": "coverage:REQ-001", "passed": True},
+        ]
+        projection = _build_blocked_spec_mapping_projection(
+            spec,
+            requirements,
+            checks,
+            attempt=2,
+            artifact_digest=artifact_sha256,
+        )
+        self.assertIsNotNone(projection)
+        findings = [
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_id": "acceptance-visible",
+                "gap_kind": "check_observation_mismatch",
+            }
+        ]
+        normalized = normalize_spec_repair_findings(findings, projection)
+        entry = {
+            "status": "blocked",
+            "attempt": 2,
+            "reviewer_verdict": "BLOCK",
+            "checks_verdict": "PASS",
+            "stop_source": "reviewer_only",
+            "reason_code": "requirement_mismatch",
+            "failed_check_ids": [],
+            "artifact_sha256": artifact_sha256,
+            "review_sha256": "b" * 64,
+            "spec_mapping_projection": projection,
+            "spec_repair_findings": normalized,
+        }
+        entry["spec_repair_binding"] = {
+            "attempt": 2,
+            "artifact_sha256": artifact_sha256,
+            "review_sha256": "b" * 64,
+            "recipe_digest": projection["recipe_digest"],
+            "plan_sha256": projection["plan_sha256"],
+            "projection_sha256": projection["projection_sha256"],
+            "findings_sha256": _digest(normalized),
+        }
+        context = spec_repair_context(entry)
+        self.assertEqual(context["attempt"], 2)
+        self.assertEqual(context["artifact_sha256"], artifact_sha256)
+        self.assertEqual(context["review_sha256"], "b" * 64)
+        self.assertEqual(context["findings"][0]["mapped_check_ids"], ["acceptance-visible"])
+        self.assertEqual(safe_spec_repair_context(context, 2), context)
+        self.assertIsNone(safe_spec_repair_context(context, 1))
+        self.assertIsNone(
+            safe_spec_repair_context({**context, "untrusted_text": "fixture"}, 2)
+        )
+
+        changed_finding = json.loads(json.dumps(entry))
+        changed_finding["spec_repair_findings"][0]["gap_kind"] = "outcome_mismatch"
+        with self.assertRaisesRegex(StateError, "findings do not match"):
+            spec_repair_context(changed_finding)
+        missing_binding = json.loads(json.dumps(entry))
+        missing_binding.pop("spec_repair_binding")
+        with self.assertRaisesRegex(StateError, "incomplete"):
+            spec_repair_context(missing_binding)
+        changed_review = json.loads(json.dumps(entry))
+        changed_review["review_sha256"] = "c" * 64
+        with self.assertRaisesRegex(StateError, "binding is invalid"):
+            spec_repair_context(changed_review)
+
+        invalid_review_metadata = (
+            ("status", "failed"),
+            ("reviewer_verdict", "PASS"),
+            ("checks_verdict", "BLOCK"),
+            ("stop_source", "reviewer_and_checks"),
+            ("reason_code", "other"),
+            ("failed_check_ids", ["coverage:REQ-001"]),
+        )
+        for key, value in invalid_review_metadata:
+            with self.subTest(key=key):
+                changed = {**entry, key: value}
+                with self.assertRaisesRegex(StateError, "source attempt is invalid"):
+                    spec_repair_context(changed)
+
+
+class SpecRepairStatePersistenceTests(unittest.TestCase):
+    def test_blocked_review_and_history_retain_a_bound_context(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td) / "state")
+            run_id = store.create("a" * 40)
+            store.run_stage(
+                run_id,
+                "analyze",
+                lambda _state: artifact_for("analyze", "worker-analyze"),
+                lambda _artifact, _state: review_for("analyze", reviewer_session="review-analyze"),
+            )
+            store.run_stage(
+                run_id,
+                "graph",
+                lambda _state: artifact_for("graph", "worker-graph"),
+                lambda _artifact, _state: review_for("graph", reviewer_session="review-graph"),
+            )
+            store.bind_issue(run_id, issue_record())
+            requirements = {
+                "stage": "requirements",
+                "requirements": [{"id": "REQ-001", "text": "fixture requirement"}],
+            }
+            store.run_stage(
+                run_id,
+                "requirements",
+                lambda _state: requirements,
+                lambda _artifact, _state: review_for(
+                    "requirements", reviewer_session="review-requirements"
+                ),
+            )
+
+            def candidate(revision):
+                return {
+                    "stage": "spec",
+                    "summary": f"fixture spec revision {revision}",
+                    "recipe_digest": "a" * 64,
+                    "acceptance_mapping_status": "evaluated",
+                    "configured_acceptance_check_ids": ["acceptance-visible"],
+                    "criteria": [
+                        {
+                            "id": "AC-001",
+                            "requirement_id": "REQ-001",
+                            "check_ids": ["acceptance-visible"],
+                        }
+                    ],
+                }
+
+            def blocked_review(_artifact, state):
+                attempt = state["stages"]["spec"]["attempts"] + 1
+                return {
+                    "verdict": "BLOCK",
+                    "reviewer_verdict": "BLOCK",
+                    "checks_verdict": "PASS",
+                    "stop_source": "reviewer_only",
+                    "reason_code": "requirement_mismatch",
+                    "feedback_ids": ["AC-001"],
+                    "reviewer_feedback_ids": ["AC-001"],
+                    "feedback_status": "identified",
+                    "feedback_registry": [
+                        {"id": "AC-001", "provenance": "candidate_acceptance"}
+                    ],
+                    "spec_repair_findings": [
+                        {
+                            "requirement_id": "REQ-001",
+                            "criterion_id": "AC-001",
+                            "check_id": None,
+                            "gap_kind": "outcome_mismatch",
+                        }
+                    ],
+                    "evidence": ["fixture reviewer evidence"],
+                    "session_id": f"review-spec-{attempt}",
+                    "checks": [
+                        {"id": "stable_acceptance_ids", "passed": True},
+                        {"id": "acceptance_test_mapping", "passed": True},
+                        {"id": "coverage:REQ-001", "passed": True},
+                    ],
+                    "request_settings": {"model": "fixture-model", "effort": "standard"},
+                }
+
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                store.run_stage(
+                    run_id,
+                    "spec",
+                    lambda _state: candidate(1),
+                    blocked_review,
+                )
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                store.run_stage(
+                    run_id,
+                    "spec",
+                    lambda _state: candidate(2),
+                    blocked_review,
+                    retry_reason="review_feedback_applied",
+                )
+
+            saved = Store(store.state_dir).load(run_id)
+            history = saved["stages"]["spec"]["history"]
+            self.assertEqual(len(history), 2)
+            self.assertEqual(saved["reviews"]["spec"]["spec_repair_findings"], history[-1]["spec_repair_findings"])
+            first_context = spec_repair_context(history[0])
+            self.assertEqual(first_context["attempt"], 1)
+            self.assertEqual(first_context["findings"][0]["mapped_check_ids"], ["acceptance-visible"])
+            self.assertEqual(spec_repair_context(history[-1])["attempt"], 2)
+
+            replaced_finding = json.loads(json.dumps(saved))
+            replaced_finding["stages"]["spec"]["history"][0]["spec_repair_findings"][0][
+                "gap_kind"
+            ] = "trigger_mismatch"
+            with self.assertRaisesRegex(StateError, "binding is invalid"):
+                store._validate_state(replaced_finding, run_id)
+
+            one_sided = json.loads(json.dumps(saved))
+            one_sided["stages"]["spec"]["history"][-1].pop("spec_repair_binding")
+            with self.assertRaisesRegex(StateError, "incomplete"):
+                store._validate_state(one_sided, run_id)
+
+            review_history_mismatch = json.loads(json.dumps(saved))
+            review_history_mismatch["reviews"]["spec"].pop("spec_repair_findings")
+            latest_entry = review_history_mismatch["stages"]["spec"]["history"][-1]
+            changed_review_sha = _digest(review_history_mismatch["reviews"]["spec"])
+            latest_entry["review_sha256"] = changed_review_sha
+            latest_entry["spec_repair_binding"]["review_sha256"] = changed_review_sha
+            with self.assertRaisesRegex(StateError, "inconsistent between review and history"):
+                store._validate_state(review_history_mismatch, run_id)
 
 
 if __name__ == "__main__":
