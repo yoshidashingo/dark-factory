@@ -16,6 +16,9 @@ from factory.state import Store
 from factory.workflow import Factory
 
 
+_OPTION_ID_PATTERN = r"^[a-z][a-z0-9_-]{0,15}$"
+
+
 def event_stream(*events):
     return b"".join(
         json.dumps(event, separators=(",", ":")).encode("utf-8") + b"\n"
@@ -328,6 +331,77 @@ class CodexAgentsTests(unittest.TestCase):
             )
         )
         _assert_strict_provider_schema(self, workflow._EDIT_SCHEMA, "edit")
+
+    def test_requirement_option_ids_use_one_fixed_provider_pattern(self):
+        question_schema = workflow._REQUIREMENTS_SCHEMA["properties"]["open_questions"][
+            "items"
+        ]
+        option_id_schema = question_schema["properties"]["options"]["items"]["properties"]["id"]
+        recommended_id_schema = question_schema["properties"]["recommended_option_id"]
+        for name, schema in (
+            ("option id", option_id_schema),
+            ("recommended option id", recommended_id_schema),
+        ):
+            with self.subTest(field=name):
+                self.assertEqual(schema.get("type"), "string")
+                self.assertEqual(schema.get("pattern"), _OPTION_ID_PATTERN)
+                agents._check_schema(schema)
+
+        invalid_schemas = (
+            {"pattern": _OPTION_ID_PATTERN},
+            {"type": ["string"], "pattern": _OPTION_ID_PATTERN},
+            {"type": "integer", "pattern": _OPTION_ID_PATTERN},
+            {"type": "string", "pattern": r"^[A-Z][A-Z0-9_-]{0,15}$"},
+            {"type": "string", "pattern": r"^[a-z]+$"},
+        )
+        for schema in invalid_schemas:
+            with self.subTest(schema=schema), self.assertRaises(AgentError):
+                agents._check_schema(schema)
+
+    def test_both_schema_matchers_enforce_the_complete_option_id_string(self):
+        question_schema = workflow._REQUIREMENTS_SCHEMA["properties"]["open_questions"][
+            "items"
+        ]
+        option_schema = question_schema["properties"]["options"]["items"]["properties"]["id"]
+        recommended_schema = question_schema["properties"]["recommended_option_id"]
+        matchers = (agents._matches_schema, workflow._matches_schema)
+        valid_ids = ("a", "a" * 16, "option_2", "a-b")
+        invalid_ids = (
+            "OPTION-A",
+            "a" * 17,
+            "A",
+            "éclair",
+            "a/b",
+            "a\n",
+            "a\r\n",
+            "",
+        )
+
+        for matcher in matchers:
+            for field, schema in (
+                ("option id", option_schema),
+                ("recommended option id", recommended_schema),
+            ):
+                for identifier in valid_ids:
+                    with self.subTest(
+                        matcher=matcher.__module__, field=field, identifier=identifier
+                    ):
+                        self.assertTrue(matcher(identifier, schema))
+                for identifier in invalid_ids:
+                    with self.subTest(
+                        matcher=matcher.__module__, field=field, identifier=identifier
+                    ):
+                        self.assertFalse(matcher(identifier, schema))
+
+    def test_workflow_matcher_rejects_patterns_on_nonstring_schema_types(self):
+        invalid_schemas = (
+            {"type": "integer", "pattern": _OPTION_ID_PATTERN},
+            {"type": "null", "pattern": _OPTION_ID_PATTERN},
+        )
+        matching_values = (1, None)
+        for schema, value in zip(invalid_schemas, matching_values):
+            with self.subTest(schema=schema):
+                self.assertFalse(workflow._matches_schema(value, schema))
 
     def test_provider_boundary_rejects_non_strict_objects_at_every_schema_branch(self):
         non_strict_object = {

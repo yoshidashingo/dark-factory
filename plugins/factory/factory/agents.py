@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import clarification
 from .runtime_profile import (
     RuntimeProfileError,
     make_call_record,
@@ -61,6 +62,7 @@ _SCHEMA_KEYWORDS = {
     "minItems",
     "minLength",
     "properties",
+    "pattern",
     "required",
     "title",
     "type",
@@ -237,6 +239,9 @@ def _check_schema(schema: Any, depth: int = 0, seen: set[int] | None = None) -> 
             ):
                 raise AgentError("Response schema is invalid")
 
+        if "pattern" in schema and not clarification.is_option_id_schema(schema):
+            raise AgentError("Response schema is invalid")
+
         if "enum" in schema:
             enum = schema["enum"]
             if not isinstance(enum, list) or not enum:
@@ -390,6 +395,8 @@ def _same_json(left: Any, right: Any) -> bool:
 
 def _matches_schema(value: Any, schema: dict[str, Any]) -> bool:
     expected = schema.get("type")
+    if "pattern" in schema and not clarification.matches_option_id_schema(value, schema):
+        return False
     if expected is not None:
         expected_types = expected if isinstance(expected, list) else [expected]
         if not any(_matches_type(value, item) for item in expected_types):
