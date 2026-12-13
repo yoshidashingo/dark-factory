@@ -21,7 +21,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.14.6"
+VERSION = "0.14.7"
 TARGETS = ("codex", "claude-code")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"

@@ -512,6 +512,101 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
         finally:
             temporary.cleanup()
 
+    def test_unidentified_analyze_block_status_does_not_recommend_unchanged_retry(self):
+        action = (
+            "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
+            "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
+            "Do not retry the unchanged artifact."
+        )
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            status, _persisted = review_analyze(factory, run_id)
+            stage = status["stages"]["analyze"]
+            self.assertEqual(
+                (
+                    stage["status"],
+                    stage["review"]["verdict"],
+                    stage["review"]["reviewer_verdict"],
+                    stage["review"]["checks_verdict"],
+                    stage["review"]["stop_source"],
+                    stage["review"]["reason_code"],
+                    stage["review"]["feedback_status"],
+                    stage["review"]["feedback_ids"],
+                    stage["history"][-1]["failed_check_ids"],
+                ),
+                ("blocked", "BLOCK", "BLOCK", "PASS", "reviewer_only", "other", "unidentified", [], []),
+            )
+            self.assertTrue(status["checks"]["analyze"])
+            self.assertTrue(all(item.get("passed") is True for item in status["checks"]["analyze"]))
+
+            projected = cli._safe_status(status)
+            self.assertEqual(projected["stop_gate"]["next_action"], action)
+
+            fallback_status = copy.deepcopy(status)
+            del fallback_status["stop_gate"]
+            self.assertEqual(cli._safe_status(fallback_status)["stop_gate"]["next_action"], action)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(cli_status["stop_gate"]["next_action"], action)
+
+            def assert_generic(candidate):
+                safe = cli._safe_status(candidate)
+                self.assertNotEqual(safe["stop_gate"]["next_action"], action)
+
+            controls = []
+            missing_feedback = copy.deepcopy(status)
+            del missing_feedback["stages"]["analyze"]["review"]["feedback_ids"]
+            controls.append(("missing feedback IDs", missing_feedback))
+            malformed_feedback = copy.deepcopy(status)
+            malformed_feedback["stages"]["analyze"]["review"]["feedback_ids"] = "unrecorded"
+            controls.append(("malformed feedback IDs", malformed_feedback))
+            identified_feedback = copy.deepcopy(status)
+            identified_feedback["stages"]["analyze"]["review"]["feedback_ids"] = ["windows_paths"]
+            controls.append(("identified feedback ID", identified_feedback))
+            missing_failed_ids = copy.deepcopy(status)
+            del missing_failed_ids["stages"]["analyze"]["history"][-1]["failed_check_ids"]
+            controls.append(("missing failed check IDs", missing_failed_ids))
+            failed_check_id = copy.deepcopy(status)
+            failed_check_id["stages"]["analyze"]["history"][-1]["failed_check_ids"] = ["windows_paths"]
+            controls.append(("failed check ID", failed_check_id))
+            failed_check = copy.deepcopy(status)
+            failed_check["checks"]["analyze"][0]["passed"] = False
+            controls.append(("actual failed check", failed_check))
+            deterministic_block = copy.deepcopy(status)
+            deterministic_block["stages"]["analyze"]["review"]["checks_verdict"] = "BLOCK"
+            controls.append(("deterministic rejection", deterministic_block))
+            other_stage = copy.deepcopy(status)
+            other_stage["stop_gate"]["stage"] = "graph"
+            controls.append(("other stage", other_stage))
+            malformed_gate = copy.deepcopy(status)
+            malformed_gate["stop_gate"]["reason"] = ["malformed"]
+            controls.append(("malformed explicit gate", malformed_gate))
+            inconsistent_review = copy.deepcopy(status)
+            inconsistent_review["stages"]["analyze"]["review"]["reviewer_verdict"] = "PASS"
+            controls.append(("inconsistent review", inconsistent_review))
+            for name, candidate in controls:
+                with self.subTest(control=name):
+                    assert_generic(candidate)
+
+            retry_temporary, retry_factory, retry_run_id = make_factory([("BLOCK", "other", [])])
+            try:
+                retry_status, _ = review_analyze(retry_factory, retry_run_id, fail_paths=True)
+                self.assertNotEqual(
+                    cli._safe_status(retry_status)["stop_gate"]["next_action"], action
+                )
+            finally:
+                retry_temporary.cleanup()
+        finally:
+            temporary.cleanup()
+
     def test_failed_classification_stays_on_its_history_row_after_retry(self):
         temporary, factory, run_id = make_factory([("PASS", "none", [])])
         raw_error = "RAW_TIMEOUT_HISTORY_SENTINEL"

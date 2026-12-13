@@ -145,6 +145,11 @@ _STATUS_STOP_ACTIONS = {
     ),
     "clarification_required": "Review the saved question and provide an explicit answer before resuming requirements.",
 }
+_UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
+    "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
+    "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
+    "Do not retry the unchanged artifact."
+)
 
 
 def _run_id(value: str) -> str:
@@ -1035,6 +1040,95 @@ def _safe_recovery(value: Any) -> dict[str, str] | None:
     return result
 
 
+def _has_unidentified_analysis_block_evidence(value: dict[str, Any], safe_gate: Any) -> bool:
+    if not (
+        isinstance(safe_gate, dict)
+        and safe_gate.get("stage") == "analyze"
+        and safe_gate.get("status") == "blocked"
+        and safe_gate.get("reason") == "review_blocked"
+    ):
+        return False
+    if "stop_gate" in value:
+        raw_gate = value.get("stop_gate")
+        raw_reason = raw_gate.get("reason") if isinstance(raw_gate, dict) else None
+        if not (
+            isinstance(raw_gate, dict)
+            and raw_gate.get("stage") == "analyze"
+            and raw_gate.get("status") == "blocked"
+            and isinstance(raw_reason, str)
+            and raw_reason in {
+                "review_blocked",
+                "independent_review_or_deterministic_gate_blocked",
+            }
+        ):
+            return False
+
+    raw_stages = value.get("stages")
+    raw_analyze = raw_stages.get("analyze") if isinstance(raw_stages, dict) else None
+    raw_review = raw_analyze.get("review") if isinstance(raw_analyze, dict) else None
+    raw_history = raw_analyze.get("history") if isinstance(raw_analyze, dict) else None
+    latest_attempt = raw_history[-1] if isinstance(raw_history, list) and raw_history else None
+    expected_review_fields = {
+        "reviewer_verdict": "BLOCK",
+        "checks_verdict": "PASS",
+        "stop_source": "reviewer_only",
+        "reason_code": "other",
+        "feedback_status": "unidentified",
+    }
+    if not (
+        isinstance(raw_analyze, dict)
+        and raw_analyze.get("status") == "blocked"
+        and isinstance(raw_review, dict)
+        and raw_review.get("verdict") == "BLOCK"
+        and all(raw_review.get(key) == item for key, item in expected_review_fields.items())
+        and isinstance(raw_review.get("feedback_ids"), list)
+        and raw_review["feedback_ids"] == []
+        and (
+            "failed_check_ids" not in raw_review
+            or (
+                isinstance(raw_review.get("failed_check_ids"), list)
+                and raw_review["failed_check_ids"] == []
+            )
+        )
+    ):
+        return False
+
+    raw_check_stages = value.get("checks")
+    raw_checks = raw_check_stages.get("analyze") if isinstance(raw_check_stages, dict) else None
+    check_ids: list[str] = []
+    if not isinstance(raw_checks, list) or not raw_checks:
+        return False
+    for check in raw_checks:
+        identifier = check.get("id") if isinstance(check, dict) else None
+        if (
+            not isinstance(identifier, str)
+            or not _STATUS_CHECK_ID_RE.fullmatch(identifier)
+            or type(check.get("passed")) is not bool
+            or check["passed"] is not True
+        ):
+            return False
+        check_ids.append(identifier)
+    if len(check_ids) != len(set(check_ids)):
+        return False
+
+    return (
+        isinstance(raw_history, list)
+        and bool(raw_history)
+        and isinstance(latest_attempt, dict)
+        and latest_attempt.get("status") == "blocked"
+        and type(latest_attempt.get("attempt")) is int
+        and latest_attempt["attempt"] >= 1
+        and type(raw_analyze.get("attempts")) is int
+        and latest_attempt["attempt"] == raw_analyze["attempts"]
+        and all(latest_attempt.get(key) == item for key, item in expected_review_fields.items())
+        and isinstance(latest_attempt.get("feedback_ids"), list)
+        and latest_attempt["feedback_ids"] == []
+        and isinstance(latest_attempt.get("failed_check_ids"), list)
+        and latest_attempt["failed_check_ids"] == []
+        and latest_attempt.get("emitted_check_ids") == check_ids
+    )
+
+
 def _safe_status(value: Any) -> dict[str, Any]:
     """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
     from .workflow import (
@@ -1688,6 +1782,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
             summary["recovery"] = recovery
+
+    safe_gate = summary.get("stop_gate")
+    if _has_unidentified_analysis_block_evidence(value, safe_gate):
+        safe_gate["next_action"] = _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION
     return summary
 
 
