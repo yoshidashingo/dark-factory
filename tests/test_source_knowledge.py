@@ -142,13 +142,40 @@ class SourceKnowledgeTests(unittest.TestCase):
         self.assertEqual(result["content"], late_line)
         self.assertEqual(result["blob"], blob["blob"])
 
-        for start, end in ((0, 1), (3, 2), (1, 4_002)):
+        for start, end in ((0, 1), (True, True), (3, 2), (1, 4_002)):
             with self.subTest(start=start, end=end), self.assertRaises(knowledge.KnowledgeError):
                 knowledge.source_range(repo, revision, "src/late.txt", start, end)
 
         out_of_bounds = knowledge.source_range(repo, revision, "src/late.txt", 3, 4)
         self.assertIsNone(out_of_bounds["content"])
         self.assertEqual(out_of_bounds["omission_reason"], "line_range_out_of_bounds")
+
+    def test_source_ranges_and_anchored_edits_share_unicode_line_boundaries(self):
+        content = "before\u2028selected\r\ncrlf-tail\r\nlast\u2028end"
+        self.write("src/unicode-lines.txt", content)
+        self.commit("unicode line separators")
+        repo = Repository(self.root)
+        revision = repo.revision
+        blob = sources.read_pinned_blob(repo, revision, "src/unicode-lines.txt")
+
+        evidence = knowledge.source_range(
+            repo, revision, "src/unicode-lines.txt", 2, 2, expected_blob=blob["blob"]
+        )
+        self.assertEqual(evidence["content"], "selected\r\n")
+        edited = knowledge.apply_line_edits(
+            repo,
+            revision,
+            [{
+                "path": "src/unicode-lines.txt", "blob": blob["blob"],
+                "start_line": 2, "end_line": 2,
+                "expected_sha256": evidence["sha256"],
+                "replacement": "replacement\n",
+            }],
+        )
+        self.assertEqual(
+            edited[0]["content"],
+            "before\u2028replacement\ncrlf-tail\r\nlast\u2028end",
+        )
 
     def test_symbol_resolution_is_scoped_aliased_and_conservative(self):
         self.write("pkg/helper.py", "def run():\n    return 1\n")
@@ -195,6 +222,127 @@ class SourceKnowledgeTests(unittest.TestCase):
         self.assertEqual((dynamic["resolution"], dynamic["target_symbol"]), ("dynamic", None))
         selected = knowledge.source_symbol(repo, repo.revision, index, "run", path="pkg/helper.py")
         self.assertEqual(selected["evidence"]["content"], "def run():\n    return 1\n")
+
+    def test_symbol_definition_limit_projects_dropped_targets_without_rebinding(self):
+        analysis = {
+            "revision": self.revision,
+            "files": [
+                {"path": "a_local.py", "blob": "a" * 40, "excerpt":
+                 "def caller():\n    local_late = 1\n    return local_late\n\nkept = caller()\n"},
+                {"path": "b_import.py", "blob": "b" * 40, "excerpt":
+                 "from c_target import external as imported\nuse = imported()\n"},
+                {"path": "c_target.py", "blob": "c" * 40, "excerpt": "def external():\n    return 1\n"},
+                {"path": "d_ambiguous.py", "blob": "d" * 40, "excerpt":
+                 "value = 1\nvalue = 2\nresult = value\n"},
+                {"path": "e_dynamic.py", "blob": "e" * 40, "excerpt": "result = eval(code)\n"},
+            ],
+        }
+        with patch.object(knowledge, "MAX_SYMBOL_DEFINITIONS", 1):
+            index = knowledge.build_symbol_index(analysis)
+            graph = knowledge.build_symbol_graph(analysis)
+
+        self.assertEqual(len(index["definitions"]), 1)
+
+        def reference(path, name):
+            return next(item for item in index["references"] if item["path"] == path and item["name"] == name)
+
+        caller = index["definitions"][0]
+        self.assertEqual((caller["path"], caller["name"]), ("a_local.py", "caller"))
+        kept_reference = reference("a_local.py", "caller")
+        self.assertEqual((kept_reference["resolution"], kept_reference["target_symbol"]),
+                         ("resolved_local", caller["id"]))
+        dropped_local = reference("a_local.py", "local_late")
+        self.assertEqual((dropped_local["resolution"], dropped_local["target_symbol"]),
+                         ("unresolved", None))
+        dropped_import = reference("b_import.py", "imported")
+        self.assertEqual((dropped_import["resolution"], dropped_import["target_symbol"]),
+                         ("unresolved", None))
+        self.assertEqual((reference("d_ambiguous.py", "value")["resolution"],
+                          reference("d_ambiguous.py", "value")["target_symbol"]), ("ambiguous", None))
+        self.assertEqual((reference("e_dynamic.py", "eval")["resolution"],
+                          reference("e_dynamic.py", "eval")["target_symbol"]), ("dynamic", None))
+
+        resource_details = [
+            item for item in index["omissions"]["details"]
+            if item["reason"] == "python_symbol_resource_limit"
+        ]
+        self.assertEqual(index["omissions"]["counts"]["python_symbol_resource_limit"], 5)
+        self.assertEqual([item["path"] for item in resource_details],
+                         ["a_local.py", "b_import.py", "c_target.py", "d_ambiguous.py", "e_dynamic.py"])
+        edge_targets = {item["target"] for item in graph["edges"]}
+        self.assertEqual(edge_targets, {caller["id"]})
+        self.assertLessEqual(len(index["references"]), knowledge.MAX_SYMBOL_REFERENCES)
+
+        imported_analysis = {
+            "revision": self.revision,
+            "files": [
+                {"path": "a_import.py", "blob": "f" * 40, "excerpt":
+                 "from z_target import external as imported\nuse = imported()\n"},
+                {"path": "z_target.py", "blob": "0" * 40, "excerpt": "def external():\n    return 1\n"},
+            ],
+        }
+        with patch.object(knowledge, "MAX_SYMBOL_DEFINITIONS", 2):
+            imported_index = knowledge.build_symbol_index(imported_analysis)
+            knowledge.build_symbol_graph(imported_analysis)
+        imported_reference = next(
+            item for item in imported_index["references"] if item["path"] == "a_import.py"
+        )
+        self.assertEqual((imported_reference["resolution"], imported_reference["target_symbol"]),
+                         ("unresolved", None))
+        projected_paths = [
+            item["path"] for item in imported_index["omissions"]["details"]
+            if item["reason"] == "python_symbol_resource_limit"
+        ]
+        self.assertEqual(projected_paths, ["a_import.py", "z_target.py"])
+
+    def test_symbol_resource_limits_have_exact_boundaries_and_unique_file_omissions(self):
+        analysis = {
+            "revision": self.revision,
+            "files": [
+                {"path": "a.py", "blob": "a" * 40, "excerpt": "x = y\n"},
+                {"path": "b.py", "blob": "b" * 40, "excerpt": "x = y\n"},
+                {"path": "c.py", "blob": "c" * 40, "excerpt": "x = y\n"},
+            ],
+        }
+        with patch.object(knowledge, "MAX_SYMBOL_DEFINITIONS", 100), patch.object(
+            knowledge, "MAX_SYMBOL_REFERENCES", 3
+        ):
+            exact = knowledge.build_symbol_index(analysis)
+        self.assertEqual(len(exact["references"]), 3)
+        self.assertNotIn("python_symbol_resource_limit", exact["omissions"]["counts"])
+
+        overflow_analysis = {
+            "revision": self.revision,
+            "files": [
+                {"path": "a.py", "blob": "a" * 40, "excerpt": "x = y + z + q\n"},
+                {"path": "b.py", "blob": "b" * 40, "excerpt": "x = y + z + q\n"},
+                {"path": "c.py", "blob": "c" * 40, "excerpt": "x = y + z + q\n"},
+                {"path": "d.py", "blob": "d" * 40, "excerpt": "x = y + z + q\n"},
+            ],
+        }
+        with patch.object(knowledge, "MAX_SYMBOL_DEFINITIONS", 2), patch.object(
+            knowledge, "MAX_SYMBOL_REFERENCES", 7
+        ):
+            overflow = knowledge.build_symbol_index(overflow_analysis)
+            graph = knowledge.build_symbol_graph(overflow_analysis)
+        self.assertEqual(len(overflow["references"]), 7)
+        self.assertEqual(overflow["omissions"]["counts"]["python_symbol_resource_limit"], 2)
+        details = [
+            item for item in overflow["omissions"]["details"]
+            if item["reason"] == "python_symbol_resource_limit"
+        ]
+        self.assertEqual([item["path"] for item in details], ["c.py", "d.py"])
+        self.assertEqual(len(details), len({item["path"] for item in details}))
+        self.assertEqual(graph["omissions"], overflow["omissions"])
+
+        exact_definitions = {
+            "revision": self.revision,
+            "files": [{"path": "exact.py", "blob": "c" * 40, "excerpt": "left = 1\nright = left\n"}],
+        }
+        with patch.object(knowledge, "MAX_SYMBOL_DEFINITIONS", 2):
+            exact_index = knowledge.build_symbol_index(exact_definitions)
+        self.assertEqual(len(exact_index["definitions"]), 2)
+        self.assertNotIn("python_symbol_resource_limit", exact_index["omissions"]["counts"])
 
     def test_comprehension_targets_and_class_namespaces_do_not_leak(self):
         self.write(
@@ -531,6 +679,59 @@ class SourceKnowledgeTests(unittest.TestCase):
         )
         invalidated = knowledge.list_knowledge(newer, system="service-a", revision=newer.revision)
         self.assertEqual(invalidated["stale_facts"][0]["freshness"], "invalidated")
+
+    def test_high_line_fact_round_trips_and_can_back_a_rule(self):
+        content = "".join(f"line {line}\n" for line in range(1, 5_000)) + "5000th line evidence\n"
+        self.write("docs/long-source.txt", content)
+        self.commit("high line fact source")
+        repo = Repository(self.root)
+
+        fact = knowledge.add_fact(
+            repo, system="service-a", revision=repo.revision, path="docs/long-source.txt",
+            start_line=5_000, end_line=5_000, text="The fifth thousandth line is evidence.",
+            reviewer="operator", approved=True,
+        )
+        same_system = knowledge.list_knowledge(repo, system="service-a", revision=repo.revision)
+        other_system = knowledge.list_knowledge(repo, system="service-b", revision=repo.revision)
+        self.assertEqual([item["id"] for item in same_system["facts"]], [fact["id"]])
+        self.assertEqual((same_system["facts"][0]["start_line"], same_system["facts"][0]["end_line"]),
+                         (5_000, 5_000))
+        self.assertEqual(other_system["facts"], [])
+        self.assertEqual(other_system["rules"], [])
+
+        rule = knowledge.add_rule(
+            repo, system="service-a", fact_id=fact["id"],
+            text="Use the reviewed high-line evidence.", reviewer="reviewer", approved=True,
+        )
+        reloaded = knowledge.list_knowledge(repo, system="service-a", revision=repo.revision)
+        self.assertEqual([item["id"] for item in reloaded["rules"]], [rule["id"]])
+        other_system_after_reload = knowledge.list_knowledge(
+            repo, system="service-b", revision=repo.revision
+        )
+        self.assertEqual(other_system_after_reload["facts"], [])
+        self.assertEqual(other_system_after_reload["rules"], [])
+
+        directory = knowledge._private_knowledge_dir(repo)
+        facts_path = directory / "facts.json"
+        original = facts_path.read_bytes()
+        malformed = dict(fact, start_line=True)
+        invalid_ranges = [
+            malformed,
+            dict(fact, end_line=9_001),
+            dict(fact, start_line=sources.MAX_BLOB_BYTES - 100,
+                 end_line=sources.MAX_BLOB_BYTES + 1),
+        ]
+        for bad_record in invalid_ranges:
+            with self.subTest(bad_record=bad_record["end_line"]), self.assertRaises(knowledge.KnowledgeError):
+                knowledge._write_records(facts_path, "facts", [fact, bad_record])
+            self.assertEqual(facts_path.read_bytes(), original)
+        for records in ([fact] * (knowledge.MAX_KNOWLEDGE_RECORDS + 1),):
+            with self.subTest(record_count=len(records)), self.assertRaises(knowledge.KnowledgeError):
+                knowledge._write_records(facts_path, "facts", records)
+            self.assertEqual(facts_path.read_bytes(), original)
+        with patch.object(knowledge, "MAX_KNOWLEDGE_BYTES", 0), self.assertRaises(knowledge.KnowledgeError):
+            knowledge._write_records(facts_path, "facts", [fact])
+        self.assertEqual(facts_path.read_bytes(), original)
 
     def test_unapproved_local_record_is_rejected_instead_of_returned_as_knowledge(self):
         directory = knowledge._private_knowledge_dir(self.repo)

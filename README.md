@@ -1,6 +1,6 @@
 # dark-factory
 
-dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.4** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
+dark-factoryは、固定したGitコミットを入力に、要件整理、仕様作成、実装、独立レビュー、ローカル検証を進めるソフトウェア開発基盤です。ソース内の配布版は **0.14.5** です。同じFactory runtimeから、CodexとClaude Code向けのプラグイン配布物を作成できます。
 
 外部サービスへのpull request作成やレビュー環境へのdeployは行いません。GitHub連携は指定Issueなどの読み取りに限り、IssueやPRの作成・更新・コメント・closeは行いません。配布用ZIPの作成、検証、tag付け、公開はそれぞれ別の操作です。
 
@@ -172,24 +172,24 @@ python3 -I -S -B plugins/factory/bin/factory self-host receipt \
 
 Scoped runのgrantはcaller-owned regular JSON fileで、対象repositoryとGit common directoryの外に置きます。runner、issue、base、recipe、image、許可pathのdigestを照合します。execution pathと独立verification pathは同じgrantに含められません。詳細は[self-hosting guide](docs/self-hosting.md)と[self-host migration design](docs/self-host-migration.md)を参照してください。
 
-## 0.14.4配布物の作成と検査
+## 0.14.5配布物の作成と検査
 
-`0.14.4` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
+`0.14.5` はCodex/Claude Codeの各manifest、marketplace、packagerで一致させる配布版です。ZIPは完全なcommit IDから作成し、別ファイルのprovenance sidecarにcommit、target、ZIPとmemberのdigestを記録します。配布物の作成と導入検査はsource checkout向けのdeveloper commandです。
 
 ```sh
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.4-codex.zip
+  --output dist/factory-0.14.5-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.4-claude-code.zip
+  --output dist/factory-0.14.5-claude-code.zip
 
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.4-codex.zip --target codex \
+  --zip dist/factory-0.14.5-codex.zip --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.4-claude-code.zip --target claude-code \
+  --zip dist/factory-0.14.5-claude-code.zip --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 ```
 

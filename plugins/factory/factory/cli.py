@@ -2514,6 +2514,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     repo,
                     store,
                     scenario_sha256=scenario_sha256,
+                    expected_run_id=run_id,
                 )
                 _emit({
                     "valid": True,

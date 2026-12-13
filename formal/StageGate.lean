@@ -248,3 +248,39 @@ theorem issue_72_cannot_repeat_the_supplemental_review :
 #print axioms automatic_retry_refuses_zero_attempt_ordinal
 #print axioms blocked_digest_cannot_be_passed
 #print axioms issue_72_supplemental_review_is_allowed_in_initial_attempt
+
+/- Graph-stage reference projection after the resource cap selects retained symbol IDs. -/
+namespace Factory.SymbolReferenceProjection
+
+/--
+Project a reference target through the symbol IDs retained by the resource cap.
+The retained ID list is an input: selection order, cap accounting, and parsing
+are runtime responsibilities.
+-/
+def retainedSymbolTarget (target : Option String) (retainedIds : List String) : Option String :=
+  match target with
+  | none => none
+  | some symbolId => if retainedIds.contains symbolId then some symbolId else none
+
+/-- A present target is preserved exactly when its definition was retained. -/
+theorem retained_target_projection_iff_membership
+    (symbolId : String) (retainedIds : List String) :
+    retainedSymbolTarget (some symbolId) retainedIds = some symbolId ↔
+      retainedIds.contains symbolId = true := by
+  simp [retainedSymbolTarget]
+
+/-- A reference without a resolved target remains without one. -/
+theorem none_target_stays_none (retainedIds : List String) :
+    retainedSymbolTarget none retainedIds = none := by
+  rfl
+
+/-- A target omitted by the cap is not projected as a retained reference. -/
+theorem omitted_target_is_not_projected :
+    retainedSymbolTarget (some "symbol:omitted") ["symbol:kept"] = none := by
+  decide
+
+#print axioms retained_target_projection_iff_membership
+#print axioms none_target_stays_none
+#print axioms omitted_target_is_not_projected
+
+end Factory.SymbolReferenceProjection

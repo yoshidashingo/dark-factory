@@ -1279,8 +1279,6 @@ class PreviewDeployment:
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
             f"--entrypoint={self.recipe['argv'][0]}",
-            self.image_id,
-            *self.recipe["argv"][1:],
         ]
         if self.run_id is not None:
             command.extend(["--label", f"dark-factory.run_id={self.run_id}"])
@@ -1288,6 +1286,7 @@ class PreviewDeployment:
                 command.extend(
                     ["--label", f"dark-factory.expires_at={self.expires_at}"]
                 )
+        command.extend([self.image_id, *self.recipe["argv"][1:]])
         result = self._docker(*command, timeout=60.0)
         container_id = result["stdout"].strip()
         if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):

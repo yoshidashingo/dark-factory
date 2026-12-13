@@ -302,6 +302,96 @@ class PreviewRecipeTests(unittest.TestCase):
         self.assertEqual(preview.cleanup_status["status"], "removed")
 
 
+class PreviewStartContainerArgvTests(unittest.TestCase):
+    def _start(self, *, run_id, expires_at):
+        preview = PreviewDeployment.__new__(PreviewDeployment)
+        preview.snapshot = "/dark-factory-preview-snapshot"
+        preview.holdout_snapshot = None
+        preview.run_id = run_id
+        preview.expires_at = expires_at
+        preview._start_attempted = False
+        preview.container_id = None
+        preview.image_id = "sha256:" + "a" * 64
+        preview.container_name = "dark-factory-preview-fixture"
+        preview.recipe = {"argv": ["python3", "-I", "/workspace/server.py"]}
+        return preview
+
+    def _expected(self, *, labels):
+        return [
+            "run",
+            "--detach",
+            "--rm",
+            "--pull=never",
+            "--name=dark-factory-preview-fixture",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user=65534:65534",
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=1",
+            "--pids-limit=64",
+            "--ulimit=nofile=256:256",
+            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
+            "--log-driver=none",
+            "--workdir=/workspace",
+            "--mount",
+            "type=bind,src=/dark-factory-preview-snapshot,dst=/workspace,readonly,bind-propagation=rprivate",
+            "--env=HOME=/tmp",
+            "--env=PYTHONDONTWRITEBYTECODE=1",
+            "--entrypoint=python3",
+            *labels,
+            "sha256:" + "a" * 64,
+            "-I",
+            "/workspace/server.py",
+        ]
+
+    def test_owner_and_expiry_labels_precede_image_and_command(self):
+        preview = self._start(run_id="1" * 32, expires_at=1_800_000_000)
+        with patch.object(
+            preview,
+            "_docker",
+            return_value={"stdout": "b" * 64, "timed_out": False, "returncode": 0},
+        ) as docker:
+            preview._start_container()
+        docker.assert_called_once_with(
+            *self._expected(
+                labels=[
+                    "--label",
+                    "dark-factory.run_id=" + "1" * 32,
+                    "--label",
+                    "dark-factory.expires_at=1800000000",
+                ]
+            ),
+            timeout=60.0,
+        )
+        self.assertEqual(preview.container_id, "b" * 64)
+
+    def test_unowned_preview_keeps_exact_no_label_argv(self):
+        preview = self._start(run_id=None, expires_at=1_800_000_000)
+        with patch.object(
+            preview,
+            "_docker",
+            return_value={"stdout": "b" * 64, "timed_out": False, "returncode": 0},
+        ) as docker:
+            preview._start_container()
+        docker.assert_called_once_with(*self._expected(labels=[]), timeout=60.0)
+
+    def test_owner_label_without_expiry_keeps_incomplete_label_branch(self):
+        preview = self._start(run_id="1" * 32, expires_at=None)
+        with patch.object(
+            preview,
+            "_docker",
+            return_value={"stdout": "b" * 64, "timed_out": False, "returncode": 0},
+        ) as docker:
+            preview._start_container()
+        docker.assert_called_once_with(
+            *self._expected(labels=["--label", "dark-factory.run_id=" + "1" * 32]),
+            timeout=60.0,
+        )
+
+
 @unittest.skipUnless(os.environ.get("FACTORY_TEST_DOCKER") == "1", "set FACTORY_TEST_DOCKER=1 for the local Docker integration check")
 class DockerPreviewIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -472,6 +562,69 @@ class DockerPreviewIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(PreviewError, "health check"):
                 preview.__enter__()
         self.assertEqual(preview.cleanup_status["status"], "removed")
+
+
+@unittest.skipUnless(os.environ.get("FACTORY_TEST_DOCKER") == "1", "set FACTORY_TEST_DOCKER=1 for the local Docker owner-label integration check")
+class DockerPreviewOwnerLabelIntegrationTests(unittest.TestCase):
+    def test_local_preview_inspects_owner_labels_command_health_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            snapshot = Path(temporary) / "snapshot"
+            snapshot.mkdir(mode=0o755)
+            (snapshot / "server.py").write_text(
+                "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(204)\n"
+                "        self.end_headers()\n"
+                "    def log_message(self, format, *args):\n"
+                "        pass\n"
+                "HTTPServer(('127.0.0.1', 8765), Handler).serve_forever()\n",
+                encoding="utf-8",
+            )
+            recipe = {
+                "version": 1,
+                "image": "python:3.12-slim",
+                "argv": ["python3", "-I", "/workspace/server.py"],
+                "port": 8765,
+                "health_path": "/",
+                "checks": [],
+            }
+            preview = PreviewDeployment(
+                snapshot,
+                recipe,
+                run_id="1" * 32,
+                ttl_seconds=3600,
+            )
+            container_name = preview.container_name
+            with preview as environment:
+                self.assertEqual(environment.health["status"], "healthy")
+                self.assertEqual(environment.health["http_status"], 204)
+                config_result = environment._docker(
+                    "inspect", "--format", "{{json .Config}}", environment.container_id
+                )
+                self.assertEqual(config_result["returncode"], 0, config_result)
+                config = json.loads(config_result["stdout"])
+                self.assertEqual(
+                    config["Labels"]["dark-factory.run_id"], "1" * 32
+                )
+                self.assertEqual(
+                    config["Labels"]["dark-factory.expires_at"],
+                    str(environment.expires_at),
+                )
+                self.assertEqual(config["Cmd"], ["-I", "/workspace/server.py"])
+            self.assertEqual(preview.cleanup_status["status"], "removed")
+            remaining = preview._docker(
+                "ps",
+                "--all",
+                "--filter",
+                f"name={container_name}",
+                "--format",
+                "{{.Names}}",
+                timeout=8.0,
+            )
+            self.assertEqual(remaining["returncode"], 0, remaining)
+            names = {line.strip().removeprefix("/") for line in remaining["stdout"].splitlines()}
+            self.assertNotIn(container_name, names)
 
 
 if __name__ == "__main__":

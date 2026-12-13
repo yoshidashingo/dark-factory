@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from factory import business_rules, self_host
+from factory import business_rules, knowledge, self_host
 from factory.state import StateError, Store
 
 
@@ -278,6 +278,21 @@ class BusinessRulesRuntimeInvariantTests(unittest.TestCase):
                 sys.modules.pop(mutant_module_name, None)
 
 
+class SymbolReferenceProjectionRuntimeTests(unittest.TestCase):
+    def test_live_projection_matches_kept_dropped_and_unresolved_vectors(self):
+        vectors = (
+            ("symbol:kept", {"symbol:kept", "symbol:other"}, "symbol:kept"),
+            ("symbol:omitted", {"symbol:kept"}, None),
+            (None, {"symbol:kept"}, None),
+            (None, set(), None),
+        )
+        for target, retained_ids, expected in vectors:
+            with self.subTest(target=target, retained_ids=retained_ids):
+                self.assertEqual(
+                    knowledge._retained_symbol_target(target, retained_ids), expected
+                )
+
+
 class StageGateRuntimeTests(unittest.TestCase):
     def test_verify_cannot_start_before_earlier_review_approvals(self):
         with tempfile.TemporaryDirectory(prefix="factory-stage-gate-runtime-") as temporary:
@@ -502,6 +517,9 @@ class LeanFormalProjectTests(unittest.TestCase):
                 "Factory.ChangeRisk.unresolved_coverage_blocks_even_approved_unknown_risk": "does not depend on any axioms",
                 "Factory.ChangeRisk.unresolved_coverage_always_blocks_progress": "depends on axioms: [propext]",
                 "Factory.ChangeRisk.prior_gates_remain_required_for_progress": "depends on axioms: [propext]",
+                "Factory.SymbolReferenceProjection.retained_target_projection_iff_membership": "depends on axioms: [propext]",
+                "Factory.SymbolReferenceProjection.none_target_stays_none": "does not depend on any axioms",
+                "Factory.SymbolReferenceProjection.omitted_target_is_not_projected": "does not depend on any axioms",
             }
             for theorem, axiom_status in axiom_reports.items():
                 self.assertIn(f"'{theorem}' {axiom_status}", output)
@@ -687,6 +705,12 @@ class LeanFormalProjectTests(unittest.TestCase):
                     "      input.humanApproved &&\n      input.rollbackPlanPresent",
                     "      input.humanApproved &&\n      true",
                     "Factory.ChangeRisk.high_requires_a_rollback_plan",
+                ),
+                (
+                    "StageGate.lean",
+                    "  | some symbolId => if retainedIds.contains symbolId then some symbolId else none",
+                    "  | some symbolId => some symbolId",
+                    "Factory.SymbolReferenceProjection.retained_target_projection_iff_membership",
                 ),
         )
         for filename, original, mutant, theorem in cases:

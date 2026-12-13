@@ -30,6 +30,7 @@ MAX_SYMBOL_DEFINITIONS = 20_000
 MAX_SYMBOL_REFERENCES = 50_000
 MAX_SYMBOL_CACHE_BYTES = 8_388_608
 MAX_KNOWLEDGE_BYTES = 2_097_152
+MAX_KNOWLEDGE_RECORDS = 10_000
 MAX_TEXT_BYTES = 4_000
 _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -47,6 +48,11 @@ class KnowledgeError(ValueError):
     def __init__(self, message: str, *, reason_code: str = "unsafe_edit"):
         super().__init__(message)
         self.reason_code = reason_code
+
+
+def _source_lines(text: str) -> list[str]:
+    """Split text at the same Unicode line boundaries used by Python source APIs."""
+    return text.splitlines(keepends=True)
 
 
 def _revision(repo: Repository, revision: str) -> str:
@@ -97,7 +103,7 @@ def source_range(
             "start_line": start_line, "end_line": end_line, "content": None,
             "omission_reason": "stale_blob_selection",
         }
-    lines = blob["content"].splitlines(keepends=True)
+    lines = _source_lines(blob["content"])
     if end_line > len(lines):
         return {
             "revision": pinned, "path": path, "blob": blob["blob"],
@@ -176,16 +182,30 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
         except SourceError as exc:
             raise KnowledgeError("anchored edit base blob is stale or unavailable") from exc
         raw = source["content"].encode("utf-8", "strict")
-        lines = raw.splitlines(keepends=True)
+        lines = _source_lines(source["content"])
         ordered = sorted(edits_for_path, key=lambda item: (item["start_line"], item["end_line"]))
         previous_end = 0
         patches: list[tuple[int, int, bytes]] = []
+        needed_boundaries = {0}
         for item in ordered:
             start, end = item["start_line"], item["end_line"]
             if end > len(lines) or start <= previous_end:
                 raise KnowledgeError("anchored line ranges overlap or are out of bounds")
-            begin_offset = sum(len(part) for part in lines[:start - 1])
-            end_offset = begin_offset + sum(len(part) for part in lines[start - 1:end])
+            needed_boundaries.update((start - 1, end))
+            previous_end = end
+        boundaries: dict[int, int] = {}
+        byte_offset = 0
+        for index, line in enumerate(lines):
+            if index in needed_boundaries:
+                boundaries[index] = byte_offset
+            byte_offset += len(line.encode("utf-8", "strict"))
+        if len(lines) in needed_boundaries:
+            boundaries[len(lines)] = byte_offset
+        previous_end = 0
+        for item in ordered:
+            start, end = item["start_line"], item["end_line"]
+            begin_offset = boundaries[start - 1]
+            end_offset = boundaries[end]
             selected = raw[begin_offset:end_offset]
             if hashlib.sha256(selected).hexdigest() != item["expected_sha256"]:
                 raise KnowledgeError("anchored line range hash is stale or ambiguous")
@@ -209,6 +229,11 @@ def _sid(path: str, blob: str, scope: str, name: str, kind: str, line: int, colu
 def _rid(path: str, blob: str, name: str, line: int, ordinal: int) -> str:
     value = json.dumps([path, blob, name, line, ordinal], ensure_ascii=False, separators=(",", ":"))
     return "reference:" + hashlib.sha256(value.encode("utf-8", "strict")).hexdigest()[:24]
+
+
+def _retained_symbol_target(target: str | None, retained_ids: set[str]) -> str | None:
+    """Keep a target only when its definition survives the index projection."""
+    return target if target is None or target in retained_ids else None
 
 
 def _cache_path(cache_dir: Path, blob: str) -> Path:
@@ -517,12 +542,17 @@ def build_symbol_index(
     parsed: dict[str, dict[str, Any]] = {}
     omissions: dict[str, int] = {}
     details: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+    resource_limited_paths: set[str] = set()
     for entry in entries:
         if not isinstance(entry, dict):
             raise KnowledgeError("analysis contains a malformed file entry")
         path, blob, text = entry.get("path"), entry.get("blob"), entry.get("excerpt")
         if not isinstance(path, str) or not sources._safe_relative_path(path):
             raise KnowledgeError("analysis contains an unsafe path")
+        if path in seen_paths:
+            raise KnowledgeError("analysis contains a duplicate file path")
+        seen_paths.add(path)
         if not path.endswith((".py", ".pyi")):
             continue
         if not isinstance(blob, str) or not _OID_RE.fullmatch(blob) or not isinstance(text, str) or len(text) > sources.MAX_EXCERPT_CHARS:
@@ -544,7 +574,7 @@ def build_symbol_index(
             facts, reason = _extract_symbols(text, path, blob)
         if reason is not None:
             omissions[reason] = omissions.get(reason, 0) + 1
-            if len(details) < 2_000:
+            if len(details) < sources.MAX_PYTHON_OMISSION_DETAILS:
                 details.append({"path": path, "reason": reason})
             continue
         assert facts is not None
@@ -600,6 +630,9 @@ def build_symbol_index(
         scope_table = data["scope_table"]
         mappings = import_maps[path]
         for raw in refs:
+            if len(references) >= MAX_SYMBOL_REFERENCES:
+                resource_limited_paths.add(path)
+                break
             name, scope, line = raw["name"], raw["scope"], raw["line"]
             target = None
             resolution = "dynamic" if raw["dynamic"] else "unresolved"
@@ -660,16 +693,30 @@ def build_symbol_index(
                 "blob": data["blob"], "scope": scope, "name": name, "line": line,
                 "target_symbol": target, "resolution": resolution,
             })
-            if len(references) >= MAX_SYMBOL_REFERENCES:
-                omissions["python_symbol_resource_limit"] = omissions.get("python_symbol_resource_limit", 0) + 1
-                break
     definitions.sort(key=lambda item: (item["path"], item["line"], item["qualified_name"], item["id"]))
     references.sort(key=lambda item: (item["path"], item["line"], item["name"], item["id"]))
+    retained_definitions = definitions[:MAX_SYMBOL_DEFINITIONS]
+    for item in definitions[MAX_SYMBOL_DEFINITIONS:]:
+        resource_limited_paths.add(item["path"])
+    retained_ids = {item["id"] for item in retained_definitions}
+    for item in references:
+        target = item["target_symbol"]
+        retained_target = _retained_symbol_target(target, retained_ids)
+        if target is not None and retained_target is None:
+            item["target_symbol"] = None
+            item["resolution"] = "unresolved"
+            resource_limited_paths.add(item["path"])
+    if resource_limited_paths:
+        reason = "python_symbol_resource_limit"
+        omissions[reason] = omissions.get(reason, 0) + len(resource_limited_paths)
+        for path in sorted(resource_limited_paths):
+            if len(details) < sources.MAX_PYTHON_OMISSION_DETAILS:
+                details.append({"path": path, "reason": reason})
     return {
         "schema_version": SYMBOL_SCHEMA_VERSION,
         "revision": analysis["revision"],
         "parser_version": SYMBOL_PARSER_VERSION,
-        "definitions": definitions[:MAX_SYMBOL_DEFINITIONS],
+        "definitions": retained_definitions,
         "references": references[:MAX_SYMBOL_REFERENCES],
         "omissions": {"counts": dict(sorted(omissions.items())), "details": details,
                       "details_truncated": max(0, sum(omissions.values()) - len(details))},
@@ -1078,7 +1125,8 @@ def _knowledge_record_valid(key: str, item: dict[str, Any]) -> bool:
             or not isinstance(item.get("path"), str) or not sources._safe_relative_path(item["path"])
             or not isinstance(item.get("blob"), str) or not _OID_RE.fullmatch(item["blob"])
             or type(item.get("start_line")) is not int or type(item.get("end_line")) is not int
-            or not 1 <= item["start_line"] <= item["end_line"] <= 4_001
+            or not 1 <= item["start_line"] <= item["end_line"] <= sources.MAX_BLOB_BYTES
+            or item["end_line"] - item["start_line"] > 4_000
             or not isinstance(item.get("evidence_sha256"), str) or not _SHA_RE.fullmatch(item["evidence_sha256"])
             or not _record_text_valid(item.get("text"))
             or not isinstance(item.get("reviewer"), str) or not _REVIEWER_RE.fullmatch(item["reviewer"])
@@ -1155,7 +1203,7 @@ def _read_records(path: Path, key: str) -> list[dict[str, Any]]:
         raise KnowledgeError("knowledge record schema is invalid")
     records = value.get(key)
     if (
-        not isinstance(records, list) or len(records) > 10_000
+        not isinstance(records, list) or len(records) > MAX_KNOWLEDGE_RECORDS
         or any(not isinstance(item, dict) or not _knowledge_record_valid(key, item) for item in records)
     ):
         raise KnowledgeError("knowledge records are malformed")
@@ -1163,7 +1211,16 @@ def _read_records(path: Path, key: str) -> list[dict[str, Any]]:
 
 
 def _write_records(path: Path, key: str, records: list[dict[str, Any]]) -> None:
-    encoded = _canonical({"schema_version": KNOWLEDGE_SCHEMA_VERSION, key: records})
+    if (
+        key not in {"facts", "rules", "machine_rules"}
+        or not isinstance(records, list) or len(records) > MAX_KNOWLEDGE_RECORDS
+        or any(not isinstance(item, dict) or not _knowledge_record_valid(key, item) for item in records)
+    ):
+        raise KnowledgeError("knowledge records are malformed")
+    try:
+        encoded = _canonical({"schema_version": KNOWLEDGE_SCHEMA_VERSION, key: records})
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise KnowledgeError("knowledge records are malformed") from exc
     if len(encoded) > MAX_KNOWLEDGE_BYTES:
         raise KnowledgeError("knowledge records exceed the storage limit")
     temporary = path.parent / f".{key}-{os.urandom(12).hex()}.tmp"

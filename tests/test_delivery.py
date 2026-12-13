@@ -286,6 +286,37 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(delivery.DeliveryError, "version"):
             delivery.verify_receipt(unsupported)
 
+    def test_receipt_verify_cli_binds_receipt_to_explicit_run_before_reconstruction(self):
+        receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        receipt_path = Path(self.temporary.name) / "verification-receipt.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        command = [
+            "delivery",
+            "verify",
+            "--repo",
+            str(self.repo.root),
+            "--run",
+            RUN_ID,
+            "--receipt",
+            str(receipt_path),
+        ]
+
+        with patch.object(delivery, "create_receipt", wraps=delivery.create_receipt) as reconstruct:
+            code, output, error = self.run_delivery_cli(command)
+            self.assertEqual((code, error), (0, ""))
+            self.assertTrue(json.loads(output)["valid"])
+            self.assertEqual(reconstruct.call_count, 1)
+
+        other_run = "f" * 32
+        mismatched_command = [*command]
+        mismatched_command[mismatched_command.index(RUN_ID)] = other_run
+        with patch.object(delivery, "create_receipt", wraps=delivery.create_receipt) as reconstruct:
+            code, output, error = self.run_delivery_cli(mismatched_command)
+            self.assertEqual(code, 1)
+            self.assertEqual(output, "")
+            self.assertEqual(json.loads(error)["error"], "operation_failed")
+            reconstruct.assert_not_called()
+
     def test_v1_receipt_remains_readable_but_cannot_prove_current_run(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
         legacy = json.loads(json.dumps(receipt))

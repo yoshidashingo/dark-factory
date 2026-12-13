@@ -1007,10 +1007,16 @@ def verify_receipt_against_run(
     store: Store,
     *,
     scenario_sha256: str | None = None,
+    expected_run_id: str | None = None,
 ) -> dict[str, Any]:
     verified = verify_receipt(value)
     if verified.get("schema_version") != RECEIPT_VERSION:
         raise DeliveryError("Version 1 receipts are readable but cannot prove a current run")
+    if expected_run_id is not None:
+        if not isinstance(expected_run_id, str) or not _RUN_ID_RE.fullmatch(expected_run_id):
+            raise DeliveryError("Expected run ID is invalid")
+        if verified["identity"]["run_id"] != expected_run_id:
+            raise DeliveryError("Receipt run ID does not match the requested run")
     expected = create_receipt(
         repo,
         store,
