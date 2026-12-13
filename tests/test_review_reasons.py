@@ -15,9 +15,15 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from factory import cli, risk, workflow
+from factory import agents, cli, risk, workflow
+from factory.agents import AgentResponseContractError
 from factory.sources import Repository
-from factory.state import STAGES, StateError
+from factory.state import (
+    SPEC_REPAIR_GAP_KINDS,
+    STAGES,
+    StateError,
+    spec_acceptance_mapping_projection,
+)
 
 
 _ISSUE = {
@@ -48,13 +54,16 @@ class FixedReviewAgent:
         self.instructions[stage] = instructions
         self.schemas[stage] = schema
         self.data[stage] = data
+        response = {
+            "verdict": self.verdict,
+            "evidence": ["fixture"],
+            "reason_code": self.reason_code,
+            "feedback_ids": list(self.feedback_ids),
+        }
+        if "repair_findings" in schema.get("properties", {}):
+            response["repair_findings"] = []
         return (
-            {
-                "verdict": self.verdict,
-                "evidence": ["fixture"],
-                "reason_code": self.reason_code,
-                "feedback_ids": list(self.feedback_ids),
-            },
+            response,
             {"session_id": f"review-{stage}-{self.sequence}"},
         )
 
@@ -137,15 +146,132 @@ class SpecRepairAgent:
             )
         if role == "reviewer":
             self.instructions.append(instructions)
+            response = {
+                "verdict": "PASS",
+                "evidence": ["Every approved fixture requirement has a concrete criterion."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
             return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["Every approved fixture requirement has a concrete criterion."],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
+                response,
                 {"session_id": f"spec-reviewer-{len(self.calls)}"},
             )
+        raise AssertionError(f"unexpected role: {role}")
+
+
+class StructuredSpecRepairFlowAgent:
+    """Synthetic worker and independent reviewer for recipe-bound spec retries."""
+
+    def __init__(
+        self,
+        *,
+        findings_by_review: list[list[dict[str, Any]]],
+        feedback_ids_by_review: list[list[str]],
+        verdicts: list[str] | None = None,
+        candidate_counts: list[int] | None = None,
+        worker_failures: set[int] | None = None,
+    ) -> None:
+        self.session_namespace = f"synthetic-spec-{id(self):x}"
+        self.findings_by_review = copy.deepcopy(findings_by_review)
+        self.feedback_ids_by_review = copy.deepcopy(feedback_ids_by_review)
+        self.verdicts = list(verdicts or ["BLOCK"] * len(findings_by_review))
+        self.candidate_counts = list(candidate_counts or [9, 18, 9])
+        self.worker_failures = set(worker_failures or ())
+        self.worker_inputs: list[dict[str, Any]] = []
+        self.worker_instructions: list[str] = []
+        self.worker_sessions: list[str] = []
+        self.reviewer_sessions: list[str] = []
+        self.candidate_artifacts: list[dict[str, Any]] = []
+
+    def respond(
+        self,
+        stage: str,
+        role: str,
+        instructions: str,
+        data: Any,
+        schema: dict[str, Any],
+    ):
+        if stage != "spec":
+            raise AssertionError(f"unexpected stage: {stage}")
+        if role == "worker":
+            attempt = len(self.worker_inputs) + 1
+            self.worker_inputs.append(copy.deepcopy(data))
+            self.worker_instructions.append(instructions)
+            if attempt in self.worker_failures:
+                raise RuntimeError("synthetic spec worker interruption")
+            count = self.candidate_counts[attempt - 1]
+            requirement_ids = [item["id"] for item in data["requirements"]["items"]]
+            if count == 18:
+                mapped_requirement_ids = (
+                    [requirement_ids[0]] * 3
+                    + [requirement_ids[1]] * 2
+                    + [requirement_ids[2]] * 2
+                    + [requirement_ids[3]] * 2
+                    + [requirement_ids[4]] * 2
+                    + [requirement_ids[5]] * 2
+                    + [requirement_ids[6]] * 2
+                    + [requirement_ids[7]] * 2
+                    + [requirement_ids[8]]
+                )
+            else:
+                mapped_requirement_ids = requirement_ids[:count]
+            configured_checks = [
+                item["id"] for item in data["configured_acceptance_checks"]
+            ]
+            criteria = []
+            for index, requirement_id in enumerate(mapped_requirement_ids, start=1):
+                criterion_id = f"AC-{index:03d}"
+                check_id = (
+                    "legacy-save-reset"
+                    if attempt == 1 and criterion_id == "AC-002"
+                    else configured_checks[(index - 1) % len(configured_checks)]
+                )
+                criteria.append(
+                    {
+                        "id": criterion_id,
+                        "requirement_id": requirement_id,
+                        "given": f"The synthetic fixture selects {requirement_id}.",
+                        "when": f"Behavior {criterion_id} is exercised.",
+                        "then": f"The visible result records {requirement_id}.",
+                        "check_ids": [check_id],
+                    }
+                )
+            artifact = {
+                "summary": f"synthetic-candidate-marker-{attempt}",
+                "criteria": criteria,
+                "lean": {
+                    "decision": "not_applicable",
+                    "property": "Synthetic requirement mapping.",
+                    "scope": "Local fixture only.",
+                    "rationale": "No proof is needed for the synthetic fixture.",
+                },
+            }
+            session_id = f"{self.session_namespace}-worker-{attempt}"
+            self.worker_sessions.append(session_id)
+            self.candidate_artifacts.append(copy.deepcopy(artifact))
+            return artifact, {"session_id": session_id}
+
+        if role == "reviewer":
+            attempt = len(self.reviewer_sessions) + 1
+            session_id = f"{self.session_namespace}-reviewer-{attempt}"
+            self.reviewer_sessions.append(session_id)
+            verdict = self.verdicts[attempt - 1]
+            response = {
+                "verdict": verdict,
+                "evidence": [f"synthetic-review-evidence-{attempt}"],
+                "reason_code": "requirement_mismatch" if verdict == "BLOCK" else "none",
+                "feedback_ids": self.feedback_ids_by_review[attempt - 1],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = copy.deepcopy(
+                    self.findings_by_review[attempt - 1]
+                    if verdict == "BLOCK"
+                    else []
+                )
+            return response, {"session_id": session_id}
+
         raise AssertionError(f"unexpected role: {role}")
 
 
@@ -362,6 +488,331 @@ def _seeded_artifact(
     raise AssertionError("No seeded artifact for " + stage)
 
 
+class SpecRepairWorkflowContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.recipe_digest = "a" * 64
+        self.requirements = {"requirements": [{"id": "REQ-001", "text": "A visible result."}]}
+        self.artifact = {
+            "acceptance_mapping_status": "evaluated",
+            "recipe_digest": self.recipe_digest,
+            "configured_acceptance_check_ids": ["acceptance-fixture"],
+            "criteria": [
+                {
+                    "id": "AC-001",
+                    "requirement_id": "REQ-001",
+                    "given": "A fixture is ready.",
+                    "when": "The behavior runs.",
+                    "then": "The visible result is produced.",
+                    "check_ids": ["acceptance-fixture"],
+                }
+            ],
+        }
+        self.projection = spec_acceptance_mapping_projection(
+            self.artifact, self.requirements
+        )
+        self.assertIsNotNone(self.projection)
+        self.checks = [{"id": "acceptance_test_mapping", "passed": True}]
+
+    def test_repair_schema_is_strict_and_requires_all_four_fields(self) -> None:
+        schema = workflow._SPEC_REVIEW_SCHEMA
+        agents._check_schema(schema)
+        finding_schema = schema["properties"]["repair_findings"]
+        self.assertEqual(finding_schema["maxItems"], workflow.MAX_SPEC_REPAIR_FINDINGS)
+        self.assertEqual(finding_schema["items"]["required"], [
+            "requirement_id", "criterion_id", "check_id", "gap_kind"
+        ])
+        self.assertEqual(
+            finding_schema["items"]["properties"]["gap_kind"]["enum"],
+            list(SPEC_REPAIR_GAP_KINDS),
+        )
+
+    def test_repair_schema_is_enabled_only_for_current_mapped_spec_with_all_checks_passed(self) -> None:
+        self.assertIsNotNone(
+            workflow._spec_repair_projection_for_review(
+                "spec", self.artifact, self.requirements, self.recipe_digest, self.checks
+            )
+        )
+        rejected = (
+            workflow._spec_repair_projection_for_review(
+                "requirements", self.artifact, self.requirements, self.recipe_digest, self.checks
+            ),
+            workflow._spec_repair_projection_for_review(
+                "spec", self.artifact, self.requirements, None, self.checks
+            ),
+            workflow._spec_repair_projection_for_review(
+                "spec", self.artifact, self.requirements, "b" * 64, self.checks
+            ),
+            workflow._spec_repair_projection_for_review(
+                "spec",
+                self.artifact,
+                self.requirements,
+                self.recipe_digest,
+                [{"id": "coverage:REQ-001", "passed": False}],
+            ),
+        )
+        self.assertEqual(rejected, (None, None, None, None))
+
+    def test_only_a_whole_mapping_consistent_finding_set_is_kept(self) -> None:
+        valid = [
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": None,
+                "check_id": None,
+                "gap_kind": "missing_scenario",
+            },
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_id": None,
+                "gap_kind": "outcome_mismatch",
+            },
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-001",
+                "check_id": "acceptance-fixture",
+                "gap_kind": "check_observation_mismatch",
+            },
+        ]
+        response = {
+            "verdict": "BLOCK",
+            "reason_code": "requirement_mismatch",
+            "feedback_ids": [],
+            "repair_findings": valid,
+        }
+        self.assertEqual(
+            workflow._validated_spec_repair_findings(response, self.projection), valid
+        )
+
+        invalid = [
+            *valid[:1],
+            {
+                "requirement_id": "REQ-001",
+                "criterion_id": "AC-999",
+                "check_id": None,
+                "gap_kind": "outcome_mismatch",
+            },
+        ]
+        response["repair_findings"] = invalid
+        self.assertIsNone(
+            workflow._validated_spec_repair_findings(response, self.projection)
+        )
+        self.assertEqual(response["verdict"], "BLOCK")
+        self.assertEqual(response["feedback_ids"], [])
+
+    def test_requirement_link_mismatch_uses_the_same_requirement_criterion_row(self) -> None:
+        requirements = {
+            "requirements": [
+                {"id": "REQ-001", "text": "First approved behavior."},
+                {"id": "REQ-002", "text": "Second approved behavior."},
+            ]
+        }
+        artifact = {
+            **self.artifact,
+            "criteria": [
+                {"id": "AC-001", "requirement_id": "REQ-001", "check_ids": ["acceptance-fixture"]},
+                {"id": "AC-002", "requirement_id": "REQ-002", "check_ids": ["acceptance-fixture"]},
+            ],
+        }
+        projection = spec_acceptance_mapping_projection(artifact, requirements)
+        valid = {
+            "requirement_id": "REQ-001",
+            "criterion_id": "AC-001",
+            "check_id": None,
+            "gap_kind": "requirement_link_mismatch",
+        }
+        self.assertEqual(
+            workflow._validated_spec_repair_findings(
+                {"verdict": "BLOCK", "reason_code": "requirement_mismatch", "repair_findings": [valid]},
+                projection,
+            ),
+            [valid],
+        )
+        self.assertIsNone(
+            workflow._validated_spec_repair_findings(
+                {
+                    "verdict": "BLOCK",
+                    "reason_code": "requirement_mismatch",
+                    "repair_findings": [{**valid, "requirement_id": "REQ-002"}],
+                },
+                projection,
+            )
+        )
+
+        mapping = {
+            "status": "proposed",
+            "approval": "not_approved",
+            "mapping_status": "evaluated",
+            "plan_status": "bound",
+            "attempt": 1,
+            "artifact_sha256": "b" * 64,
+            "recipe_digest": self.recipe_digest,
+            "plan_sha256": "c" * 64,
+            "projection_sha256": "d" * 64,
+            "requirements": [
+                {"requirement_id": "REQ-001", "criterion_id": "AC-001", "check_ids": ["acceptance-fixture"]},
+                {"requirement_id": "REQ-002", "criterion_id": "AC-002", "check_ids": ["acceptance-fixture"]},
+            ],
+        }
+        repair = {
+            "attempt": 1,
+            "artifact_sha256": "b" * 64,
+            "recipe_digest": self.recipe_digest,
+            "plan_sha256": "c" * 64,
+            "projection_sha256": "d" * 64,
+            "findings": [{**valid, "mapped_check_ids": ["acceptance-fixture"]}],
+        }
+        self.assertTrue(cli._spec_repair_matches_acceptance_mapping(repair, mapping))
+        action = cli._spec_repair_next_action(repair, exhausted=False)
+        self.assertIn("derive a new criterion from the named approved requirement", action)
+        self.assertIn("Do not guess a different requirement", action)
+        self.assertNotIn("prior criterion", action)
+        full_repair = {
+            **repair,
+            "findings": [repair["findings"][0]] * workflow.MAX_SPEC_REPAIR_FINDINGS,
+        }
+        full_action = cli._spec_repair_next_action(full_repair, exhausted=False)
+        self.assertIsNotNone(full_action)
+        self.assertLessEqual(len(full_action), 8_192)
+        wrong_pair = {
+            **repair,
+            "findings": [
+                {**repair["findings"][0], "criterion_id": "AC-002"}
+            ],
+        }
+        self.assertFalse(cli._spec_repair_matches_acceptance_mapping(wrong_pair, mapping))
+
+    def test_pass_with_findings_is_rejected_and_other_block_reason_drops_findings(self) -> None:
+        finding = {
+            "requirement_id": "REQ-001",
+            "criterion_id": "AC-001",
+            "check_id": None,
+            "gap_kind": "trigger_mismatch",
+        }
+        with self.assertRaises(AgentResponseContractError):
+            workflow._validated_spec_repair_findings(
+                {"verdict": "PASS", "repair_findings": [finding]}, self.projection
+            )
+        self.assertIsNone(
+            workflow._validated_spec_repair_findings(
+                {
+                    "verdict": "BLOCK",
+                    "reason_code": "other",
+                    "repair_findings": [finding],
+                },
+                self.projection,
+            )
+        )
+
+    def test_structured_only_retry_anchors_use_exact_registry_entries_and_existing_limit(self) -> None:
+        findings = [
+            {
+                "requirement_id": f"REQ-{index:03d}",
+                "criterion_id": f"AC-{index:03d}",
+                "check_id": None,
+                "gap_kind": "outcome_mismatch",
+            }
+            for index in range(1, 13)
+        ]
+        registry = [
+            {"id": finding["criterion_id"], "provenance": "candidate_acceptance"}
+            for finding in findings
+        ]
+        anchors = workflow._spec_repair_feedback_anchors(findings, registry)
+        self.assertEqual(anchors, [f"AC-{index:03d}" for index in range(1, 11)])
+        self.assertIsNone(
+            workflow._spec_repair_feedback_anchors(
+                findings,
+                [
+                    {"id": finding["criterion_id"], "provenance": "approved_acceptance"}
+                    for finding in findings
+                ],
+            )
+        )
+
+    def test_retry_context_requires_exact_block_history_and_the_current_recipe(self) -> None:
+        context = {
+            "attempt": 2,
+            "artifact_sha256": "b" * 64,
+            "review_sha256": "c" * 64,
+            "recipe_digest": self.recipe_digest,
+            "plan_sha256": "d" * 64,
+            "projection_sha256": "e" * 64,
+            "findings": [],
+        }
+        state = {
+            "stages": {
+                "spec": {
+                    "history": [
+                        {
+                            "attempt": 2,
+                            "status": "blocked",
+                            "review_sha256": context["review_sha256"],
+                        }
+                    ]
+                }
+            }
+        }
+        prior = {"attempt": 2, "review_sha256": context["review_sha256"]}
+        with patch.object(workflow, "spec_repair_context", return_value=context):
+            self.assertEqual(
+                workflow.Factory._verified_spec_repair_for_retry(
+                    state, prior, self.recipe_digest
+                ),
+                context,
+            )
+            self.assertIsNone(
+                workflow.Factory._verified_spec_repair_for_retry(
+                    state, {**prior, "review_sha256": "f" * 64}, self.recipe_digest
+                )
+            )
+            self.assertIsNone(
+                workflow.Factory._verified_spec_repair_for_retry(
+                    state, prior, "0" * 64
+                )
+            )
+
+    def test_later_failed_attempt_cannot_reuse_findings_from_invalid_prior_block(self) -> None:
+        review_sha256 = "c" * 64
+        source_block = {
+            "attempt": 1,
+            "status": "blocked",
+            "reviewer_verdict": "PASS",
+            "checks_verdict": "PASS",
+            "stop_source": "reviewer_only",
+            "reason_code": "requirement_mismatch",
+            "failed_check_ids": [],
+            "review_sha256": review_sha256,
+            "spec_repair_findings": [{"requirement_id": "REQ-001"}],
+            "spec_repair_binding": {},
+        }
+        failed_retry = {
+            "attempt": 2,
+            "status": "failed",
+            "prior_block": {"attempt": 1, "review_sha256": review_sha256},
+        }
+        state = {"stages": {"spec": {"history": [source_block, failed_retry]}}}
+        with self.assertRaisesRegex(StateError, "source attempt is invalid"):
+            workflow.Factory._verified_spec_repair_for_retry(
+                state, failed_retry["prior_block"], self.recipe_digest
+            )
+
+    def test_spec_history_status_adds_only_verified_repair_context(self) -> None:
+        context = {
+            "attempt": 1,
+            "artifact_sha256": "b" * 64,
+            "review_sha256": "c" * 64,
+            "recipe_digest": self.recipe_digest,
+            "plan_sha256": "d" * 64,
+            "projection_sha256": "e" * 64,
+            "findings": [],
+        }
+        entry = {"attempt": 1, "status": "blocked"}
+        with patch.object(workflow, "spec_repair_context", return_value=context):
+            self.assertEqual(
+                workflow._status_attempt("spec", entry)["spec_repair"], context
+            )
+
+
 class ReviewReasonContractTests(unittest.TestCase):
     def _factory(self, repo: Repository, verdict: str, reason_code: str):
         agent = FixedReviewAgent(verdict, reason_code)
@@ -467,6 +918,122 @@ class ReviewReasonContractTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = cli.main(args, factory_factory=lambda *_args: factory)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    @staticmethod
+    def _structured_spec_repair_fixture() -> tuple[
+        dict[str, Any], dict[str, Any], list[list[dict[str, Any]]], list[list[str]]
+    ]:
+        requirement_ids = tuple(f"REQ-{index:03d}" for index in range(1, 10))
+        configured_check_ids = [
+            *[f"acceptance-{index:03d}" for index in range(1, 8)],
+            "legacy-save-reset",
+        ]
+        recipe = _recipe()
+        recipe["checks"] = [
+            item for item in recipe["checks"] if item["category"] != "acceptance"
+        ] + [
+            {
+                "id": identifier,
+                "category": "acceptance",
+                "description": "Synthetic public acceptance contract.",
+                "argv": ["python3", "-I", "-B", "-c", "pass"],
+            }
+            for identifier in configured_check_ids
+        ]
+        requirements = _requirements(requirement_ids)
+        for item in requirements["requirements"]:
+            item["text"] = (
+                f"The synthetic application persists the selected result for {item['id']}."
+            )
+        findings_by_review = [
+            [
+                {
+                    "requirement_id": "REQ-002",
+                    "criterion_id": "AC-002",
+                    "check_id": "legacy-save-reset",
+                    "gap_kind": "check_observation_mismatch",
+                }
+            ],
+            [
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-003",
+                    "check_id": None,
+                    "gap_kind": "outcome_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-001",
+                    "check_id": None,
+                    "gap_kind": "precondition_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-002",
+                    "check_id": None,
+                    "gap_kind": "trigger_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-002",
+                    "check_id": None,
+                    "gap_kind": "requirement_link_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-003",
+                    "criterion_id": "AC-006",
+                    "check_id": None,
+                    "gap_kind": "outcome_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-003",
+                    "criterion_id": "AC-007",
+                    "check_id": None,
+                    "gap_kind": "precondition_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-004",
+                    "criterion_id": "AC-008",
+                    "check_id": "legacy-save-reset",
+                    "gap_kind": "check_observation_mismatch",
+                },
+            ],
+            [
+                {
+                    "requirement_id": "REQ-001",
+                    "criterion_id": "AC-001",
+                    "check_id": None,
+                    "gap_kind": "outcome_mismatch",
+                },
+                {
+                    "requirement_id": "REQ-004",
+                    "criterion_id": "AC-004",
+                    "check_id": None,
+                    "gap_kind": "trigger_mismatch",
+                },
+            ],
+        ]
+        feedback_ids_by_review = [
+            ["AC-002", "REQ-002", "legacy-save-reset"],
+            [
+                "REQ-001",
+                "AC-003",
+                "AC-001",
+                "AC-002",
+                "REQ-003",
+                "AC-006",
+                "AC-007",
+                "REQ-004",
+                "AC-008",
+            ],
+            ["AC-001", "AC-004", "REQ-004"],
+        ]
+        return recipe, requirements, findings_by_review, feedback_ids_by_review
+
+    def _seed_spec_run(
+        self, factory: workflow.Factory, run_id: str, requirements: dict[str, Any]
+    ) -> None:
+        self._seed_before(factory, run_id, "spec", requirements)
 
     def test_wrong_stage_reviewer_reasons_remain_blocked_and_are_classified(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -964,6 +1531,360 @@ class ReviewReasonContractTests(unittest.TestCase):
                 )
             self.assertEqual(callbacks, [])
             self.assertEqual(factory.store.load(run_id), before_fourth)
+
+    def test_structured_spec_repair_follows_recipe_bound_attempts_through_cli(self) -> None:
+        recipe, requirements, findings, feedback_ids = self._structured_spec_repair_fixture()
+        self.assertIn("repair_findings", workflow._SPEC_REVIEW_SCHEMA["properties"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            agent = StructuredSpecRepairFlowAgent(
+                findings_by_review=findings,
+                feedback_ids_by_review=feedback_ids,
+            )
+            factory = workflow.Factory(repo, agent, recipe)
+            run_id = factory.new_run()
+            self._seed_spec_run(factory, run_id, requirements)
+
+            for attempt in range(1, 4):
+                code, stdout, stderr = self._cli_stage(
+                    factory,
+                    run_id,
+                    "spec",
+                    retry_reason="review_feedback_applied" if attempt > 1 else None,
+                )
+                self.assertNotEqual(code, 0, stdout + stderr)
+                state = factory.store.load(run_id)
+                latest = state["stages"]["spec"]["history"][-1]
+                self.assertEqual(latest["status"], "blocked")
+                self.assertEqual(latest["reviewer_verdict"], "BLOCK")
+                self.assertEqual(latest["failed_check_ids"], [])
+                self.assertEqual(len(state["checks"]["spec"]), 13)
+                self.assertTrue(all(item["passed"] is True for item in state["checks"]["spec"]))
+                self.assertEqual(
+                    state["reviews"]["spec"]["reviewer_feedback_ids"],
+                    feedback_ids[attempt - 1],
+                )
+                self.assertEqual(
+                    factory.status(run_id)["acceptance_mapping"]["approval"],
+                    "not_approved",
+                )
+
+            state = factory.store.load(run_id)
+            raw_history = state["stages"]["spec"]["history"]
+            internal_status = factory.status(run_id)
+            internal_history = internal_status["stages"]["spec"]["history"]
+            self.assertEqual([len(item["criteria"]) for item in agent.candidate_artifacts], [9, 18, 9])
+            self.assertEqual(len({item["artifact_sha256"] for item in raw_history}), 3)
+            self.assertEqual([item["status"] for item in raw_history], ["blocked"] * 3)
+            self.assertEqual([item["reviewer_verdict"] for item in raw_history], ["BLOCK"] * 3)
+            self.assertEqual(len(set(agent.worker_sessions)), 3)
+            self.assertEqual(len(set(agent.reviewer_sessions)), 3)
+            self.assertTrue(set(agent.worker_sessions).isdisjoint(agent.reviewer_sessions))
+
+            for index, (raw, projected) in enumerate(
+                zip(raw_history, internal_history, strict=True), start=1
+            ):
+                context = projected["spec_repair"]
+                projection = raw["spec_mapping_projection"]
+                self.assertEqual(raw["spec_repair_findings"], findings[index - 1])
+                self.assertEqual(projection["approval"], "not_approved")
+                self.assertEqual(context["attempt"], index)
+                self.assertEqual(context["artifact_sha256"], raw["artifact_sha256"])
+                self.assertEqual(context["review_sha256"], raw["review_sha256"])
+                self.assertEqual(context["recipe_digest"], factory.recipe_digest)
+                self.assertEqual(context["plan_sha256"], projection["plan_sha256"])
+                expected_findings = []
+                for finding in findings[index - 1]:
+                    mapped = next(
+                        row
+                        for row in projection["requirements"]
+                        if row["requirement_id"] == finding["requirement_id"]
+                        and row["criterion_id"] == finding["criterion_id"]
+                    )
+                    expected_findings.append(
+                        {**finding, "mapped_check_ids": mapped["check_ids"]}
+                    )
+                self.assertEqual(context["findings"], expected_findings)
+
+            first_context = internal_history[0]["spec_repair"]
+            second_context = internal_history[1]["spec_repair"]
+            self.assertEqual(
+                first_context["findings"][0],
+                {
+                    **findings[0][0],
+                    "mapped_check_ids": ["legacy-save-reset"],
+                },
+            )
+            rebound_ac002 = next(
+                item for item in second_context["findings"] if item["criterion_id"] == "AC-002"
+            )
+            self.assertEqual(rebound_ac002["requirement_id"], "REQ-001")
+            self.assertEqual(rebound_ac002["mapped_check_ids"], ["acceptance-002"])
+            self.assertEqual(
+                [
+                    item["prior_attempt_feedback"]["spec_repair"]
+                    for item in agent.worker_inputs[1:]
+                ],
+                [first_context, second_context],
+            )
+            for index in (1, 2):
+                feedback = agent.worker_inputs[index]["prior_attempt_feedback"]
+                self.assertEqual(feedback["attempt"], index)
+                self.assertIn("spec_repair", feedback)
+                self.assertIn(
+                    "prior_attempt_feedback.spec_repair",
+                    agent.worker_instructions[index],
+                )
+            self.assertIn(
+                "the prior candidate text is not provided",
+                agent.worker_instructions[2],
+            )
+            self.assertIn(
+                "Do not guess a different requirement",
+                agent.worker_instructions[2],
+            )
+
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            cli_status = json.loads(stdout)["status"]
+            cli_history = cli_status["stages"]["spec"]["history"]
+            self.assertEqual(len(cli_history), 3)
+            for cli_attempt, internal_attempt in zip(
+                cli_history, internal_history, strict=True
+            ):
+                self.assertEqual(cli_attempt["spec_repair"], internal_attempt["spec_repair"])
+            next_action = cli_status["stop_gate"]["next_action"]
+            self.assertIn("REQ-001/AC-001", next_action)
+            self.assertIn("REQ-004/AC-004", next_action)
+            self.assertIn("stages.spec.history[2].spec_repair.findings", next_action)
+            for marker in (
+                "synthetic-candidate-marker-",
+                "synthetic-review-evidence-",
+                "http.server",
+                "python3",
+            ):
+                self.assertNotIn(marker, stdout)
+            self.assertEqual(cli_status["acceptance_mapping"]["approval"], "not_approved")
+
+            before_fourth = copy.deepcopy(factory.store.load(run_id))
+            calls_before_fourth = (len(agent.worker_inputs), len(agent.reviewer_sessions))
+            code, _stdout, _stderr = self._cli_stage(
+                factory,
+                run_id,
+                "spec",
+                retry_reason="review_feedback_applied",
+            )
+            self.assertNotEqual(code, 0)
+            self.assertEqual(factory.store.load(run_id), before_fourth)
+            self.assertEqual(
+                (len(agent.worker_inputs), len(agent.reviewer_sessions)),
+                calls_before_fourth,
+            )
+
+    def test_spec_repair_preserves_review_gate_after_pass_failure_and_recipe_change(self) -> None:
+        recipe, requirements, findings, feedback_ids = self._structured_spec_repair_fixture()
+        self.assertIn("repair_findings", workflow._SPEC_REVIEW_SCHEMA["properties"])
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+
+            passing_agent = StructuredSpecRepairFlowAgent(
+                findings_by_review=[[]],
+                feedback_ids_by_review=[[]],
+                verdicts=["PASS"],
+                candidate_counts=[9],
+            )
+            passing_factory = workflow.Factory(repo, passing_agent, recipe)
+            passing_run = passing_factory.new_run()
+            self._seed_spec_run(passing_factory, passing_run, requirements)
+            approvals_before = copy.deepcopy(
+                passing_factory.store.load(passing_run).get("operator_approvals", {})
+            )
+            code, _stdout, stderr = self._cli_stage(passing_factory, passing_run, "spec")
+            self.assertEqual(code, 0, stderr)
+            passed = passing_factory.store.load(passing_run)
+            self.assertEqual(passed["stages"]["spec"]["status"], "passed")
+            self.assertEqual(passed["reviews"]["spec"]["verdict"], "PASS")
+            self.assertNotEqual(
+                passed["reviews"]["spec"]["session_id"],
+                passed["stages"]["spec"]["artifact"]["agent"]["session_id"],
+            )
+            self.assertEqual(len(passed["checks"]["spec"]), 13)
+            self.assertTrue(all(item["passed"] is True for item in passed["checks"]["spec"]))
+            self.assertEqual(passed.get("operator_approvals", {}), approvals_before)
+            self.assertEqual(
+                passing_factory.status(passing_run)["acceptance_mapping"]["approval"],
+                "approved",
+            )
+
+            retry_agent = StructuredSpecRepairFlowAgent(
+                findings_by_review=[findings[0], []],
+                feedback_ids_by_review=[feedback_ids[0], []],
+                verdicts=["BLOCK", "PASS"],
+                candidate_counts=[9, 9, 9],
+                worker_failures={2},
+            )
+            retry_factory = workflow.Factory(repo, retry_agent, recipe)
+            retry_run = retry_factory.new_run()
+            self._seed_spec_run(retry_factory, retry_run, requirements)
+            code, _stdout, _stderr = self._cli_stage(retry_factory, retry_run, "spec")
+            self.assertNotEqual(code, 0)
+            first_context = retry_factory.status(retry_run)["stages"]["spec"]["history"][0][
+                "spec_repair"
+            ]
+            code, _stdout, _stderr = self._cli_stage(
+                retry_factory,
+                retry_run,
+                "spec",
+                retry_reason="review_feedback_applied",
+            )
+            self.assertNotEqual(code, 0)
+            retry_status = retry_factory.status(retry_run)
+            self.assertEqual(
+                [item["status"] for item in retry_status["stages"]["spec"]["history"]],
+                ["blocked", "failed"],
+            )
+            self.assertNotIn(
+                "spec_repair", retry_status["stages"]["spec"]["history"][1]
+            )
+            code, _stdout, stderr = self._cli_stage(
+                retry_factory,
+                retry_run,
+                "spec",
+                retry_reason="review_feedback_applied",
+            )
+            self.assertEqual(code, 0, stderr)
+            retry_feedback = retry_agent.worker_inputs[2]["prior_attempt_feedback"]
+            self.assertEqual(retry_feedback["attempt"], 1)
+            self.assertEqual(retry_feedback["spec_repair"], first_context)
+            self.assertEqual(
+                retry_factory.store.load(retry_run)["stages"]["spec"]["status"],
+                "passed",
+            )
+
+            old_recipe_agent = StructuredSpecRepairFlowAgent(
+                findings_by_review=[findings[0]],
+                feedback_ids_by_review=[feedback_ids[0]],
+                candidate_counts=[9],
+            )
+            old_recipe_factory = workflow.Factory(repo, old_recipe_agent, recipe)
+            old_recipe_run = old_recipe_factory.new_run()
+            self._seed_spec_run(old_recipe_factory, old_recipe_run, requirements)
+            code, _stdout, _stderr = self._cli_stage(
+                old_recipe_factory, old_recipe_run, "spec"
+            )
+            self.assertNotEqual(code, 0)
+            old_context = old_recipe_factory.status(old_recipe_run)["stages"]["spec"][
+                "history"
+            ][0]["spec_repair"]
+
+            changed_recipe = copy.deepcopy(recipe)
+            next(
+                item
+                for item in changed_recipe["checks"]
+                if item["id"] == "legacy-save-reset"
+            )["description"] = "Different synthetic acceptance contract."
+            new_recipe_agent = StructuredSpecRepairFlowAgent(
+                findings_by_review=[findings[0]],
+                feedback_ids_by_review=[feedback_ids[0]],
+                candidate_counts=[9],
+            )
+            new_recipe_factory = workflow.Factory(repo, new_recipe_agent, changed_recipe)
+            self.assertNotEqual(old_recipe_factory.recipe_digest, new_recipe_factory.recipe_digest)
+            code, _stdout, _stderr = self._cli_stage(
+                new_recipe_factory,
+                old_recipe_run,
+                "spec",
+                retry_reason="review_feedback_applied",
+            )
+            self.assertNotEqual(code, 0)
+            retry_input = new_recipe_agent.worker_inputs[0]["prior_attempt_feedback"]
+            self.assertNotIn("spec_repair", retry_input)
+            self.assertNotIn(
+                "prior_attempt_feedback.spec_repair", new_recipe_agent.worker_instructions[0]
+            )
+            new_context = new_recipe_factory.status(old_recipe_run)["stages"]["spec"][
+                "history"
+            ][1]["spec_repair"]
+            self.assertEqual(new_context["recipe_digest"], new_recipe_factory.recipe_digest)
+            self.assertNotEqual(new_context["recipe_digest"], old_context["recipe_digest"])
+
+    def test_legacy_spec_block_without_repair_context_can_retry_normally(self) -> None:
+        class LegacyFlatBlockAgent(SpecRepairAgent):
+            def respond(self, stage, role, instructions, data, schema):
+                if stage == "spec" and role == "worker":
+                    artifact, metadata = super().respond(
+                        stage, role, instructions, data, schema
+                    )
+                    artifact["summary"] = "Synthetic legacy-format candidate."
+                    return artifact, metadata
+                if stage == "spec" and role == "reviewer":
+                    self.calls.append((stage, role))
+                    self.instructions.append(instructions)
+                    self.schemas.append(schema)
+                    response = {
+                        "verdict": "BLOCK",
+                        "evidence": ["Synthetic legacy-format review evidence."],
+                        "reason_code": "requirement_mismatch",
+                        "feedback_ids": ["AC-001", "REQ-001"],
+                    }
+                    if "repair_findings" in schema.get("properties", {}):
+                        response["repair_findings"] = []
+                    return response, {"session_id": "legacy-format-reviewer"}
+                return super().respond(stage, role, instructions, data, schema)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            agent = LegacyFlatBlockAgent()
+            factory = workflow.Factory(repo, agent, _recipe())
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "spec")
+
+            code, _stdout, _stderr = self._cli_stage(factory, run_id, "spec")
+            self.assertNotEqual(code, 0)
+            blocked = factory.store.load(run_id)
+            history_entry = blocked["stages"]["spec"]["history"][0]
+            self.assertEqual(blocked["reviews"]["spec"]["verdict"], "BLOCK")
+            self.assertEqual(
+                blocked["reviews"]["spec"]["feedback_ids"], ["AC-001", "REQ-001"]
+            )
+            self.assertNotIn("spec_repair_findings", history_entry)
+            self.assertNotIn("spec_repair_binding", history_entry)
+
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            status = json.loads(stdout)["status"]
+            projected = status["stages"]["spec"]["history"][0]
+            self.assertNotIn("spec_repair", projected)
+            self.assertEqual(
+                status["stages"]["spec"]["review"]["feedback_ids"],
+                ["AC-001", "REQ-001"],
+            )
+            self.assertNotIn("gap_kind", stdout)
+            self.assertNotIn("missing_scenario", stdout)
+
+            retry_agent = SpecRepairAgent()
+            factory.agents = retry_agent
+            code, _stdout, stderr = self._cli_stage(
+                factory,
+                run_id,
+                "spec",
+                retry_reason="review_feedback_applied",
+            )
+            self.assertEqual(code, 0, stderr)
+            prior_feedback = retry_agent.inputs[0]["prior_attempt_feedback"]
+            self.assertEqual(prior_feedback["feedback_ids"], ["AC-001", "REQ-001"])
+            self.assertNotIn("spec_repair", prior_feedback)
+            self.assertNotIn(
+                "prior_attempt_feedback.spec_repair", retry_agent.instructions[0]
+            )
+            final = factory.store.load(run_id)
+            self.assertEqual(final["stages"]["spec"]["status"], "passed")
+            self.assertEqual(
+                final["stages"]["spec"]["history"][0]["reviewer_verdict"], "BLOCK"
+            )
+            self.assertNotIn(
+                "spec_repair_findings", final["stages"]["spec"]["history"][0]
+            )
 
     def test_spec_worker_budget_accounts_for_reserved_business_rule_criteria(self) -> None:
         with tempfile.TemporaryDirectory() as td:

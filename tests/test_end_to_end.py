@@ -58,15 +58,15 @@ class E2EFixtureAgents:
                 metadata,
             )
         if role == "reviewer":
-            return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["Reviewed the pinned artifact and deterministic gates."],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
-                metadata,
-            )
+            response = {
+                "verdict": "PASS",
+                "evidence": ["Reviewed the pinned artifact and deterministic gates."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
+            return response, metadata
         if stage == "requirements":
             return (
                 {

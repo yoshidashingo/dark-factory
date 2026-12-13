@@ -92,13 +92,16 @@ class _Agents:
             "requested_effort": "max",
         }
         if role == "reviewer":
+            response = {
+                "verdict": "PASS",
+                "evidence": ["AC-001", "recipe-digest-binding"],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
             return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["AC-001", "recipe-digest-binding"],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
+                response,
                 metadata,
             )
         if stage != "spec":

@@ -63,13 +63,16 @@ class _QueueAgents:
         )
         metadata = {"session_id": f"worker-refusal-{self.sequence}"}
         if role == "reviewer":
+            response = {
+                "verdict": "PASS",
+                "evidence": ["The fixture artifact passed review."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
             return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["The fixture artifact passed review."],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
+                response,
                 metadata,
             )
         if self.before_worker_response is not None:

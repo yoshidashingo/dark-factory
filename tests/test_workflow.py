@@ -169,22 +169,28 @@ class FixtureAgents:
         if role == "reviewer":
             if stage in self.block_once and stage not in self.blocked:
                 self.blocked.add(stage)
+                response = {
+                    "verdict": "BLOCK",
+                    "evidence": ["The requirement artifact needs revision."],
+                    "reason_code": "requirement_mismatch",
+                    "feedback_ids": ["REQ-001"],
+                }
+                if "repair_findings" in schema.get("properties", {}):
+                    response["repair_findings"] = []
                 return (
-                    {
-                        "verdict": "BLOCK",
-                        "evidence": ["The requirement artifact needs revision."],
-                        "reason_code": "requirement_mismatch",
-                        "feedback_ids": ["REQ-001"],
-                    },
+                    response,
                     metadata,
                 )
+            response = {
+                "verdict": "PASS",
+                "evidence": ["The pinned artifact and its evidence IDs were checked."],
+                "reason_code": "none",
+                "feedback_ids": [],
+            }
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
             return (
-                {
-                    "verdict": "PASS",
-                    "evidence": ["The pinned artifact and its evidence IDs were checked."],
-                    "reason_code": "none",
-                    "feedback_ids": [],
-                },
+                response,
                 metadata,
             )
         if stage == "requirements":

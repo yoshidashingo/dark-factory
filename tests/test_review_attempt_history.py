@@ -234,6 +234,118 @@ def spec_diagnostic_status(
     return result
 
 
+def spec_repair_status(status, *, attempts=1):
+    """Build current and historical repair rows with distinct attempt bindings."""
+    result = spec_diagnostic_status(
+        status,
+        missing_ids=(),
+        mapping="passed",
+        reviewer_only=True,
+    )
+    spec_stage = result["stages"]["spec"]
+    spec_stage["review"]["reason_code"] = "requirement_mismatch"
+    base_history = spec_stage["history"][-1]
+    current_context = {
+        "attempt": attempts,
+        "artifact_sha256": "a" * 64,
+        "review_sha256": "e" * 64,
+        "recipe_digest": "b" * 64,
+        "plan_sha256": "c" * 64,
+        "projection_sha256": "d" * 64,
+        "findings": [
+            {
+                "requirement_id": "REQ-007",
+                "criterion_id": None,
+                "check_id": None,
+                "gap_kind": "missing_scenario",
+                "mapped_check_ids": [],
+            },
+            {
+                "requirement_id": "REQ-008",
+                "criterion_id": "AC-002",
+                "check_id": None,
+                "gap_kind": "precondition_mismatch",
+                "mapped_check_ids": ["ui-snapshot"],
+            },
+            {
+                "requirement_id": "REQ-009",
+                "criterion_id": "AC-003",
+                "check_id": "api-smoke",
+                "gap_kind": "check_observation_mismatch",
+                "mapped_check_ids": ["api-smoke", "visual-check"],
+            },
+        ],
+    }
+    history = []
+    for attempt in range(1, attempts + 1):
+        row = {**copy.deepcopy(base_history), "attempt": attempt}
+        row["reason_code"] = "requirement_mismatch"
+        if attempt == attempts:
+            context = copy.deepcopy(current_context)
+        else:
+            context = copy.deepcopy(current_context)
+            context["attempt"] = attempt
+            context["artifact_sha256"] = str(attempt) * 64
+            context["review_sha256"] = str(attempt + 1) * 64
+            context["recipe_digest"] = str(attempt + 2) * 64
+            context["plan_sha256"] = str(attempt + 3) * 64
+            context["projection_sha256"] = str(attempt + 4) * 64
+            context["findings"][0]["requirement_id"] = "REQ-007"
+        row["spec_repair"] = context
+        history.append(row)
+    spec_stage["attempts"] = attempts
+    spec_stage["history"] = history
+    result["acceptance_mapping"] = {
+        "status": "proposed",
+        "approval": "not_approved",
+        "mapping_status": "evaluated",
+        "plan_status": "bound",
+        "attempt": attempts,
+        "artifact_sha256": current_context["artifact_sha256"],
+        "recipe_digest": current_context["recipe_digest"],
+        "plan_sha256": current_context["plan_sha256"],
+        "projection_sha256": current_context["projection_sha256"],
+        "acceptance_check_ids": ["api-smoke", "ui-snapshot", "visual-check"],
+        "requirements": [
+            {"requirement_id": "REQ-007", "criterion_id": "AC-001", "check_ids": ["ui-snapshot"]},
+            {"requirement_id": "REQ-008", "criterion_id": "AC-002", "check_ids": ["ui-snapshot"]},
+            {"requirement_id": "REQ-009", "criterion_id": "AC-003", "check_ids": ["api-smoke", "visual-check"]},
+        ],
+        "unmapped_requirement_ids": [],
+        "unmapped_criterion_ids": [],
+    }
+    return rebind_spec_repair_fixture(result)
+
+
+def rebind_spec_repair_fixture(status):
+    """Keep fixture digests coherent when a test changes the bounded mapping rows."""
+    mapping = status["acceptance_mapping"]
+    mapping["plan_sha256"] = state._spec_plan_digest(
+        mapping["recipe_digest"],
+        mapping["acceptance_check_ids"],
+        mapping["requirements"],
+    )
+    projection = {
+        "schema_version": 1,
+        "approval": "not_approved",
+        "attempt": mapping["attempt"],
+        "artifact_sha256": mapping["artifact_sha256"],
+        "mapping_status": mapping["mapping_status"],
+        "plan_status": mapping["plan_status"],
+        "recipe_digest": mapping["recipe_digest"],
+        "plan_sha256": mapping["plan_sha256"],
+        "acceptance_check_ids": mapping["acceptance_check_ids"],
+        "requirements": mapping["requirements"],
+        "unmapped_requirement_ids": mapping["unmapped_requirement_ids"],
+        "unmapped_criterion_ids": mapping["unmapped_criterion_ids"],
+    }
+    mapping["projection_sha256"] = state._digest(projection)
+    latest_context = status["stages"]["spec"]["history"][-1]["spec_repair"]
+    latest_context["plan_sha256"] = mapping["plan_sha256"]
+    latest_context["projection_sha256"] = mapping["projection_sha256"]
+    return status
+
+
 class ReviewAttemptHistoryTests(unittest.TestCase):
     def test_preview_block_reason_is_retained_in_attempt_and_public_status(self):
         temporary, factory, run_id = make_factory([("PASS", "none", [])])
@@ -864,6 +976,144 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             self.assertNotIn("reached its 3-attempt limit", unknown_action.lower())
             self.assertNotIn("start a fresh run", unknown_action.lower())
             self.assertIn("do not retry this run", unknown_action.lower())
+        finally:
+            temporary.cleanup()
+
+    def test_spec_repair_guidance_is_attempt_bound_and_preserves_review_gate(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            raw_status = spec_repair_status(factory.status(run_id))
+            safe = cli._safe_status(raw_status)
+            history = safe["stages"]["spec"]["history"]
+            repair = history[-1]["spec_repair"]
+            self.assertEqual(repair["attempt"], 1)
+            self.assertEqual(len(repair["findings"]), 3)
+            self.assertEqual(
+                repair["findings"][2]["mapped_check_ids"],
+                ["api-smoke", "visual-check"],
+            )
+            action = safe["stop_gate"]["next_action"]
+            self.assertIn("Review the following findings from spec attempt 1", action)
+            self.assertIn("REQ-007 (missing_scenario)", action)
+            self.assertIn("REQ-008/AC-002 (precondition_mismatch)", action)
+            self.assertIn("REQ-009/AC-003/api-smoke (check_observation_mismatch)", action)
+            self.assertIn("only when a mismatch is confirmed", action)
+            self.assertIn("Keep the specification unapproved", action)
+            self.assertIn("fresh independent review", action)
+            self.assertNotIn(ISSUE_BODY, json.dumps(safe))
+            self.assertNotIn(REVIEW_TEXT, json.dumps(safe))
+
+            factory.status = lambda _run: raw_status
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(exit_code, 0, stderr.getvalue())
+            cli_status = json.loads(stdout.getvalue())["status"]
+            self.assertEqual(
+                cli_status["stages"]["spec"]["history"][-1]["spec_repair"],
+                repair,
+            )
+            self.assertEqual(cli_status["stop_gate"]["next_action"], action)
+
+            historical = spec_repair_status(factory.status(run_id), attempts=2)
+            historical_safe = cli._safe_status(historical)
+            historical_rows = historical_safe["stages"]["spec"]["history"]
+            self.assertEqual(historical_rows[0]["spec_repair"]["attempt"], 1)
+            self.assertEqual(historical_rows[0]["spec_repair"]["artifact_sha256"], "1" * 64)
+            self.assertEqual(historical_rows[1]["spec_repair"]["attempt"], 2)
+            self.assertEqual(historical_rows[1]["spec_repair"]["artifact_sha256"], "a" * 64)
+            self.assertIn("spec attempt 2", historical_safe["stop_gate"]["next_action"])
+            self.assertNotIn("spec attempt 1", historical_safe["stop_gate"]["next_action"])
+
+            limited = spec_repair_status(factory.status(run_id), attempts=3)
+            limit_safe = cli._safe_status(limited)
+            limit_action = limit_safe["stop_gate"]["next_action"]
+            self.assertIn("3-attempt spec limit is exhausted", limit_action)
+            self.assertIn("Do not retry this run", limit_action)
+            self.assertIn("Start a fresh run", limit_action)
+            self.assertIn("REQ-009/AC-003/api-smoke", limit_action)
+
+            checks: list[tuple[str, dict[str, Any], bool]] = []
+            wrong_attempt = copy.deepcopy(raw_status)
+            wrong_attempt["stages"]["spec"]["history"][-1]["spec_repair"]["attempt"] = 2
+            checks.append(("wrong attempt", wrong_attempt, False))
+            wrong_reason = copy.deepcopy(raw_status)
+            wrong_reason["stages"]["spec"]["review"]["reason_code"] = "other"
+            wrong_reason["stages"]["spec"]["history"][-1]["reason_code"] = "other"
+            checks.append(("wrong review reason", wrong_reason, False))
+            failed_checks = copy.deepcopy(raw_status)
+            failed_checks["stages"]["spec"]["history"][-1]["failed_check_ids"] = ["coverage:REQ-008"]
+            checks.append(("deterministic failure", failed_checks, False))
+            wrong_artifact = copy.deepcopy(raw_status)
+            wrong_artifact["acceptance_mapping"]["artifact_sha256"] = "f" * 64
+            checks.append(("mapping artifact differs", wrong_artifact, True))
+            wrong_recipe = copy.deepcopy(raw_status)
+            wrong_recipe["acceptance_mapping"]["recipe_digest"] = "f" * 64
+            checks.append(("mapping recipe differs", wrong_recipe, True))
+            wrong_plan = copy.deepcopy(raw_status)
+            wrong_plan["acceptance_mapping"]["plan_sha256"] = "f" * 64
+            checks.append(("mapping plan differs", wrong_plan, True))
+            wrong_projection = copy.deepcopy(raw_status)
+            wrong_projection["acceptance_mapping"]["requirements"][1]["criterion_id"] = "AC-004"
+            checks.append(("mapping row differs", wrong_projection, True))
+            untrusted = copy.deepcopy(raw_status)
+            untrusted["stages"]["spec"]["history"][-1]["spec_repair"]["untrusted_note"] = RAW_CAUSE
+            checks.append(("unexpected repair text", untrusted, False))
+            for name, candidate, retain_attempt_context in checks:
+                with self.subTest(control=name):
+                    projected = cli._safe_status(candidate)
+                    projected_history = projected["stages"]["spec"]["history"]
+                    projected_latest = projected_history[-1]
+                    self.assertEqual("spec_repair" in projected_latest, retain_attempt_context)
+                    self.assertNotIn("Review the following findings", projected["stop_gate"]["next_action"])
+                    self.assertNotIn(RAW_CAUSE, json.dumps(projected))
+
+            many = spec_repair_status(factory.status(run_id))
+            rows: list[dict[str, Any]] = []
+            findings: list[dict[str, Any]] = []
+            configured_checks: list[str] = []
+            gap_kinds = (
+                "precondition_mismatch",
+                "trigger_mismatch",
+                "outcome_mismatch",
+                "check_observation_mismatch",
+            )
+            for index in range(1, 9):
+                requirement_id = f"REQ-{index:03d}"
+                criterion_id = f"AC-{index:03d}"
+                check_id = f"check-{index:02d}"
+                configured_checks.append(check_id)
+                rows.append(
+                    {
+                        "requirement_id": requirement_id,
+                        "criterion_id": criterion_id,
+                        "check_ids": [check_id],
+                    }
+                )
+                for gap_kind in gap_kinds:
+                    findings.append(
+                        {
+                            "requirement_id": requirement_id,
+                            "criterion_id": criterion_id,
+                            "check_id": check_id if gap_kind == "check_observation_mismatch" else None,
+                            "gap_kind": gap_kind,
+                            "mapped_check_ids": [check_id],
+                        }
+                    )
+            many["stages"]["spec"]["history"][-1]["spec_repair"]["findings"] = findings
+            many["acceptance_mapping"]["requirements"] = rows
+            many["acceptance_mapping"]["acceptance_check_ids"] = sorted(configured_checks)
+            many = rebind_spec_repair_fixture(many)
+            many_safe = cli._safe_status(many)
+            self.assertEqual(
+                len(many_safe["stages"]["spec"]["history"][-1]["spec_repair"]["findings"]),
+                32,
+            )
+            self.assertIn("REQ-008/AC-008/check-08", many_safe["stop_gate"]["next_action"])
         finally:
             temporary.cleanup()
 

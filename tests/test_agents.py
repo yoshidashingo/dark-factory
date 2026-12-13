@@ -307,6 +307,7 @@ class CodexAgentsTests(unittest.TestCase):
         workflow_schemas = {
             "requirements": workflow._REQUIREMENTS_SCHEMA,
             "spec": workflow._SPEC_SCHEMA,
+            "spec_repair_review": workflow._SPEC_REVIEW_SCHEMA,
             "implement": workflow._IMPLEMENT_SCHEMA,
             "review": workflow._REVIEW_SCHEMA,
             "graph_recheck_review": workflow._GRAPH_RECHECK_REVIEW_SCHEMA,
@@ -316,7 +317,7 @@ class CodexAgentsTests(unittest.TestCase):
             "issue_triage_decision": issue_intake._DECISION_SCHEMA,
             "issue_triage_review": issue_intake._REVIEW_SCHEMA,
         }
-        self.assertEqual(len(workflow_schemas) + len(issue_schemas), 8)
+        self.assertEqual(len(workflow_schemas) + len(issue_schemas), 9)
         for name, schema in {**workflow_schemas, **issue_schemas}.items():
             with self.subTest(schema=name):
                 _assert_strict_provider_schema(self, schema, name)
@@ -329,6 +330,19 @@ class CodexAgentsTests(unittest.TestCase):
             {"assumptions", "clarification_resolutions"}.issubset(
                 workflow._REQUIREMENTS_SCHEMA["required"]
             )
+        )
+        repair_schema = workflow._SPEC_REVIEW_SCHEMA
+        self.assertEqual(
+            repair_schema["properties"]["repair_findings"]["maxItems"],
+            workflow.MAX_SPEC_REPAIR_FINDINGS,
+        )
+        self.assertEqual(
+            set(repair_schema["properties"]["repair_findings"]["items"]["required"]),
+            {"requirement_id", "criterion_id", "check_id", "gap_kind"},
+        )
+        self.assertEqual(
+            repair_schema["properties"]["repair_findings"]["items"]["properties"]["gap_kind"]["enum"],
+            list(workflow.SPEC_REPAIR_GAP_KINDS),
         )
         _assert_strict_provider_schema(self, workflow._EDIT_SCHEMA, "edit")
 
