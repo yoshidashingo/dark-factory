@@ -3548,7 +3548,11 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                 run_id = factory.new_run()
             current_stage = args.phase
             pending_clarification = Store(repo.state_dir).load(run_id).get("clarification")
-            if args.phase == "implement" and not isinstance(pending_clarification, dict):
+            # Direct stage runs pass the same issue decision gate as start/issue
+            # before requirements, and again before implementation.
+            if args.phase in {"requirements", "implement"} and not isinstance(
+                pending_clarification, dict
+            ):
                 intake_result = _triage_bound_issue(factory, repo, run_id, args)
                 if not _issue_triage_allows_work(intake_result):
                     _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)

@@ -508,6 +508,27 @@ class CodexAgentsTests(unittest.TestCase):
                 self.sequence = 0
 
             def respond(self, stage, role, _instructions, _data, _schema):
+                if stage == "issue_triage":
+                    # Record the reviewed adoption up front so the CLI reuses it
+                    # and the only Codex child call is the requirements worker.
+                    self.sequence += 1
+                    response = (
+                        {
+                            "decision": "adopt",
+                            "rationale": "The synthetic fixture issue is in scope.",
+                            "reasons": ["synthetic fixture evidence"],
+                            "dependencies": [],
+                            "estimate_minutes": 10,
+                            "reconsideration": "Revisit if the fixture changes.",
+                        }
+                        if role == "worker"
+                        else {
+                            "verdict": "PASS",
+                            "decision": "adopt",
+                            "rationale": "Independent synthetic review passed.",
+                        }
+                    )
+                    return response, {"session_id": f"fixture-triage-{self.sequence}"}
                 if role != "reviewer" or stage not in {"analyze", "graph"}:
                     raise AssertionError(f"Unexpected prerequisite agent call: {stage}/{role}")
                 self.sequence += 1
@@ -537,6 +558,8 @@ class CodexAgentsTests(unittest.TestCase):
                 "repository": "fixture/project",
             },
         )
+        triage = prepared.triage_issue_intake(run_id)
+        self.assertEqual((triage["decision"], triage["status"]), ("adopt", "reviewed"))
 
         raw_stderr = "SYNTHETIC_RAW_STDERR_SENTINEL"
         child_calls = Path(self.home.name) / "codex-child-calls.log"
