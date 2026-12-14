@@ -188,14 +188,17 @@ def _recipe_token_path(token: str) -> str | None:
 # ``python -m mod`` (also clustered after no-argument flags, as in ``-Im mod``
 # or ``-mmod``) runs a module that the interpreter resolves from /workspace.
 _PYTHON_MODULE_OPTION_RE = re.compile(r"-[bBdEiIOPqsSuvx]*m(.*)", re.DOTALL)
-_PYTHON_MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 
 def _python_module_paths(module: str) -> list[str]:
     """Return repository files that ``python -m module`` may execute."""
-    if not _PYTHON_MODULE_NAME_RE.fullmatch(module):
-        return []
+    # The path finder resolves any component to a file name, so hyphenated and
+    # non-ASCII names (``custom-ci``) run too.  Components that are empty,
+    # ``.``-relative or contain a path separator are not module names; each
+    # resulting path is still checked by _recipe_token_path.
     parts = module.split(".")
+    if any(not part or "/" in part or "\\" in part or "\0" in part for part in parts):
+        return []
     candidates = [
         "/".join(parts) + ".py",
         "/".join(parts) + "/__main__.py",

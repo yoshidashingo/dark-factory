@@ -325,6 +325,9 @@ class ChangeRiskTests(unittest.TestCase):
                 {"argv": ["python3", "-Im", "verifier"]},
                 {"argv": ["python3", "-mregress"]},
                 {"argv": ["python3", "-m", "../escape", "-c", "-m"]},
+                {"argv": ["python3", "-m", "custom-ci"]},
+                {"argv": ["python3", "-m", "cüstom.run-all"]},
+                {"argv": ["python3", "-m", "..parent", "-m", "a..b"]},
             ]
         }
         paths = risk.recipe_check_paths(recipe)
@@ -338,8 +341,14 @@ class ChangeRiskTests(unittest.TestCase):
             "checks/smoke/__init__.py",
             "verifier.py",
             "regress.py",
+            # Python runs hyphenated and non-ASCII module names as files too.
+            "custom-ci.py",
+            "cüstom/run-all.py",
+            "cüstom/__init__.py",
         ):
             self.assertIn(expected, paths)
+        for rejected in ("parent.py", "/parent.py", "a/b.py", "a//b.py"):
+            self.assertNotIn(rejected, paths)
         self.assertNotIn("escape.py", paths)
         self.assertNotIn("../escape.py", paths)
 
