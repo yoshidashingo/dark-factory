@@ -185,15 +185,51 @@ def _recipe_token_path(token: str) -> str | None:
     return unicodedata.normalize("NFC", candidate).casefold()
 
 
+# ``python -m mod`` (also clustered after no-argument flags, as in ``-Im mod``
+# or ``-mmod``) runs a module that the interpreter resolves from /workspace.
+_PYTHON_MODULE_OPTION_RE = re.compile(r"-[bBdEiIOPqsSuvx]*m(.*)", re.DOTALL)
+_PYTHON_MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def _python_module_paths(module: str) -> list[str]:
+    """Return repository files that ``python -m module`` may execute."""
+    if not _PYTHON_MODULE_NAME_RE.fullmatch(module):
+        return []
+    parts = module.split(".")
+    candidates = [
+        "/".join(parts) + ".py",
+        "/".join(parts) + "/__main__.py",
+    ]
+    # Importing a dotted module runs every enclosing package's __init__.py.
+    candidates.extend("/".join(parts[:index]) + "/__init__.py" for index in range(1, len(parts) + 1))
+    return [path for item in candidates if (path := _recipe_token_path(item)) is not None]
+
+
 def recipe_check_paths(recipe: Any) -> list[str]:
-    """Return repository-relative paths named literally in recipe check argv."""
+    """Return repository-relative paths named in recipe check argv.
+
+    Literal path tokens are kept, and so are the repository files a Python
+    ``-m`` module invocation executes.  Over-inclusion only fails closed: a
+    listed path matters only when a change edits it.
+    """
     found: set[str] = set()
     checks = recipe.get("checks") if isinstance(recipe, dict) else None
     for check in checks if isinstance(checks, list) else []:
         argv = check.get("argv") if isinstance(check, dict) else None
+        expect_module = False
         for token in argv if isinstance(argv, list) else []:
             if not isinstance(token, str) or not token:
+                expect_module = False
                 continue
+            if expect_module:
+                found.update(_python_module_paths(token))
+                expect_module = False
+            option = _PYTHON_MODULE_OPTION_RE.fullmatch(token)
+            if option is not None:
+                if option.group(1):
+                    found.update(_python_module_paths(option.group(1)))
+                else:
+                    expect_module = True
             path = _recipe_token_path(token)
             if path is not None:
                 found.add(path)

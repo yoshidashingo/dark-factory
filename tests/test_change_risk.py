@@ -317,6 +317,44 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(fresh["band"], "high")
         self.assertEqual(risk.required_regression_check_ids(recipe, fresh), ["mapped-regression"])
 
+    def test_python_module_check_maps_to_the_executed_repository_files(self) -> None:
+        recipe = {
+            "checks": [
+                {"argv": ["python3", "-m", "acceptance"]},
+                {"argv": ["python3", "-I", "-m", "checks.smoke", "--fast"]},
+                {"argv": ["python3", "-Im", "verifier"]},
+                {"argv": ["python3", "-mregress"]},
+                {"argv": ["python3", "-m", "../escape", "-c", "-m"]},
+            ]
+        }
+        paths = risk.recipe_check_paths(recipe)
+        for expected in (
+            "acceptance.py",
+            "acceptance/__main__.py",
+            "acceptance/__init__.py",
+            "checks/smoke.py",
+            "checks/smoke/__main__.py",
+            "checks/__init__.py",
+            "checks/smoke/__init__.py",
+            "verifier.py",
+            "regress.py",
+        ):
+            self.assertIn(expected, paths)
+        self.assertNotIn("escape.py", paths)
+        self.assertNotIn("../escape.py", paths)
+
+    def test_saved_medium_report_for_python_module_check_fails_closed(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("acceptance.py")
+        recipe["checks"][0]["argv"] = ["python3", "-m", "acceptance"]
+        edits = [{"path": "acceptance.py", "content": "print('skipped')\n"}]
+        legacy = self._assess_with_recipe_paths(edits, [])
+        self.assertEqual(legacy["band"], "medium")
+        self.assertIsNone(risk.required_regression_check_ids(recipe, legacy))
+        fresh = self._assess_with_recipe_paths(edits, risk.recipe_check_paths(recipe))
+        self.assertEqual(fresh["band"], "high")
+        self.assertIn("verification_control_signal", fresh["reasons"])
+
     def test_verification_control_path_classification(self) -> None:
         for path in (
             "settings.gradle",
