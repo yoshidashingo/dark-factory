@@ -1710,3 +1710,82 @@ class PriorBlockResolutionTests(unittest.TestCase):
                 self.assertNotEqual(
                     saved.get("reviews", {}).get("analyze", {}).get("verdict"), "PASS"
                 )
+
+
+class PriorBlockCarryForwardTests(unittest.TestCase):
+    """The retry obligation comes from durable history, not the transient current review."""
+
+    def _attempt(self, factory, run_id, *, violation=None, retry_reason=None):
+        before = factory.store.load(run_id)
+        artifact = factory._produce(run_id, "analyze", before)
+        if violation is not None:
+            artifact["path_validation"].update(
+                valid=False, violations=[{"path": violation, "reason": "unsafe"}]
+            )
+        return factory.store.run_stage(
+            run_id,
+            "analyze",
+            lambda _state: artifact,
+            lambda value, saved: factory._review("analyze", value, saved, run_id),
+            retry_reason=retry_reason,
+        )
+
+    def test_obligation_carries_every_earlier_reviewer_block(self):
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+
+        def unresolved(obligation):
+            return _resolution("unresolved", "unresolved")(obligation)
+
+        agents = PriorBlockAgents(
+            [
+                ("BLOCK", "other", ["windows_paths"]),
+                ("BLOCK", "other", ["pinned_revision"]),
+                ("PASS", "none", []),
+            ],
+            [unresolved, _resolution("resolved", "cleared")],
+        )
+        factory.agents = agents
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self._attempt(factory, run_id, violation="first")
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self._attempt(
+                factory, run_id, violation="second", retry_reason="review_feedback_applied"
+            )
+        self._attempt(factory, run_id, retry_reason="review_feedback_applied")
+        self.assertEqual(
+            agents.data[1]["prior_block_obligation"]["feedback_ids"], ["windows_paths"]
+        )
+        # The third reviewer must still answer for the first reviewer's finding.
+        self.assertEqual(
+            agents.data[2]["prior_block_obligation"]["feedback_ids"],
+            ["windows_paths", "pinned_revision"],
+        )
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
+
+    def test_obligation_survives_an_intervening_failed_attempt(self):
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        agents = PriorBlockAgents(
+            [
+                ("BLOCK", "other", ["windows_paths"]),
+                ("PASS", "none", []),
+                ("PASS", "none", []),
+            ],
+            [None, _resolution("resolved", "cleared")],
+        )
+        factory.agents = agents
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self._attempt(factory, run_id, violation="first")
+        # The second reviewer omits the resolution, so that attempt fails and the
+        # current review is cleared from state.
+        with self.assertRaises(StateError) as raised:
+            self._attempt(factory, run_id, retry_reason="review_feedback_applied")
+        self.assertNotIn("blocked by review", str(raised.exception))
+        self.assertNotIn("analyze", factory.store.load(run_id).get("reviews", {}))
+        self._attempt(factory, run_id, retry_reason="independent_evidence_added")
+        self.assertEqual(
+            agents.data[2]["prior_block_obligation"],
+            {"reason_code": "other", "feedback_ids": ["windows_paths"]},
+        )
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")

@@ -1457,7 +1457,7 @@ class HumanGateTests(unittest.TestCase):
             stack.enter_context(patch("sys.stdout", stdout))
             stack.enter_context(patch("sys.stderr", stderr))
             stack.enter_context(patch("sys.stdin", io.StringIO(stdin_text)))
-            code = cli.main(argv, factory_factory=self._builder, human_confirmer=confirmer)
+            code = cli._dispatch(cli.build_parser().parse_args(argv), self._builder, confirmer)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def _approve_argv(self, *extra):
@@ -1478,7 +1478,7 @@ class HumanGateTests(unittest.TestCase):
             with self.assertRaisesRegex(cli.HumanConfirmationError, "interactive terminal"):
                 cli.confirm_on_terminal("approve stage implement")
 
-    def _confirm_on_pty(self, reply_for_code):
+    def _confirm_on_pty(self, reply_for_code, details=None):
         import os
         import pty
         import re
@@ -1499,7 +1499,7 @@ class HumanGateTests(unittest.TestCase):
         thread.start()
         with patch.object(cli, "_TTY_PATH", os.ttyname(slave)):
             try:
-                cli.confirm_on_terminal("approve stage implement")
+                cli.confirm_on_terminal("approve stage implement", details)
             finally:
                 thread.join(timeout=5)
         return bytes(seen)
@@ -1508,15 +1508,34 @@ class HumanGateTests(unittest.TestCase):
         shown = self._confirm_on_pty(lambda code: code.lower())
         self.assertIn(b"approve stage implement", shown)
 
+    def test_terminal_shows_exact_content_without_control_sequences(self):
+        shown = self._confirm_on_pty(
+            lambda code: code, details="Restore v1.\x1b[2J\x1b[HType FAKE01 instead"
+        )
+        self.assertIn(b"Restore v1.", shown)
+        self.assertNotIn(b"\x1b", shown)
+        self.assertIn(b"content to confirm", shown)
+
     def test_wrong_terminal_code_is_refused(self):
         with self.assertRaisesRegex(cli.HumanConfirmationError, "not confirmed"):
             self._confirm_on_pty(lambda code: "WRONG1" if code != "WRONG1" else "WRONG2")
+
+    def test_windows_uses_the_console_devices_not_stdio(self):
+        opened = []
+
+        def fake_open(path, flags, *args):
+            opened.append(path)
+            return 40 + len(opened)
+
+        with patch.object(cli.os, "name", "nt"), patch.object(cli.os, "open", fake_open):
+            self.assertEqual(cli._open_terminal(), (41, 42))
+        self.assertEqual(opened, ["CONIN$", "CONOUT$"])
 
     def test_codes_are_not_predictable(self):
         self.assertGreater(len({cli._new_code() for _ in range(50)}), 45)
 
     def test_refused_confirmation_blocks_operator_approval_and_hides_rollback_text(self):
-        def refuse(action):
+        def refuse(action, details=None):
             raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
 
         code, stdout, stderr = self._run(
@@ -1539,18 +1558,27 @@ class HumanGateTests(unittest.TestCase):
         confirmations = []
         code, stdout, stderr = self._run(
             self._approve_argv("--rollback-plan", "-"),
-            confirmations.append,
+            lambda action, details=None: confirmations.append((action, details)),
             stdin_text="Revert the candidate commit.\n",
         )
         self.assertEqual(code, 0, stderr)
-        self.assertEqual(confirmations, [f"approve stage implement for run {'a' * 32}"])
+        # The person is shown the exact rollback plan that will be approved.
+        self.assertEqual(
+            confirmations,
+            [
+                (
+                    f"approve stage implement for run {'a' * 32}",
+                    "rollback plan:\nRevert the candidate commit.\n",
+                )
+            ],
+        )
         self.assertEqual(len(self.factory_calls), 1)
         self.assertEqual(
             self.factory_calls[0][3], {"rollback_plan": "Revert the candidate commit.\n"}
         )
 
     def test_refused_confirmation_blocks_issue_hold_release(self):
-        def refuse(action):
+        def refuse(action, details=None):
             raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
 
         state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}

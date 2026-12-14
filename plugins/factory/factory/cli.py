@@ -248,7 +248,11 @@ _CODE_LENGTH = 6
 _MAX_REPLY_BYTES = 64
 _TTY_PATH = "/dev/tty"
 
-HumanConfirmer = Callable[[str], None]
+_WINDOWS_CONSOLE_INPUT = "CONIN$"
+_WINDOWS_CONSOLE_OUTPUT = "CONOUT$"
+_MAX_DETAIL_CHARS = 9_000
+
+HumanConfirmer = Callable[[str, "str | None"], None]
 
 
 class HumanConfirmationError(RuntimeError):
@@ -269,41 +273,67 @@ def _read_line(descriptor: int) -> bytes:
     return bytes(received)
 
 
-def confirm_on_terminal(action: str) -> None:
-    """Show a one-time code on the controlling terminal and require it back.
+def _terminal_safe(text: str) -> str:
+    """Neutralize control characters so shown content cannot rewrite the prompt."""
+    return "".join(
+        character if character in "\n\t" or (character.isprintable()) else "?"
+        for character in text[:_MAX_DETAIL_CHARS]
+    )
+
+
+def _open_terminal() -> tuple[int, int]:
+    """Open the person's interactive terminal, never stdin/stdout."""
+    if os.name == "nt":
+        reader = os.open(_WINDOWS_CONSOLE_INPUT, os.O_RDONLY)
+        try:
+            writer = os.open(_WINDOWS_CONSOLE_OUTPUT, os.O_WRONLY)
+        except OSError:
+            os.close(reader)
+            raise
+        return reader, writer
+    descriptor = os.open(_TTY_PATH, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    return descriptor, descriptor
+
+
+def confirm_on_terminal(action: str, details: str | None = None) -> None:
+    """Show the action and its exact content on the terminal and require a one-time code.
 
     Standard input and output are not used, so piped answers or rollback plans
     remain separate from the confirmation and the code never reaches the
-    command's JSON output.
+    command's JSON output. ``details`` is the exact content that will be saved
+    or approved, so the person confirms what they have seen.
     """
 
     if not isinstance(action, str) or not action or len(action) > 200:
         raise HumanConfirmationError("Human confirmation action is invalid")
     try:
-        descriptor = os.open(_TTY_PATH, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+        reader, writer = _open_terminal()
     except OSError as exc:
         raise HumanConfirmationError(
             "This operation must be run by a person in an interactive terminal"
         ) from exc
     try:
-        if not os.isatty(descriptor):
+        if not os.isatty(reader) or not os.isatty(writer):
             raise HumanConfirmationError(
                 "This operation must be run by a person in an interactive terminal"
             )
         code = _new_code()
-        prompt = (
-            f"\nFactory human confirmation: {action}\n"
-            f"Type {code} to confirm, or press Enter to cancel: "
-        )
-        os.write(descriptor, prompt.encode("utf-8", "strict"))
-        reply = _read_line(descriptor)
-        os.write(descriptor, b"\n")
+        prompt = f"\nFactory human confirmation: {_terminal_safe(action)}\n"
+        if details is not None:
+            prompt += "----- content to confirm -----\n" + _terminal_safe(details)
+            prompt += "\n----- end of content -----\n"
+        prompt += f"Type {code} to confirm, or press Enter to cancel: "
+        os.write(writer, prompt.encode("utf-8", "replace"))
+        reply = _read_line(reader)
+        os.write(writer, b"\n")
     except HumanConfirmationError:
         raise
     except OSError as exc:
         raise HumanConfirmationError("Human confirmation could not be read") from exc
     finally:
-        os.close(descriptor)
+        os.close(reader)
+        if writer != reader:
+            os.close(writer)
     try:
         typed = reply.decode("utf-8", "strict").strip()
     except UnicodeDecodeError as exc:
@@ -3381,8 +3411,10 @@ def _dispatch(
                     or record.get("question", {}).get("id") != args.question
                 ):
                     raise ValueError("Question ID is stale, already answered, or belongs to another run")
-                confirm_human(f"answer clarification {args.question} for run {run_id}")
                 answer = _read_clarification_answer(sys.stdin)
+                confirm_human(
+                    f"answer clarification {args.question} for run {run_id}", answer
+                )
                 result = store.record_clarification_answer(
                     run_id,
                     args.question,
@@ -3488,7 +3520,10 @@ def _dispatch(
             state = Store(repo.state_dir).load(run_id)
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
-            confirm_human(f"release issue HOLD {args.decision_id} for run {run_id}")
+            confirm_human(
+                f"release issue HOLD {args.decision_id} for run {run_id}",
+                f"actor: {args.actor}\nbasis: {args.basis}",
+            )
             release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
                 run_id,
                 state["issue_sha256"],
@@ -3704,11 +3739,14 @@ def _dispatch(
             if args.approval_action == "require":
                 result = factory.require_operator_approval(run_id, args.stage)
             elif args.approval_action == "approve":
-                confirm_human(f"approve stage {args.stage} for run {run_id}")
                 rollback_plan = (
                     _rollback_plan_input(args.rollback_plan)
                     if args.rollback_plan is not None
                     else None
+                )
+                confirm_human(
+                    f"approve stage {args.stage} for run {run_id}",
+                    None if rollback_plan is None else f"rollback plan:\n{rollback_plan}",
                 )
                 if rollback_plan is None:
                     result = factory.approve_stage(run_id, args.stage)
@@ -3765,10 +3803,9 @@ def main(
     argv: list[str] | None = None,
     *,
     factory_factory: Callable[..., Any] | None = None,
-    human_confirmer: HumanConfirmer | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
-    return _dispatch(args, factory_factory, human_confirmer)
+    return _dispatch(args, factory_factory)
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by the module launcher

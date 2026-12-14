@@ -54,6 +54,7 @@ MAX_ISSUE_CHARS = 4_000
 MAX_CONTEXT_FILES = 8
 MAX_SOURCE_CONTEXT_JSON_BYTES = 256_000
 MAX_RETRY_EVIDENCE_CANDIDATES = 32
+MAX_PRIOR_BLOCK_FEEDBACK_IDS = 20
 MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES = 48_000
 EVIDENCE_RETRY_AUDIT_PREFIX = "evidence_retry_audit_json:"
 LEARNED_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
@@ -999,7 +1000,7 @@ _PRIOR_BLOCK_RESOLUTION_SCHEMA = _object(
                     "evidence": _string(400),
                 }
             ),
-            10,
+            MAX_PRIOR_BLOCK_FEEDBACK_IDS,
         ),
     }
 )
@@ -1012,32 +1013,37 @@ def _with_prior_block_resolution(schema: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _prior_block_obligation(
-    state: dict[str, Any], stage: str, prior_feedback: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """Return the previous independent reviewer BLOCK that a retry review must resolve.
+def _prior_block_obligation(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
+    """Return the earlier independent-reviewer BLOCKs that a retry review must resolve.
 
     A fresh reviewer on a later attempt is otherwise free to PASS without looking
-    at what the previous reviewer found, so repeated attempts could re-roll the
-    review until it passes. Only reviewer-originated BLOCKs create an obligation;
-    deterministic check failures are re-run by the host on every attempt.
+    at what earlier reviewers found, so repeated attempts could re-roll the review
+    until it passes. The obligation is read from the durable attempt history, so it
+    survives an intervening failed or interrupted attempt (which clears the current
+    review), and it carries every reviewer BLOCK of this stage forward so findings
+    are not dropped when a later BLOCK names different IDs. Attempts blocked only by
+    deterministic checks add no IDs because the host reruns those checks each time.
     """
-    if not isinstance(prior_feedback, dict):
+    record = state.get("stages", {}).get(stage)
+    history = record.get("history") if isinstance(record, dict) else None
+    if not isinstance(history, list):
         return None
-    review = state.get("reviews", {}).get(stage)
-    if not isinstance(review, dict) or review.get("reviewer_verdict") != "BLOCK":
-        return None
-    raw_ids = review.get("reviewer_feedback_ids")
-    if not isinstance(raw_ids, list):
-        raw_ids = review.get("feedback_ids", [])
     ids: list[str] = []
-    for item in raw_ids if isinstance(raw_ids, list) else []:
-        if isinstance(item, str) and _FEEDBACK_ID_RE.fullmatch(item) and item not in ids:
-            ids.append(item)
-    reason_code = prior_feedback.get("reason_code")
-    if not isinstance(reason_code, str) or not reason_code:
-        reason_code = "other"
-    return {"reason_code": reason_code, "feedback_ids": ids[:10]}
+    reason_code: str | None = None
+    for entry in history:
+        if not isinstance(entry, dict) or entry.get("status") != "blocked":
+            continue
+        if entry.get("reviewer_verdict", "BLOCK") != "BLOCK":
+            continue
+        entry_reason = entry.get("reason_code")
+        reason_code = entry_reason if isinstance(entry_reason, str) and entry_reason else "other"
+        raw_ids = entry.get("feedback_ids")
+        for item in raw_ids if isinstance(raw_ids, list) else []:
+            if isinstance(item, str) and _FEEDBACK_ID_RE.fullmatch(item) and item not in ids:
+                ids.append(item)
+    if reason_code is None:
+        return None
+    return {"reason_code": reason_code, "feedback_ids": ids[:MAX_PRIOR_BLOCK_FEEDBACK_IDS]}
 
 
 def _validate_prior_block_resolution(
@@ -7596,6 +7602,7 @@ class Factory:
         pending: dict[str, Any] | None,
         session_digest_sink: list[str] | None,
         excluded_session_ids: tuple[str, ...] = (),
+        prior_block_obligation: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         recognized, eligible = self._graph_recheck_registry_ids(registry, ids)
         if not eligible or recognized != ids:
@@ -7653,7 +7660,11 @@ class Factory:
                 "reviewer",
                 instructions,
                 followup_data,
-                _GRAPH_RECHECK_REVIEW_SCHEMA,
+                (
+                    _with_prior_block_resolution(_GRAPH_RECHECK_REVIEW_SCHEMA)
+                    if prior_block_obligation is not None
+                    else _GRAPH_RECHECK_REVIEW_SCHEMA
+                ),
                 session_digest_sink=session_digest_sink,
             )
             self._assert_review_session_fresh(
@@ -7928,7 +7939,7 @@ class Factory:
             stage, state, artifact, deterministic_checks, source_catalog
         )
         prior_attempt_feedback = self._retry_feedback(state, stage)
-        prior_block_obligation = _prior_block_obligation(state, stage, prior_attempt_feedback)
+        prior_block_obligation = _prior_block_obligation(state, stage)
         data = {
             "pinned_revision": state["revision"],
             "issue_identity": _safe_issue_identity(state.get("issue")),
@@ -8185,7 +8196,12 @@ class Factory:
                 ids=graph_recheck_pending.get("ids", []),
                 pending=graph_recheck_pending,
                 session_digest_sink=session_digest_sink,
+                prior_block_obligation=prior_block_obligation,
             )
+            if prior_block_obligation is not None:
+                prior_block_audit = _validate_prior_block_resolution(
+                    response, prior_block_obligation
+                )
         else:
             response, reviewer = self._respond(
                 stage,
@@ -8232,7 +8248,12 @@ class Factory:
                         pending=None,
                         session_digest_sink=session_digest_sink,
                         excluded_session_ids=(reviewer["session_id"],),
+                        prior_block_obligation=prior_block_obligation,
                     )
+                    if prior_block_obligation is not None:
+                        prior_block_audit = _validate_prior_block_resolution(
+                            response, prior_block_obligation
+                        )
                 else:
                     if recognized_ids:
                         excluded_hashes = self._graph_recheck_excluded_hashes(

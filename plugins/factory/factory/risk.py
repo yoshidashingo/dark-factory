@@ -106,8 +106,11 @@ _VERIFICATION_FILE_NAMES = frozenset(
         "build.gradle",
         "build.gradle.kts",
         "cargo.toml",
+        "cmakelists.txt",
         "conftest.py",
+        "ctestcustom.cmake",
         "gnumakefile",
+        "gradle.properties",
         "justfile",
         "makefile",
         "noxfile.py",
@@ -117,6 +120,8 @@ _VERIFICATION_FILE_NAMES = frozenset(
         "pom.xml",
         "pyproject.toml",
         "pytest.ini",
+        "settings.gradle",
+        "settings.gradle.kts",
         "setup.cfg",
         "sitecustomize.py",
         "tox.ini",
@@ -135,6 +140,37 @@ _VERIFICATION_CLASS_FILE_RE = re.compile(r"[^/]*(?:Test|Tests)\.(?:java|kt|scala
 _RECIPE_WORKSPACE_PREFIX = "/workspace/"
 
 
+def _recipe_token_path(token: str) -> str | None:
+    """Return the repository-relative path a recipe argv token names, if any."""
+    candidate = token
+    explicit = False
+    if candidate.startswith("-"):
+        # Option-embedded paths such as --config=pytest.ini or -c=setup.cfg.
+        _option, separator, value = candidate.partition("=")
+        if not separator:
+            return None
+        candidate = value
+    if candidate.startswith(_RECIPE_WORKSPACE_PREFIX):
+        candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
+        explicit = True
+    elif candidate.startswith("./"):
+        candidate = candidate[2:]
+        explicit = True
+    candidate = candidate.rstrip("/")
+    if (
+        not candidate
+        or candidate.startswith(("-", "/"))
+        or any(character.isspace() for character in candidate)
+        or not sources._safe_relative_path(candidate)
+    ):
+        return None
+    # A bare word such as ``python3`` is a command, not a path, unless the token
+    # anchored it to the workspace (``./check``) or it has a path shape.
+    if not explicit and "/" not in candidate and "." not in candidate:
+        return None
+    return unicodedata.normalize("NFC", candidate).casefold()
+
+
 def recipe_check_paths(recipe: Any) -> list[str]:
     """Return repository-relative paths named literally in recipe check argv."""
     found: set[str] = set()
@@ -144,20 +180,9 @@ def recipe_check_paths(recipe: Any) -> list[str]:
         for token in argv if isinstance(argv, list) else []:
             if not isinstance(token, str) or not token or len(token) > 512:
                 continue
-            candidate = token
-            if candidate.startswith(_RECIPE_WORKSPACE_PREFIX):
-                candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
-            elif candidate.startswith("./"):
-                candidate = candidate[2:]
-            candidate = candidate.rstrip("/")
-            if (
-                candidate
-                and ("/" in candidate or "." in candidate)
-                and not candidate.startswith(("-", "/"))
-                and not any(character.isspace() for character in candidate)
-                and sources._safe_relative_path(candidate)
-            ):
-                found.add(unicodedata.normalize("NFC", candidate).casefold())
+            path = _recipe_token_path(token)
+            if path is not None:
+                found.add(path)
     return sorted(found)
 
 
@@ -327,6 +352,12 @@ def validate_change_risk(
     if bool(report["omissions"]) != (report["band"] == "unknown"):
         return False
     if report["band"] == "low" and reasons != ["inert_document_only"]:
+        return False
+    # Reports saved before verification-control edits were classified high (or
+    # altered since) must not let such edits skip the high-risk approval path.
+    if report["band"] in {"low", "medium"} and any(
+        is_verification_control_path(path) for path in report["changed_paths"]
+    ):
         return False
     if report["band"] == "unknown" and not any(
         reason in _OMISSION_REASONS for reason in reasons

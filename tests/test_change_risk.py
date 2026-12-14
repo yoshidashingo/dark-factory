@@ -197,8 +197,42 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(report["band"], "high")
         self.assertIn("verification_control_signal", report["reasons"])
 
+    def test_recipe_check_paths_keep_anchored_commands_and_option_values(self) -> None:
+        recipe = {
+            "checks": [
+                {"argv": ["sh", "./check"]},
+                {"argv": ["pytest", "--config=ci/pytest.ini", "-q"]},
+                {"argv": ["python3", "/workspace/run_checks"]},
+                {"argv": ["python3", "-I", "-c", "print('x')", "--verbose"]},
+            ]
+        }
+        self.assertEqual(
+            risk.recipe_check_paths(recipe), ["check", "ci/pytest.ini", "run_checks"]
+        )
+        self.assertTrue(risk.is_verification_control_path("check", ["check"]))
+
+    def test_saved_low_or_medium_report_with_verification_edit_is_invalid(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "medium")
+        arguments = {
+            "base_revision": self.revision,
+            "graph_digest": _digest(self.graph),
+            "edit_digest": _digest(edits),
+            "recipe_digest": self.recipe_digest,
+        }
+        self.assertTrue(risk.validate_change_risk(report, **arguments))
+        # A report produced before test edits were classified high must not pass.
+        legacy = dict(report, changed_paths=["tests/test_arith.py"])
+        self.assertFalse(risk.validate_change_risk(legacy, **arguments))
+
     def test_verification_control_path_classification(self) -> None:
         for path in (
+            "settings.gradle",
+            "gradle.properties",
+            "CMakeLists.txt",
+            "native/CMakeLists.txt",
             "tests/test_arith.py",
             "pkg/arith_test.go",
             "web/arith.spec.ts",

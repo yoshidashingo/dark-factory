@@ -27,6 +27,27 @@ from factory.workflow import Factory, WorkflowError
 _IMAGE_ID = "sha256:" + "a" * 64
 
 
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
+
 def recipe(*, include_red_team=True):
     checks = [
         {
@@ -177,6 +198,8 @@ class FixtureAgents:
                 }
                 if "repair_findings" in schema.get("properties", {}):
                     response["repair_findings"] = []
+                if "prior_block_resolution" in schema.get("properties", {}):
+                    response["prior_block_resolution"] = _prior_block_resolution(data, "BLOCK")
                 return (
                     response,
                     metadata,
@@ -189,6 +212,8 @@ class FixtureAgents:
             }
             if "repair_findings" in schema.get("properties", {}):
                 response["repair_findings"] = []
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, "PASS")
             return (
                 response,
                 metadata,

@@ -416,10 +416,10 @@ class ClarificationCLITests(unittest.TestCase):
             stack.enter_context(patch("sys.stdout", stdout))
             stack.enter_context(patch("sys.stderr", stderr))
             stack.enter_context(patch("sys.stdin", input_stream))
-            code = cli.main(
-                args,
-                factory_factory=self.factory_builder,
-                human_confirmer=self.human_confirmations.append,
+            code = cli._dispatch(
+                cli.build_parser().parse_args(args),
+                self.factory_builder,
+                lambda action, details=None: self.human_confirmations.append(action),
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
