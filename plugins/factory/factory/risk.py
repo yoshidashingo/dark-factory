@@ -483,12 +483,13 @@ def regression_evidence_matches(
     return True
 
 
-def runtime_paths(report: dict[str, Any]) -> list[str]:
+def runtime_paths(report: dict[str, Any], recipe_paths: Any = ()) -> list[str]:
     """Return changed paths plus every pinned non-document dependent.
 
     Verification-control files (for example ``fixtures/expected.txt``) stay in
     the set even when their suffix looks like a document, so the regression
     checks mapped to them are still required after the change is rated high.
+    Pass the recipe's check paths so files named only by check argv stay too.
     """
     changed = report.get("changed_paths", [])
     affected = report.get("affected_paths", [])
@@ -496,7 +497,8 @@ def runtime_paths(report: dict[str, Any]) -> list[str]:
         {
             path
             for path in changed
-            if not _is_inert_document(path) or is_verification_control_path(path)
+            if not _is_inert_document(path)
+            or is_verification_control_path(path, recipe_paths or ())
         }
         | {
             path
@@ -538,7 +540,7 @@ def required_regression_check_ids(
         return None
     if report["band"] == "unknown":
         return None
-    paths = runtime_paths(report)
+    paths = runtime_paths(report, recipe_check_paths(recipe))
     if report["band"] == "low":
         return [] if not paths else None
     if not paths:

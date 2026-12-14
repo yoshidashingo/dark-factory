@@ -266,6 +266,21 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(doc_report["band"], "low")
         self.assertEqual(risk.runtime_paths(doc_report), [])
 
+    def test_recipe_named_text_file_keeps_its_mapped_regression_check(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("data/expected.txt")
+        recipe["checks"][0]["argv"] = ["python3", "-I", "scripts/compare.py", "data/expected.txt"]
+        recipe_paths = risk.recipe_check_paths(recipe)
+        edits = [{"path": "data/expected.txt", "content": "3\n"}]
+        report = self._assess_with_recipe_paths(edits, recipe_paths)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+        # Without the recipe the text file looks like a document; with it, it is required.
+        self.assertEqual(risk.runtime_paths(report), [])
+        self.assertIn("data/expected.txt", risk.runtime_paths(report, recipe_paths))
+        self.assertEqual(risk.required_regression_check_ids(recipe, report), ["mapped-regression"])
+        self.assertIsNone(risk.required_regression_check_ids(_acceptance_recipe("src/arith.py"), report))
+
     def test_verification_control_path_classification(self) -> None:
         for path in (
             "settings.gradle",
