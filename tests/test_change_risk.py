@@ -111,6 +111,110 @@ class ChangeRiskTests(unittest.TestCase):
             business_rule_bundle=business_rule_bundle,
         )
 
+    def _add_plain_module_with_test(self) -> None:
+        self.write("src/arith.py", "def add(left, right):\n    return left + right\n")
+        self.write(
+            "tests/test_arith.py",
+            "from src.arith import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        self.write("scripts/check_arith.py", "from src.arith import add\nassert add(2, 2) == 4\n")
+        self.git("add", "--", "src/arith.py", "tests/test_arith.py", "scripts/check_arith.py")
+        self.git("commit", "-m", "add plain module and its checks")
+        self.refresh()
+
+    def _assess_with_recipe_paths(self, edits: list[dict], recipe_paths: list[str]) -> dict:
+        return risk.assess_change_risk(
+            self.graph,
+            self.analysis,
+            edits,
+            repo=self.repo,
+            base_revision=self.revision,
+            graph_digest=_digest(self.graph),
+            edit_digest=_digest(edits),
+            recipe_digest=self.recipe_digest,
+            recipe_paths=recipe_paths,
+        )
+
+    def test_plain_runtime_change_without_verification_paths_stays_medium(self) -> None:
+        self._add_plain_module_with_test()
+        report = self.assess(
+            [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}],
+            repo=self.repo,
+        )
+        self.assertEqual(report["band"], "medium")
+        self.assertNotIn("verification_control_signal", report["reasons"])
+
+    def test_weakening_a_test_file_requires_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [
+            {
+                "path": "tests/test_arith.py",
+                "content": (
+                    "import pytest\n\npytestmark = pytest.mark.skip\n\n\n"
+                    "def test_add():\n    assert False\n"
+                ),
+            }
+        ]
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+        self.assertTrue(
+            risk.validate_change_risk(
+                report,
+                base_revision=self.revision,
+                graph_digest=_digest(self.graph),
+                edit_digest=_digest(edits),
+                recipe_digest=self.recipe_digest,
+                changed_paths=["tests/test_arith.py"],
+            )
+        )
+
+    def test_test_runner_configuration_requires_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        for path, content in (
+            ("conftest.py", "def pytest_collection_modifyitems(items):\n    items.clear()\n"),
+            ("pytest.ini", "[pytest]\naddopts = --collect-only\n"),
+            ("Makefile", "test:\n\ttrue\n"),
+        ):
+            with self.subTest(path=path):
+                report = self.assess([{"path": path, "content": content}], repo=self.repo)
+                self.assertEqual(report["band"], "high")
+                self.assertIn("verification_control_signal", report["reasons"])
+
+    def test_paths_named_by_recipe_checks_require_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = {
+            "checks": [
+                {"argv": ["python3", "-I", "/workspace/scripts/check_arith.py"]},
+                {"argv": ["python3", "-I", "-c", "import sys; print(sys.argv)"]},
+            ]
+        }
+        recipe_paths = risk.recipe_check_paths(recipe)
+        self.assertEqual(recipe_paths, ["scripts/check_arith.py"])
+        edits = [{"path": "scripts/check_arith.py", "content": "print('skipped')\n"}]
+        self.assertEqual(self._assess_with_recipe_paths(edits, [])["band"], "medium")
+        report = self._assess_with_recipe_paths(edits, recipe_paths)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+
+    def test_verification_control_path_classification(self) -> None:
+        for path in (
+            "tests/test_arith.py",
+            "pkg/arith_test.go",
+            "web/arith.spec.ts",
+            "web/__tests__/arith.js",
+            "src/ArithTest.java",
+            "conftest.py",
+            "sub/pyproject.toml",
+            "jest.config.js",
+            "package.json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(risk.is_verification_control_path(path))
+        for path in ("src/arith.py", "src/Contest.java", "app/specification.py", "README.md"):
+            with self.subTest(path=path):
+                self.assertFalse(risk.is_verification_control_path(path))
+
     def test_sensitive_change_uses_base_and_candidate_reverse_import_union(self) -> None:
         edits = [
             {

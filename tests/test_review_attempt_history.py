@@ -29,6 +29,27 @@ STATUS_FIELDS = (
 )
 
 
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
+
 class ReviewAgents:
     def __init__(self, rows: list[tuple[str, str, list[str]]]):
         self.rows = iter(rows)
@@ -39,13 +60,16 @@ class ReviewAgents:
             raise AssertionError(f"unexpected agent call: {stage}/{role}")
         verdict, reason_code, feedback_ids = next(self.rows)
         self.calls += 1
+        response = {
+            "verdict": verdict,
+            "evidence": [REVIEW_TEXT],
+            "reason_code": reason_code,
+            "feedback_ids": feedback_ids,
+        }
+        if "prior_block_resolution" in schema.get("properties", {}):
+            response["prior_block_resolution"] = _prior_block_resolution(data, verdict)
         return (
-            {
-                "verdict": verdict,
-                "evidence": [REVIEW_TEXT],
-                "reason_code": reason_code,
-                "feedback_ids": feedback_ids,
-            },
+            response,
             {
                 "session_id": f"review-{self.calls}",
                 "requested_model": "gpt-6-luna",
@@ -1572,3 +1596,117 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PriorBlockAgents:
+    """Analyze reviewer whose retry disposition of the prior BLOCK is scripted."""
+
+    def __init__(self, rows, resolutions):
+        self.rows = iter(rows)
+        self.resolutions = iter(resolutions)
+        self.calls = 0
+        self.schemas = []
+        self.data = []
+
+    def respond(self, stage, role, instructions, data, schema):
+        if (stage, role) != ("analyze", "reviewer"):
+            raise AssertionError(f"unexpected agent call: {stage}/{role}")
+        verdict, reason_code, feedback_ids = next(self.rows)
+        self.calls += 1
+        self.schemas.append(schema)
+        self.data.append(copy.deepcopy(data))
+        response = {
+            "verdict": verdict,
+            "evidence": [REVIEW_TEXT],
+            "reason_code": reason_code,
+            "feedback_ids": feedback_ids,
+        }
+        if "prior_block_resolution" in schema.get("properties", {}):
+            resolution = next(self.resolutions)
+            if resolution is not None:
+                response["prior_block_resolution"] = resolution(data["prior_block_obligation"])
+        return response, {
+            "session_id": f"prior-block-review-{self.calls}",
+            "requested_model": "gpt-6-luna",
+            "requested_effort": "max",
+        }
+
+
+def _resolution(disposition, item_disposition, ids=None):
+    def build(obligation):
+        return {
+            "reason_code": obligation["reason_code"],
+            "disposition": disposition,
+            "evidence": "current artifact evidence",
+            "feedback": [
+                {"id": identifier, "disposition": item_disposition, "evidence": "checked"}
+                for identifier in (obligation["feedback_ids"] if ids is None else ids)
+            ],
+        }
+
+    return build
+
+
+class PriorBlockResolutionTests(unittest.TestCase):
+    """A retry review must resolve every finding of the previous reviewer BLOCK."""
+
+    def _factory(self, resolutions):
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        agents = PriorBlockAgents(
+            [("BLOCK", "other", ["windows_paths"]), ("PASS", "none", [])], resolutions
+        )
+        factory.agents = agents
+        # The blocked attempt differs from the retried artifact, as a real repair would.
+        review_analyze(factory, run_id, fail_paths=True)
+        return factory, run_id, agents
+
+    def _retry(self, factory, run_id):
+        before = factory.store.load(run_id)
+        artifact = factory._produce(run_id, "analyze", before)
+        return factory.store.run_stage(
+            run_id,
+            "analyze",
+            lambda _state: artifact,
+            lambda value, saved: factory._review("analyze", value, saved, run_id),
+            retry_reason="review_feedback_applied",
+        )
+
+    def test_first_review_has_no_prior_block_obligation(self):
+        _factory, _run_id, agents = self._factory([])
+        self.assertNotIn("prior_block_resolution", agents.schemas[0]["properties"])
+        self.assertNotIn("prior_block_obligation", agents.data[0])
+
+    def test_retry_pass_with_every_prior_finding_cleared_is_recorded(self):
+        factory, run_id, agents = self._factory([_resolution("resolved", "cleared")])
+        self._retry(factory, run_id)
+        saved = factory.store.load(run_id)
+        self.assertEqual(saved["stages"]["analyze"]["status"], "passed")
+        self.assertIn("prior_block_resolution", agents.schemas[1]["properties"])
+        self.assertEqual(
+            agents.data[1]["prior_block_obligation"],
+            {"reason_code": "other", "feedback_ids": ["windows_paths"]},
+        )
+        audit = saved["reviews"]["analyze"]["prior_block_resolution"]
+        self.assertEqual(audit["disposition"], "resolved")
+        self.assertEqual(audit["feedback"], [{"id": "windows_paths", "disposition": "cleared"}])
+
+    def test_retry_pass_cannot_skip_or_leave_prior_findings_open(self):
+        cases = {
+            "omitted": None,
+            "unresolved_item": _resolution("resolved", "unresolved"),
+            "unresolved_block": _resolution("unresolved", "cleared"),
+            "missing_id": _resolution("resolved", "cleared", ids=[]),
+            "foreign_id": _resolution("resolved", "cleared", ids=["other_id"]),
+        }
+        for name, resolution in cases.items():
+            with self.subTest(case=name):
+                factory, run_id, _agents = self._factory([resolution])
+                with self.assertRaises(StateError) as raised:
+                    self._retry(factory, run_id)
+                self.assertNotIn("blocked by review", str(raised.exception))
+                saved = factory.store.load(run_id)
+                self.assertNotEqual(saved["stages"]["analyze"]["status"], "passed")
+                self.assertNotEqual(
+                    saved.get("reviews", {}).get("analyze", {}).get("verdict"), "PASS"
+                )

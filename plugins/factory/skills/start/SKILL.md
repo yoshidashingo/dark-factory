@@ -31,7 +31,7 @@ The requirements worker may pause the run for one material behavior, acceptance,
 python3 <plugin-root>/bin/factory clarify show --repo <target-repository> --run <run-id>
 ```
 
-Present the one saved question, its options, recommendation and rationale. The recommended option appears first. For a conflict, show both cited sources and their opposing claims. Accept an option ID or free text, then pass the answer through stdin; do not put answer text in a command argument. This command saves the answer locally and does not call a model or grant permissions.
+Present the one saved question, its options, recommendation and rationale. The recommended option appears first. For a conflict, show both cited sources and their opposing claims. The user chooses an option ID or writes free text. Saving the answer is a human gate: `clarify answer` shows a one-time code on the user's own interactive terminal and refuses to save without it. Do not run it yourself or try to supply the code; give the user the command below to run in their own terminal, then resume only after they confirm the answer was saved. The answer is read from stdin, never from a command argument; the command saves it locally and does not call a model or grant permissions.
 
 Use the full run-bound commands; for example:
 

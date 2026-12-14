@@ -1418,3 +1418,152 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class HumanGateTests(unittest.TestCase):
+    """Human gates must not be satisfiable by a client without a person at a terminal."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "repo"
+        self.root.mkdir()
+        for args in (
+            ("init", "--initial-branch=main"),
+            ("config", "user.email", "gate@example.invalid"),
+            ("config", "user.name", "Gate Test"),
+        ):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        (self.root / "README.md").write_text("gate\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.root), "commit", "-m", "init"], check=True, capture_output=True
+        )
+        self.factory_calls = []
+
+    def _builder(self, *args, **kwargs):
+        calls = self.factory_calls
+
+        class RecordingFactory:
+            def approve_stage(self, run_id, stage, **options):
+                calls.append(("approve_stage", run_id, stage, options))
+                return {"stage": stage, "status": "approved"}
+
+        return RecordingFactory()
+
+    def _run(self, argv, confirmer, stdin_text=""):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("sys.stdout", stdout))
+            stack.enter_context(patch("sys.stderr", stderr))
+            stack.enter_context(patch("sys.stdin", io.StringIO(stdin_text)))
+            code = cli.main(argv, factory_factory=self._builder, human_confirmer=confirmer)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _approve_argv(self, *extra):
+        return [
+            "approval", "approve", "--repo", str(self.root), "--run", "a" * 32,
+            "--stage", "implement", *extra,
+        ]
+
+    def test_confirmation_without_a_controlling_terminal_is_refused(self):
+        with patch.object(cli, "_TTY_PATH", str(Path(self.temporary.name) / "missing-tty")):
+            with self.assertRaisesRegex(cli.HumanConfirmationError, "interactive terminal"):
+                cli.confirm_on_terminal("approve stage implement")
+
+    def test_confirmation_from_a_regular_file_is_refused(self):
+        fake = Path(self.temporary.name) / "not-a-tty"
+        fake.write_text("ABCDEF\n", encoding="utf-8")
+        with patch.object(cli, "_TTY_PATH", str(fake)):
+            with self.assertRaisesRegex(cli.HumanConfirmationError, "interactive terminal"):
+                cli.confirm_on_terminal("approve stage implement")
+
+    def _confirm_on_pty(self, reply_for_code):
+        import os
+        import pty
+        import re
+        import threading
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        seen = bytearray()
+
+        def operator():
+            while b"to confirm" not in seen:
+                seen.extend(os.read(master, 1024))
+            code = re.search(rb"Type ([A-Z0-9]{6}) to confirm", bytes(seen)).group(1).decode()
+            os.write(master, reply_for_code(code).encode() + b"\n")
+
+        thread = threading.Thread(target=operator, daemon=True)
+        thread.start()
+        with patch.object(cli, "_TTY_PATH", os.ttyname(slave)):
+            try:
+                cli.confirm_on_terminal("approve stage implement")
+            finally:
+                thread.join(timeout=5)
+        return bytes(seen)
+
+    def test_person_typing_the_terminal_code_confirms(self):
+        shown = self._confirm_on_pty(lambda code: code.lower())
+        self.assertIn(b"approve stage implement", shown)
+
+    def test_wrong_terminal_code_is_refused(self):
+        with self.assertRaisesRegex(cli.HumanConfirmationError, "not confirmed"):
+            self._confirm_on_pty(lambda code: "WRONG1" if code != "WRONG1" else "WRONG2")
+
+    def test_codes_are_not_predictable(self):
+        self.assertGreater(len({cli._new_code() for _ in range(50)}), 45)
+
+    def test_refused_confirmation_blocks_operator_approval_and_hides_rollback_text(self):
+        def refuse(action):
+            raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
+
+        code, stdout, stderr = self._run(
+            self._approve_argv("--rollback-plan", "-"), refuse, stdin_text="ROLLBACK_MARKER\n"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(self.factory_calls, [])
+        self.assertIn("HumanConfirmationError", stderr)
+        self.assertNotIn("ROLLBACK_MARKER", stdout + stderr)
+
+    def test_default_confirmer_is_used_when_none_is_injected(self):
+        missing = str(Path(self.temporary.name) / "missing-tty")
+        with patch.object(cli, "_TTY_PATH", missing):
+            code, _stdout, stderr = self._run(self._approve_argv(), None)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.factory_calls, [])
+        self.assertIn("HumanConfirmationError", stderr)
+
+    def test_confirmed_operator_approval_reaches_the_factory(self):
+        confirmations = []
+        code, stdout, stderr = self._run(
+            self._approve_argv("--rollback-plan", "-"),
+            confirmations.append,
+            stdin_text="Revert the candidate commit.\n",
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(confirmations, [f"approve stage implement for run {'a' * 32}"])
+        self.assertEqual(len(self.factory_calls), 1)
+        self.assertEqual(
+            self.factory_calls[0][3], {"rollback_plan": "Revert the candidate commit.\n"}
+        )
+
+    def test_refused_confirmation_blocks_issue_hold_release(self):
+        def refuse(action):
+            raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
+
+        state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "release_hold"
+        ) as release:
+            code, _stdout, stderr = self._run(
+                [
+                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
+                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked",
+                ],
+                refuse,
+            )
+        self.assertEqual(code, 1)
+        release.assert_not_called()
+        self.assertIn("HumanConfirmationError", stderr)

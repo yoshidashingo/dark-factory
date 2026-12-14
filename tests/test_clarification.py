@@ -17,6 +17,27 @@ from factory.state import StateError
 from factory.workflow import AgentError, Factory, WorkflowError, build_clarification_binding
 
 
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
+
 def _recipe() -> dict[str, object]:
     return {
         "version": 1,
@@ -157,6 +178,8 @@ class ClarificationAgents:
             }
             if "repair_findings" in schema.get("properties", {}):
                 response["repair_findings"] = []
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
             return (response, metadata)
         if stage == "requirements":
             self.requirements_workers += 1
@@ -337,6 +360,7 @@ class ClarificationAgents:
 
 class ClarificationCLITests(unittest.TestCase):
     def setUp(self):
+        self.human_confirmations = []
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -392,7 +416,11 @@ class ClarificationCLITests(unittest.TestCase):
             stack.enter_context(patch("sys.stdout", stdout))
             stack.enter_context(patch("sys.stderr", stderr))
             stack.enter_context(patch("sys.stdin", input_stream))
-            code = cli.main(args, factory_factory=self.factory_builder)
+            code = cli.main(
+                args,
+                factory_factory=self.factory_builder,
+                human_confirmer=self.human_confirmations.append,
+            )
         return code, stdout.getvalue(), stderr.getvalue()
 
     def start(self, *, through="spec", events=True, run_id=None):
@@ -754,7 +782,9 @@ class ClarificationCLITests(unittest.TestCase):
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertEqual(json.loads(shown.stdout)["question_id"], question_id)
         answer = "Use the recommended option."
-        saved = subprocess.run(
+        # Without a controlling terminal (as when a model-driven client runs the
+        # command) the human gate refuses the answer and the question stays open.
+        refused = subprocess.run(
             [
                 str(executable), "clarify", "answer", *common,
                 "--question", question_id,
@@ -763,9 +793,23 @@ class ClarificationCLITests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            start_new_session=True,
         )
-        self.assertEqual(saved.returncode, 0, saved.stderr)
-        self.assertNotIn(answer, saved.stdout + saved.stderr)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("HumanConfirmationError", refused.stderr)
+        self.assertNotIn(answer, refused.stdout + refused.stderr)
+        self.assertEqual(self.factories[-1].store.load(run_id)["clarification"]["status"], "pending")
+
+        saved_code, saved_stdout, saved_stderr = self.command(
+            ["clarify", "answer", *common, "--question", question_id],
+            stdin=io.StringIO(answer + "\n"),
+        )
+        self.assertEqual(saved_code, 0, saved_stderr)
+        self.assertNotIn(answer, saved_stdout + saved_stderr)
+        self.assertEqual(
+            self.human_confirmations,
+            [f"answer clarification {question_id} for run {run_id}"],
+        )
         self.assertEqual(self.factories[-1].store.load(run_id)["clarification"]["status"], "answered")
 
     def test_pause_restores_prior_block_checks_reviews_and_attempt_history(self):

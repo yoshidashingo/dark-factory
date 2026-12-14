@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import secrets
 import shlex
 import sys
 from pathlib import Path
@@ -228,6 +230,86 @@ def _serve_ttl(value: str) -> int:
     if not 1 <= seconds <= 86_400:
         raise argparse.ArgumentTypeError("TTL must be from 1 through 86400 seconds")
     return seconds
+
+
+
+# --- Human gate -------------------------------------------------------------
+# Operator approvals, issue HOLD releases and clarification answers are the
+# human gates of the workflow. A model-driven client normally runs commands
+# without a controlling terminal, so it cannot satisfy this check by itself. A
+# person running the command in their own terminal sees a one-time code there
+# and types it back. This is a local procedural control, not authentication:
+# a process that deliberately allocates and drives a pseudo-terminal can still
+# answer the challenge, which is outside the supported workflow.
+
+# Unambiguous uppercase characters (no 0/O, 1/I/L).
+_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+_CODE_LENGTH = 6
+_MAX_REPLY_BYTES = 64
+_TTY_PATH = "/dev/tty"
+
+HumanConfirmer = Callable[[str], None]
+
+
+class HumanConfirmationError(RuntimeError):
+    """Raised when an operation that needs a person could not be confirmed."""
+
+
+def _new_code() -> str:
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+
+
+def _read_line(descriptor: int) -> bytes:
+    received = bytearray()
+    while len(received) <= _MAX_REPLY_BYTES:
+        chunk = os.read(descriptor, 1)
+        if not chunk or chunk in {b"\n", b"\r"}:
+            break
+        received.extend(chunk)
+    return bytes(received)
+
+
+def confirm_on_terminal(action: str) -> None:
+    """Show a one-time code on the controlling terminal and require it back.
+
+    Standard input and output are not used, so piped answers or rollback plans
+    remain separate from the confirmation and the code never reaches the
+    command's JSON output.
+    """
+
+    if not isinstance(action, str) or not action or len(action) > 200:
+        raise HumanConfirmationError("Human confirmation action is invalid")
+    try:
+        descriptor = os.open(_TTY_PATH, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    except OSError as exc:
+        raise HumanConfirmationError(
+            "This operation must be run by a person in an interactive terminal"
+        ) from exc
+    try:
+        if not os.isatty(descriptor):
+            raise HumanConfirmationError(
+                "This operation must be run by a person in an interactive terminal"
+            )
+        code = _new_code()
+        prompt = (
+            f"\nFactory human confirmation: {action}\n"
+            f"Type {code} to confirm, or press Enter to cancel: "
+        )
+        os.write(descriptor, prompt.encode("utf-8", "strict"))
+        reply = _read_line(descriptor)
+        os.write(descriptor, b"\n")
+    except HumanConfirmationError:
+        raise
+    except OSError as exc:
+        raise HumanConfirmationError("Human confirmation could not be read") from exc
+    finally:
+        os.close(descriptor)
+    try:
+        typed = reply.decode("utf-8", "strict").strip()
+    except UnicodeDecodeError as exc:
+        raise HumanConfirmationError("Human confirmation was not confirmed") from exc
+    if not secrets.compare_digest(typed.upper().encode("utf-8"), code.encode("ascii")):
+        raise HumanConfirmationError("Human confirmation was not confirmed")
 
 
 def _rollback_plan_input(value: str) -> str:
@@ -2862,7 +2944,8 @@ def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
     if reason == "change_risk_approval_required":
         safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
         return (
-            "Only after the user explicitly authorizes rollback approval, pass a concrete rollback plan on stdin: "
+            "Rollback approval is a human gate: the user runs this in their own interactive terminal and types "
+            "the confirmation code shown there; an agent cannot approve it. Pass a concrete rollback plan on stdin: "
             "cat <rollback-plan-file> | factory approval approve --repo <PATH> --run "
             f"{safe_run_id} --stage implement --rollback-plan -"
         )
@@ -3245,7 +3328,12 @@ def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
     return result
 
 
-def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
+def _dispatch(
+    args: argparse.Namespace,
+    factory_factory: Callable[..., Any] | None,
+    human_confirmer: HumanConfirmer | None = None,
+) -> int:
+    confirm_human = human_confirmer or confirm_on_terminal
     run_id: str | None = getattr(args, "run", None)
     current_stage: str | None = args.phase if args.command == "stage" else None
     try:
@@ -3293,6 +3381,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     or record.get("question", {}).get("id") != args.question
                 ):
                     raise ValueError("Question ID is stale, already answered, or belongs to another run")
+                confirm_human(f"answer clarification {args.question} for run {run_id}")
                 answer = _read_clarification_answer(sys.stdin)
                 result = store.record_clarification_answer(
                     run_id,
@@ -3399,6 +3488,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             state = Store(repo.state_dir).load(run_id)
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
+            confirm_human(f"release issue HOLD {args.decision_id} for run {run_id}")
             release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
                 run_id,
                 state["issue_sha256"],
@@ -3614,6 +3704,7 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             if args.approval_action == "require":
                 result = factory.require_operator_approval(run_id, args.stage)
             elif args.approval_action == "approve":
+                confirm_human(f"approve stage {args.stage} for run {run_id}")
                 rollback_plan = (
                     _rollback_plan_input(args.rollback_plan)
                     if args.rollback_plan is not None
@@ -3674,9 +3765,10 @@ def main(
     argv: list[str] | None = None,
     *,
     factory_factory: Callable[..., Any] | None = None,
+    human_confirmer: HumanConfirmer | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
-    return _dispatch(args, factory_factory)
+    return _dispatch(args, factory_factory, human_confirmer)
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by the module launcher

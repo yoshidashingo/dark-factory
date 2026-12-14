@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import ast
+import unicodedata
 from collections import deque
 from typing import Any
 
@@ -38,6 +39,7 @@ _REASONS = frozenset(
         "payment_or_refund_signal",
         "authentication_signal",
         "database_signal",
+        "verification_control_signal",
         "typed_business_rule",
         "graph_coverage_incomplete",
         "analysis_coverage_incomplete",
@@ -85,6 +87,102 @@ _SENSITIVE_SIGNALS = {
         r"データベース|データ保存|DB移行|マイグレーション|スキーマ|永続化|SQL"
     ),
 }
+# Changed paths that can alter how tests or configured checks are collected,
+# selected, or judged. An implementer that edits these can weaken the evidence
+# that later verification relies on, so they always require the high-risk path
+# (two independent risk reviews and an explicit operator rollback approval).
+_VERIFICATION_DIR_NAMES = frozenset(
+    {"test", "tests", "__tests__", "testing", "spec", "specs", "e2e", "fixtures", "testdata"}
+)
+_VERIFICATION_FILE_NAMES = frozenset(
+    {
+        ".coveragerc",
+        ".mocharc.cjs",
+        ".mocharc.js",
+        ".mocharc.json",
+        ".mocharc.yaml",
+        ".mocharc.yml",
+        ".nycrc",
+        "build.gradle",
+        "build.gradle.kts",
+        "cargo.toml",
+        "conftest.py",
+        "gnumakefile",
+        "justfile",
+        "makefile",
+        "noxfile.py",
+        "package.json",
+        "phpunit.xml",
+        "phpunit.xml.dist",
+        "pom.xml",
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.cfg",
+        "sitecustomize.py",
+        "tox.ini",
+        "usercustomize.py",
+    }
+)
+_VERIFICATION_FILE_RE = re.compile(
+    r"(?i)(?:"
+    r"test_[^/]*\.py|[^/]*_test\.(?:py|go|rb|rs|exs?)|[^/]*_spec\.rb|"
+    r"[^/]*\.(?:test|spec)\.(?:[cm]?[jt]sx?)|"
+    r"(?:jest|vitest|karma|playwright|cypress|ava|babel)\.conf(?:ig)?(?:\.[a-z]+)*"
+    r")\Z"
+)
+# Case-sensitive so that names such as ``Contest.java`` are not matched.
+_VERIFICATION_CLASS_FILE_RE = re.compile(r"[^/]*(?:Test|Tests)\.(?:java|kt|scala|cs)\Z")
+_RECIPE_WORKSPACE_PREFIX = "/workspace/"
+
+
+def recipe_check_paths(recipe: Any) -> list[str]:
+    """Return repository-relative paths named literally in recipe check argv."""
+    found: set[str] = set()
+    checks = recipe.get("checks") if isinstance(recipe, dict) else None
+    for check in checks if isinstance(checks, list) else []:
+        argv = check.get("argv") if isinstance(check, dict) else None
+        for token in argv if isinstance(argv, list) else []:
+            if not isinstance(token, str) or not token or len(token) > 512:
+                continue
+            candidate = token
+            if candidate.startswith(_RECIPE_WORKSPACE_PREFIX):
+                candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
+            elif candidate.startswith("./"):
+                candidate = candidate[2:]
+            candidate = candidate.rstrip("/")
+            if (
+                candidate
+                and ("/" in candidate or "." in candidate)
+                and not candidate.startswith(("-", "/"))
+                and not any(character.isspace() for character in candidate)
+                and sources._safe_relative_path(candidate)
+            ):
+                found.add(unicodedata.normalize("NFC", candidate).casefold())
+    return sorted(found)
+
+
+def is_verification_control_path(path: str, recipe_paths: Any = ()) -> bool:
+    """Return whether an edited path can change test or check behavior."""
+    if not isinstance(path, str) or not path:
+        return False
+    normalized = unicodedata.normalize("NFC", path)
+    folded = normalized.casefold()
+    components = folded.split("/")
+    if any(component in _VERIFICATION_DIR_NAMES for component in components[:-1]):
+        return True
+    if components[-1] in _VERIFICATION_FILE_NAMES:
+        return True
+    basename = normalized.rsplit("/", 1)[-1]
+    if _VERIFICATION_FILE_RE.fullmatch(basename) or _VERIFICATION_CLASS_FILE_RE.fullmatch(basename):
+        return True
+    for recipe_path in recipe_paths or ():
+        if isinstance(recipe_path, str) and (
+            folded == recipe_path or folded.startswith(recipe_path + "/")
+        ):
+            return True
+    return False
+
+
 _SENSITIVE_PATH_ONLY = re.compile(r"(?i)(?<![a-z0-9])checkout(?:_|-)?(?:flow|session|payment)(?![a-z0-9])")
 
 
@@ -427,6 +525,7 @@ def assess_change_risk(
     edit_digest: str,
     recipe_digest: str,
     business_rule_bundle: dict[str, Any] | None = None,
+    recipe_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Classify bounded validated edits against the reviewed graph and overlay."""
     normalized_edits = _normalize_edits(edits)
@@ -548,6 +647,8 @@ def assess_change_risk(
     signals = _sensitive_signals(
         changed_paths, affected, overlay, graph, analysis, pinned_contents
     )
+    if any(is_verification_control_path(path, recipe_paths or ()) for path in changed_paths):
+        signals.add("verification_control_signal")
     reasons.update(signals)
     if business_rule_bundle is not None:
         reasons.add("typed_business_rule")

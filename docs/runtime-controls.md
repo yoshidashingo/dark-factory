@@ -45,6 +45,12 @@ factory approval approve --repo . --run <RUN_ID> --stage spec
 
 Downstream use remains blocked until the current exact artifact chain is approved. A stale approval must be recorded again through the trusted CLI command.
 
+`approval approve`, `issue-release`, and `clarify answer` are human gates. Each shows a one-time code on the controlling terminal (`/dev/tty`) and proceeds only when that code is typed back; without an interactive terminal, as when a model-driven client runs the command, it is refused. The code never appears on stdout or stderr, and piped stdin (an answer or rollback plan) is read separately. This is a local procedural control, not authentication: a process that deliberately allocates and drives a pseudo-terminal could answer it, so agents must hand these commands to the user rather than run them.
+
+## Retry reviews
+
+When an independent reviewer BLOCKs a stage, the reviewer of the next attempt receives `prior_block_obligation` (the earlier reason code and reviewer feedback IDs) and must return `prior_block_resolution`: one `cleared`, `confirmed`, or `unresolved` disposition with evidence for each earlier feedback ID, in order. PASS is accepted only when the earlier BLOCK is `resolved` and every ID is `cleared`; otherwise the response is a contract failure. A bounded audit (dispositions and an evidence digest) is saved with the review. Deterministic check failures do not create this obligation because the host reruns the checks on every attempt.
+
 ## Preview lifetime and residue
 
 `serve` starts a loopback-only preview owned by the run ID and stops it after the requested TTL, at most 24 hours. Container labels identify the exact owner and expiry. Cleanup status is returned by the command. `status` reports bounded branch, snapshot, and run-owned container residue; it never cleans up containers belonging to another run.
