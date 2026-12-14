@@ -139,10 +139,10 @@ python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN
 
 ## runの途中で使う依頼
 
-`factory:start` と `factory:issue` で始めたrunには、途中で次のプラグイン依頼も使えます。
-どの依頼もrunのゲートを迂回せず、止まった場合は理由と次の対応を報告します。
+runを作るのは `factory:start` だけで、`factory:issue` は既存のrunにIssueを紐付けます。既存のrunには、途中で次のプラグイン依頼も使えます。
+どの依頼もrunのゲートを迂回しません。ゲートで止まった場合はそのゲートを報告します。それ以外の失敗では、`factory:status` で停止ゲートと次の対応（ある場合）を確認してください。
 
-- `factory:status` run `RUN_ID` の状態、止まっているゲート、次の対応を確認してください。
+- `factory:status` run `RUN_ID` の状態と、停止ゲートと次の対応があればそれも確認してください。
 - `factory:stage` run `RUN_ID` の `spec` 工程だけを実行してください。
 - `factory:graph` run `RUN_ID` のソースグラフから `checkout` に関係するファイルと根拠を探してください。
 - `factory:serve` run `RUN_ID` の検証済みプレビューをローカルで開いてください。

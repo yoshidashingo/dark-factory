@@ -131,10 +131,10 @@ python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN
 
 ## Requests during a run
 
-After `factory:start` or `factory:issue` creates a run, you can also use these plugin requests.
-None of them bypass the run's gates; when one stops, it reports the reason and the next action.
+Only `factory:start` creates a run; `factory:issue` binds an Issue to an existing run. For an existing run, you can also use these plugin requests.
+None of them bypass the run's gates. When a gate stops one, it reports that gate. For other failures, use `factory:status` to see the stop gate and next action, if any.
 
-- Run `factory:status` to show the state, stop gate, and next action for run `RUN_ID`.
+- Run `factory:status` to show the state of run `RUN_ID`, with its stop gate and next action when present.
 - Run `factory:stage` to run only the `spec` stage of run `RUN_ID`.
 - Run `factory:graph` to find files and evidence related to `checkout` in the source graph of run `RUN_ID`.
 - Run `factory:serve` to open the verified preview of run `RUN_ID` locally.
