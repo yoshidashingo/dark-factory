@@ -208,6 +208,25 @@ def _python_module_paths(module: str) -> list[str]:
     return [path for item in candidates if (path := _recipe_token_path(item)) is not None]
 
 
+def _attached_short_option_paths(token: str) -> list[str]:
+    """Return paths a short option may carry attached, as in ``-cpytest.ini``.
+
+    Short options may be clustered (``-qcpytest.ini``), so every suffix that
+    follows a run of option letters is a candidate value.  Over-inclusion only
+    fails closed: a listed path matters only when a change edits it.
+    """
+    if not token.startswith("-") or token.startswith("--") or "=" in token:
+        return []
+    paths: list[str] = []
+    for index in range(2, len(token)):
+        if not token[index - 1].isascii() or not token[index - 1].isalpha():
+            break
+        path = _recipe_token_path(token[index:])
+        if path is not None:
+            paths.append(path)
+    return paths
+
+
 def recipe_check_paths(recipe: Any) -> list[str]:
     """Return repository-relative paths named in recipe check argv.
 
@@ -236,6 +255,7 @@ def recipe_check_paths(recipe: Any) -> list[str]:
             path = _recipe_token_path(token)
             if path is not None:
                 found.add(path)
+            found.update(_attached_short_option_paths(token))
     return sorted(found)
 
 

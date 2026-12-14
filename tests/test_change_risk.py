@@ -364,6 +364,31 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(fresh["band"], "high")
         self.assertIn("verification_control_signal", fresh["reasons"])
 
+    def test_attached_short_option_values_are_recipe_paths(self) -> None:
+        recipe = {
+            "checks": [
+                {"argv": ["python3", "-m", "pytest", "-cacceptance.ini"]},
+                {"argv": ["pytest", "-qcci/pytest.cfg"]},
+                {"argv": ["pytest", "-c../outside.ini", "-c/etc/passwd"]},
+            ]
+        }
+        paths = risk.recipe_check_paths(recipe)
+        self.assertIn("acceptance.ini", paths)
+        self.assertIn("ci/pytest.cfg", paths)
+        for rejected in ("../outside.ini", "outside.ini", "etc/passwd", "/etc/passwd"):
+            self.assertNotIn(rejected, paths)
+
+    def test_saved_medium_report_for_attached_config_option_fails_closed(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("acceptance.ini")
+        recipe["checks"][0]["argv"] = ["python3", "-m", "pytest", "-cacceptance.ini"]
+        edits = [{"path": "acceptance.ini", "content": "[pytest]\naddopts = -k nothing\n"}]
+        legacy = self._assess_with_recipe_paths(edits, [])
+        self.assertIsNone(risk.required_regression_check_ids(recipe, legacy))
+        fresh = self._assess_with_recipe_paths(edits, risk.recipe_check_paths(recipe))
+        self.assertEqual(fresh["band"], "high")
+        self.assertIn("verification_control_signal", fresh["reasons"])
+
     def test_verification_control_path_classification(self) -> None:
         for path in (
             "settings.gradle",
