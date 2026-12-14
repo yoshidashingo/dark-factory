@@ -295,6 +295,32 @@ def _open_terminal() -> tuple[int, int]:
     return descriptor, descriptor
 
 
+_CONSOLE_CHUNK_UNITS = 4096
+
+
+def _write_utf16_units(write_units: Callable[[bytes, int], int], text: str) -> bool:
+    """Write ``text`` as UTF-16 code units, advancing by the units actually written.
+
+    ``write_units(buffer, count)`` writes up to ``count`` UTF-16-LE units from
+    ``buffer`` and returns how many it wrote (0 on failure).  Characters outside
+    the BMP take two units, so counting Python code points would truncate them.
+    """
+    data = text.encode("utf-16-le")
+    total = len(data) // 2
+    offset = 0
+    while offset < total:
+        count = min(_CONSOLE_CHUNK_UNITS, total - offset)
+        if count > 1 and offset + count < total:
+            last = int.from_bytes(data[2 * (offset + count - 1):2 * (offset + count)], "little")
+            if 0xD800 <= last <= 0xDBFF:
+                count -= 1  # never split a surrogate pair across calls
+        written = write_units(data[2 * offset:2 * (offset + count)], count)
+        if not isinstance(written, int) or written <= 0 or written > count:
+            return False
+        offset += written
+    return True
+
+
 def _windows_console_writer(descriptor: int) -> Callable[[str], bool] | None:
     """Return a WriteConsoleW-based writer for a Windows console descriptor."""
     try:
@@ -307,17 +333,14 @@ def _windows_console_writer(descriptor: int) -> Callable[[str], bool] | None:
     except (ImportError, AttributeError, OSError):
         return None
 
-    def write(text: str) -> bool:
+    def write_units(buffer: bytes, count: int) -> int:
         written = wintypes.DWORD()
-        remaining = text
-        while remaining:
-            chunk = remaining[:4096]
-            if not write_console(handle, chunk, len(chunk), ctypes.byref(written), None):
-                return False
-            remaining = remaining[len(chunk):]
-        return True
+        raw = ctypes.create_string_buffer(buffer, len(buffer))
+        if not write_console(handle, raw, count, ctypes.byref(written), None):
+            return 0
+        return int(written.value)
 
-    return write
+    return lambda text: _write_utf16_units(write_units, text)
 
 
 def _write_terminal(descriptor: int, text: str) -> None:

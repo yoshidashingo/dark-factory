@@ -151,12 +151,18 @@ def _recipe_token_path(token: str) -> str | None:
         candidate = value
     if candidate.startswith(_RECIPE_WORKSPACE_PREFIX):
         candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
-    while candidate.startswith("./"):
-        candidate = candidate[2:]
-    candidate = candidate.rstrip("/")
+    elif candidate.startswith("/"):
+        return None
+    # Execution resolves redundant separators and ``.`` components
+    # (``custom//verify.py``, ``custom/./verify.py``), so match the same file.
+    # Parent traversal is never a repository path.
+    components = [part for part in candidate.split("/") if part not in {"", "."}]
+    if ".." in components:
+        return None
+    candidate = "/".join(components)
     if (
         not candidate
-        or candidate.startswith(("-", "/"))
+        or candidate.startswith("-")
         or not sources._safe_relative_path(candidate)
     ):
         return None

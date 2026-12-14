@@ -1550,6 +1550,25 @@ class HumanGateTests(unittest.TestCase):
         self.assertEqual(written, [text.encode("ascii", "backslashreplace")])
         self.assertTrue(written[0].isascii())
 
+    def test_windows_console_write_counts_utf16_units_and_resumes_partial_writes(self):
+        text = "確認 " + "😀" * 3000 + " code ABC234\n"
+        received = bytearray()
+
+        def partial_writer(buffer, count):
+            self.assertEqual(len(buffer), 2 * count)
+            # The console accepts at most 1000 units per call here.
+            accepted = min(count, 1000)
+            received.extend(buffer[: 2 * accepted])
+            return accepted
+
+        with patch.object(cli, "_CONSOLE_CHUNK_UNITS", 4095):
+            self.assertTrue(cli._write_utf16_units(partial_writer, text))
+        self.assertEqual(received.decode("utf-16-le"), text)
+        self.assertGreater(len(received) // 2, len(text))  # supplementary characters use two units
+
+        # A console that writes nothing is reported as a failure, not an endless loop.
+        self.assertFalse(cli._write_utf16_units(lambda buffer, count: 0, text))
+
     def test_codes_are_not_predictable(self):
         self.assertGreater(len({cli._new_code() for _ in range(50)}), 45)
 

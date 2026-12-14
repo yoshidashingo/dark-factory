@@ -209,7 +209,8 @@ class ChangeRiskTests(unittest.TestCase):
                 {"argv": ["python3", "-I", "./verify"]},
                 {"argv": ["python3", "checks/acceptance check.py"]},
                 {"argv": ["python3", "checks/" + "d" * 600 + ".py"]},
-                {"argv": ["python3", "../outside.py", "/etc/passwd", "a\\b.py"]},
+                {"argv": ["python3", "../outside.py", "/etc/passwd", "a\\b.py", "x/../y.py"]},
+                {"argv": ["python3", "custom//verify.py", "lib/./check.py", "/workspace//tools/run.sh"]},
             ]
         }
         paths = risk.recipe_check_paths(recipe)
@@ -221,8 +222,13 @@ class ChangeRiskTests(unittest.TestCase):
             "verify",
             "checks/acceptance check.py",
             "checks/" + "d" * 600 + ".py",
+            "custom/verify.py",
+            "lib/check.py",
+            "tools/run.sh",
         ):
             self.assertIn(expected, paths)
+        self.assertNotIn("y.py", paths)
+        self.assertNotIn("x/../y.py", paths)
         # Options and paths outside the workspace are never treated as repository paths.
         for rejected in ("-i", "-c", "--verbose", "../outside.py", "/etc/passwd", "etc/passwd", "a\\b.py"):
             self.assertNotIn(rejected, paths)
