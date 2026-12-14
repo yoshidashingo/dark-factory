@@ -149,23 +149,28 @@ def _recipe_token_path(token: str) -> str | None:
         if not separator:
             return None
         candidate = value
-    if candidate.startswith(_RECIPE_WORKSPACE_PREFIX):
-        candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
-    elif candidate.startswith("/"):
-        return None
     # Execution resolves redundant separators, ``.`` and ``..`` components
-    # (``custom//verify.py``, ``custom/./verify.py``, ``custom/../verify.py``),
-    # so match the same file.  A path that climbs above /workspace is rejected.
+    # (``custom//verify.py``, ``custom/./verify.py``, ``custom/../verify.py``,
+    # ``/./workspace/verify.py``), so match the same file.  Absolute paths are
+    # normalized first and kept only when the result lies inside /workspace;
+    # a relative path that climbs above /workspace is rejected.
+    absolute = candidate.startswith("/")
     components: list[str] = []
     for part in candidate.split("/"):
         if part in {"", "."}:
             continue
         if part == "..":
-            if not components:
+            if components:
+                components.pop()
+            elif not absolute:
                 return None
-            components.pop()
+            # ``/..`` is ``/`` on POSIX.
             continue
         components.append(part)
+    if absolute:
+        if components[:1] != [_RECIPE_WORKSPACE_PREFIX.strip("/")]:
+            return None
+        components = components[1:]
     candidate = "/".join(components)
     if (
         not candidate

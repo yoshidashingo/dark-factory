@@ -212,6 +212,9 @@ class ChangeRiskTests(unittest.TestCase):
                 {"argv": ["python3", "../outside.py", "/etc/passwd", "a\\b.py", "x/../../escape.py"]},
                 {"argv": ["python3", "custom/../acceptance.py", "/workspace/a/../b/run.py"]},
                 {"argv": ["python3", "custom//verify.py", "lib/./check.py", "/workspace//tools/run.sh"]},
+                {"argv": ["python3", "/./workspace/scripts/check_arith.py", "//workspace/x/../dots.py"]},
+                {"argv": ["python3", "/../workspace/up.py", "/tmp/../workspace/back.py"]},
+                {"argv": ["python3", "/workspace/../etc/shadow", "/workspace/..", "/workspacex/y.py"]},
             ]
         }
         paths = risk.recipe_check_paths(recipe)
@@ -226,6 +229,11 @@ class ChangeRiskTests(unittest.TestCase):
             "custom/verify.py",
             "lib/check.py",
             "tools/run.sh",
+            # Absolute paths are normalized before the /workspace prefix test.
+            "scripts/check_arith.py",
+            "dots.py",
+            "up.py",
+            "back.py",
         ):
             self.assertIn(expected, paths)
         # Parent components that stay inside /workspace resolve to the executed file.
@@ -234,7 +242,10 @@ class ChangeRiskTests(unittest.TestCase):
         for escaped in ("escape.py", "outside.py", "../outside.py", "x/../../escape.py"):
             self.assertNotIn(escaped, paths)
         # Options and paths outside the workspace are never treated as repository paths.
-        for rejected in ("-i", "-c", "--verbose", "../outside.py", "/etc/passwd", "etc/passwd", "a\\b.py"):
+        for rejected in (
+            "-i", "-c", "--verbose", "../outside.py", "/etc/passwd", "etc/passwd", "a\\b.py",
+            "etc/shadow", "workspace", "y.py", "workspacex/y.py",
+        ):
             self.assertNotIn(rejected, paths)
         self.assertTrue(risk.is_verification_control_path("check", ["check"]))
         self.assertTrue(risk.is_verification_control_path("Acceptance", paths))

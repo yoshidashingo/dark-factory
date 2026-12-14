@@ -4750,6 +4750,7 @@ class Factory:
         schema: dict[str, Any],
         *,
         session_digest_sink: list[str] | None = None,
+        capture_failed_session: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
         try:
@@ -4758,7 +4759,7 @@ class Factory:
             if (
                 stage == "graph"
                 and role == "reviewer"
-                and schema is _GRAPH_RECHECK_REVIEW_SCHEMA
+                and (schema is _GRAPH_RECHECK_REVIEW_SCHEMA or capture_failed_session)
                 and isinstance(exc, AgentWireResponseContractError)
                 and session_digest_sink is not None
             ):
@@ -7666,6 +7667,9 @@ class Factory:
                     else _GRAPH_RECHECK_REVIEW_SCHEMA
                 ),
                 session_digest_sink=session_digest_sink,
+                # A recheck that carries a prior-BLOCK obligation uses a wrapped
+                # schema; its failed session must still be excluded from retries.
+                capture_failed_session=True,
             )
             self._assert_review_session_fresh(
                 "graph",
@@ -7715,6 +7719,10 @@ class Factory:
                     if identifier in dispositions
                 ):
                     raise AgentResponseContractError("Graph recheck BLOCK includes a cleared ID")
+            if prior_block_obligation is not None:
+                # Validate inside this handler so a rejected resolution persists the
+                # attempted session in the exclusion checkpoint before any retry.
+                _validate_prior_block_resolution(response, prior_block_obligation)
 
             reviewer_digest = _review_session_sha256(reviewer["session_id"])
             excluded_hashes = self._graph_recheck_excluded_hashes(
