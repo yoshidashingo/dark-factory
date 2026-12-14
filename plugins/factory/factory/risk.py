@@ -132,7 +132,10 @@ _VERIFICATION_FILE_RE = re.compile(
     r"(?i)(?:"
     r"test_[^/]*\.py|[^/]*_test\.(?:py|go|rb|rs|exs?)|[^/]*_spec\.rb|"
     r"[^/]*\.(?:test|spec)\.(?:[cm]?[jt]sx?)|"
-    r"(?:jest|vitest|karma|playwright|cypress|ava|babel)\.conf(?:ig)?(?:\.[a-z]+)*"
+    # Vitest falls back to vite.config.* (its ``test`` property) when no
+    # vitest.config.* exists, and vitest.workspace.* selects test projects.
+    r"(?:jest|vitest|vite|karma|playwright|cypress|ava|babel)\.conf(?:ig)?(?:\.[a-z]+)*|"
+    r"vitest\.(?:workspace|projects)(?:\.[a-z]+)*"
     r")\Z"
 )
 # Case-sensitive so that names such as ``Contest.java`` are not matched.

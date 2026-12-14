@@ -1028,6 +1028,16 @@ def _prior_block_obligation(state: dict[str, Any], stage: str) -> dict[str, Any]
     history = record.get("history") if isinstance(record, dict) else None
     if not isinstance(history, list):
         return None
+    # Legacy history rows may omit feedback_ids. Recover them from the
+    # digest-matched current review (the first retry after that BLOCK) or from the
+    # prior_block record a later attempt preserved.
+    preserved: dict[tuple[Any, Any], dict[str, Any]] = {}
+    latest = Store._latest_block_feedback(state, stage)
+    for prior in [latest] + [
+        entry.get("prior_block") for entry in history if isinstance(entry, dict)
+    ]:
+        if isinstance(prior, dict) and isinstance(prior.get("feedback_ids"), list):
+            preserved.setdefault((prior.get("attempt"), prior.get("review_sha256")), prior)
     ids: list[str] = []
     reason_code: str | None = None
     for entry in history:
@@ -1036,8 +1046,20 @@ def _prior_block_obligation(state: dict[str, Any], stage: str) -> dict[str, Any]
         if entry.get("reviewer_verdict", "BLOCK") != "BLOCK":
             continue
         entry_reason = entry.get("reason_code")
-        reason_code = entry_reason if isinstance(entry_reason, str) and entry_reason else "other"
         raw_ids = entry.get("feedback_ids")
+        if not isinstance(raw_ids, list):
+            recovered = preserved.get((entry.get("attempt"), entry.get("review_sha256")))
+            if recovered is None:
+                # Fail closed: a retry must not pass with an empty obligation when
+                # the earlier reviewer's findings can no longer be reconstructed.
+                raise StateError(
+                    f"Stage {stage} attempt {entry.get('attempt')!r} was blocked by review, "
+                    "but its feedback IDs cannot be reconstructed; start a fresh run"
+                )
+            raw_ids = recovered["feedback_ids"]
+            if not (isinstance(entry_reason, str) and entry_reason):
+                entry_reason = recovered.get("reason_code")
+        reason_code = entry_reason if isinstance(entry_reason, str) and entry_reason else "other"
         for item in raw_ids if isinstance(raw_ids, list) else []:
             if isinstance(item, str) and _FEEDBACK_ID_RE.fullmatch(item) and item not in ids:
                 ids.append(item)

@@ -1787,6 +1787,101 @@ class PriorBlockCarryForwardTests(unittest.TestCase):
         )
         self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
 
+    def test_retry_of_a_legacy_format_block_must_resolve_its_review_ids(self):
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        agents = PriorBlockAgents(
+            [("BLOCK", "other", ["windows_paths"]), ("PASS", "none", [])],
+            [_resolution("resolved", "cleared")],
+        )
+        factory.agents = agents
+        # Only the reviewer blocks this attempt; its deterministic checks pass.
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self._attempt(factory, run_id)
+        # Rewrite the blocked row in the legacy format, which predates the
+        # review-history fields; the digest-matched review keeps its IDs.
+        saved = factory.store.load(run_id)
+        row = saved["stages"]["analyze"]["history"][-1]
+        for field in state._REVIEW_HISTORY_FIELDS | state._REVIEW_HISTORY_EXTENDED_FIELDS:
+            row.pop(field, None)
+        review = saved["reviews"]["analyze"]
+        for field in state._REVIEW_METADATA_MARKERS | state._REVIEW_HISTORY_EXTENDED_FIELDS:
+            review.pop(field, None)
+        self.assertEqual(review["feedback_ids"], ["windows_paths"])
+        row["review_sha256"] = state._digest(review)
+        database = factory.store.run_dir(run_id) / "state.sqlite3"
+        with contextlib.closing(sqlite3.connect(database)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            state.Store._write_state(connection, saved)
+            connection.commit()
+        self.assertNotIn("feedback_ids", factory.store.load(run_id)["stages"]["analyze"]["history"][-1])
+
+        # The retry changes the artifact; only the obligation it receives matters.
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self._attempt(
+                factory, run_id, violation="second", retry_reason="independent_evidence_added"
+            )
+        self.assertEqual(
+            agents.data[1]["prior_block_obligation"],
+            {"reason_code": "other", "feedback_ids": ["windows_paths"]},
+        )
+
+    @staticmethod
+    def _legacy_history(*, preserved):
+        review_digest = "a" * 64
+        blocked = {
+            "attempt": 1,
+            "status": "blocked",
+            "artifact_sha256": "b" * 64,
+            "review_sha256": review_digest,
+            # A legacy row: no reviewer_verdict, reason_code or feedback_ids.
+        }
+        running = {"attempt": 2, "status": "running"}
+        if preserved:
+            running["prior_block"] = {
+                "attempt": 1,
+                "review_sha256": review_digest,
+                "reason_code": "insufficient_context",
+                "feedback_ids": ["windows_paths"],
+                "failed_check_ids": [],
+            }
+        return {"stages": {"analyze": {"history": [blocked, running]}}}
+
+    def test_legacy_block_ids_are_recovered_from_the_preserved_prior_block(self):
+        self.assertEqual(
+            workflow._prior_block_obligation(self._legacy_history(preserved=True), "analyze"),
+            {"reason_code": "insufficient_context", "feedback_ids": ["windows_paths"]},
+        )
+
+    def test_first_retry_recovers_legacy_block_ids_from_the_matching_review(self):
+        legacy = self._legacy_history(preserved=False)
+        review = {"verdict": "BLOCK", "reason_code": "other", "feedback_ids": ["windows_paths"]}
+        legacy["stages"]["analyze"]["history"].pop()
+        legacy["stages"]["analyze"]["history"][0]["review_sha256"] = state._digest(review)
+        legacy["reviews"] = {"analyze": review}
+        self.assertEqual(
+            workflow._prior_block_obligation(legacy, "analyze"),
+            {"reason_code": "other", "feedback_ids": ["windows_paths"]},
+        )
+        # A review that does not match the blocked row's digest is not evidence.
+        legacy["reviews"]["analyze"] = dict(review, feedback_ids=["other_id"])
+        with self.assertRaisesRegex(StateError, "cannot be reconstructed"):
+            workflow._prior_block_obligation(legacy, "analyze")
+
+    def test_unreconstructable_legacy_block_fails_closed(self):
+        with self.assertRaisesRegex(StateError, "cannot be reconstructed"):
+            workflow._prior_block_obligation(self._legacy_history(preserved=False), "analyze")
+
+    def test_recorded_empty_block_ids_stay_an_unidentified_obligation(self):
+        history = self._legacy_history(preserved=False)
+        history["stages"]["analyze"]["history"][0].update(
+            reviewer_verdict="BLOCK", reason_code="other", feedback_ids=[]
+        )
+        self.assertEqual(
+            workflow._prior_block_obligation(history, "analyze"),
+            {"reason_code": "other", "feedback_ids": []},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

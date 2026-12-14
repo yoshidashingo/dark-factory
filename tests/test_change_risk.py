@@ -411,10 +411,14 @@ class ChangeRiskTests(unittest.TestCase):
             "sub/pyproject.toml",
             "jest.config.js",
             "package.json",
+            # Vitest reads its ``test`` settings from the Vite config.
+            "vite.config.ts",
+            "web/vite.config.mjs",
+            "vitest.workspace.ts",
         ):
             with self.subTest(path=path):
                 self.assertTrue(risk.is_verification_control_path(path))
-        for path in ("src/arith.py", "src/Contest.java", "app/specification.py", "README.md"):
+        for path in ("src/arith.py", "src/Contest.java", "app/specification.py", "README.md", "src/invite.ts"):
             with self.subTest(path=path):
                 self.assertFalse(risk.is_verification_control_path(path))
 
