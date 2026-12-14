@@ -415,10 +415,13 @@ class ChangeRiskTests(unittest.TestCase):
             "vite.config.ts",
             "web/vite.config.mjs",
             "vitest.workspace.ts",
+            # unittest discovery's default pattern is test*.py.
+            "testArithmetic.py",
+            "pkg/tests_integration.py",
         ):
             with self.subTest(path=path):
                 self.assertTrue(risk.is_verification_control_path(path))
-        for path in ("src/arith.py", "src/Contest.java", "app/specification.py", "README.md", "src/invite.ts"):
+        for path in ("src/arith.py", "src/Contest.java", "app/specification.py", "README.md", "src/invite.ts", "src/contest.py", "src/attest.py"):
             with self.subTest(path=path):
                 self.assertFalse(risk.is_verification_control_path(path))
 

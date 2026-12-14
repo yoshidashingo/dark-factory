@@ -130,7 +130,9 @@ _VERIFICATION_FILE_NAMES = frozenset(
 )
 _VERIFICATION_FILE_RE = re.compile(
     r"(?i)(?:"
-    r"test_[^/]*\.py|[^/]*_test\.(?:py|go|rb|rs|exs?)|[^/]*_spec\.rb|"
+    # ``test*.py`` is unittest discovery's default pattern (no underscore needed),
+    # so it also covers pytest's ``test_*.py``.
+    r"test[^/]*\.py|[^/]*_test\.(?:py|go|rb|rs|exs?)|[^/]*_spec\.rb|"
     r"[^/]*\.(?:test|spec)\.(?:[cm]?[jt]sx?)|"
     # Vitest falls back to vite.config.* (its ``test`` property) when no
     # vitest.config.* exists, and vitest.workspace.* selects test projects.
