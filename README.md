@@ -9,6 +9,126 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="README-ja.md">日本語</a>
 </p>
 
+## Install and try it
+
+Install Git and Python 3.11 or later. Clone the public repository.
+
+```sh
+git clone https://github.com/yoshidashingo/dark-factory.git
+cd dark-factory
+python3 --version
+git --version
+```
+
+Start with the read-only workflow overview. It prints the stages and gates without accessing an application repository, run state, agents, GitHub, or Docker.
+
+```sh
+python3 plugins/factory/bin/factory workflow
+```
+
+To use `factory:start` from Claude Code, Codex, or both, register this local checkout with each client you use.
+
+**Codex**
+
+```sh
+codex plugin marketplace add "$PWD"
+codex plugin add factory@dark-factory
+```
+
+**Claude Code**
+
+```sh
+claude plugin marketplace add "$PWD" --scope user
+claude plugin install factory@dark-factory --scope user --yes
+```
+
+Open the application repository you want to change, then choose one natural-language request in the client.
+
+- Run `factory:start` to analyze this application without an Issue and stop after the source graph.
+- Run `factory:start` with GitHub Issue `owner/repository#123` and proceed through requirements.
+- Run `factory:issue` to attach GitHub Issue `owner/repository#123` to waiting run `RUN_ID` and continue through requirements.
+
+Model-backed stages require your explicit consent to send bounded stage data. Both clients execute them through Codex CLI 0.162.1.
+
+## Choose a starting point
+
+Use either the plugin prompts above or the CLI commands below. Run CLI commands from the dark-factory clone root and set `--repo` to the application checkout. Replace `RUN_ID` with the `run_id` returned by a command.
+
+### Start without an Issue
+
+`start` analyzes the application and builds its source graph, then stops before requirements.
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --through graph \
+  --allow-model-data
+```
+
+### Start from a GitHub Issue
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --issue "owner/repository#123" \
+  --through requirements \
+  --allow-model-data
+```
+
+Use `owner/repository#123`, the exact URL `https://github.com/owner/repository/issues/123`, or `#123` / `123` for the repository's `origin`.
+Live retrieval supports `github.com` only and requires a matching `origin` and authenticated `gh`.
+Factory reads the specified Issue and only comments you select.
+It does not write to GitHub or deploy to external review environments.
+Jira and Backlog cannot be read directly.
+Check the target application's Issue visibility before transferring anything.
+Copy only shareable requirements and acceptance criteria into a GitHub Issue.
+See [Issue intake](docs/issue-intake.md) for details.
+
+Issue triage is read-only.
+The assigned agent and an independent reviewer must both decide `adopt` before requirements proceed.
+`hold`, `reject`, or a missing or mismatched review stops the run.
+
+### Attach an Issue to a waiting run
+
+Omit `--through` to bind the Issue only. Add `--through requirements --allow-model-data` to continue in that command.
+
+```sh
+python3 plugins/factory/bin/factory issue \
+  --repo /path/to/application \
+  --run RUN_ID \
+  --issue "owner/repository#123" \
+  --through requirements \
+  --allow-model-data
+```
+
+### Resolve questions and resume
+
+Factory may ask up to six questions, one at a time, about detected material uncertainties. Each has choices, a recommendation, and its rationale. Minor uncertainties become assumptions, and some ambiguities may not be detected.
+
+After you answer, resume the same run with the same `--through` target and omit `--issue`. See [Clarification and resuming](docs/clarification.md) for the answer and resume commands.
+
+### Stop before implementation
+
+Set `--through spec` to review the specification first. Preview and verification require an operator-authored recipe outside the application repository. Provide it before `spec` to include its checks. Without a recipe, the test mapping is unevaluated. Adding a recipe after the specification requires a new run. See [Runtime controls](docs/runtime-controls.md) for details.
+
+After the specification gate passes, continue the same run through implementation.
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --run RUN_ID \
+  --through implement \
+  --allow-model-data
+```
+
+Add the same `--recipe /path/to/recipe.json` if one was bound. Implementation produces a proposed diff and risk assessment. `preview` creates the local review branch.
+
+Check a run without resuming it.
+
+```sh
+python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
+```
+
 ## Workflow
 
 ```mermaid
@@ -31,48 +151,21 @@ flowchart TB
   linkStyle default stroke:#64748b
 ```
 
-An Issue run proceeds to requirements only when both the assigned agent and an independent reviewer decide to adopt it. Without an Issue, `start` runs `analyze` and `graph`, then stops before requirements.
-
 | Stages | What you get |
 | --- | --- |
 | Analyze and source graph | Definitions, references, and dependencies traced from a pinned commit |
-| Requirements | Requirements and acceptance criteria. When a decision is needed, Factory asks one question at a time with evidence and a recommendation |
+| Requirements | Requirements and acceptance criteria, with one recommended question at a time when a material decision is needed |
 | Specification | A mapping from requirements and acceptance criteria to tests |
-| Implementation | A local review branch, diff, and change-risk assessment |
-| Preview and verification | Docker preview and test results using the same recipe |
+| Implementation | A proposed diff and change-risk assessment |
+| Preview | A local review branch and Docker preview using the operator recipe |
+| Verification | Test results using the same recipe |
 | Report | Run state, review decisions, and check results |
 
 An independent reviewer evaluates each stage output, and the required checks run before the next stage. Human approval stays explicit where a gate requires it. High or unknown risk requires two independent reviews and rollback approval. Medium, high, and unknown-risk changes require a mapping from affected files to acceptance tests.
 
-## Try it locally
+Reviews and checks can miss problems. Have a person confirm expected behavior against real-world examples.
 
-Run these commands from the dark-factory repository root. The Factory CLI requires Python 3.11 or later and Git.
-
-Inspect the built-in workflow first. This read-only command prints the stage order and gates without accessing the target repository, run state, agents, GitHub, or Docker.
-
-```sh
-python3 plugins/factory/bin/factory workflow
-```
-
-Starting a model-backed run requires explicit consent to send bounded stage data. The example reads an Issue and stops after requirements.
-
-```sh
-python3 plugins/factory/bin/factory start \
-  --repo /path/to/application \
-  --issue "owner/repository#123" \
-  --through requirements \
-  --allow-model-data
-```
-
-Factory reads the specified Issue and only the comments you select. It does not create GitHub pull requests, update Issues, or deploy to external review environments. Live Issue reads need authenticated `gh`. Offline runs can use local fixtures.
-
-Check a run without resuming it.
-
-```sh
-python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
-```
-
-### Read status and next steps
+## Read status and next steps
 
 `status.acceptance_mapping` contains the requirement-to-test mapping and its plan binding. When `plan_status` is `bound`, specification and verification use the same plan. `plan_sha256` identifies the plan derived from requirements, acceptance criteria, and test IDs.
 
@@ -84,24 +177,6 @@ python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN
 | `unavailable` | Read `status.acceptance_mapping.reason`. Follow `stop_gate.next_action` only when present. |
 
 If `stop_gate` appears, `reason` explains why the run stopped. Follow `next_action` only when present. A status check never resumes a run or grants approval.
-
-## Plugins
-
-Choose one client and register this checkout or an extracted package as its marketplace.
-
-### Codex
-
-```sh
-codex plugin marketplace add /path/to/dark-factory
-codex plugin add factory@dark-factory
-```
-
-### Claude Code
-
-```sh
-claude plugin marketplace add /path/to/dark-factory --scope user
-claude plugin install factory@dark-factory --scope user --yes
-```
 
 ## Runtime requirements
 

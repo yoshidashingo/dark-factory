@@ -9,6 +9,134 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="README-ja.md">日本語</a>
 </p>
 
+## インストールして試す
+
+GitとPython 3.11以降を用意し、公開リポジトリをcloneします。
+
+```sh
+git clone https://github.com/yoshidashingo/dark-factory.git
+cd dark-factory
+python3 --version
+git --version
+```
+
+まず読み取り専用のworkflow概要を確認します。工程とゲートを表示し、対象アプリケーションのリポジトリ、実行状態、エージェント、GitHub、Dockerにはアクセスしません。
+
+```sh
+python3 plugins/factory/bin/factory workflow
+```
+
+Claude Code、Codex、またはその両方から `factory:start` を使う場合は、利用するクライアントにこのローカルcheckoutを登録します。
+
+**Codex**
+
+```sh
+codex plugin marketplace add "$PWD"
+codex plugin add factory@dark-factory
+```
+
+**Claude Code**
+
+```sh
+claude plugin marketplace add "$PWD" --scope user
+claude plugin install factory@dark-factory --scope user --yes
+```
+
+変更対象のアプリケーションを開き、次の依頼から1つ選びます。
+
+- `factory:start` このアプリをIssueなしで分析し、ソースグラフまで作成して停止してください。
+- `factory:start` GitHub Issue `owner/repository#123` をもとに要件整理まで進めてください。
+- `factory:issue` GitHub Issue `owner/repository#123` を待機中のrun `RUN_ID` に紐付け、要件整理まで再開してください。
+
+モデルを使う工程は、工程データをモデルへ送ることに明示的な同意を得てから実行します。
+どちらのクライアントでもモデル実行にはCodex CLI 0.162.1を使います。
+
+## 開始方法を選ぶ
+
+上のプラグインへの自然文依頼と以下のCLIコマンドから、方法を1つ選びます。
+CLIコマンドはdark-factoryをcloneしたルートで実行し、`--repo` には対象アプリのcheckoutを指定します。
+`RUN_ID` はコマンドが返す `run_id` に置き換えてください。
+
+### Issueなしで開始
+
+`start` はアプリを分析してソースグラフを作成し、要件整理の前で停止します。
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --through graph \
+  --allow-model-data
+```
+
+### GitHub Issueから開始
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --issue "owner/repository#123" \
+  --through requirements \
+  --allow-model-data
+```
+
+Issueは `owner/repository#123`、`https://github.com/owner/repository/issues/123` のような正確なURL、または対象リポジトリの `origin` にある `#123` / `123` で指定できます。
+実際のIssue取得は `github.com` のみ対応し、`origin` と参照先リポジトリが一致して `gh` が認証済みである必要があります。
+Factoryが読むのは指定したIssueと選択したコメントです。
+GitHubへの書き込みや外部レビュー環境への配備は行いません。
+JiraやBacklogは直接読めません。
+転記前に対象アプリのIssue公開範囲を確認し、共有可能な要件と受け入れ条件だけをGitHub Issueに転記してください。
+詳しくは[Issue受付](docs/issue-intake.md)を参照してください。
+
+Issueのトリアージは読み取り専用です。担当エージェントと独立レビュアーの両方が `adopt` と判定した場合に要件整理へ進みます。`hold`、`reject`、レビューの欠落・不一致では停止します。
+
+### 待機中のrunにIssueを後付け
+
+`--through` を省略するとIssueの紐付けだけを行います。`--through requirements --allow-model-data` を加えると、そのコマンド内で要件段階まで再開します。
+
+```sh
+python3 plugins/factory/bin/factory issue \
+  --repo /path/to/application \
+  --run RUN_ID \
+  --issue "owner/repository#123" \
+  --through requirements \
+  --allow-model-data
+```
+
+### 質問への回答と再開
+
+Factoryは検出した重要な曖昧さについて、選択肢と推奨案を添えて一度に1問ずつ、1 runにつき最大6問まで確認します。
+軽微な曖昧さは仮定として記録します。
+曖昧さをすべて検出できるとは限りません。
+回答後は同じrunを同じ `--through` で再開し、Issueは再指定しません。
+詳しくは[要件の確認と再開](docs/clarification.md)を参照してください。
+
+### 実装前に停止
+
+仕様まで確認するには `--through spec` を指定します。
+プレビューと検証には、アプリケーションのリポジトリ外に置いた運用者作成のレシピが必要です。
+検査を仕様に含めるには、仕様段階より前にレシピを指定してください。
+レシピなしではテスト対応表が未評価になり、仕様後に追加する場合は新しいrunが必要です。
+詳しくは[実行環境の制御](docs/runtime-controls.md)を参照してください。
+
+仕様のゲート通過後は、次のコマンドで同じrunの実装へ進めます。
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application \
+  --run RUN_ID \
+  --through implement \
+  --allow-model-data
+```
+
+レシピを紐付けている場合は同じ `--recipe /path/to/recipe.json` も指定します。
+実装は変更案とリスク評価を作成します。
+ローカルのレビュー用ブランチは `preview` が作成します。
+
+runの状態確認だけを行う場合は次を使います。再開や承認は行いません。
+
+```sh
+python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
+```
+
 ## 開発の流れ
 
 ```mermaid
@@ -31,108 +159,49 @@ flowchart TB
   linkStyle default stroke:#64748b
 ```
 
-Issueを指定した場合は担当エージェントと独立レビュアーの両方が採用と判定したときに要件整理へ進みます。
-Issueを指定しない場合、`start` は `analyze` と `graph` を実行し、要件整理の前で停止します。
-
 | 工程 | 成果物 |
 | --- | --- |
 | 分析とソースグラフ | 固定したコミットから定義、参照、依存関係をたどった結果 |
-| 要件 | 要件と受け入れ基準を整理し、判断が必要な場合は根拠と推奨案を添えた質問を一度に1問提示します |
+| 要件 | 要件と受け入れ基準。重要な判断が必要な場合は推奨案を添えた質問を1問ずつ提示 |
 | 仕様 | 要求、受け入れ基準、テストの対応表 |
-| 実装 | ローカルのレビュー用ブランチ、差分、変更リスクの評価 |
-| プレビューと検証 | 同じレシピで実行したDocker上のプレビューとテスト結果 |
+| 実装 | 変更案の差分と変更リスクの評価 |
+| プレビュー | 運用者レシピを使ったローカルのレビュー用ブランチとDocker上のプレビュー |
+| 検証 | 同じレシピで実行したテスト結果 |
 | 報告 | 実行状態、レビュー結果、検査結果 |
 
 各工程の成果物は独立レビュアーが確認し、必要な検査を行います。
 人の承認が必要な操作は、明示的な承認を得てから進めます。
 高リスクまたは不明な変更には、独立レビュー2件の合格とロールバック承認が必要です。
 中リスク、高リスク、またはリスク不明の変更では、影響するファイルと受け入れテストの対応付けが必要です。
+レビューや検査にも見落としはあり得ます。
+想定動作は現場の具体例を使って人が確認してください。
 
-## ローカルで試す
+## 状態表示と次の対応
 
-コマンドはdark-factoryリポジトリのルートから実行します。
-Factory CLIにはPython 3.11以降とGitが必要です。
-
-最初に読み取り専用の `workflow` を実行します。
-工程順と各段階の進行条件を表示し、対象リポジトリ、実行状態、エージェント、GitHub、Dockerにはアクセスしません。
-
-```sh
-python3 plugins/factory/bin/factory workflow
-```
-
-モデルを使う実行では工程データを送るため、利用者の明示的な同意が必要です。
-次の例はIssueを読み、要件段階まで実行します。
-
-```sh
-python3 plugins/factory/bin/factory start \
-  --repo /path/to/application \
-  --issue "owner/repository#123" \
-  --through requirements \
-  --allow-model-data
-```
-
-GitHub連携は指定したIssueと明示的に選んだコメントだけを読み取ります。
-GitHubへのプルリクエスト作成、Issueの更新、外部レビュー環境への配備は行いません。
-実際のIssueを読むには認証済み `gh` が必要です。
-オフラインではローカルのサンプルデータを使えます。
-
-```sh
-python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
-```
-
-### 状態表示と次の対応
-
-`status` は実行状態を表示し、再開操作は行いません。
-`status.acceptance_mapping` に要求とテストの対応、計画の状態、識別値が表示されます。
-`plan_status` が `bound` の場合、仕様と検証で同じ計画を使います。
-`plan_sha256` は要求、受け入れ基準、テストIDから作る計画の識別値です。
+`status.acceptance_mapping` に要求とテストの対応、計画の状態、識別値が表示されます。`plan_status` が `bound` の場合、仕様と検証で同じ計画を使います。`plan_sha256` は要求、受け入れ基準、テストIDから作る計画の識別値です。
 
 | 対応状態 | 意味と対応 |
 | --- | --- |
 | `approved` | 対応表は承認済みです |
 | `proposed` | 仕様がBLOCKされた際の未承認案で、指摘を解消して仕様を再評価します |
-| `unevaluated` | 対応表は未評価です |
+| `unevaluated` | 要求とテストの対応表は未評価です |
 | `unavailable` | 保存済みの理由を確認し、`stop_gate.next_action` がある場合だけその操作を行います |
 
-状態に `stop_gate` が含まれる場合、`reason` に停止理由が表示されます。
-`next_action` は記録されている場合だけ実行してください。
-状態表示だけで実行を再開したり、承認したりすることはありません。
-
-## プラグイン
-
-どちらか一方を選び、このチェックアウトまたは展開済みパッケージをマーケットプレイスとして登録します。
-
-### Codex
-
-```sh
-codex plugin marketplace add /path/to/dark-factory
-codex plugin add factory@dark-factory
-```
-
-### Claude Code
-
-```sh
-claude plugin marketplace add /path/to/dark-factory --scope user
-claude plugin install factory@dark-factory --scope user --yes
-```
+状態に `stop_gate` が含まれる場合、`reason` に停止理由が表示されます。`next_action` は記録されている場合だけ実行してください。状態表示だけで実行を再開したり、承認したりすることはありません。
 
 ## 実行環境
 
 | 操作 | 必要な環境 |
 | --- | --- |
-| モデルを使う工程 | 両プラグインともCodex CLI 0.162.1を使用 |
-| GitHub Issueの読み取り | 認証済み `gh`。読み取り専用 |
+| モデルを使う工程 | 両クライアントともCodex CLI 0.162.1 |
+| GitHub Issueの読み取り | 認証済み `gh`。Issueとコメントは読み取り専用 |
 | プレビュー、検証、ローカル表示 | ローカルDocker Engineとレシピで指定した既存イメージ |
 | 形式検査 | Lean 4.31.0 |
 | Claude Codeプラグインの導入または起動確認 | Claude Code CLI |
 
-Factoryはモデルに要求を送る前に禁止された機能が無効であることを確認します。
-`--allow-model-data` は利用者の明示的な同意を得てから指定します。
-Factoryは応答に含まれるモデル名と推論の強さだけを記録します。
+Factoryはモデルに要求を送る前に禁止された機能が無効であることを確認します。`--allow-model-data` は利用者の明示的な同意を得てから指定します。Factoryは応答に含まれるモデル名と推論の強さだけを記録します。
 
-運用者が検証手順を定めたレシピは対象アプリケーションのリポジトリ外に置き、プレビュー、検証、ローカル表示で共通して使います。
-Docker上のプレビューはネットワークを無効にし、読み取り専用の複製を一般ユーザー権限で実行します。
-Factoryはイメージを取得せず、リモートDockerにも接続しません。
+運用者が検証手順を定めたレシピは対象アプリケーションのリポジトリ外に置き、プレビュー、検証、ローカル表示で共通して使います。Docker上のプレビューはネットワークを無効にし、読み取り専用の複製を一般ユーザー権限で実行します。Factoryはイメージを取得せず、リモートDockerにも接続しません。
 
 ## ガイド
 
