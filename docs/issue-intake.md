@@ -47,7 +47,7 @@ If no fixture is supplied, the explicitly selected IDs use read-only `gh api` re
 
 ## HOLD release and fresh review
 
-An operator release records an actor, basis, timestamp, prior decision ID, and prior input digest. `issue-release` is a human gate: it shows a one-time code on the operator's own interactive terminal and refuses to run without it, so a model-driven client cannot release a HOLD by itself. The `--actor` value is still an operator-declared label, not an authenticated identity. The release alone never opens the implementation gate. Run fresh worker and reviewer sessions after the release:
+An operator release records an actor, basis, timestamp, prior decision ID, and prior input digest. `issue-release` and the standalone `factory_issue_triage.py release-hold` are human gates: each shows the release actor and basis with a one-time code on the operator's own interactive terminal and refuses to run without it, so a model-driven client cannot release a HOLD by itself. This is a procedural control, not authentication. The `--actor` value is still an operator-declared label, not an authenticated identity. The release alone never opens the implementation gate. Run fresh worker and reviewer sessions after the release:
 
 ```sh
 factory issue-release --repo <REPO> --run <RUN_ID> --decision-id <DECISION_ID> \

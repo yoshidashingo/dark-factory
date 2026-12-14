@@ -22,7 +22,7 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
 
 テストやcheckの結果を左右するファイルの変更は`verification_control_signal`として`high`に分類します。
-対象は、テスト用ディレクトリ（`tests/`、`__tests__/`、`spec/`、`fixtures/`など）配下のファイル、`test_*.py`や`*.test.ts`などのテストファイル、`conftest.py`、`pytest.ini`、`tox.ini`、`pyproject.toml`、`setup.cfg`、`package.json`、`Makefile`、`CMakeLists.txt`、Gradleの設定などのテスト実行・ビルド設定、およびrecipeのcheckの`argv`が名指しするファイル（`./check`や`--config=PATH`の形を含む）です。
+対象は、テスト用ディレクトリ（`tests/`、`__tests__/`、`spec/`、`fixtures/`など）配下のファイル、`test_*.py`や`*.test.ts`などのテストファイル、`conftest.py`、`pytest.ini`、`tox.ini`、`pyproject.toml`、`setup.cfg`、`package.json`、`Makefile`、`CMakeLists.txt`、Gradleの設定などのテスト実行・ビルド設定、およびrecipeのcheckの`argv`が名指しするファイル（`./check`や`--config=PATH`、拡張子のないスクリプト、空白を含むパスの形を含む）です。checkは`/workspace`からargvを実行するため、`python3`のようなコマンド語も同名のリポジトリパスとして扱います（その名前のパスを変更した場合にだけ効きます）。
 この分類より前に保存された`low`・`medium`のrisk reportが該当ファイルを含む場合は無効として扱い、previewへ進めません。
 実装者がテストを無効化して`verify`を通す経路を、独立review 2件と運用者のrollback承認なしでは通れないようにするためです。
 正当なテスト追加・修正でも同じ承認が必要です。
@@ -33,6 +33,7 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 ## 受け入れ確認と影響範囲
 
 `low`以外では、recipeの`category: "acceptance"` checkに`regression_paths`を指定します。
+`fixtures/expected.txt`のような検証用のテキストファイルも、文書としては除外せず回帰checkの対象パスに含めます。
 変更された実行対象と、影響する実行可能な依存ファイルをすべて覆います。
 静的なPythonだけのプロジェクトではbase側と候補側からたどった依存ファイルを対象にします。
 別言語のソースや動的importがある場合は、固定済み解析に含まれる文書以外のファイルすべてを対象にします。

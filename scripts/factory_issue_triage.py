@@ -211,6 +211,14 @@ def main(argv: list[str] | None = None) -> int:
             issue = state.get("issue")
             if not isinstance(issue, dict):
                 raise issue_intake.IssueIntakeError("run has no pinned issue")
+            # Same human gate as `factory issue-release`: the operator confirms
+            # on the controlling terminal, never through piped standard input.
+            from factory import cli as factory_cli
+
+            factory_cli.confirm_on_terminal(
+                f"release issue HOLD {args.decision_id} for run {args.run}",
+                f"actor: {args.actor}\nbasis: {args.basis}",
+            )
             result = intake_store.release_hold(
                 args.run,
                 state["issue_sha256"],

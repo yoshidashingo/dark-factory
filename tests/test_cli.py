@@ -1595,3 +1595,38 @@ class HumanGateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         release.assert_not_called()
         self.assertIn("HumanConfirmationError", stderr)
+
+    def test_standalone_release_hold_script_uses_the_same_human_gate(self):
+        import importlib.util
+
+        script = Path(__file__).resolve().parents[1] / "scripts" / "factory_issue_triage.py"
+        spec = importlib.util.spec_from_file_location("factory_issue_triage_gate_test", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        argv = [
+            "release-hold", "--repo", str(self.root), "--run", "a" * 32,
+            "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked",
+        ]
+        state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}
+
+        # Without a person at an interactive terminal nothing is released.
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "release_hold"
+        ) as release, patch.object(cli.os, "isatty", return_value=False), contextlib.redirect_stdout(
+            io.StringIO()
+        ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(argv), 1)
+        release.assert_not_called()
+
+        confirmations = []
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "release_hold", return_value={"release_id": "r" * 32}
+        ) as release, patch.object(
+            cli, "confirm_on_terminal", lambda action, details=None: confirmations.append((action, details))
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(module.main(argv), 0)
+        release.assert_called_once()
+        self.assertEqual(
+            confirmations,
+            [(f"release issue HOLD {'d' * 32} for run {'a' * 32}", "actor: OPERATOR\nbasis: checked")],
+        )

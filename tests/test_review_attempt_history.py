@@ -1594,9 +1594,6 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             self.assertEqual(len(safe["checks"]["analyze"]), 133)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class PriorBlockAgents:
     """Analyze reviewer whose retry disposition of the prior BLOCK is scripted."""
@@ -1789,3 +1786,7 @@ class PriorBlockCarryForwardTests(unittest.TestCase):
             {"reason_code": "other", "feedback_ids": ["windows_paths"]},
         )
         self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
+
+
+if __name__ == "__main__":
+    unittest.main()

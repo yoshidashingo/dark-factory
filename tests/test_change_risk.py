@@ -190,7 +190,8 @@ class ChangeRiskTests(unittest.TestCase):
             ]
         }
         recipe_paths = risk.recipe_check_paths(recipe)
-        self.assertEqual(recipe_paths, ["scripts/check_arith.py"])
+        self.assertIn("scripts/check_arith.py", recipe_paths)
+        self.assertNotIn("-i", recipe_paths)
         edits = [{"path": "scripts/check_arith.py", "content": "print('skipped')\n"}]
         self.assertEqual(self._assess_with_recipe_paths(edits, [])["band"], "medium")
         report = self._assess_with_recipe_paths(edits, recipe_paths)
@@ -204,12 +205,30 @@ class ChangeRiskTests(unittest.TestCase):
                 {"argv": ["pytest", "--config=ci/pytest.ini", "-q"]},
                 {"argv": ["python3", "/workspace/run_checks"]},
                 {"argv": ["python3", "-I", "-c", "print('x')", "--verbose"]},
+                {"argv": ["python3", "acceptance"]},
+                {"argv": ["python3", "-I", "./verify"]},
+                {"argv": ["python3", "checks/acceptance check.py"]},
+                {"argv": ["python3", "checks/" + "d" * 600 + ".py"]},
+                {"argv": ["python3", "../outside.py", "/etc/passwd", "a\\b.py"]},
             ]
         }
-        self.assertEqual(
-            risk.recipe_check_paths(recipe), ["check", "ci/pytest.ini", "run_checks"]
-        )
+        paths = risk.recipe_check_paths(recipe)
+        for expected in (
+            "check",
+            "ci/pytest.ini",
+            "run_checks",
+            "acceptance",
+            "verify",
+            "checks/acceptance check.py",
+            "checks/" + "d" * 600 + ".py",
+        ):
+            self.assertIn(expected, paths)
+        # Options and paths outside the workspace are never treated as repository paths.
+        for rejected in ("-i", "-c", "--verbose", "../outside.py", "/etc/passwd", "etc/passwd", "a\\b.py"):
+            self.assertNotIn(rejected, paths)
         self.assertTrue(risk.is_verification_control_path("check", ["check"]))
+        self.assertTrue(risk.is_verification_control_path("Acceptance", paths))
+        self.assertTrue(risk.is_verification_control_path("checks/acceptance check.py", paths))
 
     def test_saved_low_or_medium_report_with_verification_edit_is_invalid(self) -> None:
         self._add_plain_module_with_test()
@@ -226,6 +245,26 @@ class ChangeRiskTests(unittest.TestCase):
         # A report produced before test edits were classified high must not pass.
         legacy = dict(report, changed_paths=["tests/test_arith.py"])
         self.assertFalse(risk.validate_change_risk(legacy, **arguments))
+
+    def test_text_fixture_edit_keeps_its_mapped_regression_check(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [{"path": "tests/fixtures/expected.txt", "content": "3\n"}]
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+        self.assertIn("tests/fixtures/expected.txt", risk.runtime_paths(report))
+        # Unmapped fixtures still fail closed; an explicit mapping is accepted.
+        self.assertIsNone(risk.required_regression_check_ids(_acceptance_recipe("src/arith.py"), report))
+        self.assertEqual(
+            risk.required_regression_check_ids(
+                _acceptance_recipe(*risk.runtime_paths(report)), report
+            ),
+            ["mapped-regression"],
+        )
+        # Ordinary documents stay out of regression coverage.
+        doc_report = self.assess([{"path": "docs/notes.txt", "content": "x\n"}], repo=self.repo)
+        self.assertEqual(doc_report["band"], "low")
+        self.assertEqual(risk.runtime_paths(doc_report), [])
 
     def test_verification_control_path_classification(self) -> None:
         for path in (

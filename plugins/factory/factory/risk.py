@@ -143,7 +143,6 @@ _RECIPE_WORKSPACE_PREFIX = "/workspace/"
 def _recipe_token_path(token: str) -> str | None:
     """Return the repository-relative path a recipe argv token names, if any."""
     candidate = token
-    explicit = False
     if candidate.startswith("-"):
         # Option-embedded paths such as --config=pytest.ini or -c=setup.cfg.
         _option, separator, value = candidate.partition("=")
@@ -152,22 +151,19 @@ def _recipe_token_path(token: str) -> str | None:
         candidate = value
     if candidate.startswith(_RECIPE_WORKSPACE_PREFIX):
         candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
-        explicit = True
-    elif candidate.startswith("./"):
+    while candidate.startswith("./"):
         candidate = candidate[2:]
-        explicit = True
     candidate = candidate.rstrip("/")
     if (
         not candidate
         or candidate.startswith(("-", "/"))
-        or any(character.isspace() for character in candidate)
         or not sources._safe_relative_path(candidate)
     ):
         return None
-    # A bare word such as ``python3`` is a command, not a path, unless the token
-    # anchored it to the workspace (``./check``) or it has a path shape.
-    if not explicit and "/" not in candidate and "." not in candidate:
-        return None
+    # Checks run their argv from /workspace, so any token may name a repository
+    # file: extensionless scripts (``acceptance``), paths with spaces and long
+    # paths included.  Command words such as ``python3`` are kept too; they only
+    # matter if the change edits a repository path of that name.
     return unicodedata.normalize("NFC", candidate).casefold()
 
 
@@ -178,7 +174,7 @@ def recipe_check_paths(recipe: Any) -> list[str]:
     for check in checks if isinstance(checks, list) else []:
         argv = check.get("argv") if isinstance(check, dict) else None
         for token in argv if isinstance(argv, list) else []:
-            if not isinstance(token, str) or not token or len(token) > 512:
+            if not isinstance(token, str) or not token:
                 continue
             path = _recipe_token_path(token)
             if path is not None:
@@ -488,14 +484,19 @@ def regression_evidence_matches(
 
 
 def runtime_paths(report: dict[str, Any]) -> list[str]:
-    """Return changed paths plus every pinned non-document dependent."""
+    """Return changed paths plus every pinned non-document dependent.
+
+    Verification-control files (for example ``fixtures/expected.txt``) stay in
+    the set even when their suffix looks like a document, so the regression
+    checks mapped to them are still required after the change is rated high.
+    """
     changed = report.get("changed_paths", [])
     affected = report.get("affected_paths", [])
     return sorted(
         {
             path
             for path in changed
-            if not _is_inert_document(path)
+            if not _is_inert_document(path) or is_verification_control_path(path)
         }
         | {
             path
