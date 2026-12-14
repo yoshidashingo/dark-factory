@@ -377,10 +377,14 @@ class ChangeRiskTests(unittest.TestCase):
                 {"argv": ["python3", "-m", "pytest", "-cacceptance.ini"]},
                 {"argv": ["pytest", "-qcci/pytest.cfg"]},
                 {"argv": ["pytest", "-c../outside.ini", "-c/etc/passwd"]},
+                {"argv": ["python3", "ci.py", "-csettings=ci.ini", "-c=setup.cfg"]},
             ]
         }
         paths = risk.recipe_check_paths(recipe)
         self.assertIn("acceptance.ini", paths)
+        # An attached value keeps its own ``=``; ``-c=VALUE`` still names VALUE.
+        self.assertIn("settings=ci.ini", paths)
+        self.assertIn("setup.cfg", paths)
         self.assertIn("ci/pytest.cfg", paths)
         for rejected in ("../outside.ini", "outside.ini", "etc/passwd", "/etc/passwd"):
             self.assertNotIn(rejected, paths)

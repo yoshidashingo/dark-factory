@@ -219,7 +219,9 @@ def _attached_short_option_paths(token: str) -> list[str]:
     follows a run of option letters is a candidate value.  Over-inclusion only
     fails closed: a listed path matters only when a change edits it.
     """
-    if not token.startswith("-") or token.startswith("--") or "=" in token:
+    # An attached value may itself contain ``=`` (``-csettings=ci.ini`` names
+    # ``settings=ci.ini``); the ``-c=VALUE`` form is handled by _recipe_token_path.
+    if not token.startswith("-") or token.startswith("--"):
         return []
     paths: list[str] = []
     for index in range(2, len(token)):
