@@ -137,6 +137,23 @@ runの状態確認だけを行う場合は次を使います。再開や承認�
 python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
 ```
 
+## runの途中で使う依頼
+
+`factory:start` と `factory:issue` で始めたrunには、途中で次のプラグイン依頼も使えます。
+どの依頼もrunのゲートを迂回せず、止まった場合は理由と次の対応を報告します。
+
+- `factory:status` run `RUN_ID` の状態、止まっているゲート、次の対応を確認してください。
+- `factory:stage` run `RUN_ID` の `spec` 工程だけを実行してください。
+- `factory:graph` run `RUN_ID` のソースグラフから `checkout` に関係するファイルと根拠を探してください。
+- `factory:serve` run `RUN_ID` の検証済みプレビューをローカルで開いてください。
+
+`status` は読み取り専用で、再開や承認は行いません。成果物の本文やIssue本文は表示しません。
+`stage` は工程を1つだけ実行し、工程の順序と独立レビューはCLIが強制します。
+前回の試行が `BLOCK` だった工程を成果物を変えて再実行する場合は、`--retry-reason` に理由コードを指定します。
+`graph` はコミット済みのファイルだけを根拠として返します。レビュー済みのグラフはJSONで出力することもできます。
+`serve` は承認済みのレシピが必要で、ループバックアドレスだけで読み取り専用のプレビューを起動します。
+CLIで実行する場合の例は[実行環境の制御](docs/runtime-controls.md)を参照してください。
+
 ## 開発の流れ
 
 ```mermaid
