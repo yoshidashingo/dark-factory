@@ -153,12 +153,19 @@ def _recipe_token_path(token: str) -> str | None:
         candidate = candidate[len(_RECIPE_WORKSPACE_PREFIX):]
     elif candidate.startswith("/"):
         return None
-    # Execution resolves redundant separators and ``.`` components
-    # (``custom//verify.py``, ``custom/./verify.py``), so match the same file.
-    # Parent traversal is never a repository path.
-    components = [part for part in candidate.split("/") if part not in {"", "."}]
-    if ".." in components:
-        return None
+    # Execution resolves redundant separators, ``.`` and ``..`` components
+    # (``custom//verify.py``, ``custom/./verify.py``, ``custom/../verify.py``),
+    # so match the same file.  A path that climbs above /workspace is rejected.
+    components: list[str] = []
+    for part in candidate.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            if not components:
+                return None
+            components.pop()
+            continue
+        components.append(part)
     candidate = "/".join(components)
     if (
         not candidate
