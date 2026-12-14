@@ -1531,6 +1531,25 @@ class HumanGateTests(unittest.TestCase):
             self.assertEqual(cli._open_terminal(), (41, 42))
         self.assertEqual(opened, ["CONIN$", "CONOUT$"])
 
+    def test_windows_shows_non_ascii_content_through_the_unicode_console_api(self):
+        text = "回答: ロールバック\n"
+        shown = []
+        written = []
+        with patch.object(cli.os, "name", "nt"), patch.object(
+            cli, "_windows_console_writer", lambda descriptor: (lambda value: shown.append(value) or True)
+        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(data)):
+            cli._write_terminal(42, text)
+        self.assertEqual(shown, [text])
+        self.assertEqual(written, [])
+
+        # Without the console API the content is shown as unambiguous escapes, never as mojibake.
+        with patch.object(cli.os, "name", "nt"), patch.object(
+            cli, "_windows_console_writer", lambda descriptor: None
+        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(data)):
+            cli._write_terminal(42, text)
+        self.assertEqual(written, [text.encode("ascii", "backslashreplace")])
+        self.assertTrue(written[0].isascii())
+
     def test_codes_are_not_predictable(self):
         self.assertGreater(len({cli._new_code() for _ in range(50)}), 45)
 

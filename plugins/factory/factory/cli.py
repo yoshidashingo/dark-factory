@@ -295,6 +295,47 @@ def _open_terminal() -> tuple[int, int]:
     return descriptor, descriptor
 
 
+def _windows_console_writer(descriptor: int) -> Callable[[str], bool] | None:
+    """Return a WriteConsoleW-based writer for a Windows console descriptor."""
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = msvcrt.get_osfhandle(descriptor)
+        write_console = ctypes.windll.kernel32.WriteConsoleW
+    except (ImportError, AttributeError, OSError):
+        return None
+
+    def write(text: str) -> bool:
+        written = wintypes.DWORD()
+        remaining = text
+        while remaining:
+            chunk = remaining[:4096]
+            if not write_console(handle, chunk, len(chunk), ctypes.byref(written), None):
+                return False
+            remaining = remaining[len(chunk):]
+        return True
+
+    return write
+
+
+def _write_terminal(descriptor: int, text: str) -> None:
+    """Write prompt text so the person sees exactly what is being confirmed.
+
+    On Windows a byte write uses the console output code page, which can garble
+    non-ASCII answers or rollback plans.  Use the console's Unicode API there,
+    and if it is unavailable show non-ASCII characters as escapes instead.
+    """
+    if os.name == "nt":
+        writer = _windows_console_writer(descriptor)
+        if writer is not None and writer(text):
+            return
+        os.write(descriptor, text.encode("ascii", "backslashreplace"))
+        return
+    os.write(descriptor, text.encode("utf-8", "replace"))
+
+
 def confirm_on_terminal(action: str, details: str | None = None) -> None:
     """Show the action and its exact content on the terminal and require a one-time code.
 
@@ -323,7 +364,7 @@ def confirm_on_terminal(action: str, details: str | None = None) -> None:
             prompt += "----- content to confirm -----\n" + _terminal_safe(details)
             prompt += "\n----- end of content -----\n"
         prompt += f"Type {code} to confirm, or press Enter to cancel: "
-        os.write(writer, prompt.encode("utf-8", "replace"))
+        _write_terminal(writer, prompt)
         reply = _read_line(reader)
         os.write(writer, b"\n")
     except HumanConfirmationError:

@@ -281,6 +281,21 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(risk.required_regression_check_ids(recipe, report), ["mapped-regression"])
         self.assertIsNone(risk.required_regression_check_ids(_acceptance_recipe("src/arith.py"), report))
 
+    def test_saved_medium_report_for_recipe_named_check_fails_closed(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("custom-ci.py")
+        recipe["checks"][0]["argv"] = ["python3", "-I", "custom-ci.py"]
+        edits = [{"path": "custom-ci.py", "content": "print('skipped')\n"}]
+        # A report assessed without the recipe context stays medium ...
+        legacy = self._assess_with_recipe_paths(edits, [])
+        self.assertEqual(legacy["band"], "medium")
+        # ... but the pinned recipe names that file, so no regression set is derived.
+        self.assertIsNone(risk.required_regression_check_ids(recipe, legacy))
+        # A fresh assessment with the recipe is high and keeps its mapped check.
+        fresh = self._assess_with_recipe_paths(edits, risk.recipe_check_paths(recipe))
+        self.assertEqual(fresh["band"], "high")
+        self.assertEqual(risk.required_regression_check_ids(recipe, fresh), ["mapped-regression"])
+
     def test_verification_control_path_classification(self) -> None:
         for path in (
             "settings.gradle",

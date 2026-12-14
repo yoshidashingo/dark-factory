@@ -540,7 +540,17 @@ def required_regression_check_ids(
         return None
     if report["band"] == "unknown":
         return None
-    paths = runtime_paths(report, recipe_check_paths(recipe))
+    recipe_paths = recipe_check_paths(recipe)
+    # A low or medium report that edits a file the pinned recipe's checks name
+    # was produced without that recipe context (for example, before such edits
+    # were rated high).  Fail closed so it cannot skip the high-risk approvals.
+    changed = report.get("changed_paths")
+    if report["band"] in {"low", "medium"} and (
+        not isinstance(changed, list)
+        or any(is_verification_control_path(path, recipe_paths) for path in changed)
+    ):
+        return None
+    paths = runtime_paths(report, recipe_paths)
     if report["band"] == "low":
         return [] if not paths else None
     if not paths:
