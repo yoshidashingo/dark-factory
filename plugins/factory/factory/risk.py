@@ -149,28 +149,27 @@ def _recipe_token_path(token: str) -> str | None:
         if not separator:
             return None
         candidate = value
-    # Execution resolves redundant separators, ``.`` and ``..`` components
-    # (``custom//verify.py``, ``custom/./verify.py``, ``custom/../verify.py``,
-    # ``/./workspace/verify.py``), so match the same file.  Absolute paths are
-    # normalized first and kept only when the result lies inside /workspace;
-    # a relative path that climbs above /workspace is rejected.
-    absolute = candidate.startswith("/")
+    # Checks run their argv with /workspace as the working directory, so a
+    # relative token is resolved against it.  Execution resolves redundant
+    # separators, ``.`` and ``..`` components (``custom//verify.py``,
+    # ``custom/../verify.py``, ``/./workspace/verify.py`` and the out-and-back
+    # ``../workspace/verify.py``), so normalize the absolute path the same way
+    # and keep it only when the result lies inside /workspace.
+    if not candidate.startswith("/"):
+        candidate = _RECIPE_WORKSPACE_PREFIX + candidate
     components: list[str] = []
     for part in candidate.split("/"):
         if part in {"", "."}:
             continue
         if part == "..":
+            # ``/..`` is ``/`` on POSIX.
             if components:
                 components.pop()
-            elif not absolute:
-                return None
-            # ``/..`` is ``/`` on POSIX.
             continue
         components.append(part)
-    if absolute:
-        if components[:1] != [_RECIPE_WORKSPACE_PREFIX.strip("/")]:
-            return None
-        components = components[1:]
+    if components[:1] != [_RECIPE_WORKSPACE_PREFIX.strip("/")]:
+        return None
+    components = components[1:]
     candidate = "/".join(components)
     if (
         not candidate

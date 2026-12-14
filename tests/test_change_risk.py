@@ -215,6 +215,8 @@ class ChangeRiskTests(unittest.TestCase):
                 {"argv": ["python3", "/./workspace/scripts/check_arith.py", "//workspace/x/../dots.py"]},
                 {"argv": ["python3", "/../workspace/up.py", "/tmp/../workspace/back.py"]},
                 {"argv": ["python3", "/workspace/../etc/shadow", "/workspace/..", "/workspacex/y.py"]},
+                {"argv": ["python3", "../workspace/out-and-back.py", "x/../../workspace/lib/alias.py"]},
+                {"argv": ["python3", "../../workspace/deep.py", "../workspacex/z.py", "../etc/hosts"]},
             ]
         }
         paths = risk.recipe_check_paths(recipe)
@@ -234,6 +236,10 @@ class ChangeRiskTests(unittest.TestCase):
             "dots.py",
             "up.py",
             "back.py",
+            # Relative paths are resolved against /workspace before the same test.
+            "out-and-back.py",
+            "lib/alias.py",
+            "deep.py",
         ):
             self.assertIn(expected, paths)
         # Parent components that stay inside /workspace resolve to the executed file.
@@ -245,6 +251,7 @@ class ChangeRiskTests(unittest.TestCase):
         for rejected in (
             "-i", "-c", "--verbose", "../outside.py", "/etc/passwd", "etc/passwd", "a\\b.py",
             "etc/shadow", "workspace", "y.py", "workspacex/y.py",
+            "z.py", "workspacex/z.py", "etc/hosts", "hosts",
         ):
             self.assertNotIn(rejected, paths)
         self.assertTrue(risk.is_verification_control_path("check", ["check"]))
