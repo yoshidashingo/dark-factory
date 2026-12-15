@@ -400,7 +400,8 @@ class RiskApprovalTests(unittest.TestCase):
                 self.assertLessEqual(len(gate["next_action"]), 1_024)
                 self.assertNotIn("question", gate["next_action"].casefold())
                 if expected_reason == "change_risk_approval_required":
-                    self.assertIn("explicitly authorizes", gate["next_action"])
+                    self.assertIn("human gate", gate["next_action"])
+                    self.assertIn("interactive terminal", gate["next_action"])
                     self.assertIn(f"--run {run_id}", gate["next_action"])
                     self.assertIn("--rollback-plan -", gate["next_action"])
                 if expected_reason == "change_risk_coverage_unresolved":

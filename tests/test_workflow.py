@@ -17,7 +17,7 @@ from factory import agents as agent_module
 from factory import cli, workflow
 from factory import self_host
 from factory import runtime_profile
-from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, CodexAgents
+from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
 from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -26,6 +26,27 @@ from factory.workflow import Factory, WorkflowError
 
 _IMAGE_ID = "sha256:" + "a" * 64
 
+
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
 
 def recipe(*, include_red_team=True):
     checks = [
@@ -177,6 +198,8 @@ class FixtureAgents:
                 }
                 if "repair_findings" in schema.get("properties", {}):
                     response["repair_findings"] = []
+                if "prior_block_resolution" in schema.get("properties", {}):
+                    response["prior_block_resolution"] = _prior_block_resolution(data, "BLOCK")
                 return (
                     response,
                     metadata,
@@ -189,6 +212,8 @@ class FixtureAgents:
             }
             if "repair_findings" in schema.get("properties", {}):
                 response["repair_findings"] = []
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, "PASS")
             return (
                 response,
                 metadata,
@@ -2146,6 +2171,83 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(
                     state["reviews"]["graph"]["graph_recheck"]["reviewer_session_sha256"],
                     hashlib.sha256(calls[-1]["session_id"].encode("utf-8")).hexdigest(),
+                )
+
+    def test_graph_recheck_with_rejected_prior_block_resolution_excludes_its_session(self):
+        resolved = {
+            "reason_code": "other",
+            "disposition": "resolved",
+            "evidence": "The current artifact resolves the earlier graph concern.",
+            "feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision now matches the approved analysis.",
+                }
+            ],
+        }
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["A registered graph concern requires an independent check."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+            "prior_block_resolution": resolved,
+        }
+        cleared = {
+            "verdict": "PASS",
+            "evidence": ["The fresh reviewer verifies the graph revision."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision matches the approved analysis.",
+                }
+            ],
+        }
+        unresolved_prior = copy.deepcopy(cleared)
+        unresolved_prior["prior_block_resolution"] = {
+            **resolved,
+            "disposition": "unresolved",
+            "feedback": [{**resolved["feedback"][0], "disposition": "unresolved"}],
+        }
+        wire_error = AgentWireResponseContractError(
+            "Codex response was not valid JSON",
+            session_sha256=hashlib.sha256(b"synthetic-wire-recheck").hexdigest(),
+        )
+        cases = (
+            ("rejected_resolution", (unresolved_prior, "synthetic-rejected-recheck"),
+             hashlib.sha256(b"synthetic-rejected-recheck").hexdigest()),
+            ("wire_failure", wire_error, wire_error.session_sha256),
+        )
+        obligation = {"reason_code": "other", "feedback_ids": ["graph_revision"]}
+        for name, failing_recheck, failed_hash in cases:
+            with self.subTest(case=name):
+                factory, agents, run_id = self._synthetic_graph_run(
+                    [(initial, "synthetic-initial-retry"), failing_recheck]
+                )
+                # A graph retry carries the earlier BLOCK as an obligation, so its
+                # recheck uses the wrapped prior-block schema.
+                with patch(
+                    "factory.workflow._prior_block_obligation",
+                    return_value=copy.deepcopy(obligation),
+                ), self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                calls = [
+                    call for call in agents.calls
+                    if call["stage"] == "graph" and call["role"] == "reviewer"
+                ]
+                self.assertEqual(len(calls), 2)
+                self.assertIn(
+                    "prior_block_resolution", calls[-1]["schema"]["properties"]
+                )
+                pending = state["stages"]["graph"]["history"][-1]["graph_recheck_pending"]
+                self.assertIn(failed_hash, pending["excluded_session_sha256"])
+                self.assertIn(
+                    hashlib.sha256(b"synthetic-initial-retry").hexdigest(),
+                    pending["excluded_session_sha256"],
                 )
 
     def test_real_codex_adapter_wire_failures_persist_hashes_and_reject_reuse(self):

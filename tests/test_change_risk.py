@@ -111,6 +111,324 @@ class ChangeRiskTests(unittest.TestCase):
             business_rule_bundle=business_rule_bundle,
         )
 
+    def _add_plain_module_with_test(self) -> None:
+        self.write("src/arith.py", "def add(left, right):\n    return left + right\n")
+        self.write(
+            "tests/test_arith.py",
+            "from src.arith import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+        )
+        self.write("scripts/check_arith.py", "from src.arith import add\nassert add(2, 2) == 4\n")
+        self.git("add", "--", "src/arith.py", "tests/test_arith.py", "scripts/check_arith.py")
+        self.git("commit", "-m", "add plain module and its checks")
+        self.refresh()
+
+    def _assess_with_recipe_paths(self, edits: list[dict], recipe_paths: list[str]) -> dict:
+        return risk.assess_change_risk(
+            self.graph,
+            self.analysis,
+            edits,
+            repo=self.repo,
+            base_revision=self.revision,
+            graph_digest=_digest(self.graph),
+            edit_digest=_digest(edits),
+            recipe_digest=self.recipe_digest,
+            recipe_paths=recipe_paths,
+        )
+
+    def test_plain_runtime_change_without_verification_paths_stays_medium(self) -> None:
+        self._add_plain_module_with_test()
+        report = self.assess(
+            [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}],
+            repo=self.repo,
+        )
+        self.assertEqual(report["band"], "medium")
+        self.assertNotIn("verification_control_signal", report["reasons"])
+
+    def test_weakening_a_test_file_requires_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [
+            {
+                "path": "tests/test_arith.py",
+                "content": (
+                    "import pytest\n\npytestmark = pytest.mark.skip\n\n\n"
+                    "def test_add():\n    assert False\n"
+                ),
+            }
+        ]
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+        self.assertTrue(
+            risk.validate_change_risk(
+                report,
+                base_revision=self.revision,
+                graph_digest=_digest(self.graph),
+                edit_digest=_digest(edits),
+                recipe_digest=self.recipe_digest,
+                changed_paths=["tests/test_arith.py"],
+            )
+        )
+
+    def test_test_runner_configuration_requires_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        for path, content in (
+            ("conftest.py", "def pytest_collection_modifyitems(items):\n    items.clear()\n"),
+            ("pytest.ini", "[pytest]\naddopts = --collect-only\n"),
+            ("Makefile", "test:\n\ttrue\n"),
+        ):
+            with self.subTest(path=path):
+                report = self.assess([{"path": path, "content": content}], repo=self.repo)
+                self.assertEqual(report["band"], "high")
+                self.assertIn("verification_control_signal", report["reasons"])
+
+    def test_paths_named_by_recipe_checks_require_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = {
+            "checks": [
+                {"argv": ["python3", "-I", "/workspace/scripts/check_arith.py"]},
+                {"argv": ["python3", "-I", "-c", "import sys; print(sys.argv)"]},
+            ]
+        }
+        recipe_paths = risk.recipe_check_paths(recipe)
+        self.assertIn("scripts/check_arith.py", recipe_paths)
+        self.assertNotIn("-i", recipe_paths)
+        edits = [{"path": "scripts/check_arith.py", "content": "print('skipped')\n"}]
+        self.assertEqual(self._assess_with_recipe_paths(edits, [])["band"], "medium")
+        report = self._assess_with_recipe_paths(edits, recipe_paths)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+
+    def test_recipe_check_paths_keep_anchored_commands_and_option_values(self) -> None:
+        recipe = {
+            "checks": [
+                {"argv": ["sh", "./check"]},
+                {"argv": ["pytest", "--config=ci/pytest.ini", "-q"]},
+                {"argv": ["python3", "/workspace/run_checks"]},
+                {"argv": ["python3", "-I", "-c", "print('x')", "--verbose"]},
+                {"argv": ["python3", "acceptance"]},
+                {"argv": ["python3", "-I", "./verify"]},
+                {"argv": ["python3", "checks/acceptance check.py"]},
+                {"argv": ["python3", "checks/" + "d" * 600 + ".py"]},
+                {"argv": ["python3", "../outside.py", "/etc/passwd", "a\\b.py", "x/../../escape.py"]},
+                {"argv": ["python3", "custom/../acceptance.py", "/workspace/a/../b/run.py"]},
+                {"argv": ["python3", "custom//verify.py", "lib/./check.py", "/workspace//tools/run.sh"]},
+                {"argv": ["python3", "/./workspace/scripts/check_arith.py", "//workspace/x/../dots.py"]},
+                {"argv": ["python3", "/../workspace/up.py", "/tmp/../workspace/back.py"]},
+                {"argv": ["python3", "/workspace/../etc/shadow", "/workspace/..", "/workspacex/y.py"]},
+                {"argv": ["python3", "../workspace/out-and-back.py", "x/../../workspace/lib/alias.py"]},
+                {"argv": ["python3", "../../workspace/deep.py", "../workspacex/z.py", "../etc/hosts"]},
+            ]
+        }
+        paths = risk.recipe_check_paths(recipe)
+        for expected in (
+            "check",
+            "ci/pytest.ini",
+            "run_checks",
+            "acceptance",
+            "verify",
+            "checks/acceptance check.py",
+            "checks/" + "d" * 600 + ".py",
+            "custom/verify.py",
+            "lib/check.py",
+            "tools/run.sh",
+            # Absolute paths are normalized before the /workspace prefix test.
+            "scripts/check_arith.py",
+            "dots.py",
+            "up.py",
+            "back.py",
+            # Relative paths are resolved against /workspace before the same test.
+            "out-and-back.py",
+            "lib/alias.py",
+            "deep.py",
+        ):
+            self.assertIn(expected, paths)
+        # Parent components that stay inside /workspace resolve to the executed file.
+        self.assertIn("acceptance.py", paths)
+        self.assertIn("b/run.py", paths)
+        for escaped in ("escape.py", "outside.py", "../outside.py", "x/../../escape.py"):
+            self.assertNotIn(escaped, paths)
+        # Options and paths outside the workspace are never treated as repository paths.
+        for rejected in (
+            "-i", "-c", "--verbose", "../outside.py", "/etc/passwd", "etc/passwd", "a\\b.py",
+            "etc/shadow", "workspace", "y.py", "workspacex/y.py",
+            "z.py", "workspacex/z.py", "etc/hosts", "hosts",
+        ):
+            self.assertNotIn(rejected, paths)
+        self.assertTrue(risk.is_verification_control_path("check", ["check"]))
+        self.assertTrue(risk.is_verification_control_path("Acceptance", paths))
+        self.assertTrue(risk.is_verification_control_path("checks/acceptance check.py", paths))
+
+    def test_saved_low_or_medium_report_with_verification_edit_is_invalid(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "medium")
+        arguments = {
+            "base_revision": self.revision,
+            "graph_digest": _digest(self.graph),
+            "edit_digest": _digest(edits),
+            "recipe_digest": self.recipe_digest,
+        }
+        self.assertTrue(risk.validate_change_risk(report, **arguments))
+        # A report produced before test edits were classified high must not pass.
+        legacy = dict(report, changed_paths=["tests/test_arith.py"])
+        self.assertFalse(risk.validate_change_risk(legacy, **arguments))
+
+    def test_text_fixture_edit_keeps_its_mapped_regression_check(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [{"path": "tests/fixtures/expected.txt", "content": "3\n"}]
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+        self.assertIn("tests/fixtures/expected.txt", risk.runtime_paths(report))
+        # Unmapped fixtures still fail closed; an explicit mapping is accepted.
+        self.assertIsNone(risk.required_regression_check_ids(_acceptance_recipe("src/arith.py"), report))
+        self.assertEqual(
+            risk.required_regression_check_ids(
+                _acceptance_recipe(*risk.runtime_paths(report)), report
+            ),
+            ["mapped-regression"],
+        )
+        # Ordinary documents stay out of regression coverage.
+        doc_report = self.assess([{"path": "docs/notes.txt", "content": "x\n"}], repo=self.repo)
+        self.assertEqual(doc_report["band"], "low")
+        self.assertEqual(risk.runtime_paths(doc_report), [])
+
+    def test_recipe_named_text_file_keeps_its_mapped_regression_check(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("data/expected.txt")
+        recipe["checks"][0]["argv"] = ["python3", "-I", "scripts/compare.py", "data/expected.txt"]
+        recipe_paths = risk.recipe_check_paths(recipe)
+        edits = [{"path": "data/expected.txt", "content": "3\n"}]
+        report = self._assess_with_recipe_paths(edits, recipe_paths)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("verification_control_signal", report["reasons"])
+        # Without the recipe the text file looks like a document; with it, it is required.
+        self.assertEqual(risk.runtime_paths(report), [])
+        self.assertIn("data/expected.txt", risk.runtime_paths(report, recipe_paths))
+        self.assertEqual(risk.required_regression_check_ids(recipe, report), ["mapped-regression"])
+        self.assertIsNone(risk.required_regression_check_ids(_acceptance_recipe("src/arith.py"), report))
+
+    def test_saved_medium_report_for_recipe_named_check_fails_closed(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("custom-ci.py")
+        recipe["checks"][0]["argv"] = ["python3", "-I", "custom-ci.py"]
+        edits = [{"path": "custom-ci.py", "content": "print('skipped')\n"}]
+        # A report assessed without the recipe context stays medium ...
+        legacy = self._assess_with_recipe_paths(edits, [])
+        self.assertEqual(legacy["band"], "medium")
+        # ... but the pinned recipe names that file, so no regression set is derived.
+        self.assertIsNone(risk.required_regression_check_ids(recipe, legacy))
+        # A fresh assessment with the recipe is high and keeps its mapped check.
+        fresh = self._assess_with_recipe_paths(edits, risk.recipe_check_paths(recipe))
+        self.assertEqual(fresh["band"], "high")
+        self.assertEqual(risk.required_regression_check_ids(recipe, fresh), ["mapped-regression"])
+
+    def test_python_module_check_maps_to_the_executed_repository_files(self) -> None:
+        recipe = {
+            "checks": [
+                {"argv": ["python3", "-m", "acceptance"]},
+                {"argv": ["python3", "-I", "-m", "checks.smoke", "--fast"]},
+                {"argv": ["python3", "-Im", "verifier"]},
+                {"argv": ["python3", "-mregress"]},
+                {"argv": ["python3", "-m", "../escape", "-c", "-m"]},
+                {"argv": ["python3", "-m", "custom-ci"]},
+                {"argv": ["python3", "-m", "cüstom.run-all"]},
+                {"argv": ["python3", "-m", "..parent", "-m", "a..b"]},
+            ]
+        }
+        paths = risk.recipe_check_paths(recipe)
+        for expected in (
+            "acceptance.py",
+            "acceptance/__main__.py",
+            "acceptance/__init__.py",
+            "checks/smoke.py",
+            "checks/smoke/__main__.py",
+            "checks/__init__.py",
+            "checks/smoke/__init__.py",
+            "verifier.py",
+            "regress.py",
+            # Python runs hyphenated and non-ASCII module names as files too.
+            "custom-ci.py",
+            "cüstom/run-all.py",
+            "cüstom/__init__.py",
+        ):
+            self.assertIn(expected, paths)
+        for rejected in ("parent.py", "/parent.py", "a/b.py", "a//b.py"):
+            self.assertNotIn(rejected, paths)
+        self.assertNotIn("escape.py", paths)
+        self.assertNotIn("../escape.py", paths)
+
+    def test_saved_medium_report_for_python_module_check_fails_closed(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("acceptance.py")
+        recipe["checks"][0]["argv"] = ["python3", "-m", "acceptance"]
+        edits = [{"path": "acceptance.py", "content": "print('skipped')\n"}]
+        legacy = self._assess_with_recipe_paths(edits, [])
+        self.assertEqual(legacy["band"], "medium")
+        self.assertIsNone(risk.required_regression_check_ids(recipe, legacy))
+        fresh = self._assess_with_recipe_paths(edits, risk.recipe_check_paths(recipe))
+        self.assertEqual(fresh["band"], "high")
+        self.assertIn("verification_control_signal", fresh["reasons"])
+
+    def test_attached_short_option_values_are_recipe_paths(self) -> None:
+        recipe = {
+            "checks": [
+                {"argv": ["python3", "-m", "pytest", "-cacceptance.ini"]},
+                {"argv": ["pytest", "-qcci/pytest.cfg"]},
+                {"argv": ["pytest", "-c../outside.ini", "-c/etc/passwd"]},
+                {"argv": ["python3", "ci.py", "-csettings=ci.ini", "-c=setup.cfg"]},
+            ]
+        }
+        paths = risk.recipe_check_paths(recipe)
+        self.assertIn("acceptance.ini", paths)
+        # An attached value keeps its own ``=``; ``-c=VALUE`` still names VALUE.
+        self.assertIn("settings=ci.ini", paths)
+        self.assertIn("setup.cfg", paths)
+        self.assertIn("ci/pytest.cfg", paths)
+        for rejected in ("../outside.ini", "outside.ini", "etc/passwd", "/etc/passwd"):
+            self.assertNotIn(rejected, paths)
+
+    def test_saved_medium_report_for_attached_config_option_fails_closed(self) -> None:
+        self._add_plain_module_with_test()
+        recipe = _acceptance_recipe("acceptance.ini")
+        recipe["checks"][0]["argv"] = ["python3", "-m", "pytest", "-cacceptance.ini"]
+        edits = [{"path": "acceptance.ini", "content": "[pytest]\naddopts = -k nothing\n"}]
+        legacy = self._assess_with_recipe_paths(edits, [])
+        self.assertIsNone(risk.required_regression_check_ids(recipe, legacy))
+        fresh = self._assess_with_recipe_paths(edits, risk.recipe_check_paths(recipe))
+        self.assertEqual(fresh["band"], "high")
+        self.assertIn("verification_control_signal", fresh["reasons"])
+
+    def test_verification_control_path_classification(self) -> None:
+        for path in (
+            "settings.gradle",
+            "gradle.properties",
+            "CMakeLists.txt",
+            "native/CMakeLists.txt",
+            "tests/test_arith.py",
+            "pkg/arith_test.go",
+            "web/arith.spec.ts",
+            "web/__tests__/arith.js",
+            "src/ArithTest.java",
+            "conftest.py",
+            "sub/pyproject.toml",
+            "jest.config.js",
+            "package.json",
+            # Vitest reads its ``test`` settings from the Vite config.
+            "vite.config.ts",
+            "web/vite.config.mjs",
+            "vitest.workspace.ts",
+            # unittest discovery's default pattern is test*.py.
+            "testArithmetic.py",
+            "pkg/tests_integration.py",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(risk.is_verification_control_path(path))
+        for path in ("src/arith.py", "src/Contest.java", "app/specification.py", "README.md", "src/invite.ts", "src/contest.py", "src/attest.py"):
+            with self.subTest(path=path):
+                self.assertFalse(risk.is_verification_control_path(path))
+
     def test_sensitive_change_uses_base_and_candidate_reverse_import_union(self) -> None:
         edits = [
             {

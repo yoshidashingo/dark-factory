@@ -16,10 +16,16 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 | --- | --- | --- |
 | `low` | 動作に影響しない文書だけの変更 | リスク専用の承認は不要。既存のstage gateは続く |
 | `medium` | 実行対象を含み、上限内の調査で未解決の欠落や高リスクの兆候が見つからない | 影響する全ファイルに対応付けた受け入れ確認が必要 |
-| `high` | 支払い、認証、DBに関する兆候、または型付き業務ルールなどを検出 | 影響範囲のcheck、`implement`の通常reviewを1件目に含む独立review合計2件のPASS、運用者のrollback承認がpreview前に必要 |
+| `high` | 支払い、認証、DBに関する兆候、型付き業務ルール、または検証を左右するファイルの変更などを検出 | 影響範囲のcheck、`implement`の通常reviewを1件目に含む独立review合計2件のPASS、運用者のrollback承認がpreview前に必要 |
 | `unknown` | 調査上限を超えた、またはgraphや解析範囲の欠落が残る | `high`と同じreview・rollback承認が必要。欠落は承認で免除できず、解消するまでpreviewできない |
 
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
+
+テストやcheckの結果を左右するファイルの変更は`verification_control_signal`として`high`に分類します。
+対象は、テスト用ディレクトリ（`tests/`、`__tests__/`、`spec/`、`fixtures/`など）配下のファイル、`test_*.py`や`*.test.ts`などのテストファイル、`conftest.py`、`pytest.ini`、`tox.ini`、`pyproject.toml`、`setup.cfg`、`package.json`、`Makefile`、`CMakeLists.txt`、Gradleの設定などのテスト実行・ビルド設定、およびrecipeのcheckの`argv`が名指しするファイル（`./check`や`--config=PATH`、`-cPATH`のような短いオプションに続けて書いた値、拡張子のないスクリプト、空白を含むパスの形を含む）、および`python3 -m mod`（`-Im mod`、`-mmod`を含む）が実行するモジュールのファイル（`mod.py`、`mod/__main__.py`、各パッケージの`__init__.py`）です。checkは`/workspace`からargvを実行するため、`python3`のようなコマンド語も同名のリポジトリパスとして扱います（その名前のパスを変更した場合にだけ効きます）。
+この分類より前に保存された`low`・`medium`のrisk reportが該当ファイルを含む場合は無効として扱い、previewへ進めません。
+実装者がテストを無効化して`verify`を通す経路を、独立review 2件と運用者のrollback承認なしでは通れないようにするためです。
+正当なテスト追加・修正でも同じ承認が必要です。
 `unknown`は欠落を隠さずに停止する状態です。
 `status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。
 `stop_gate.next_action`にも次の手順を示します。
@@ -27,6 +33,8 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 ## 受け入れ確認と影響範囲
 
 `low`以外では、recipeの`category: "acceptance"` checkに`regression_paths`を指定します。
+`fixtures/expected.txt`のような検証用のテキストファイルも、文書としては除外せず回帰checkの対象パスに含めます。
+保存済みの`low`/`medium`レポートが、固定されたrecipeのcheckが名指しするファイルを変更している場合は、回帰checkを導出せず失敗させます（recipeを考慮せずに評価された古いレポートで高リスクの承認を回避させないため）。
 変更された実行対象と、影響する実行可能な依存ファイルをすべて覆います。
 静的なPythonだけのプロジェクトではbase側と候補側からたどった依存ファイルを対象にします。
 別言語のソースや動的importがある場合は、固定済み解析に含まれる文書以外のファイルすべてを対象にします。
@@ -62,6 +70,9 @@ previewは対応check IDを固定します。
 両方がrisk reportを確認してPASSした後、運用者が具体的なrollback手順を標準入力から渡して承認します。
 承認とrollback planがそろうまでcandidate branchの作成へ進みません。
 rollback承認は、運用者が明示的に許可した後にだけ実行してください。
+`approval approve`は人による操作の確認として、運用者自身の対話端末（`/dev/tty`）に一度限りのコードを表示し、その入力を求めます。
+端末がない実行（モデル駆動のクライアントからの実行など）は拒否します。
+これはローカルな手続き上の制御で、認証ではありません。擬似端末を意図的に操作するプロセスは回避できるため、エージェントにこのcommandを実行させないでください。
 
 ```sh
 cat /private/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
