@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import clarification, cli
+from factory import clarification, cli, issue_intake
 from factory.sources import Repository
 from factory.state import StateError
 from factory.workflow import AgentError, Factory, WorkflowError, build_clarification_binding
@@ -767,6 +767,163 @@ class ClarificationCLITests(unittest.TestCase):
         self.assertEqual(saved.returncode, 0, saved.stderr)
         self.assertNotIn(answer, saved.stdout + saved.stderr)
         self.assertEqual(self.factories[-1].store.load(run_id)["clarification"]["status"], "answered")
+
+    def test_hold_release_selection_survives_clarification_pause_and_resume(self):
+        tail = "Acceptance: keep the final checkout confirmation visible."
+        body = (
+            "SELECTED_HEAD_MARKER\n"
+            + "p" * (issue_intake.MAX_ISSUE_CHARS + 256)
+            + "\nUNSELECTED_MIDDLE_MARKER\n"
+            + "m" * 512
+            + tail
+        )
+        self.issue_path.write_text(
+            json.dumps(
+                {
+                    "number": 9,
+                    "title": "Update the checkout heading",
+                    "body": body,
+                    "state": "OPEN",
+                    "url": "https://github.com/example/repo/issues/9",
+                    "repository": "example/repo",
+                }
+            ),
+            encoding="utf-8",
+        )
+        setup_factory = Factory(self.repo, self.agents, recipe=_recipe())
+        run_id = setup_factory.new_run()
+        setup_factory.run_stage(run_id, "analyze")
+        setup_factory.run_stage(run_id, "graph")
+        setup_factory.bind_issue(run_id, "example/repo#9", self.issue_path)
+        state = setup_factory.store.load(run_id)
+        held = setup_factory.triage_issue_intake(run_id, hold_truncated=True)
+        release = issue_intake.IssueIntakeStore(self.repo.state_dir).release_hold(
+            run_id,
+            state["issue_sha256"],
+            held["decision_id"],
+            "fixture-operator",
+            "Review the selected tail and supplemental acceptance note.",
+        )
+        tail_start = body.rfind(tail)
+        comments_retrieved_at = "2026-12-14T12:00:00Z"
+        comment_text = "Supplemental acceptance detail from the selected comment."
+        comments_fixture = self.root / "selected-comments.json"
+        comments_fixture.write_text(
+            json.dumps(
+                {
+                    "issue_url": state["issue"]["url"],
+                    "retrieved_at": comments_retrieved_at,
+                    "comments": [
+                        {
+                            "id": 91,
+                            "issue_url": state["issue"]["url"],
+                            "html_url": state["issue"]["url"] + "#issuecomment-91",
+                            "created_at": comments_retrieved_at,
+                            "updated_at": comments_retrieved_at,
+                            "body": comment_text,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        intake_args = [
+            "--issue-body-range",
+            f"{tail_start}:{len(body)}",
+            "--issue-comment-id",
+            "91",
+            "--issue-comments-fixture",
+            str(comments_fixture),
+            "--issue-redecision-after-release",
+            release["release_id"],
+        ]
+        first_code, first_stdout, first_stderr = self.command(
+            [
+                "start",
+                "--repo",
+                str(self.repo_root),
+                "--run",
+                run_id,
+                "--through",
+                "requirements",
+                *intake_args,
+                "--allow-model-data",
+            ]
+        )
+        self.assertEqual(first_code, 0, first_stderr)
+        first = json.loads(first_stdout)
+        self.assertEqual(first["state"], "waiting_for_clarification")
+        factory = self.factories[-1]
+        after_pause = factory.store.load(run_id)
+        self.assertEqual(after_pause["clarification"]["status"], "pending")
+        expected_binding = build_clarification_binding(self.repo, run_id, after_pause)
+        self.assertEqual(after_pause["clarification"]["binding"], expected_binding)
+
+        answered_code, answered_stdout, answered_stderr = self.command(
+            [
+                "clarify",
+                "answer",
+                "--repo",
+                str(self.repo_root),
+                "--run",
+                run_id,
+                "--question",
+                after_pause["clarification"]["question"]["id"],
+            ],
+            stdin=io.StringIO("issue\n"),
+        )
+        self.assertEqual(answered_code, 0, answered_stderr)
+        self.assertNotIn("issue", answered_stdout)
+        self.agents.mode = "one_question"
+        resumed_code, resumed_stdout, resumed_stderr = self.command(
+            [
+                "start",
+                "--repo",
+                str(self.repo_root),
+                "--run",
+                run_id,
+                "--through",
+                "requirements",
+                *intake_args,
+                "--allow-model-data",
+            ]
+        )
+        self.assertEqual(resumed_code, 0, resumed_stderr)
+        self.assertEqual(json.loads(resumed_stdout)["state"], "completed_through")
+
+        requirement_workers = [
+            item
+            for item in self.agents.calls
+            if item["stage"] == "requirements" and item["role"] == "worker"
+        ]
+        self.assertEqual(len(requirement_workers), 2)
+        first_context = requirement_workers[0]["data"]["issue"]
+        resumed_context = requirement_workers[1]["data"]["issue"]
+        ordinary_review = next(
+            item
+            for item in self.agents.calls
+            if item["stage"] == "requirements"
+            and item["role"] == "reviewer"
+            and "question_review_required" not in item["data"]
+        )
+        review_context = ordinary_review["data"]["prerequisites"]["issue"]
+        self.assertEqual(first_context, resumed_context)
+        self.assertEqual(resumed_context, review_context)
+        self.assertEqual(resumed_context["body_segments"][-1]["text"], tail)
+        self.assertEqual(resumed_context["comment_ids"], [91])
+        self.assertEqual(resumed_context["selected_comments"][0]["body"], comment_text)
+        self.assertEqual(resumed_context["comments_retrieved_at"], comments_retrieved_at)
+        self.assertEqual(
+            resumed_context["intake_input_sha256"],
+            after_pause["clarification"]["binding"]["intake_sha256"],
+        )
+        all_requirement_data = json.dumps(
+            [item["data"] for item in self.agents.calls if item["stage"] == "requirements"],
+            ensure_ascii=False,
+        )
+        self.assertNotIn("UNSELECTED_MIDDLE_MARKER", all_requirement_data)
+        self.assertNotEqual(requirement_workers[0]["session_id"], requirement_workers[1]["session_id"])
+        self.assertNotEqual(requirement_workers[1]["session_id"], ordinary_review["session_id"])
 
     def test_pause_restores_prior_block_checks_reviews_and_attempt_history(self):
         agents = ClarificationAgents(block_requirements_once=True)

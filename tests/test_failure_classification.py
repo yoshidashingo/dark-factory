@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, branch, cli, preview, workflow
+from factory import agents, branch, cli, issue_intake, preview, workflow
 from factory.state import (
     FAILURE_CLASS_CODES,
     BlockedArtifactReplayError,
@@ -22,6 +22,34 @@ from factory.sources import Repository
 
 REVISION = "a" * 40
 RAW = "RAW_EXCEPTION_SENTINEL_59"
+
+
+class _ApprovedIssueIntakeAgents:
+    def respond(self, stage, role, _instructions, _data, _schema):
+        if stage != "issue_triage":
+            raise AssertionError(f"Unexpected intake call: {stage} {role}")
+        if role == "worker":
+            return (
+                {
+                    "decision": "adopt",
+                    "rationale": "The synthetic fixture issue is in scope.",
+                    "reasons": ["synthetic fixture evidence"],
+                    "dependencies": [],
+                    "estimate_minutes": 10,
+                    "reconsideration": "Revisit if the fixture changes.",
+                },
+                {"session_id": "failure-classification-intake-worker"},
+            )
+        if role == "reviewer":
+            return (
+                {
+                    "verdict": "PASS",
+                    "decision": "adopt",
+                    "rationale": "The independent synthetic review supports adoption.",
+                },
+                {"session_id": "failure-classification-intake-reviewer"},
+            )
+        raise AssertionError(f"Unexpected intake role: {role}")
 
 
 class FailureClassificationTests(unittest.TestCase):
@@ -239,22 +267,29 @@ class FailureClassificationTests(unittest.TestCase):
         factory.recipe = None
         factory._self_host_grant = None
         factory._scoped_context_cache = {}
-        factory._require_issue_adopted = lambda _run_id, _state: {}
-        factory._issue_intake_context = lambda _run_id, _issue: None
         factory._worker = lambda *_args: (
             {"summary": "fixture", "edits": [{"path": "README.md", "content": RAW}]},
             {"session_id": "worker-fixture"},
         )
+        issue = {
+            "number": 1,
+            "title": "fixture",
+            "body": "fixture",
+            "url": "https://github.com/example/repo/issues/1",
+            "state": "OPEN",
+            "repository": "example/repo",
+        }
+        run_id = "c" * 32
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(factory.repo.state_dir),
+            run_id,
+            issue,
+            _ApprovedIssueIntakeAgents(),
+        )
         state = {
             "revision": factory.repo.revision,
-            "issue": {
-                "number": 1,
-                "title": "fixture",
-                "body": "fixture",
-                "url": "https://github.com/example/repo/issues/1",
-                "state": "OPEN",
-                "repository": "example/repo",
-            },
+            "issue": issue,
+            "issue_sha256": issue_intake.canonical_sha256(issue),
             "stages": {
                 "analyze": {"artifact": {"files": []}},
                 "requirements": {"artifact": {"summary": "fixture", "requirements": []}},
@@ -268,7 +303,7 @@ class FailureClassificationTests(unittest.TestCase):
             side_effect=branch.EditValidationError(RAW),
         ):
             with self.assertRaises(workflow.EditRejectedError) as caught:
-                factory._implement(state, "fixture-run")
+                factory._implement(state, run_id)
         self.assertNotIn(RAW, str(caught.exception))
 
         class BadDeployment:

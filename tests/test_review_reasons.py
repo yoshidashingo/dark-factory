@@ -29,7 +29,7 @@ from factory.state import (
 _ISSUE = {
     "number": 7,
     "url": "https://github.com/example/project/issues/7",
-    "state": "open",
+    "state": "OPEN",
     "repository": "example/project",
     "title": "Fixture issue",
     "body": "",
@@ -65,6 +65,39 @@ class FixedReviewAgent:
         return (
             response,
             {"session_id": f"review-{stage}-{self.sequence}"},
+        )
+
+
+class IssueAdoptionFixtureAgent:
+    """Synthetic worker and independent reviewer for stage-entry tests."""
+
+    def __init__(self) -> None:
+        self.sequence = 0
+
+    def respond(self, stage, role, instructions, data, schema):
+        if stage != "issue_triage":
+            raise AssertionError(f"unexpected stage: {stage}")
+        self.sequence += 1
+        metadata = {"session_id": f"issue-intake-fixture-{self.sequence}"}
+        if role == "worker":
+            return (
+                {
+                    "decision": "adopt",
+                    "rationale": "The synthetic issue scope is bounded and testable.",
+                    "reasons": ["The selected fixture request has observable acceptance."],
+                    "dependencies": [],
+                    "estimate_minutes": 30,
+                    "reconsideration": "Revisit if the synthetic issue input changes.",
+                },
+                metadata,
+            )
+        return (
+            {
+                "verdict": "PASS",
+                "decision": "adopt",
+                "rationale": "The independent synthetic reviewer checked the selected input.",
+            },
+            metadata,
         )
 
 
@@ -845,6 +878,23 @@ class ReviewReasonContractTests(unittest.TestCase):
             else:
                 artifact = _seeded_artifact(prior, factory, run_id, revision)
             self._seed_passed(factory, run_id, prior, artifact)
+        if STAGES.index(stage) >= STAGES.index("requirements"):
+            self._record_synthetic_issue_adopt(factory, run_id)
+
+    def _record_synthetic_issue_adopt(
+        self, factory: workflow.Factory, run_id: str
+    ) -> None:
+        original_agents = factory.agents
+        factory.agents = IssueAdoptionFixtureAgent()
+        try:
+            result = factory.triage_issue_intake(run_id)
+        finally:
+            factory.agents = original_agents
+        self.assertEqual(result["decision"], "adopt")
+        self.assertEqual(result["status"], "reviewed")
+        self.assertEqual(result["review_verdict"], "PASS")
+        self.assertTrue(result["review_match"])
+        self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
 
     def _run_blocked(
         self,

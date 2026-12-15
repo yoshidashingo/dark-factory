@@ -515,6 +515,40 @@ def build_triage_input(
     return result
 
 
+def _validate_triage_snapshot_for_issue(
+    issue: dict[str, Any], snapshot: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rebuild and compare the exact bounded prompt input from its pinned source."""
+
+    stable_issue = _validated_issue(issue)
+    if not isinstance(snapshot, dict):
+        raise IssueIntakeError("saved issue intake snapshot is invalid")
+    selected_issue = snapshot.get("issue")
+    if not isinstance(selected_issue, dict):
+        raise IssueIntakeError("saved issue intake snapshot is incomplete")
+    ranges = selected_issue.get("body_included_ranges")
+    comments = selected_issue.get("comments")
+    if not isinstance(ranges, list) or (comments is not None and not isinstance(comments, dict)):
+        raise IssueIntakeError("saved issue body ranges are invalid")
+    body_ranges = None
+    if len(stable_issue["body"]) > MAX_ISSUE_CHARS:
+        body_ranges = list(ranges)
+        default_range = {"start": 0, "end": MAX_ISSUE_CHARS}
+        if body_ranges and body_ranges[0] == default_range:
+            body_ranges = body_ranges[1:]
+    try:
+        expected = build_triage_input(
+            stable_issue,
+            body_ranges=body_ranges,
+            comments=comments,
+        )
+    except IssueIntakeError as exc:
+        raise IssueIntakeError("saved issue intake snapshot is invalid") from exc
+    if _json_bytes(expected) != _json_bytes(snapshot):
+        raise IssueIntakeError("saved issue intake snapshot does not match the pinned input")
+    return expected["provenance"], expected["issue"]
+
+
 _DECISION_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -992,6 +1026,8 @@ def _project_decision_record(record: dict[str, Any]) -> dict[str, Any]:
             {"issue_sha256": issue_sha, "operator_hold": True}
         )
     else:
+        if canonical_sha256(projected["provenance"]) != projected["input_sha256"]:
+            raise IssueIntakeError("decision input digest does not match its provenance")
         expected_decision_sha = canonical_sha256(
             {
                 "input_sha256": projected["input_sha256"],
@@ -1148,7 +1184,12 @@ class IssueIntakeStore:
         run_id = _run_id(run_id)
         stable_issue = _validated_issue(issue)
         issue_sha = canonical_sha256(stable_issue)
-        if not isinstance(triage_input, dict) or triage_input.get("provenance", {}).get("issue_sha256") != issue_sha:
+        if not isinstance(triage_input, dict):
+            raise IssueIntakeError("triage input does not match the pinned issue snapshot")
+        provenance, _selected_issue = _validate_triage_snapshot_for_issue(
+            stable_issue, triage_input
+        )
+        if provenance.get("issue_sha256") != issue_sha:
             raise IssueIntakeError("triage input does not match the pinned issue snapshot")
         input_sha = _sha256(triage_input.get("input_sha256"), "input_sha256")
         payload = _json_bytes(triage_input).decode("utf-8")
@@ -1201,33 +1242,28 @@ class IssueIntakeStore:
         decision = self.latest_decision(run_id, issue_sha)
         if decision is None:
             return None
+        projected_decision = _project_decision_record(decision)
+        decision_id = decision.get("decision_id")
+        if (
+            not isinstance(decision_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", decision_id)
+            or decision.get("issue_sha256") != issue_sha
+        ):
+            raise IssueIntakeError("saved issue decision identity is invalid")
         input_sha = _sha256(decision.get("input_sha256"), "input_sha256")
         snapshot = self.get_input_snapshot(run_id, issue_sha, input_sha)
         if snapshot is None:
             return None
-        provenance = snapshot.get("provenance")
-        selected_issue = snapshot.get("issue")
+        provenance, selected_issue = _validate_triage_snapshot_for_issue(
+            stable_issue, snapshot
+        )
         if (
-            not isinstance(provenance, dict)
-            or provenance.get("issue_sha256") != issue_sha
-            or canonical_sha256(provenance) != input_sha
-            or not isinstance(selected_issue, dict)
+            projected_decision.get("provenance") != provenance
+            or projected_decision.get("input_sha256") != input_sha
         ):
-            raise IssueIntakeError("saved issue intake snapshot does not match its digest")
-        segments = selected_issue.get("body_segments")
-        if not isinstance(segments, list) or len(segments) > MAX_BODY_RANGES + 1:
-            raise IssueIntakeError("saved issue body ranges are invalid")
-        excerpt_parts = []
-        for item in segments:
-            if (
-                not isinstance(item, dict)
-                or type(item.get("start")) is not int
-                or type(item.get("end")) is not int
-                or not isinstance(item.get("text"), str)
-                or hashlib.sha256(item["text"].encode("utf-8")).hexdigest() != item.get("sha256")
-            ):
-                raise IssueIntakeError("saved issue body segment failed digest validation")
-            excerpt_parts.append(item["text"])
+            raise IssueIntakeError("saved issue decision does not match its selected input")
+        segments = selected_issue["body_segments"]
+        excerpt_parts = [item["text"] for item in segments]
         comment_snapshot = selected_issue.get("comments")
         return {
             "body_excerpt": "\n[omitted body range]\n".join(excerpt_parts),

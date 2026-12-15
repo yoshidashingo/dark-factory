@@ -4,7 +4,6 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from factory import cli, knowledge, sources, workflow
 from factory.sources import Repository
@@ -322,37 +321,76 @@ class SourceWorkflowTests(unittest.TestCase):
         digest = workflow._canonical_digest(normalized_recipe)
 
         class TypedAgent:
+            sequence = 0
+
             def respond(self, stage, role, _instructions, _data, _schema):
-                if stage != "implement" or role != "worker":
-                    raise AssertionError((stage, role))
-                return ({"summary": "Update one anchored line.", "edits": [typed]}, {
-                    "session_id": "typed-range-worker", "requested_model": "fixture",
-                    "requested_effort": "max",
-                })
+                self.sequence += 1
+                metadata = {"session_id": f"typed-range-{stage}-{role}-{self.sequence}"}
+                if stage == "issue_triage" and role == "worker":
+                    return ({
+                        "decision": "adopt",
+                        "rationale": "The local typed-edit fixture is in scope.",
+                        "reasons": ["The synthetic issue identifies one observable edit."],
+                        "dependencies": [],
+                        "estimate_minutes": 10,
+                        "reconsideration": "Revisit if the local fixture changes.",
+                    }, metadata)
+                if stage == "issue_triage" and role == "reviewer":
+                    return ({
+                        "verdict": "PASS",
+                        "decision": "adopt",
+                        "rationale": "The independent synthetic review supports adoption.",
+                    }, metadata)
+                if stage == "implement" and role == "worker":
+                    return ({"summary": "Update one anchored line.", "edits": [typed]}, {
+                        **metadata, "requested_model": "fixture", "requested_effort": "max",
+                    })
+                raise AssertionError((stage, role))
 
         factory = workflow.Factory(repo, TypedAgent(), recipe)
+        run_id = factory.new_run()
+        issue = {
+            "number": 1,
+            "title": "Update app heading",
+            "body": "Edit app.py",
+            "url": "https://github.com/example/project/issues/1",
+            "state": "OPEN",
+            "repository": "example/project",
+        }
+        factory.store.bind_issue(run_id, issue)
+        decision = factory.triage_issue_intake(run_id)
+        self.assertEqual(
+            (decision["decision"], decision["status"], decision["review_verdict"]),
+            ("adopt", "reviewed", "PASS"),
+        )
+        self.assertNotEqual(decision["worker_session_id"], decision["reviewer_session_id"])
         analysis = sources.analyze(repo, repo.revision)
         graph = sources.build_graph(analysis)
         graph["producer"] = {
             "kind": "deterministic_source",
             "operation": "build_graph",
         }
-        state = {
-            "revision": repo.revision,
-            "issue": {"number": 1, "title": "Update app heading", "body": "Edit app.py",
-                      "url": "https://github.com/example/project/issues/1", "state": "open"},
-            "stages": {
-                "analyze": {"artifact": analysis},
-                "graph": {"artifact": graph},
-                "requirements": {"artifact": {"summary": "Update heading.", "requirements": [
-                    {"id": "REQ-001", "text": "Update heading.", "source": "issue", "evidence_paths": ["app.py"]}
-                ]}},
-                "spec": {"artifact": {"summary": "Change the heading.", "criteria": [],
-                                        "acceptance_mapping_status": "evaluated", "recipe_digest": digest}},
-            },
+        state = factory.store.load(run_id)
+        state["stages"]["analyze"]["artifact"] = analysis
+        state["stages"]["graph"]["artifact"] = graph
+        state["stages"]["requirements"]["artifact"] = {
+            "summary": "Update heading.",
+            "requirements": [
+                {
+                    "id": "REQ-001",
+                    "text": "Update heading.",
+                    "source": "issue",
+                    "evidence_paths": ["app.py"],
+                }
+            ],
         }
-        with patch.object(factory, "_require_issue_adopted", return_value={}):
-            artifact = factory._implement(state, "c" * 32)
+        state["stages"]["spec"]["artifact"] = {
+            "summary": "Change the heading.",
+            "criteria": [],
+            "acceptance_mapping_status": "evaluated",
+            "recipe_digest": digest,
+        }
+        artifact = factory._implement(state, run_id)
         self.assertEqual(artifact["edits"], [{
             "path": "app.py", "content": "first line\r\nheading = 'new'\nlast line"
         }])

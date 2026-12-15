@@ -554,7 +554,9 @@ class CodexAgentsTests(unittest.TestCase):
                 "title": "Synthetic requirements failure",
                 "body": "Exercise a local nonzero child process.",
                 "url": "https://github.com/fixture/project/issues/1",
-                "state": "open",
+                # Mirror the canonical state returned by sources.read_issue;
+                # triage normalizes this field before binding its approval.
+                "state": "OPEN",
                 "repository": "fixture/project",
             },
         )

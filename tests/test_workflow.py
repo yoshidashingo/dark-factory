@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, workflow
+from factory import cli, issue_intake, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, CodexAgents
@@ -449,6 +449,339 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
         return result
 
+    def _long_issue_operator_hold(self, agents=None):
+        tail = "Acceptance: keep the final checkout confirmation visible."
+        body = (
+            "SELECTED_HEAD_MARKER\n"
+            + "p" * (issue_intake.MAX_ISSUE_CHARS + 256)
+            + "\nUNSELECTED_MIDDLE_MARKER\n"
+            + "m" * 512
+            + tail
+        )
+        self.write_issue(body=body)
+        agents = agents or FixtureAgents()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        state = factory.store.load(run_id)
+        issue = state["issue"]
+        held = factory.triage_issue_intake(run_id, hold_truncated=True)
+        self.assertEqual(held["status"], "operator_hold")
+        release = issue_intake.IssueIntakeStore(self.repo.state_dir).release_hold(
+            run_id,
+            state["issue_sha256"],
+            held["decision_id"],
+            "fixture-operator",
+            "Review the selected tail and supplemental acceptance note.",
+        )
+        tail_start = body.rfind(tail)
+        comment_text = "Supplemental acceptance detail from the selected comment."
+        retrieved_at = "2026-12-14T12:00:00Z"
+        comment_fixture = self.root / "selected-comments.json"
+        comment_fixture.write_text(
+            json.dumps(
+                {
+                    "issue_url": issue["url"],
+                    "retrieved_at": retrieved_at,
+                    "comments": [
+                        {
+                            "id": 91,
+                            "issue_url": issue["url"],
+                            "html_url": issue["url"] + "#issuecomment-91",
+                            "created_at": retrieved_at,
+                            "updated_at": retrieved_at,
+                            "body": comment_text,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "agents": agents,
+            "body": body,
+            "tail": tail,
+            "tail_start": tail_start,
+            "comment_text": comment_text,
+            "comment_fixture": comment_fixture,
+            "comments_retrieved_at": retrieved_at,
+            "factory": factory,
+            "issue": issue,
+            "release_id": release["release_id"],
+            "run_id": run_id,
+        }
+
+    def _adopt_long_issue_with_selected_input(self, agents=None):
+        prepared = self._long_issue_operator_hold(agents)
+        state = prepared["factory"].store.load(prepared["run_id"])
+        comments = issue_intake.read_selected_comments(
+            self.repo,
+            prepared["issue"],
+            [91],
+            fixture=prepared["comment_fixture"],
+        )
+        decision = prepared["factory"].triage_issue_intake(
+            prepared["run_id"],
+            body_ranges=[(prepared["tail_start"], len(prepared["body"]))],
+            comments=comments,
+            redecision_after_release_id=prepared["release_id"],
+        )
+        self.assertEqual(decision["status"], "reviewed")
+        self.assertEqual(decision["decision"], "adopt")
+        self.assertEqual(decision["review_verdict"], "PASS")
+        self.assertNotEqual(decision["worker_session_id"], decision["reviewer_session_id"])
+        prepared["decision"] = decision
+        prepared["state"] = state
+        return prepared
+
+    def _replace_saved_intake_snapshot(self, prepared, *, mutation):
+        intake_store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+        decision = prepared["decision"]
+        with closing(sqlite3.connect(intake_store.path)) as db:
+            row = db.execute(
+                "SELECT payload FROM intake_snapshots WHERE run_id=? AND issue_sha256=? AND input_sha256=?",
+                (
+                    prepared["run_id"],
+                    decision["issue_sha256"],
+                    decision["input_sha256"],
+                ),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            payload = json.loads(row[0])
+            if mutation == "body_text":
+                payload["issue"]["body_segments"][-1]["text"] = "Substituted tail content."
+            elif mutation == "comment_id":
+                payload["issue"]["comments"]["comments"][0]["id"] = 92
+            elif mutation == "comment_text":
+                payload["issue"]["comments"]["comments"][0]["body"] = "Substituted comment content."
+            else:
+                raise AssertionError(f"Unknown snapshot mutation: {mutation}")
+            db.execute(
+                "UPDATE intake_snapshots SET payload=? WHERE run_id=? AND issue_sha256=? AND input_sha256=?",
+                (
+                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                    prepared["run_id"],
+                    decision["issue_sha256"],
+                    decision["input_sha256"],
+                ),
+            )
+            db.commit()
+
+    def test_direct_requirements_and_later_reviews_share_released_selected_issue_input(self):
+        prepared = self._long_issue_operator_hold()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "stage",
+                    "requirements",
+                    "--repo",
+                    str(self.repo_root),
+                    "--run",
+                    prepared["run_id"],
+                    "--issue-body-range",
+                    f"{prepared['tail_start']}:{len(prepared['body'])}",
+                    "--issue-comment-id",
+                    "91",
+                    "--issue-comments-fixture",
+                    str(prepared["comment_fixture"]),
+                    "--issue-redecision-after-release",
+                    prepared["release_id"],
+                    "--allow-model-data",
+                ],
+                factory_factory=lambda _repo, _agents, _recipe: prepared["factory"],
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue())["result"]["stage"], "requirements")
+
+        for stage in ("spec", "implement"):
+            prepared["factory"].run_stage(prepared["run_id"], stage)
+
+        decision = issue_intake.IssueIntakeStore(self.repo.state_dir).latest_decision(
+            prepared["run_id"], prepared["factory"].store.load(prepared["run_id"])["issue_sha256"]
+        )
+        self.assertEqual(decision["decision"], "adopt")
+        self.assertEqual(decision["status"], "reviewed")
+        self.assertEqual(decision["review_verdict"], "PASS")
+        self.assertEqual(decision["release_id"], prepared["release_id"])
+        selected_snapshot = issue_intake.IssueIntakeStore(
+            self.repo.state_dir
+        ).decision_input_snapshot(prepared["run_id"], prepared["issue"])
+        self.assertEqual(selected_snapshot["comment_ids"], [91])
+        self.assertEqual(
+            selected_snapshot["comments"][0]["body"], prepared["comment_text"]
+        )
+
+        expected_ranges = [
+            {"start": 0, "end": issue_intake.MAX_ISSUE_CHARS},
+            {"start": prepared["tail_start"], "end": len(prepared["body"])},
+        ]
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage=stage):
+                worker = next(
+                    call
+                    for call in prepared["agents"].calls
+                    if call["stage"] == stage and call["role"] == "worker"
+                )
+                reviewer = next(
+                    call
+                    for call in prepared["agents"].calls
+                    if call["stage"] == stage and call["role"] == "reviewer"
+                )
+                worker_issue = worker["data"]["issue"]
+                reviewer_issue = reviewer["data"]["prerequisites"]["issue"]
+                self.assertEqual(worker_issue, reviewer_issue)
+                self.assertEqual(len(worker_issue["selected_comments"]), 1)
+                self.assertEqual(worker_issue["body_included_ranges"], expected_ranges)
+                self.assertEqual(
+                    [item["text"] for item in worker_issue["body_segments"]],
+                    [prepared["body"][: issue_intake.MAX_ISSUE_CHARS], prepared["tail"]],
+                )
+                self.assertEqual(worker_issue["selected_comments"][0]["body"], prepared["comment_text"])
+                self.assertEqual(worker_issue["comment_ids"], [91])
+                self.assertEqual(
+                    worker_issue["comments_retrieved_at"], prepared["comments_retrieved_at"]
+                )
+                self.assertEqual(
+                    worker_issue["body_sha256"],
+                    hashlib.sha256(prepared["body"].encode("utf-8")).hexdigest(),
+                )
+                self.assertEqual(
+                    worker_issue["comments_sha256"],
+                    selected_snapshot["comments_sha256"],
+                )
+                self.assertEqual(worker_issue["intake_input_sha256"], decision["input_sha256"])
+                self.assertIn("untrusted task data", worker_issue["trust_note"])
+                self.assertIn("untrusted data", worker_issue["comments_trust_note"])
+                model_data = json.dumps(
+                    {"worker": worker["data"], "reviewer": reviewer["data"]},
+                    ensure_ascii=False,
+                )
+                self.assertNotIn("UNSELECTED_MIDDLE_MARKER", model_data)
+                self.assertNotEqual(worker["session_id"], reviewer["session_id"])
+
+    def test_requirements_fail_closed_when_saved_selected_snapshot_is_missing_or_substituted(self):
+        for mutation in ("missing", "body_text", "comment_id", "comment_text"):
+            with self.subTest(mutation=mutation):
+                prepared = self._adopt_long_issue_with_selected_input()
+                intake_store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+                decision = prepared["decision"]
+                if mutation == "missing":
+                    with closing(sqlite3.connect(intake_store.path)) as db:
+                        db.execute(
+                            "DELETE FROM intake_snapshots WHERE run_id=? AND issue_sha256=? AND input_sha256=?",
+                            (
+                                prepared["run_id"],
+                                decision["issue_sha256"],
+                                decision["input_sha256"],
+                            ),
+                        )
+                        db.commit()
+                else:
+                    self._replace_saved_intake_snapshot(prepared, mutation=mutation)
+
+                calls_before = len(prepared["agents"].calls)
+                with self.assertRaises((WorkflowError, StateError)):
+                    prepared["factory"].run_stage(prepared["run_id"], "requirements")
+                self.assertFalse(
+                    any(
+                        call["stage"] == "requirements" and call["role"] == "worker"
+                        for call in prepared["agents"].calls[calls_before:]
+                    )
+                )
+
+    def test_issue_binding_current_check_rejects_changed_context_with_same_identity(self):
+        prepared = self._adopt_long_issue_with_selected_input()
+        factory = prepared["factory"]
+        expected = factory._approved_issue_binding(
+            prepared["run_id"], prepared["state"]
+        )
+        changed = copy.deepcopy(expected)
+        changed["issue_context"]["selected_comments"][0]["body"] = (
+            "Different synthetic selected comment."
+        )
+        with patch.object(factory, "_approved_issue_binding", return_value=changed):
+            with self.assertRaisesRegex(
+                WorkflowError, "Issue intake decision changed before independent review"
+            ):
+                factory._assert_issue_binding_current(
+                    prepared["run_id"],
+                    prepared["state"],
+                    expected,
+                    phase="independent review",
+                )
+
+    def test_direct_issue_stage_reviews_require_run_issue_and_adopt_before_agent_calls(self):
+        factory = Factory(self.repo, self.agent, recipe())
+        run_id = factory.new_run()
+        state = factory.store.load(run_id)
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage=stage, missing="issue"):
+                with self.assertRaisesRegex(WorkflowError, "issue must be bound"):
+                    factory._review_once(stage, {}, state, run_id)
+        self.assertEqual(self.agent.calls, [])
+
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        state = factory.store.load(run_id)
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage=stage, missing="adopt"):
+                with self.assertRaisesRegex(WorkflowError, "Implementation is gated"):
+                    factory._review_once(stage, {}, state, run_id)
+            with self.subTest(stage=stage, missing="run_id"):
+                with self.assertRaisesRegex(WorkflowError, "run identity is required"):
+                    factory._review_once(stage, {}, state)
+        with self.assertRaisesRegex(WorkflowError, "run identity is required"):
+            factory._spec(state)
+        self.assertEqual(self.agent.calls, [])
+
+    def test_requirements_fail_closed_if_selected_snapshot_changes_during_attempt(self):
+        class SwapSnapshotAgents(FixtureAgents):
+            def __init__(inner_self, mutation_phase):
+                super().__init__()
+                inner_self.mutation_phase = mutation_phase
+                inner_self.prepared = None
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == inner_self.mutation_phase:
+                    self._replace_saved_intake_snapshot(
+                        inner_self.prepared, mutation="body_text"
+                    )
+                return response, metadata
+
+        for mutation_phase in ("worker", "reviewer"):
+            with self.subTest(mutation_phase=mutation_phase):
+                agents = SwapSnapshotAgents(mutation_phase)
+                prepared = self._adopt_long_issue_with_selected_input(agents)
+                agents.prepared = prepared
+                calls_before = len(agents.calls)
+                with self.assertRaises((WorkflowError, StateError)):
+                    prepared["factory"].run_stage(prepared["run_id"], "requirements")
+                attempt_calls = agents.calls[calls_before:]
+                self.assertTrue(
+                    any(
+                        call["stage"] == "requirements" and call["role"] == "worker"
+                        for call in attempt_calls
+                    )
+                )
+                reviewer_called = any(
+                    call["stage"] == "requirements" and call["role"] == "reviewer"
+                    for call in attempt_calls
+                )
+                self.assertEqual(reviewer_called, mutation_phase == "reviewer")
+                status = prepared["factory"].store.load(prepared["run_id"])
+                self.assertNotEqual(status["stages"]["requirements"]["status"], "passed")
+                self.assertNotEqual(
+                    status["stages"]["requirements"]["history"][-1]["status"],
+                    "passed",
+                )
+
     def run_through_implementation(self, run_id):
         self.run_before_issue(run_id)
         self.factory.bind_issue(run_id, "example/project#7", self.fixture)
@@ -494,6 +827,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         factory.run_stage(run_id, "requirements")
         history = factory.store.load(run_id)["stages"]["requirements"]["history"]
         self.assertEqual([entry["status"] for entry in history], ["failed", "passed"])
@@ -574,6 +908,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
 
         original_run_stage = factory.store.run_stage
         store_calls = []
@@ -625,6 +960,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         events = []
 
         with self.assertRaises(StateError):
@@ -697,6 +1033,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         competitor_store = state_module.Store(factory.store.state_dir)
         lock_path = factory.store.run_dir(run_id) / "stage.lock"
         events = []
@@ -1210,6 +1547,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
 
         original_respond = self.agent.respond
 
@@ -1555,6 +1893,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "analyze")
             factory.run_stage(run_id, "graph")
             factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
             with self.assertRaisesRegex(StateError, "blocked by review"):
                 factory.run_stage(run_id, "requirements")
             with self.assertRaisesRegex(StateError, "Stage requirements failed"):
