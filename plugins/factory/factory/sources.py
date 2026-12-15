@@ -130,6 +130,42 @@ class SourceError(ValueError):
     """Raised when a source reference is invalid or cannot be read safely."""
 
 
+class InitialCommitRequired(SourceError):
+    """Raised only for a valid, empty Git repository with an unborn branch."""
+
+    factory_failure_class = "initial_commit_required"
+
+    def __init__(self) -> None:
+        super().__init__("Git repository requires an initial commit")
+
+
+class NotGitRepository(SourceError):
+    """Raised when a requested working directory is not a Git worktree."""
+
+    factory_failure_class = "not_a_git_repository"
+
+    def __init__(self) -> None:
+        super().__init__("Repository path is not a Git working tree")
+
+
+class CorruptGitHead(SourceError):
+    """Raised when Git has a HEAD/ref but cannot resolve it to a commit."""
+
+    factory_failure_class = "corrupt_git_head"
+
+    def __init__(self) -> None:
+        super().__init__("Git HEAD or its branch reference is invalid")
+
+
+class UnbornBranchNeedsReview(SourceError):
+    """Raised when HEAD is a valid unborn branch but the repository has other refs/history."""
+
+    factory_failure_class = "unborn_branch"
+
+    def __init__(self) -> None:
+        super().__init__("Git HEAD names an unborn branch in a repository with other refs")
+
+
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -212,6 +248,54 @@ def git_run(
     return result
 
 
+def _is_empty_unborn_repository(root: Path) -> bool:
+    """Recognize only an initialized, empty repository whose HEAD names a branch.
+
+    Raises :class:`CorruptGitHead` when Git metadata is present but malformed,
+    and :class:`UnbornBranchNeedsReview` when other refs/history exist.
+    """
+
+    head_result = git_run(root, "symbolic-ref", "--quiet", "HEAD", check=False)
+    if head_result.returncode != 0:
+        raise CorruptGitHead()
+    try:
+        head_ref = head_result.stdout.decode("utf-8", "strict").strip()
+    except UnicodeDecodeError:
+        raise CorruptGitHead() from None
+    if not head_ref.startswith("refs/heads/"):
+        raise CorruptGitHead()
+    if git_run(root, "check-ref-format", head_ref, check=False).returncode != 0:
+        raise CorruptGitHead()
+
+    # A present but broken branch target is damaged, not a request for a first commit.
+    target_result = git_run(root, "show-ref", "--verify", "--quiet", head_ref, check=False)
+    if target_result.returncode != 1:
+        raise CorruptGitHead()
+    refs_result = git_run(
+        root,
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        check=False,
+    )
+    if refs_result.returncode != 0:
+        raise CorruptGitHead()
+    if refs_result.stdout.strip():
+        raise UnbornBranchNeedsReview()
+    revision_list = git_run(
+        root,
+        "rev-list",
+        "--all",
+        "--max-count=1",
+        check=False,
+    )
+    if revision_list.returncode != 0:
+        raise CorruptGitHead()
+    if revision_list.stdout.strip():
+        raise UnbornBranchNeedsReview()
+    return True
+
+
 class Repository:
     """A repository snapshot handle whose revision is captured at creation.
 
@@ -234,7 +318,12 @@ class Repository:
         if not candidate.is_dir():
             raise SourceError("Repository path must be a directory")
 
-        root_result = git_run(candidate, "rev-parse", "--show-toplevel")
+        root_result = git_run(candidate, "rev-parse", "--show-toplevel", check=False)
+        if root_result.returncode != 0:
+            git_metadata = candidate / ".git"
+            if git_metadata.exists() or git_metadata.is_symlink():
+                raise CorruptGitHead()
+            raise NotGitRepository()
         try:
             root = Path(root_result.stdout.decode("utf-8", "strict").strip()).resolve(strict=True)
         except (UnicodeDecodeError, OSError, RuntimeError) as exc:
@@ -258,7 +347,12 @@ class Repository:
             "--verify",
             "--end-of-options",
             "HEAD^{commit}",
+            check=False,
         )
+        if revision_result.returncode != 0:
+            if _is_empty_unborn_repository(root):
+                raise InitialCommitRequired()
+            raise SourceError("Git rev-parse failed")
         try:
             revision = revision_result.stdout.decode("ascii", "strict").strip()
         except UnicodeDecodeError as exc:

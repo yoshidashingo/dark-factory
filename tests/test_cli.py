@@ -303,6 +303,135 @@ class CliTests(unittest.TestCase):
             code = cli.main(args, factory_factory=self.factory_builder)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_start_reports_bounded_pre_run_repository_diagnostics(self):
+        def init_repo(name, *, commit=False):
+            root = Path(self.temporary.name) / name
+            root.mkdir()
+            subprocess.run(
+                ["git", "init", "--initial-branch=main", str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            if commit:
+                (root / "README.md").write_text("synthetic fixture\n", encoding="utf-8")
+                subprocess.run(
+                    ["git", "-C", str(root), "add", "README.md"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "git", "-C", str(root), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                )
+            return root
+
+        def start(root, *extra):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(
+                    ["start", "--repo", str(root), *extra, "--allow-model-data"],
+                    factory_factory=self.factory_builder,
+                )
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        empty = init_repo("empty-init")
+        code, stdout, stderr = start(empty)
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        initial = json.loads(stderr)
+        self.assertEqual(initial["error"], "initial_commit_required")
+        self.assertEqual(initial["failure_class"], "initial_commit_required")
+        self.assertEqual(initial["reason_code"], "initial_commit_required")
+        self.assertIn("Create an initial commit", initial["next_action"])
+        self.assertNotIn("run_id", initial)
+        self.assertNotIn("status", initial)
+        self.assertNotIn(str(empty), stderr)
+        self.assertFalse((empty / ".git" / "dark-factory").exists())
+
+        (empty / "README.md").write_text("synthetic first commit\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(empty), "add", "README.md"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git", "-C", str(empty), "-c", "user.name=Fixture",
+                "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        retry_factory = FixtureFactory(Repository(empty).state_dir)
+
+        def retry_builder(_repo, _agents, _recipe=None):
+            return retry_factory
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            retry_code = cli.main(
+                ["start", "--repo", str(empty), "--through", "graph", "--allow-model-data"],
+                factory_factory=retry_builder,
+            )
+        self.assertEqual(retry_code, 0, stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue())["state"], "paused_for_issue")
+        self.assertTrue(retry_factory.calls)
+
+        non_git = Path(self.temporary.name) / "non-git"
+        non_git.mkdir()
+        code, _stdout, stderr = start(non_git)
+        non_git_result = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(non_git_result["error"], "not_a_git_repository")
+        self.assertIn("existing Git working tree", non_git_result["next_action"])
+        self.assertNotIn("status", non_git_result)
+        self.assertNotIn(str(non_git), stderr)
+
+        corrupt = init_repo("corrupt-head")
+        (corrupt / ".git" / "HEAD").write_text("not-a-valid-head\n", encoding="utf-8")
+        code, _stdout, stderr = start(corrupt)
+        corrupt_result = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(corrupt_result["error"], "corrupt_git_head")
+        self.assertIn("Repair the Git HEAD", corrupt_result["next_action"])
+        self.assertNotIn("status", corrupt_result)
+        self.assertNotIn(str(corrupt), stderr)
+
+        committed = init_repo("unborn-branch", commit=True)
+        (committed / ".git" / "HEAD").write_text("ref: refs/heads/new-branch\n", encoding="ascii")
+        code, _stdout, stderr = start(committed)
+        unborn = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(unborn["error"], "unborn_branch")
+        self.assertIn("Review HEAD", unborn["next_action"])
+        self.assertNotIn("Create an initial commit", unborn["next_action"])
+        self.assertNotIn("run_id", unborn)
+        self.assertNotIn("status", unborn)
+
+        committed = init_repo("committed-input-failure", commit=True)
+        missing_recipe = Path(self.temporary.name) / "missing-recipe.json"
+        code, _stdout, stderr = start(committed, "--recipe", str(missing_recipe))
+        pre_run = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(pre_run["reason_code"], "run_not_created")
+        self.assertIn("no run status exists", pre_run["message"])
+        self.assertNotIn("Inspect run status", pre_run["message"])
+        self.assertNotIn("run_id", pre_run)
+        self.assertNotIn(str(missing_recipe), stderr)
+        self.assertEqual(self.builder_calls, [])
+
     def test_start_without_issue_runs_analysis_and_graph_then_pauses_for_issue(self):
         code, stdout, stderr = self.run_cli(
             ["start", "--repo", ".", "--allow-model-data"]
@@ -1199,6 +1328,100 @@ class CliTests(unittest.TestCase):
         self.assertIn("attempt limit", limited["stop_gate"]["next_action"])
         self.assertIn("do not retry this stage in the current run", limited["stop_gate"]["next_action"])
         self.assertNotIn("--run", limited["stop_gate"]["next_action"])
+
+    def test_status_distinguishes_evidence_timeout_and_interruption_with_remaining_attempts(self):
+        mismatch = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stop_gate": {
+                    "stage": "requirements",
+                    "status": "failed",
+                    "reason": "stage_failed",
+                },
+                "stages": {
+                    "requirements": {
+                        "status": "failed",
+                        "attempts": 1,
+                        "history": [
+                            {
+                                "attempt": 1,
+                                "status": "failed",
+                                "failure_class": "requirement_evidence_path_mismatch",
+                                "raw_path": "/private/fixture/source.md",
+                            }
+                        ],
+                    }
+                },
+            }
+        )
+        mismatch_gate = mismatch["stop_gate"]
+        self.assertEqual(mismatch_gate["failure_class"], "requirement_evidence_path_mismatch")
+        self.assertEqual(mismatch_gate["guidance_code"], "requirement_evidence_path_mismatch")
+        self.assertEqual(mismatch_gate["attempt_disposition"], "retryable")
+        self.assertEqual(mismatch_gate["attempts_used"], 1)
+        self.assertEqual(mismatch_gate["attempts_remaining"], 2)
+        self.assertIn("do not resend", mismatch_gate["next_action"])
+        self.assertNotIn("/private/fixture/source.md", str(mismatch))
+
+        timeout_history = [
+            {"attempt": number, "status": "failed", "failure_class": "model_timeout"}
+            for number in range(1, cli.MAX_STAGE_ATTEMPTS + 1)
+        ]
+        timeout = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stop_gate": {"stage": "requirements", "status": "failed", "reason": "stage_failed"},
+                "stages": {
+                    "requirements": {
+                        "status": "failed",
+                        "attempts": cli.MAX_STAGE_ATTEMPTS,
+                        "history": timeout_history,
+                    }
+                },
+            }
+        )
+        timeout_gate = timeout["stop_gate"]
+        self.assertEqual(timeout_gate["failure_class"], "model_timeout")
+        self.assertEqual(timeout_gate["guidance_code"], "model_timeout")
+        self.assertEqual(timeout_gate["attempt_disposition"], "limit")
+        self.assertEqual(timeout_gate["attempts_used"], 3)
+        self.assertEqual(timeout_gate["attempts_remaining"], 0)
+        self.assertIn("3-attempt limit", timeout_gate["next_action"])
+        self.assertIn("do not retry this stage in the current run", timeout_gate["next_action"])
+
+        interrupted_history = [
+            {"attempt": 1, "status": "failed", "failure_class": "model_timeout"},
+            {"attempt": 2, "status": "failed", "failure_class": "model_timeout"},
+            {
+                "attempt": 3,
+                "status": "interrupted",
+                "interruption_reason": "keyboard_interrupt",
+            },
+        ]
+        interrupted = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stop_gate": {
+                    "stage": "requirements",
+                    "status": "interrupted",
+                    "reason": "stage_interrupted",
+                },
+                "stages": {
+                    "requirements": {
+                        "status": "interrupted",
+                        "attempts": cli.MAX_STAGE_ATTEMPTS,
+                        "history": interrupted_history,
+                    }
+                },
+            }
+        )
+        interrupted_gate = interrupted["stop_gate"]
+        self.assertEqual(interrupted_gate["guidance_code"], "stage_interrupted")
+        self.assertEqual(interrupted_gate["interruption_reason"], "keyboard_interrupt")
+        self.assertEqual(interrupted_gate["attempt_disposition"], "limit")
+        self.assertEqual(interrupted_gate["attempts_remaining"], 0)
+        self.assertIn("confirm the prior process has stopped", interrupted_gate["next_action"].lower())
+        self.assertIn("do not retry this stage in the current run", interrupted_gate["next_action"])
 
     def test_serve_emits_json_lifecycle_status(self):
         with patch("factory.cli.load_recipe", return_value={"version": 1}):

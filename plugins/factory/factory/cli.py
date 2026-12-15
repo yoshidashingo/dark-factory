@@ -2291,7 +2291,11 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "status": attempt_status,
                     }
                     if attempt_status == "interrupted":
-                        interruption_reason = entry.get("cause_code")
+                        interruption_reason = entry.get("interruption_reason")
+                        if interruption_reason not in {
+                            "orphaned_process", "keyboard_interrupt", "system_exit"
+                        }:
+                            interruption_reason = entry.get("cause_code")
                         safe_attempt["interruption_reason"] = (
                             interruption_reason
                             if interruption_reason in {"orphaned_process", "keyboard_interrupt", "system_exit"}
@@ -2515,7 +2519,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
         if isinstance(stop_gate, dict):
             stage = stop_gate.get("stage")
             status = stop_gate.get("status")
-            safe_gate: dict[str, str] = {}
+            safe_gate: dict[str, Any] = {}
             if isinstance(stage, str) and stage in STAGES:
                 safe_gate["stage"] = stage
             if isinstance(status, str) and status in {"pending", "running", "passed", "failed", "blocked", "interrupted"}:
@@ -2753,6 +2757,63 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 run_id=summary.get("run_id"),
                 exhausted=attempt_disposition == "limit",
             )
+
+        # Expose attempt disposition and fixed failure causes only when the
+        # complete, contiguous attempt history passed _attempt_history_disposition.
+        if attempt_disposition in {"retryable", "limit"} and stage in STAGES:
+            safe_stages = summary.get("stages")
+            safe_stage = safe_stages.get(stage) if isinstance(safe_stages, dict) else None
+            safe_history = safe_stage.get("history") if isinstance(safe_stage, dict) else None
+            attempts = safe_stage.get("attempts") if isinstance(safe_stage, dict) else None
+            if (
+                type(attempts) is int
+                and isinstance(safe_history, list)
+                and len(safe_history) == attempts
+                and safe_history
+            ):
+                safe_gate["attempt_disposition"] = attempt_disposition
+                safe_gate["attempts_used"] = attempts
+                safe_gate["attempts_remaining"] = max(0, MAX_STAGE_ATTEMPTS - attempts)
+                latest_attempt = safe_history[-1]
+                cause_action = None
+                if safe_gate.get("status") == "failed":
+                    failure_class = latest_attempt.get("failure_class")
+                    if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES:
+                        safe_gate["failure_class"] = failure_class
+                        if failure_class == "requirement_evidence_path_mismatch":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "Requirements evidence did not match the pinned source evidence. Correct the "
+                                "reference using saved bounded diagnostics before an explicit retry; do not resend "
+                                "the unchanged requirements request."
+                            )
+                        elif failure_class == "model_timeout":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "A model call timed out. Review provider availability and the saved attempt record "
+                                "before explicitly retrying this stage."
+                            )
+                elif safe_gate.get("status") == "interrupted":
+                    safe_gate["guidance_code"] = "stage_interrupted"
+                    interruption_reason = latest_attempt.get("interruption_reason")
+                    if interruption_reason in {
+                        "orphaned_process", "keyboard_interrupt", "system_exit"
+                    }:
+                        safe_gate["interruption_reason"] = interruption_reason
+                    cause_action = (
+                        "Stage execution was interrupted; confirm the prior process has stopped and review the "
+                        "recorded interruption reason before explicitly retrying."
+                    )
+                if cause_action is not None:
+                    if attempt_disposition == "limit":
+                        cause_action = (
+                            f"{cause_action} {_ATTEMPT_LIMIT_NEXT_ACTION.format(stage=stage, limit=MAX_STAGE_ATTEMPTS)}"
+                        )
+                    else:
+                        cause_action = (
+                            f"{cause_action} {safe_gate['attempts_remaining']} attempts remain in this run."
+                        )
+                    safe_gate["next_action"] = cause_action
     return summary
 
 
@@ -3497,6 +3558,7 @@ def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
 def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
     run_id: str | None = getattr(args, "run", None)
     current_stage: str | None = args.phase if args.command == "stage" else None
+    run_initialized = False
     try:
         if args.command == "workflow":
             _emit(_workflow_definition())
@@ -3718,11 +3780,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     run_id = factory.new_run()
                 else:
                     run_id = factory.new_run(recovery_from=recovery_from)
+                run_initialized = True
                 bound_before = False
             else:
                 existing_status = factory.status(run_id)
                 if not isinstance(existing_status, dict):
                     raise ValueError("Unknown run ID")
+                run_initialized = True
                 bound_before = existing_status.get("issue") is not None
             through = args.through or ("report" if (args.issue or bound_before) else "graph")
             if (args.issue or bound_before) and _STAGE_INDEX[through] >= _STAGE_INDEX["preview"] and recipe is None:
@@ -3952,15 +4016,83 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             return 0
 
         raise ValueError("Unsupported command")
+    except sources.InitialCommitRequired:
+        _emit(
+            {
+                "error": "initial_commit_required",
+                "failure_class": "initial_commit_required",
+                "reason_code": "initial_commit_required",
+                "message": "This Git repository has no initial commit.",
+                "next_action": "Create an initial commit, then rerun factory start.",
+            },
+            sys.stderr,
+        )
+        return 1
+    except sources.NotGitRepository:
+        _emit(
+            {
+                "error": "not_a_git_repository",
+                "failure_class": "not_a_git_repository",
+                "reason_code": "not_a_git_repository",
+                "message": "The selected directory is not a Git working tree.",
+                "next_action": (
+                    "Point --repo at an existing Git working tree; if this directory is intended to be new, "
+                    "initialize it and create its first commit before starting Factory."
+                ),
+            },
+            sys.stderr,
+        )
+        return 1
+    except sources.CorruptGitHead:
+        _emit(
+            {
+                "error": "corrupt_git_head",
+                "failure_class": "corrupt_git_head",
+                "reason_code": "corrupt_git_head",
+                "message": "Git could not resolve the repository HEAD or its branch reference.",
+                "next_action": (
+                    "Repair the Git HEAD or branch reference, verify the target commit, then retry; "
+                    "Factory did not create a run."
+                ),
+            },
+            sys.stderr,
+        )
+        return 1
+    except sources.UnbornBranchNeedsReview:
+        _emit(
+            {
+                "error": "unborn_branch",
+                "failure_class": "unborn_branch",
+                "reason_code": "unborn_branch",
+                "message": "Git HEAD names an unborn branch, but other refs or commit history exist.",
+                "next_action": (
+                    "Review HEAD and the available refs. Select a branch with a commit or create the intended "
+                    "initial commit on this branch, then retry; Factory did not create a run."
+                ),
+            },
+            sys.stderr,
+        )
+        return 1
     except Exception as exc:
         diagnostic: dict[str, Any] = {
             "error": "operation_failed",
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
-        if run_id is not None:
+        if args.command == "start" and not run_initialized:
+            diagnostic.update(
+                {
+                    "reason_code": "run_not_created",
+                    "message": (
+                        "Run creation stopped before a run ID was available. Correct the repository or input, "
+                        "then retry factory start; no run status exists."
+                    ),
+                    "next_action": "correct_repository_or_input_then_retry_start",
+                }
+            )
+        if run_id is not None and not (args.command == "start" and not run_initialized):
             diagnostic["run_id"] = run_id
-        if current_stage is not None:
+        if current_stage is not None and not (args.command == "start" and not run_initialized):
             diagnostic["stage"] = current_stage
         _emit(diagnostic, sys.stderr)
         return 1

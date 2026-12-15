@@ -47,6 +47,7 @@ FAILURE_CLASS_CODES = frozenset(
         "preview_start_failed",
         "blocked_artifact_replay",
         "retry_reason_required",
+        "requirement_evidence_path_mismatch",
         "unknown_check_id",
         "unknown",
     }

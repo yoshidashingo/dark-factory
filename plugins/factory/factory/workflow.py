@@ -370,6 +370,15 @@ class SensitiveSourcePreflightError(WorkflowError):
     factory_failure_class = "sensitive_path"
 
 
+class RequirementEvidencePathMismatchError(WorkflowError):
+    """A requirement cites a path outside the approved pinned source context."""
+
+    factory_failure_class = "requirement_evidence_path_mismatch"
+
+    def __init__(self) -> None:
+        super().__init__("Requirement evidence must cite files in the approved source context")
+
+
 class EditRejectedError(WorkflowError):
     """Raised when the implementation edit validator rejects a worker proposal."""
 
@@ -5398,7 +5407,7 @@ class Factory:
             raise AgentError("Requirements must use unique stable REQ-NNN IDs")
         for requirement in requirements:
             if not set(requirement["evidence_paths"]).issubset(allowed_evidence_paths):
-                raise AgentError("Requirement evidence must cite files in the approved source context")
+                raise RequirementEvidencePathMismatchError()
         if business_rule_bundle is not None:
             reserved_requirements, _reserved_criteria = self._business_rule_reserved_ids(
                 business_rule_bundle
