@@ -268,6 +268,60 @@ class GraphReviewSequenceAgents(FixtureAgents):
         return copy.deepcopy(queued), metadata
 
 
+class RequirementRepairAgents(FixtureAgents):
+    """Produce two synthetic requirements BLOCKs over one adopted issue."""
+
+    candidate_texts = (
+        "Synthetic requirement candidate wording, attempt one.",
+        "Revised synthetic requirement wording, attempt two.",
+    )
+    reviewer_texts = (
+        "RAW_REQUIREMENTS_REVIEW_ATTEMPT_ONE",
+        "RAW_REQUIREMENTS_REVIEW_ATTEMPT_TWO",
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.requirement_worker_calls = []
+        self.finding_requirement_id = "REQ-001"
+        self.finding_evidence_id = None
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "worker":
+            attempt = len(self.requirement_worker_calls)
+            self.requirement_worker_calls.append(copy.deepcopy(data))
+            response["requirements"][0]["text"] = self.candidate_texts[attempt]
+            return response, metadata
+        if stage == "requirements" and role == "reviewer":
+            catalog = data["prerequisites"].get("requirement_evidence")
+            if not isinstance(catalog, list) or not catalog:
+                raise AssertionError("requirements reviewer needs the host-issued evidence catalog")
+            evidence_id = next(
+                item["id"] for item in catalog if item.get("source") == "issue_body"
+            )
+            if self.finding_evidence_id is not None:
+                evidence_id = self.finding_evidence_id
+            attempt = len(self.requirement_worker_calls) - 1
+            return (
+                {
+                    "verdict": "BLOCK",
+                    "evidence": [self.reviewer_texts[attempt]],
+                    "reason_code": "requirement_mismatch",
+                    "feedback_ids": ["REQ-001"],
+                    "repair_findings": [
+                        {
+                            "requirement_id": self.finding_requirement_id,
+                            "evidence_id": evidence_id,
+                            "gap_kind": "missing_behavior",
+                        }
+                    ],
+                },
+                metadata,
+            )
+        return response, metadata
+
+
 class _DeadThread:
     @staticmethod
     def is_alive():
@@ -665,6 +719,169 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertNotIn("UNSELECTED_MIDDLE_MARKER", model_data)
                 self.assertNotEqual(worker["session_id"], reviewer["session_id"])
+
+    def test_requirements_repair_evidence_uses_adopted_issue_and_attempt_bound_cli(self):
+        agents = RequirementRepairAgents()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        decision = self.triage_bound_issue(factory, run_id)
+        self.assertEqual(decision["decision"], "adopt")
+
+        events = []
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        first_worker = next(
+            call for call in agents.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        first_reviewer = next(
+            call for call in agents.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        self.assertIn("repair_findings", first_reviewer["schema"]["required"])
+        finding_schema = first_reviewer["schema"]["properties"]["repair_findings"]["items"]
+        self.assertEqual(
+            set(finding_schema["properties"]),
+            {"requirement_id", "evidence_id", "gap_kind"},
+        )
+        self.assertNotEqual(first_worker["session_id"], first_reviewer["session_id"])
+        self.assertEqual(
+            first_reviewer["data"]["prerequisites"]["issue"]["intake_input_sha256"],
+            decision["input_sha256"],
+        )
+        self.assertEqual(
+            first_worker["data"]["issue"],
+            first_reviewer["data"]["prerequisites"]["issue"],
+        )
+        catalog = first_reviewer["data"]["prerequisites"]["requirement_evidence"]
+        issue_evidence_id = next(
+            item["id"] for item in catalog if item["source"] == "issue_body"
+        )
+
+        first_history = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        repair_context = factory.store.requirement_repair_context(run_id, first_history)
+        self.assertTrue(repair_context["available"])
+        self.assertEqual(
+            repair_context["input_sha256"],
+            factory._approved_issue_binding(run_id, factory.store.load(run_id))["input_sha256"],
+        )
+        self.assertEqual(
+            repair_context["evidence_ids"], sorted(item["id"] for item in catalog)
+        )
+        self.assertEqual(
+            repair_context["findings"],
+            [
+                {
+                    "requirement_id": "REQ-001",
+                    "evidence_id": issue_evidence_id,
+                    "gap_kind": "missing_behavior",
+                }
+            ],
+        )
+        first_evidence = factory.store.requirement_evidence(run_id, 1)
+        self.assertEqual(first_evidence[0]["requirement_id"], "REQ-001")
+        self.assertEqual(first_evidence[0]["text"], RequirementRepairAgents.candidate_texts[0])
+
+        status_stdout, status_stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(status_stdout), contextlib.redirect_stderr(status_stderr):
+            status_code = cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args: factory,
+            )
+        self.assertEqual(status_code, 0, status_stderr.getvalue())
+        status_json = status_stdout.getvalue()
+        self.assertIn('"status": "blocked"', status_json)
+        self.assertNotIn(RequirementRepairAgents.candidate_texts[0], status_json)
+        self.assertNotIn(RequirementRepairAgents.reviewer_texts[0], status_json)
+
+        evidence_stdout, evidence_stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(evidence_stdout), contextlib.redirect_stderr(evidence_stderr):
+            evidence_code = cli.main(
+                [
+                    "requirement-evidence",
+                    "--repo",
+                    str(self.repo_root),
+                    "--run",
+                    run_id,
+                    "--attempt",
+                    "1",
+                ],
+                factory_factory=lambda *_args: factory,
+            )
+        self.assertEqual(evidence_code, 0, evidence_stderr.getvalue())
+        self.assertIn(RequirementRepairAgents.candidate_texts[0], evidence_stdout.getvalue())
+        self.assertNotIn(RequirementRepairAgents.candidate_texts[1], evidence_stdout.getvalue())
+        self.assertNotIn(RequirementRepairAgents.reviewer_texts[0], evidence_stdout.getvalue())
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(
+                run_id,
+                "requirements",
+                retry_reason="review_feedback_applied",
+                event_sink=events.append,
+            )
+        second_worker = agents.requirement_worker_calls[1]
+        retry_feedback = second_worker["prior_attempt_feedback"]
+        self.assertEqual(
+            retry_feedback["requirement_repair"],
+            {
+                key: repair_context[key]
+                for key in (
+                    "attempt",
+                    "input_sha256",
+                    "artifact_sha256",
+                    "review_sha256",
+                    "findings",
+                    "evidence_ids",
+                )
+            },
+        )
+        retry_json = json.dumps(retry_feedback)
+        self.assertNotIn(RequirementRepairAgents.candidate_texts[0], retry_json)
+        self.assertNotIn(RequirementRepairAgents.reviewer_texts[0], retry_json)
+        second_evidence = factory.store.requirement_evidence(run_id, 2)
+        self.assertEqual(second_evidence[0]["text"], RequirementRepairAgents.candidate_texts[1])
+        self.assertNotEqual(first_evidence, second_evidence)
+        self.assertTrue(
+            all(set(event) == {"time", "run_id", "stage", "attempt", "state"} for event in events)
+        )
+        for private_text in (*RequirementRepairAgents.candidate_texts, *RequirementRepairAgents.reviewer_texts):
+            self.assertNotIn(private_text, json.dumps(events))
+
+    def test_unknown_requirement_or_evidence_anchor_keeps_independent_block_and_discards_findings(self):
+        for bad_anchor in ("requirement", "evidence"):
+            with self.subTest(bad_anchor=bad_anchor):
+                agents = RequirementRepairAgents()
+                if bad_anchor == "requirement":
+                    agents.finding_requirement_id = "REQ-999"
+                else:
+                    agents.finding_evidence_id = "evc-" + "0" * 32
+                factory = Factory(self.repo, agents, recipe())
+                run_id = factory.new_run()
+                factory.run_stage(run_id, "analyze")
+                factory.run_stage(run_id, "graph")
+                factory.bind_issue(run_id, "example/project#7", self.fixture)
+                decision = self.triage_bound_issue(factory, run_id)
+                self.assertEqual(decision["decision"], "adopt")
+
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    factory.run_stage(run_id, "requirements")
+
+                saved = factory.store.load(run_id)
+                review = saved["reviews"]["requirements"]
+                entry = saved["stages"]["requirements"]["history"][0]
+                self.assertEqual(review["verdict"], "BLOCK")
+                self.assertEqual(review["reviewer_verdict"], "BLOCK")
+                self.assertEqual(review["stop_source"], "reviewer_only")
+                self.assertEqual(review["feedback_ids"], ["REQ-001"])
+                self.assertEqual(entry["requirement_repair"]["findings"], [])
+                context = factory.store.requirement_repair_context(run_id, entry)
+                self.assertTrue(context["available"])
+                self.assertEqual(context["findings"], [])
 
     def test_requirements_fail_closed_when_saved_selected_snapshot_is_missing_or_substituted(self):
         for mutation in ("missing", "body_text", "comment_id", "comment_text"):
@@ -1924,8 +2141,24 @@ class WorkflowTests(unittest.TestCase):
                 ],
                 "review_sha256": factory.store.load(run_id)["stages"]["requirements"]["history"][0]["review_sha256"],
         }
+        first_history = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        repair_context = factory.store.requirement_repair_context(run_id, first_history)
+        self.assertTrue(repair_context["available"])
+        expected_feedback["requirement_repair"] = {
+            key: repair_context[key]
+            for key in (
+                "attempt",
+                "input_sha256",
+                "artifact_sha256",
+                "review_sha256",
+                "findings",
+                "evidence_ids",
+            )
+        }
         self.assertEqual(worker_calls[1]["data"]["prior_attempt_feedback"], expected_feedback)
         self.assertEqual(agent.feedback_payloads, [expected_feedback, expected_feedback])
+        retry_json = json.dumps(agent.feedback_payloads)
+        self.assertNotIn("Change the checkout page heading.", retry_json)
         state = factory.store.load(run_id)
         self.assertEqual(state["stages"]["requirements"]["attempts"], 3)
         self.assertEqual(

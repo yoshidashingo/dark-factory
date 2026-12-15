@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import clarification, retry_policy, self_host as _self_host
+from . import clarification, retry_policy, self_host as _self_host, sources
 
 
 STAGES = (
@@ -62,6 +62,23 @@ _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _SPEC_REQUIREMENT_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
 _SPEC_CRITERION_ID_RE = re.compile(r"AC-[0-9]{3}\Z")
 _SPEC_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_REQUIREMENT_ID_RE = re.compile(r"REQ-[0-9]{3}\Z")
+_REQUIREMENT_EVIDENCE_ID_RE = re.compile(r"evc-[0-9a-f]{32}\Z")
+REQUIREMENT_REPAIR_GAP_KINDS = frozenset(
+    {
+        "missing_behavior",
+        "incorrect_behavior",
+        "missing_constraint",
+        "unsupported_claim",
+        "ambiguous_requirement",
+    }
+)
+MAX_REQUIREMENT_REPAIR_FINDINGS = 10
+MAX_REQUIREMENT_EVIDENCE_IDS = 128
+MAX_REQUIREMENT_EVIDENCE_ROWS = 12
+MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES = 4_096
+_REQUIREMENT_REPAIR_HISTORY_FIELD = "requirement_repair"
+_REQUIREMENT_EVIDENCE_TABLE = "requirement_candidate_evidence"
 SPEC_REPAIR_GAP_KINDS = (
     "missing_scenario",
     "precondition_mismatch",
@@ -340,6 +357,314 @@ def _json_bytes(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
+def requirement_evidence_catalog_digest(evidence_ids: list[str]) -> str:
+    """Return the digest used to bind the sorted host-issued evidence ID catalog."""
+    normalized = _normalized_requirement_evidence_ids(evidence_ids)
+    return _digest(normalized)
+
+
+def _normalized_requirement_evidence_ids(value: Any) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or len(value) > MAX_REQUIREMENT_EVIDENCE_IDS
+        or any(
+            not isinstance(item, str) or not _REQUIREMENT_EVIDENCE_ID_RE.fullmatch(item)
+            for item in value
+        )
+        or value != sorted(set(value))
+    ):
+        raise StateError("Requirement evidence catalog IDs are invalid")
+    return list(value)
+
+
+def normalize_requirement_repair(value: Any) -> dict[str, Any]:
+    """Validate the bounded, content-free requirements review evidence contract."""
+    fields = {
+        "input_sha256",
+        "evidence_catalog_sha256",
+        "evidence_ids",
+        "findings",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        raise StateError("Requirement repair metadata is invalid")
+    for field in ("input_sha256", "evidence_catalog_sha256"):
+        digest = value.get(field)
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise StateError("Requirement repair digest is invalid")
+    evidence_ids = _normalized_requirement_evidence_ids(value.get("evidence_ids"))
+    findings = value.get("findings")
+    if not isinstance(findings, list) or len(findings) > MAX_REQUIREMENT_REPAIR_FINDINGS:
+        raise StateError("Requirement repair findings exceed the bound")
+    normalized_findings: list[dict[str, Any]] = []
+    seen_findings: set[tuple[str | None, str | None, str]] = set()
+    for finding in findings:
+        if not isinstance(finding, dict) or set(finding) != {
+            "requirement_id",
+            "evidence_id",
+            "gap_kind",
+        }:
+            raise StateError("Requirement repair finding is invalid")
+        requirement_id = finding.get("requirement_id")
+        evidence_id = finding.get("evidence_id")
+        gap_kind = finding.get("gap_kind")
+        if requirement_id is not None and (
+            not isinstance(requirement_id, str)
+            or not _REQUIREMENT_ID_RE.fullmatch(requirement_id)
+        ):
+            raise StateError("Requirement repair finding ID is invalid")
+        if evidence_id is not None and (
+            not isinstance(evidence_id, str)
+            or not _REQUIREMENT_EVIDENCE_ID_RE.fullmatch(evidence_id)
+            or evidence_id not in evidence_ids
+        ):
+            raise StateError("Requirement repair evidence ID is invalid")
+        if not isinstance(gap_kind, str) or gap_kind not in REQUIREMENT_REPAIR_GAP_KINDS:
+            raise StateError("Requirement repair gap kind is invalid")
+        key = (requirement_id, evidence_id, gap_kind)
+        if key in seen_findings:
+            raise StateError("Requirement repair findings contain duplicates")
+        seen_findings.add(key)
+        normalized_findings.append(
+            {
+                "requirement_id": requirement_id,
+                "evidence_id": evidence_id,
+                "gap_kind": gap_kind,
+            }
+        )
+    return {
+        "input_sha256": value["input_sha256"],
+        "evidence_catalog_sha256": value["evidence_catalog_sha256"],
+        "evidence_ids": evidence_ids,
+        "findings": normalized_findings,
+    }
+
+
+def _requirement_repair_eligible(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("status") == "blocked"
+        and entry.get("reviewer_verdict") == "BLOCK"
+        and entry.get("checks_verdict") == "PASS"
+        and entry.get("stop_source") == "reviewer_only"
+        and entry.get("reason_code") == "requirement_mismatch"
+        and entry.get("failed_check_ids") == []
+        and type(entry.get("attempt")) is int
+        and 1 <= entry["attempt"] <= MAX_STAGE_ATTEMPTS
+        and isinstance(entry.get("artifact_sha256"), str)
+        and _SHA256_RE.fullmatch(entry["artifact_sha256"]) is not None
+        and isinstance(entry.get("review_sha256"), str)
+        and _SHA256_RE.fullmatch(entry["review_sha256"]) is not None
+    )
+
+
+def requirement_repair_context(entry: Any) -> dict[str, Any] | None:
+    """Return a verified public-safe projection for one eligible blocked attempt.
+
+    Legacy attempts intentionally produce an unavailable context. The Store
+    verifies the separate private row before marking a newly recorded context
+    available to status or retry guidance.
+    """
+    if not _requirement_repair_eligible(entry):
+        return None
+    safe: dict[str, Any] = {
+        "attempt": entry["attempt"],
+        "input_sha256": None,
+        "artifact_sha256": entry["artifact_sha256"],
+        "review_sha256": entry["review_sha256"],
+        "evidence_catalog_sha256": None,
+        "evidence_ids": [],
+        "findings": [],
+        "candidate_rows_sha256": None,
+        "binding_sha256": None,
+        "available": False,
+    }
+    if _REQUIREMENT_REPAIR_HISTORY_FIELD not in entry:
+        return safe
+    value = entry.get(_REQUIREMENT_REPAIR_HISTORY_FIELD)
+    fields = {
+        "attempt",
+        "input_sha256",
+        "artifact_sha256",
+        "review_sha256",
+        "evidence_catalog_sha256",
+        "evidence_ids",
+        "findings",
+        "candidate_rows_sha256",
+        "binding_sha256",
+        "available",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        return None
+    if (
+        value.get("attempt") != entry["attempt"]
+        or value.get("artifact_sha256") != entry["artifact_sha256"]
+        or value.get("review_sha256") != entry["review_sha256"]
+        or type(value.get("available")) is not bool
+    ):
+        return None
+    for field in (
+        "input_sha256",
+        "evidence_catalog_sha256",
+        "candidate_rows_sha256",
+        "binding_sha256",
+    ):
+        digest = value.get(field)
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            return None
+    try:
+        normalized = normalize_requirement_repair(
+            {
+                key: value[key]
+                for key in (
+                    "input_sha256",
+                    "evidence_catalog_sha256",
+                    "evidence_ids",
+                    "findings",
+                )
+            }
+        )
+    except StateError:
+        return None
+    if normalized != {
+        key: value[key]
+        for key in (
+            "input_sha256",
+            "evidence_catalog_sha256",
+            "evidence_ids",
+            "findings",
+        )
+    }:
+        return None
+    safe.update(
+        {
+            **normalized,
+            "candidate_rows_sha256": value["candidate_rows_sha256"],
+            "binding_sha256": value["binding_sha256"],
+            "available": value["available"],
+        }
+    )
+    return safe
+
+
+def _requirement_candidate_rows(artifact: Any) -> list[dict[str, str]]:
+    """Keep only unique, bounded, secret-screened requirement ID/text pairs."""
+    raw = artifact.get("requirements") if isinstance(artifact, dict) else None
+    if not isinstance(raw, list) or len(raw) > MAX_REQUIREMENT_EVIDENCE_ROWS:
+        return []
+    counts: dict[str, int] = {}
+    for item in raw:
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if isinstance(identifier, str) and _REQUIREMENT_ID_RE.fullmatch(identifier):
+            counts[identifier] = counts.get(identifier, 0) + 1
+    rows: list[dict[str, str]] = []
+    total_bytes = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        identifier = item.get("id")
+        text_value = item.get("text")
+        if (
+            not isinstance(identifier, str)
+            or counts.get(identifier) != 1
+            or not isinstance(text_value, str)
+            or not text_value.strip()
+        ):
+            continue
+        try:
+            encoded = text_value.encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            continue
+        if (
+            len(encoded) > MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES
+            or total_bytes + len(encoded) > MAX_REQUIREMENT_EVIDENCE_ROWS * MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES
+            or sources._contains_obvious_secret(text_value)
+        ):
+            continue
+        rows.append({"requirement_id": identifier, "text": text_value})
+        total_bytes += len(encoded)
+    return rows
+
+
+def _validated_requirement_candidate_rows(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_REQUIREMENT_EVIDENCE_ROWS:
+        raise StateError("Requirement evidence integrity check failed")
+    rows: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    total_bytes = 0
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"requirement_id", "text"}
+            or not isinstance(item.get("requirement_id"), str)
+            or not _REQUIREMENT_ID_RE.fullmatch(item["requirement_id"])
+            or item["requirement_id"] in seen_ids
+            or not isinstance(item.get("text"), str)
+            or not item["text"].strip()
+        ):
+            raise StateError("Requirement evidence integrity check failed")
+        text_value = item["text"]
+        try:
+            encoded = text_value.encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:
+            raise StateError("Requirement evidence integrity check failed") from exc
+        if (
+            len(encoded) > MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES
+            or total_bytes + len(encoded)
+            > MAX_REQUIREMENT_EVIDENCE_ROWS * MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES
+            or sources._contains_obvious_secret(text_value)
+        ):
+            raise StateError("Requirement evidence integrity check failed")
+        seen_ids.add(item["requirement_id"])
+        rows.append({"requirement_id": item["requirement_id"], "text": text_value})
+        total_bytes += len(encoded)
+    return rows
+
+
+def _requirement_binding_record(
+    *,
+    run_id: str,
+    revision: str,
+    issue_sha256: str,
+    attempt: int,
+    repair: dict[str, Any],
+    artifact_sha256: str,
+    review_sha256: str,
+    candidate_rows: list[dict[str, str]],
+) -> dict[str, Any]:
+    base = {
+        "run_id": run_id,
+        "revision": revision,
+        "issue_sha256": issue_sha256,
+        "attempt": attempt,
+        "input_sha256": repair["input_sha256"],
+        "artifact_sha256": artifact_sha256,
+        "review_sha256": review_sha256,
+        "evidence_catalog_sha256": repair["evidence_catalog_sha256"],
+        "evidence_ids": repair["evidence_ids"],
+        "findings": repair["findings"],
+        "candidate_rows_sha256": _digest(candidate_rows),
+        "requirements": candidate_rows,
+    }
+    return {**base, "binding_sha256": _digest(base)}
+
+
+def _requirement_repair_history_record(
+    entry: dict[str, Any], binding: dict[str, Any], *, available: bool
+) -> dict[str, Any]:
+    return {
+        "attempt": entry["attempt"],
+        "input_sha256": binding["input_sha256"],
+        "artifact_sha256": binding["artifact_sha256"],
+        "review_sha256": binding["review_sha256"],
+        "evidence_catalog_sha256": binding["evidence_catalog_sha256"],
+        "evidence_ids": list(binding["evidence_ids"]),
+        "findings": _copy_json(binding["findings"]),
+        "candidate_rows_sha256": binding["candidate_rows_sha256"],
+        "binding_sha256": binding["binding_sha256"],
+        "available": available,
+    }
 
 
 def _spec_plan_digest(
@@ -1205,7 +1530,11 @@ def _review_attempt_record(
         raise StateError("Graph recheck audit is only valid for the graph stage")
     present = _REVIEW_METADATA_MARKERS.intersection(review)
     if not present:
-        if has_graph_recheck or "spec_repair_findings" in review:
+        if (
+            has_graph_recheck
+            or "spec_repair_findings" in review
+            or _REQUIREMENT_REPAIR_HISTORY_FIELD in review
+        ):
             raise StateError("Review audit requires complete review metadata")
         return None
     if present != _REVIEW_METADATA_MARKERS:
@@ -1291,6 +1620,20 @@ def _review_attempt_record(
         ):
             raise StateError("Specification repair findings are inconsistent with the review")
         result["spec_repair_findings"] = findings
+    if _REQUIREMENT_REPAIR_HISTORY_FIELD in review:
+        requirement_repair = normalize_requirement_repair(
+            review.get(_REQUIREMENT_REPAIR_HISTORY_FIELD)
+        )
+        if (
+            stage != "requirements"
+            or reviewer_verdict != "BLOCK"
+            or checks_verdict != "PASS"
+            or stop_source != "reviewer_only"
+            or reason_code != "requirement_mismatch"
+            or failed_check_ids
+        ):
+            raise StateError("Requirement repair findings are inconsistent with the review")
+        result[_REQUIREMENT_REPAIR_HISTORY_FIELD] = requirement_repair
     extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(review)
     if extended:
         if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
@@ -1413,6 +1756,8 @@ def _learned_prefetch_audit(review: dict[str, Any]) -> dict[str, Any] | None:
 def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
     present = _REVIEW_HISTORY_FIELDS.intersection(entry)
     if not present:
+        if _REQUIREMENT_REPAIR_HISTORY_FIELD in entry:
+            raise StateError(f"Review attempt metadata is incomplete for stage {stage}")
         return False
     if present != _REVIEW_HISTORY_FIELDS:
         raise StateError(f"Invalid review attempt metadata for stage {stage}")
@@ -1455,6 +1800,16 @@ def _validate_review_history(entry: dict[str, Any], stage: str) -> bool:
         raise StateError(f"Invalid emitted check IDs for stage {stage}")
     if (entry.get("status") == "passed") != (stop_source == "none"):
         raise StateError(f"Review attempt status is inconsistent for stage {stage}")
+    if _REQUIREMENT_REPAIR_HISTORY_FIELD in entry:
+        repair_context = requirement_repair_context(entry)
+        if (
+            stage != "requirements"
+            or entry.get("status") != "blocked"
+            or repair_context is None
+        ):
+            raise StateError(
+                f"Requirement repair evidence is inconsistent for stage {stage}"
+            )
     extended = _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(entry)
     if extended:
         if extended != _REVIEW_HISTORY_EXTENDED_FIELDS:
@@ -1797,6 +2152,7 @@ class Store:
                 run_dir.mkdir(mode=0o700)
             except FileExistsError:
                 continue
+            run_dir.chmod(0o700)
             state = {
                 "schema_version": _SELF_HOST_SCHEMA_VERSION if scope is not None else _SCHEMA_VERSION,
                 "run_id": run_id,
@@ -1827,6 +2183,10 @@ class Store:
                     db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
                     db.execute(
                         "CREATE TABLE state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        f"CREATE TABLE {_REQUIREMENT_EVIDENCE_TABLE} ("
+                        "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
                     )
                     db.execute(
                         "INSERT INTO state (id, payload) VALUES (1, ?)",
@@ -1999,6 +2359,200 @@ class Store:
         state = self.load(run_id)
         self._verify_passed_stage(state, stage)
         return _copy_json(state["stages"][stage]["artifact"])
+
+    def requirement_repair_context(
+        self, run_id: str, entry: Any
+    ) -> dict[str, Any] | None:
+        """Return safe findings, marking candidate text available only after DB verification."""
+        context = requirement_repair_context(entry)
+        if context is None or not context.get("available"):
+            return context
+        try:
+            self._assert_private_run_storage(run_id)
+            with closing(self._connect(run_id, read_only=True)) as db:
+                db.execute("BEGIN")
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                history = state.get("stages", {}).get("requirements", {}).get("history", [])
+                attempt = context["attempt"]
+                if (
+                    attempt > len(history)
+                    or history[attempt - 1] != entry
+                    or not self._verified_requirement_evidence(db, state, entry, context)
+                ):
+                    context["available"] = False
+        except (OSError, StateError, sqlite3.Error):
+            context["available"] = False
+        return context
+
+    def requirement_evidence(
+        self,
+        run_id: str,
+        attempt: int,
+        *,
+        self_host: dict[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        """Return per-attempt candidate rows only through an explicit local read."""
+        if type(attempt) is not int or not 1 <= attempt <= MAX_STAGE_ATTEMPTS:
+            raise StateError("Requirement evidence integrity check failed")
+        self._assert_private_run_storage(run_id)
+        with closing(self._connect(run_id, read_only=True)) as db:
+            db.execute("BEGIN")
+            state = self._read_state(db, run_id)
+            self._validate_state(state, run_id)
+            self._check_self_host_scope(state, self_host)
+            history = state.get("stages", {}).get("requirements", {}).get("history", [])
+            if attempt > len(history):
+                raise StateError("Requirement evidence integrity check failed")
+            entry = history[attempt - 1]
+            context = requirement_repair_context(entry)
+            if context is None or not context.get("available"):
+                raise StateError("Requirement evidence integrity check failed")
+            record = self._read_requirement_evidence_record(db, attempt)
+            if record is None or not self._verify_requirement_evidence_record(
+                state, entry, context, record
+            ):
+                raise StateError("Requirement evidence integrity check failed")
+            return _copy_json(record["requirements"])
+
+    def _assert_private_run_storage(self, run_id: str) -> None:
+        """Require caller-owned run storage inaccessible to other local users."""
+        run_dir = self._path_for(run_id)
+        database_path = run_dir / _DB_NAME
+        try:
+            directory_stat = os.lstat(run_dir)
+            database_stat = os.lstat(database_path)
+            caller_uid = os.getuid()
+        except (AttributeError, OSError) as exc:
+            raise StateError("Requirement evidence is unavailable in private local storage") from exc
+        if (
+            not stat.S_ISDIR(directory_stat.st_mode)
+            or stat.S_ISLNK(directory_stat.st_mode)
+            or directory_stat.st_uid != caller_uid
+            or stat.S_IMODE(directory_stat.st_mode) & 0o077
+            or not stat.S_ISREG(database_stat.st_mode)
+            or stat.S_ISLNK(database_stat.st_mode)
+            or database_stat.st_uid != caller_uid
+        ):
+            raise StateError("Requirement evidence is unavailable in private local storage")
+
+    @staticmethod
+    def _ensure_requirement_evidence_table(db: sqlite3.Connection) -> None:
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {_REQUIREMENT_EVIDENCE_TABLE} ("
+            "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        try:
+            columns = [
+                row[1]
+                for row in db.execute(
+                    f"PRAGMA table_info({_REQUIREMENT_EVIDENCE_TABLE})"
+                ).fetchall()
+            ]
+        except sqlite3.Error as exc:
+            raise StateError("Requirement evidence integrity check failed") from exc
+        if columns != ["attempt", "payload"]:
+            raise StateError("Requirement evidence integrity check failed")
+
+    @staticmethod
+    def _read_requirement_evidence_record(
+        db: sqlite3.Connection, attempt: int
+    ) -> dict[str, Any] | None:
+        try:
+            table = db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (_REQUIREMENT_EVIDENCE_TABLE,),
+            ).fetchone()
+            if table is None:
+                return None
+            columns = [
+                row[1]
+                for row in db.execute(
+                    f"PRAGMA table_info({_REQUIREMENT_EVIDENCE_TABLE})"
+                ).fetchall()
+            ]
+            if columns != ["attempt", "payload"]:
+                raise StateError("Requirement evidence integrity check failed")
+            row = db.execute(
+                f"SELECT payload FROM {_REQUIREMENT_EVIDENCE_TABLE} WHERE attempt = ?",
+                (attempt,),
+            ).fetchone()
+            if row is None:
+                return None
+            payload = json.loads(row[0])
+        except (sqlite3.Error, json.JSONDecodeError, TypeError) as exc:
+            raise StateError("Requirement evidence integrity check failed") from exc
+        if not isinstance(payload, dict):
+            raise StateError("Requirement evidence integrity check failed")
+        return payload
+
+    @staticmethod
+    def _verify_requirement_evidence_record(
+        state: dict[str, Any],
+        entry: dict[str, Any],
+        context: dict[str, Any],
+        record: dict[str, Any],
+    ) -> bool:
+        fields = {
+            "run_id",
+            "revision",
+            "issue_sha256",
+            "attempt",
+            "input_sha256",
+            "artifact_sha256",
+            "review_sha256",
+            "evidence_catalog_sha256",
+            "evidence_ids",
+            "findings",
+            "candidate_rows_sha256",
+            "requirements",
+            "binding_sha256",
+        }
+        if not isinstance(record, dict) or set(record) != fields:
+            return False
+        try:
+            repair = normalize_requirement_repair(
+                {
+                    "input_sha256": record.get("input_sha256"),
+                    "evidence_catalog_sha256": record.get("evidence_catalog_sha256"),
+                    "evidence_ids": record.get("evidence_ids"),
+                    "findings": record.get("findings"),
+                }
+            )
+            requirements = _validated_requirement_candidate_rows(
+                record.get("requirements")
+            )
+            expected = _requirement_binding_record(
+                run_id=state["run_id"],
+                revision=state["revision"],
+                issue_sha256=state["issue_sha256"],
+                attempt=entry["attempt"],
+                repair=repair,
+                artifact_sha256=entry["artifact_sha256"],
+                review_sha256=entry["review_sha256"],
+                candidate_rows=requirements,
+            )
+            expected_context = _requirement_repair_history_record(
+                entry, expected, available=True
+            )
+        except (KeyError, StateError, TypeError):
+            return False
+        return record == expected and context == expected_context
+
+    def _verified_requirement_evidence(
+        self,
+        db: sqlite3.Connection,
+        state: dict[str, Any],
+        entry: dict[str, Any],
+        context: dict[str, Any],
+    ) -> bool:
+        try:
+            record = self._read_requirement_evidence_record(db, context["attempt"])
+        except StateError:
+            return False
+        return record is not None and self._verify_requirement_evidence_record(
+            state, entry, context, record
+        )
 
     def require_operator_approval(self, run_id: str, stage: str) -> dict[str, Any]:
         """Require an explicit operator action before this passed stage is consumed."""
@@ -3243,6 +3797,44 @@ class Store:
                             "findings_sha256": _digest(entry["spec_repair_findings"]),
                         }
                         spec_repair_context(entry)
+                    if _REQUIREMENT_REPAIR_HISTORY_FIELD in review_attempt:
+                        repair = normalize_requirement_repair(
+                            review_attempt[_REQUIREMENT_REPAIR_HISTORY_FIELD]
+                        )
+                        issue_sha256 = state.get("issue_sha256")
+                        if not isinstance(issue_sha256, str) or not _SHA256_RE.fullmatch(
+                            issue_sha256
+                        ):
+                            raise StateError(
+                                "Requirement repair evidence requires a bound issue"
+                            )
+                        candidate_rows = _requirement_candidate_rows(artifact)
+                        binding = _requirement_binding_record(
+                            run_id=run_id,
+                            revision=state["revision"],
+                            issue_sha256=issue_sha256,
+                            attempt=entry["attempt"],
+                            repair=repair,
+                            artifact_sha256=entry["artifact_sha256"],
+                            review_sha256=entry["review_sha256"],
+                            candidate_rows=candidate_rows,
+                        )
+                        available = bool(candidate_rows)
+                        entry[_REQUIREMENT_REPAIR_HISTORY_FIELD] = (
+                            _requirement_repair_history_record(
+                                entry, binding, available=available
+                            )
+                        )
+                        if available:
+                            self._ensure_requirement_evidence_table(db)
+                            db.execute(
+                                f"INSERT INTO {_REQUIREMENT_EVIDENCE_TABLE} "
+                                "(attempt, payload) VALUES (?, ?)",
+                                (
+                                    entry["attempt"],
+                                    _json_text(binding, sort_keys=True),
+                                ),
+                            )
                 if runtime_records:
                     entry["runtime"] = runtime_records
                 record.pop("active_lease", None)
@@ -3739,6 +4331,8 @@ class Store:
                     allowed_history_keys.update(
                         _REVIEW_HISTORY_EXTENDED_FIELDS.intersection(entry)
                     )
+                if _REQUIREMENT_REPAIR_HISTORY_FIELD in entry:
+                    allowed_history_keys.add(_REQUIREMENT_REPAIR_HISTORY_FIELD)
                 if "prior_block" in entry:
                     self._validate_prior_block(state, stage, number, entry["prior_block"])
                     allowed_history_keys.add("prior_block")
@@ -3911,13 +4505,32 @@ class Store:
                     raise StateError(
                         "Specification repair finding is inconsistent between review and history"
                     )
+                if (_REQUIREMENT_REPAIR_HISTORY_FIELD in review) != (
+                    _REQUIREMENT_REPAIR_HISTORY_FIELD in latest_entry
+                ):
+                    raise StateError(
+                        "Requirement repair finding is inconsistent between review and history"
+                    )
                 expected_history = _review_attempt_record(
                     review,
                     stage,
                     latest_entry.get("spec_mapping_projection") if stage == "spec" else None,
                 )
                 if expected_history is not None:
-                    if any(history[-1].get(key) != value for key, value in expected_history.items()):
+                    inconsistent = False
+                    for key, value in expected_history.items():
+                        actual = history[-1].get(key)
+                        if key == _REQUIREMENT_REPAIR_HISTORY_FIELD:
+                            if not isinstance(actual, dict) or any(
+                                actual.get(meta_key) != meta_value
+                                for meta_key, meta_value in value.items()
+                            ):
+                                inconsistent = True
+                                break
+                        elif actual != value:
+                            inconsistent = True
+                            break
+                    if inconsistent:
                         raise StateError(f"Latest review attempt history is inconsistent for stage {stage}")
                 elif _REVIEW_HISTORY_FIELDS.intersection(history[-1]):
                     raise StateError(f"Unexpected review attempt history for stage {stage}")
@@ -4241,7 +4854,14 @@ class Store:
         if prerequisites is not None:
             entry["prerequisites"] = prerequisites
         if review_attempt is not None:
-            if status not in {"passed", "blocked"} or set(review_attempt) != _REVIEW_HISTORY_FIELDS:
+            review_fields = set(review_attempt)
+            if (
+                status not in {"passed", "blocked"}
+                or not _REVIEW_HISTORY_FIELDS.issubset(review_fields)
+                or review_fields - _REVIEW_HISTORY_FIELDS
+                - _REVIEW_HISTORY_EXTENDED_FIELDS
+                - {_REQUIREMENT_REPAIR_HISTORY_FIELD}
+            ):
                 raise StateError("Review attempt metadata cannot be recorded for this status")
             entry.update(_copy_json(review_attempt))
         state["checks"].pop(stage, None)

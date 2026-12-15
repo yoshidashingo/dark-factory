@@ -10,8 +10,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from factory import agents, cli, risk, sources, state, workflow
+from factory import agents, cli, risk, self_host, sources, state, workflow
 from factory.state import StateError
 
 
@@ -1125,9 +1126,10 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
 
             safe = cli._safe_status(status)
             action = safe["stop_gate"]["next_action"]
-            self.assertIn("original issue", action)
-            self.assertIn("saved requirements and review evidence", action)
-            self.assertIn("Do not resend the unchanged requirements artifact", action)
+            self.assertIn("pinned issue", action)
+            self.assertIn("saved review evidence", action)
+            self.assertIn("Do not assume their text can be viewed", action)
+            self.assertIn("obtain new verified evidence", action)
             self.assertNotIn("retry this stage", action.lower())
             self.assertEqual(safe["stop_gate"]["reason"], "review_blocked")
             self.assertEqual(safe["issue"]["number"], 58)
@@ -1162,7 +1164,10 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             for name, candidate in controls:
                 with self.subTest(control=name):
                     projected = cli._safe_status(candidate)
-                    self.assertNotIn("original issue", projected["stop_gate"]["next_action"])
+                    self.assertIn(
+                        "not verified as available in private local storage",
+                        projected["stop_gate"]["next_action"],
+                    )
         finally:
             temporary.cleanup()
 
@@ -1180,10 +1185,10 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             ]
             safe = cli._safe_status(status)
             action = safe["stop_gate"]["next_action"]
-            self.assertIn("original issue", action)
-            self.assertIn("saved requirements and review evidence", action)
-            self.assertIn("attempt limit", action.lower())
-            self.assertIn("start a fresh run", action.lower())
+            self.assertIn("pinned issue", action)
+            self.assertIn("saved review evidence", action)
+            self.assertIn("requirements limit", action.lower())
+            self.assertIn("start a new run", action.lower())
             self.assertIn("do not retry", action.lower())
             self.assertEqual(safe["stop_gate"]["reason"], "review_blocked")
 
@@ -1568,6 +1573,613 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             self.assertEqual(safe_history["emitted_check_ids"], check_ids)
             self.assertEqual(safe_history["failed_check_ids"], [check_ids[0]])
             self.assertEqual(len(safe["checks"]["analyze"]), 133)
+
+
+class RequirementRepairEvidenceTests(unittest.TestCase):
+    candidate_texts = {
+        1: "Synthetic checkout requirement wording, attempt one.",
+        2: "Reworded synthetic checkout requirement, attempt two.",
+        3: "Third synthetic checkout requirement wording.",
+    }
+    reviewer_texts = {
+        attempt: f"RAW_REQUIREMENTS_REVIEW_NARRATIVE_ATTEMPT_{attempt}"
+        for attempt in candidate_texts
+    }
+
+    @staticmethod
+    def _make_scoped_factory(root: Path):
+        repository = root / "repo"
+        repository.mkdir()
+        git(repository, "init", "-q")
+        git(repository, "config", "user.email", "fixture@example.invalid")
+        git(repository, "config", "user.name", "Review History Fixture")
+        (repository / "README.md").write_text("fixture\n", encoding="utf-8")
+        git(repository, "add", "README.md")
+        git(repository, "commit", "-qm", "fixture")
+        repo = workflow.Repository(repository)
+
+        recipe_value = {
+            "version": 1,
+            "image": "sha256:" + "a" * 64,
+            "argv": [
+                "python3",
+                "-I",
+                "-m",
+                "http.server",
+                "8765",
+                "--bind",
+                "127.0.0.1",
+                "--directory",
+                "/workspace",
+            ],
+            "port": 8765,
+            "health_path": "/",
+            "checks": [
+                {
+                    "id": "synthetic-check",
+                    "category": "static",
+                    "description": "Check the synthetic fixture.",
+                    "argv": ["python3", "-I", "-c", "pass"],
+                }
+            ],
+        }
+        recipe_path = root / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe_value), encoding="utf-8")
+        normalized_recipe = workflow.preview.normalize_recipe(recipe_value)
+        issue = {
+            "number": 58,
+            "title": "scoped synthetic issue",
+            "body": ISSUE_BODY,
+            "state": "OPEN",
+            "url": "https://github.com/example/repo/issues/58",
+            "repository": "example/repo",
+        }
+        grant_value = {
+            "schema_version": 1,
+            "repo_root": str(repo.root),
+            "git_common_dir": str(repo.state_dir.parent),
+            "base_revision": repo.revision,
+            "issue": "example/repo#58",
+            "issue_sha256": self_host.issue_digest(issue, repo.revision),
+            "paths": ["README.md"],
+            "runner_sha256": self_host.runner_sha256(),
+            "recipe_sha256": self_host.recipe_digest(normalized_recipe),
+            "image_id": recipe_value["image"],
+        }
+        grant_path = root / "grant.json"
+        grant_path.write_text(json.dumps(grant_value), encoding="utf-8")
+        grant_path.chmod(0o600)
+        grant = self_host.load_grant(grant_path, repo)
+        factory = workflow.Factory(
+            repo,
+            ReviewAgents([]),
+            normalized_recipe,
+            self_host=grant,
+        )
+        run_id = factory.new_run()
+        factory.store.bind_issue(run_id, issue, self_host=grant.record())
+        return factory, run_id, recipe_path, grant_path, grant_value, recipe_value
+
+    @staticmethod
+    def _advance_prerequisites(factory, run_id):
+        self_host_scope = (
+            factory._scope_record()
+            if getattr(factory, "_self_host_grant", None) is not None
+            else None
+        )
+        for stage in ("analyze", "graph"):
+            kwargs = {"self_host": self_host_scope} if self_host_scope is not None else {}
+            factory.store.run_stage(
+                run_id,
+                stage,
+                lambda _state, current=stage: {
+                    "stage": current,
+                    "summary": f"synthetic {current} artifact",
+                },
+                lambda _artifact, _state, current=stage: {
+                    "verdict": "PASS",
+                    "evidence": [f"independent synthetic {current} review"],
+                    "session_id": f"review-{current}",
+                },
+                **kwargs,
+            )
+
+    @staticmethod
+    def _repair_metadata(*, finding_requirement_id="REQ-001"):
+        evidence_id = "evc-" + "1" * 32
+        return {
+            "input_sha256": "a" * 64,
+            "evidence_catalog_sha256": state.requirement_evidence_catalog_digest(
+                [evidence_id]
+            ),
+            "evidence_ids": [evidence_id],
+            "findings": [
+                {
+                    "requirement_id": finding_requirement_id,
+                    "evidence_id": evidence_id,
+                    "gap_kind": "missing_behavior",
+                }
+            ],
+        }
+
+    def _blocked_attempt(
+        self,
+        factory,
+        run_id,
+        attempt,
+        *,
+        unidentified=False,
+        include_repair=True,
+        events=None,
+    ):
+        candidate_text = self.candidate_texts[attempt]
+        metadata = self._repair_metadata(
+            finding_requirement_id=None if unidentified else "REQ-001"
+        )
+        feedback_ids = [] if unidentified else ["REQ-001"]
+        feedback_status = "unidentified" if unidentified else "identified"
+        artifact = {
+            "stage": "requirements",
+            "summary": f"synthetic requirements attempt {attempt}",
+            "requirements": [
+                {
+                    "id": "REQ-001",
+                    "text": candidate_text,
+                    "source": "issue",
+                    "evidence_paths": ["README.md"],
+                }
+            ],
+        }
+
+        def observe_retry_state(value):
+            if attempt > 1:
+                history = value["stages"]["requirements"]["history"]
+                self.assertEqual(history[-1]["status"], "blocked")
+                self.assertNotIn(
+                    self.candidate_texts[attempt - 1], json.dumps(history[-1])
+                )
+                self.assertNotIn(
+                    self.reviewer_texts[attempt - 1], json.dumps(history[-1])
+                )
+            return copy.deepcopy(artifact)
+
+        review = {
+            "verdict": "BLOCK",
+            "reviewer_verdict": "BLOCK",
+            "checks_verdict": "PASS",
+            "stop_source": "reviewer_only",
+            "reason_code": "requirement_mismatch",
+            "feedback_ids": feedback_ids,
+            "reviewer_feedback_ids": feedback_ids,
+            "feedback_status": feedback_status,
+            "feedback_registry": (
+                [{"id": "REQ-001", "provenance": "candidate_requirement"}]
+                if feedback_ids
+                else []
+            ),
+            "evidence": [self.reviewer_texts[attempt]],
+            "session_id": f"review-requirements-{attempt}",
+            "checks": [{"id": "stable_requirement_ids", "passed": True}],
+            "request_settings": {"model": "fixture-model", "effort": "standard"},
+        }
+        if include_repair:
+            review["requirement_repair"] = metadata
+        try:
+            self_host_scope = (
+                factory._scope_record()
+                if getattr(factory, "_self_host_grant", None) is not None
+                else None
+            )
+            factory.store.run_stage(
+                run_id,
+                "requirements",
+                observe_retry_state,
+                lambda _artifact, _state: copy.deepcopy(review),
+                retry_reason=("review_feedback_applied" if attempt > 1 and not unidentified else None),
+                event_sink=events.append if events is not None else None,
+                **({"self_host": self_host_scope} if self_host_scope is not None else {}),
+            )
+        except StateError as exc:
+            if "blocked by review" not in str(exc):
+                raise
+        else:
+            raise AssertionError("independent requirements BLOCK was expected")
+        return artifact
+
+    def test_attempt_bound_candidate_text_is_local_only_and_budget_stops_at_three(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            self._advance_prerequisites(factory, run_id)
+            events = []
+            saved_artifacts = {}
+            for attempt in (1, 2, 3):
+                saved_artifacts[attempt] = self._blocked_attempt(
+                    factory, run_id, attempt, events=events
+                )
+
+                evidence = factory.store.requirement_evidence(run_id, attempt)
+                self.assertEqual(
+                    evidence,
+                    [
+                        {
+                            "requirement_id": "REQ-001",
+                            "text": self.candidate_texts[attempt],
+                        }
+                    ],
+                )
+                self.assertNotIn(self.reviewer_texts[attempt], json.dumps(evidence))
+
+                cli_stdout = io.StringIO()
+                cli_stderr = io.StringIO()
+                with contextlib.redirect_stdout(cli_stdout), contextlib.redirect_stderr(cli_stderr):
+                    exit_code = cli.main(
+                        [
+                            "requirement-evidence",
+                            "--repo",
+                            str(factory.repo.root),
+                            "--run",
+                            run_id,
+                            "--attempt",
+                            str(attempt),
+                        ],
+                        factory_factory=lambda *_args: factory,
+                    )
+                self.assertEqual(exit_code, 0, cli_stderr.getvalue())
+                cli_evidence = json.loads(cli_stdout.getvalue())
+                self.assertEqual(cli_evidence["attempt"], attempt)
+                self.assertEqual(
+                    cli_evidence["requirements"][0]["text"],
+                    self.candidate_texts[attempt],
+                )
+                self.assertNotIn(self.reviewer_texts[attempt], cli_stdout.getvalue())
+                for other_attempt, other_text in self.candidate_texts.items():
+                    if other_attempt != attempt:
+                        self.assertNotIn(other_text, cli_stdout.getvalue())
+
+            self.assertEqual(
+                [event["attempt"] for event in events if event["state"] == "blocked"],
+                [1, 2, 3],
+            )
+            self.assertTrue(
+                all(
+                    set(event) == {"time", "run_id", "stage", "attempt", "state"}
+                    for event in events
+                )
+            )
+            self.assertNotIn(
+                "RAW_REQUIREMENTS_REVIEW_NARRATIVE",
+                json.dumps(events),
+            )
+            for raw_text in self.candidate_texts.values():
+                self.assertNotIn(raw_text, json.dumps(events))
+
+            status = factory.status(run_id)
+            status_json = json.dumps(status)
+            self.assertEqual(status["stages"]["requirements"]["status"], "blocked")
+            self.assertEqual(status["stages"]["requirements"]["attempts"], 3)
+            for raw_text in (*self.candidate_texts.values(), *self.reviewer_texts.values()):
+                self.assertNotIn(raw_text, status_json)
+            public = cli._safe_status(status)
+            public_json = json.dumps(public)
+            for raw_text in (*self.candidate_texts.values(), *self.reviewer_texts.values()):
+                self.assertNotIn(raw_text, public_json)
+
+            status_stdout = io.StringIO()
+            status_stderr = io.StringIO()
+            with contextlib.redirect_stdout(status_stdout), contextlib.redirect_stderr(status_stderr):
+                status_exit = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(status_exit, 0, status_stderr.getvalue())
+            status_cli_json = status_stdout.getvalue()
+            for raw_text in (*self.candidate_texts.values(), *self.reviewer_texts.values()):
+                self.assertNotIn(raw_text, status_cli_json)
+
+            state_snapshot = factory.store.load(run_id)
+            previous_feedback = workflow.Factory._retry_feedback(
+                state_snapshot,
+                "requirements",
+                for_worker=True,
+                store=factory.store,
+                run_id=run_id,
+                approved_input_sha256="a" * 64,
+                expected_evidence_ids=["evc-" + "1" * 32],
+            )
+            retry_context = json.dumps(previous_feedback)
+            self.assertIsNotNone(previous_feedback)
+            self.assertEqual(previous_feedback["requirement_repair"]["attempt"], 3)
+            for raw_text in (*self.candidate_texts.values(), *self.reviewer_texts.values()):
+                self.assertNotIn(raw_text, retry_context)
+            changed_catalog_context = workflow.Factory._retry_feedback(
+                state_snapshot,
+                "requirements",
+                for_worker=True,
+                store=factory.store,
+                run_id=run_id,
+                approved_input_sha256="a" * 64,
+                expected_evidence_ids=["evc-" + "2" * 32],
+            )
+            self.assertNotIn("requirement_repair", changed_catalog_context)
+
+            fourth_calls = []
+            with self.assertRaisesRegex(StateError, "exhausted its 3-attempt budget"):
+                factory.store.run_stage(
+                    run_id,
+                    "requirements",
+                    lambda _state: fourth_calls.append("produce") or {},
+                    lambda _artifact, _state: fourth_calls.append("review") or {},
+                    retry_reason="review_feedback_applied",
+                )
+            self.assertEqual(fourth_calls, [])
+            self.assertEqual(
+                factory.store.load(run_id)["stages"]["requirements"]["attempts"],
+                3,
+            )
+        finally:
+            temporary.cleanup()
+
+    def test_unidentified_block_stays_blocked_and_unknown_or_tampered_evidence_fails_closed(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            self._advance_prerequisites(factory, run_id)
+            self._blocked_attempt(factory, run_id, 1, unidentified=True)
+            status = factory.status(run_id)
+            requirements = status["stages"]["requirements"]
+            self.assertEqual(requirements["status"], "blocked")
+            self.assertEqual(requirements["attempts"], 1)
+            self.assertEqual(requirements["review"]["feedback_ids"], [])
+            self.assertEqual(requirements["review"]["feedback_status"], "unidentified")
+            self.assertEqual(requirements["review"]["verdict"], "BLOCK")
+
+            with self.assertRaisesRegex(StateError, "Requirement repair evidence ID is invalid"):
+                state.normalize_requirement_repair(
+                    {
+                        "input_sha256": "a" * 64,
+                        "evidence_catalog_sha256": "b" * 64,
+                        "evidence_ids": ["evc-" + "1" * 32],
+                        "findings": [
+                            {
+                                "requirement_id": None,
+                                "evidence_id": "evc-" + "2" * 32,
+                                "gap_kind": "missing_behavior",
+                            }
+                        ],
+                    }
+                )
+
+            evidence_table = state._REQUIREMENT_EVIDENCE_TABLE
+            db = sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")
+            try:
+                payload = db.execute(
+                    f"SELECT payload FROM {evidence_table} WHERE attempt = 1"
+                ).fetchone()[0]
+                tampered = json.loads(payload)
+                tampered["requirements"][0]["text"] = "tampered candidate text"
+                db.execute(
+                    f"UPDATE {evidence_table} SET payload = ? WHERE attempt = 1",
+                    (json.dumps(tampered, sort_keys=True, separators=(",", ":")),),
+                )
+                db.commit()
+            finally:
+                db.close()
+
+            unavailable = factory.store.requirement_repair_context(
+                run_id, factory.store.load_status(run_id)["stages"]["requirements"]["history"][0]
+            )
+            self.assertIsNotNone(unavailable)
+            self.assertFalse(unavailable["available"])
+            with self.assertRaisesRegex(StateError, "Requirement evidence integrity check failed"):
+                factory.store.requirement_evidence(run_id, 1)
+
+            cli_stdout = io.StringIO()
+            cli_stderr = io.StringIO()
+            with contextlib.redirect_stdout(cli_stdout), contextlib.redirect_stderr(cli_stderr):
+                exit_code = cli.main(
+                    [
+                        "requirement-evidence",
+                        "--repo",
+                        str(factory.repo.root),
+                        "--run",
+                        run_id,
+                        "--attempt",
+                        "1",
+                    ],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertNotEqual(exit_code, 0)
+            self.assertEqual(cli_stdout.getvalue(), "")
+            self.assertNotIn("tampered candidate text", cli_stderr.getvalue())
+            self.assertNotIn(self.reviewer_texts[1], cli_stderr.getvalue())
+        finally:
+            temporary.cleanup()
+
+    def test_missing_private_row_and_legacy_block_are_unavailable_through_status_and_cli(self):
+        temporary, factory, run_id = make_factory([("BLOCK", "other", [])])
+        try:
+            self._advance_prerequisites(factory, run_id)
+            self._blocked_attempt(factory, run_id, 1)
+            table = state._REQUIREMENT_EVIDENCE_TABLE
+            db = sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")
+            try:
+                db.execute(f"DELETE FROM {table} WHERE attempt = 1")
+                db.commit()
+            finally:
+                db.close()
+
+            history = factory.store.load_status(run_id)["stages"]["requirements"]["history"]
+            missing_context = factory.store.requirement_repair_context(run_id, history[0])
+            self.assertFalse(missing_context["available"])
+            with self.assertRaisesRegex(StateError, "Requirement evidence integrity check failed"):
+                factory.store.requirement_evidence(run_id, 1)
+            self.assertIn(
+                "not verified as available in private local storage",
+                cli._safe_status(factory.status(run_id))["stop_gate"]["next_action"],
+            )
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = cli.main(
+                    [
+                        "requirement-evidence",
+                        "--repo",
+                        str(factory.repo.root),
+                        "--run",
+                        run_id,
+                        "--attempt",
+                        "1",
+                    ],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertNotEqual(exit_code, 0)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertNotIn(self.candidate_texts[1], stderr.getvalue())
+        finally:
+            temporary.cleanup()
+
+        legacy_temporary, legacy_factory, legacy_run_id = make_factory(
+            [("BLOCK", "other", [])]
+        )
+        try:
+            self._advance_prerequisites(legacy_factory, legacy_run_id)
+            self._blocked_attempt(
+                legacy_factory,
+                legacy_run_id,
+                1,
+                include_repair=False,
+            )
+            legacy_history = legacy_factory.store.load_status(legacy_run_id)[
+                "stages"
+            ]["requirements"]["history"]
+            self.assertNotIn("requirement_repair", legacy_history[0])
+            legacy_context = legacy_factory.store.requirement_repair_context(
+                legacy_run_id, legacy_history[0]
+            )
+            self.assertFalse(legacy_context["available"])
+            with self.assertRaisesRegex(
+                StateError, "Requirement evidence integrity check failed"
+            ):
+                legacy_factory.store.requirement_evidence(legacy_run_id, 1)
+            legacy_stdout, legacy_stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(legacy_stdout), contextlib.redirect_stderr(legacy_stderr):
+                legacy_exit = cli.main(
+                    [
+                        "requirement-evidence",
+                        "--repo",
+                        str(legacy_factory.repo.root),
+                        "--run",
+                        legacy_run_id,
+                        "--attempt",
+                        "1",
+                    ],
+                    factory_factory=lambda *_args: legacy_factory,
+                )
+            self.assertNotEqual(legacy_exit, 0)
+            self.assertEqual(legacy_stdout.getvalue(), "")
+            self.assertNotIn(self.candidate_texts[1], legacy_stderr.getvalue())
+        finally:
+            legacy_temporary.cleanup()
+
+    def test_scoped_requirement_evidence_status_guidance_requires_original_grant_and_recipe(self):
+        with tempfile.TemporaryDirectory(prefix="factory-scoped-requirement-evidence-") as temp:
+            root = Path(temp).resolve()
+            (
+                factory,
+                run_id,
+                recipe_path,
+                grant_path,
+                grant_value,
+                recipe_value,
+            ) = self._make_scoped_factory(root)
+            self._advance_prerequisites(factory, run_id)
+            self._blocked_attempt(factory, run_id, 1)
+
+            status_stdout, status_stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(status_stdout), contextlib.redirect_stderr(status_stderr):
+                status_exit = cli.main(
+                    ["status", "--repo", str(factory.repo.root), "--run", run_id],
+                    factory_factory=lambda *_args: factory,
+                )
+            self.assertEqual(status_exit, 0, status_stderr.getvalue())
+            action = json.loads(status_stdout.getvalue())["status"]["stop_gate"]["next_action"]
+            self.assertIn('--recipe "<RECIPE>"', action)
+            self.assertIn('--self-host-grant "<ABSOLUTE_GRANT>"', action)
+            self.assertIn("original matching files", action)
+            self.assertNotIn(str(recipe_path), action)
+            self.assertNotIn(str(grant_path), action)
+            self.assertNotIn(str(factory.repo.root), action)
+
+            common_args = [
+                "requirement-evidence",
+                "--repo",
+                str(factory.repo.root),
+                "--run",
+                run_id,
+                "--attempt",
+                "1",
+            ]
+
+            def run_cli(extra_args):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    patch("factory.self_host.is_isolated_runner", return_value=True),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = cli.main(
+                        [*common_args, *extra_args],
+                        factory_factory=lambda *_args, **_kwargs: factory,
+                    )
+                return code, stdout.getvalue(), stderr.getvalue()
+
+            denied_code, denied_stdout, denied_stderr = run_cli([])
+            self.assertNotEqual(denied_code, 0)
+            self.assertEqual(denied_stdout, "")
+            self.assertNotIn(self.candidate_texts[1], denied_stderr)
+
+            matching_code, matching_stdout, matching_stderr = run_cli(
+                [
+                    "--recipe",
+                    str(recipe_path),
+                    "--self-host-grant",
+                    str(grant_path),
+                ]
+            )
+            self.assertEqual(matching_code, 0, matching_stderr)
+            matching_result = json.loads(matching_stdout)
+            self.assertEqual(
+                matching_result["requirements"][0]["text"], self.candidate_texts[1]
+            )
+
+            stale_grant_value = {**grant_value, "base_revision": "0" * 40}
+            stale_grant_path = root / "stale-grant.json"
+            stale_grant_path.write_text(json.dumps(stale_grant_value), encoding="utf-8")
+            stale_grant_path.chmod(0o600)
+            stale_code, stale_stdout, stale_stderr = run_cli(
+                [
+                    "--recipe",
+                    str(recipe_path),
+                    "--self-host-grant",
+                    str(stale_grant_path),
+                ]
+            )
+            self.assertNotEqual(stale_code, 0)
+            self.assertEqual(stale_stdout, "")
+            self.assertNotIn(self.candidate_texts[1], stale_stderr)
+
+            changed_recipe = {**recipe_value, "health_path": "/changed"}
+            changed_recipe_path = root / "changed-recipe.json"
+            changed_recipe_path.write_text(json.dumps(changed_recipe), encoding="utf-8")
+            mismatched_code, mismatched_stdout, mismatched_stderr = run_cli(
+                [
+                    "--recipe",
+                    str(changed_recipe_path),
+                    "--self-host-grant",
+                    str(grant_path),
+                ]
+            )
+            self.assertNotEqual(mismatched_code, 0)
+            self.assertEqual(mismatched_stdout, "")
+            self.assertNotIn(self.candidate_texts[1], mismatched_stderr)
 
 
 if __name__ == "__main__":

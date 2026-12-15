@@ -2000,9 +2000,16 @@ class ReviewReasonContractTests(unittest.TestCase):
                         candidate_factory._self_host_grant = SimpleNamespace(
                             paths=("README.md",)
                         )
+                        pinned_blob = workflow.sources.git_run(
+                            repo.root, "rev-parse", "HEAD:README.md"
+                        ).stdout.decode("ascii").strip()
                         candidate_factory._scoped_source_context = (
                             lambda _run_id, _revision: [
-                                {"path": "README.md", "content": "# Fixture\n"}
+                                {
+                                    "path": "README.md",
+                                    "blob": pinned_blob,
+                                    "content": "# Fixture\n",
+                                }
                             ]
                         )
                     candidate_state, _status, _public = self._run_blocked(

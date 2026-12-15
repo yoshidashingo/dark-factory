@@ -140,13 +140,16 @@ class ClarificationAgents:
                     )
                 self.requirements_reviews += 1
                 if self.block_requirements_once and self.requirements_reviews == 1:
+                    response = {
+                        "verdict": "BLOCK",
+                        "evidence": ["The first requirement candidate needs a revision."],
+                        "reason_code": "requirement_mismatch",
+                        "feedback_ids": ["REQ-001"],
+                    }
+                    if "repair_findings" in schema.get("properties", {}):
+                        response["repair_findings"] = []
                     return (
-                        {
-                            "verdict": "BLOCK",
-                            "evidence": ["The first requirement candidate needs a revision."],
-                            "reason_code": "requirement_mismatch",
-                            "feedback_ids": ["REQ-001"],
-                        },
+                        response,
                         metadata,
                     )
             response = {

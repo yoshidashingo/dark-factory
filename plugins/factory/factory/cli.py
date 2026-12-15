@@ -18,12 +18,16 @@ from .runtime_profile import project_call_records
 from .sources import Repository
 from .state import (
     FAILURE_CLASS_CODES,
+    MAX_REQUIREMENT_EVIDENCE_IDS,
+    MAX_REQUIREMENT_REPAIR_FINDINGS,
     MAX_REVIEW_CHECK_IDS,
     MAX_RISK_ROLLBACK_PLAN_BYTES,
     MAX_STAGE_ATTEMPTS,
+    REQUIREMENT_REPAIR_GAP_KINDS,
     RETRY_REASON_CODES,
     STAGES,
     Store,
+    normalize_requirement_repair,
     safe_spec_repair_context,
 )
 
@@ -35,6 +39,7 @@ _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
 _STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _STATUS_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
+_REQUIREMENT_EVIDENCE_ID_RE = re.compile(r"evc-[0-9a-f]{32}\Z")
 _STATUS_RISK_REASON_RE = re.compile(r"[a-z][a-z0-9_:-]{0,79}\Z")
 _AGENT_TIMEOUT_RE = re.compile(
     r"(?P<stage>[a-z][a-z0-9_-]{0,63}):(?P<role>worker|reviewer)=(?P<seconds>[0-9]+)\Z"
@@ -284,6 +289,20 @@ def _issue_comment_id(value: str) -> int:
     return comment_id
 
 
+def _stage_attempt(value: str) -> int:
+    try:
+        attempt = int(value, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"attempt must be from 1 through {MAX_STAGE_ATTEMPTS}"
+        ) from exc
+    if not 1 <= attempt <= MAX_STAGE_ATTEMPTS:
+        raise argparse.ArgumentTypeError(
+            f"attempt must be from 1 through {MAX_STAGE_ATTEMPTS}"
+        )
+    return attempt
+
+
 def _add_issue_intake_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--issue-body-range",
@@ -500,6 +519,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run(status)
     _add_recipe(status)
     _add_self_host_grant(status)
+
+    requirement_evidence = commands.add_parser(
+        "requirement-evidence",
+        help="read validated local candidate requirements for one blocked attempt",
+    )
+    _add_repo(requirement_evidence)
+    _add_run(requirement_evidence)
+    _add_recipe(requirement_evidence)
+    _add_self_host_grant(requirement_evidence)
+    requirement_evidence.add_argument(
+        "--attempt", required=True, type=_stage_attempt, help="blocked requirements attempt number"
+    )
 
     clarify = commands.add_parser(
         "clarify", help="show or answer one saved requirements clarification"
@@ -1427,6 +1458,161 @@ def _safe_history_spec_repair(entry: Any) -> dict[str, Any] | None:
     return safe_spec_repair_context(entry.get("spec_repair"), entry.get("attempt"))
 
 
+def _safe_history_requirement_repair(entry: Any) -> dict[str, Any] | None:
+    """Whitelist only attempt-bound requirement finding metadata for status."""
+    if (
+        not isinstance(entry, dict)
+        or entry.get("status") != "blocked"
+        or type(entry.get("attempt")) is not int
+        or not 1 <= entry["attempt"] <= MAX_STAGE_ATTEMPTS
+    ):
+        return None
+    value = entry.get("requirement_repair")
+    fields = {
+        "attempt",
+        "input_sha256",
+        "artifact_sha256",
+        "review_sha256",
+        "evidence_catalog_sha256",
+        "evidence_ids",
+        "findings",
+        "candidate_rows_sha256",
+        "binding_sha256",
+        "available",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        return None
+    if (
+        value.get("attempt") != entry["attempt"]
+        or type(value.get("available")) is not bool
+        or not isinstance(value.get("artifact_sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", value["artifact_sha256"])
+        or not isinstance(value.get("review_sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", value["review_sha256"])
+        or entry.get("artifact_sha256", value["artifact_sha256"])
+        != value["artifact_sha256"]
+        or entry.get("review_sha256", value["review_sha256"])
+        != value["review_sha256"]
+    ):
+        return None
+    input_sha256 = value.get("input_sha256")
+    catalog_sha256 = value.get("evidence_catalog_sha256")
+    rows_sha256 = value.get("candidate_rows_sha256")
+    binding_sha256 = value.get("binding_sha256")
+    if input_sha256 is None and catalog_sha256 is None:
+        if (
+            value.get("available") is not False
+            or value.get("evidence_ids") != []
+            or value.get("findings") != []
+            or rows_sha256 is not None
+            or binding_sha256 is not None
+        ):
+            return None
+        normalized: dict[str, Any] = {
+            "input_sha256": None,
+            "evidence_catalog_sha256": None,
+            "evidence_ids": [],
+            "findings": [],
+        }
+    else:
+        try:
+            normalized = normalize_requirement_repair(
+                {
+                    "input_sha256": input_sha256,
+                    "evidence_catalog_sha256": catalog_sha256,
+                    "evidence_ids": value.get("evidence_ids"),
+                    "findings": value.get("findings"),
+                }
+            )
+        except (TypeError, ValueError):
+            return None
+        if normalized["findings"] != value.get("findings"):
+            return None
+        for digest in (rows_sha256, binding_sha256):
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return None
+    if value.get("available") and (rows_sha256 is None or binding_sha256 is None):
+        return None
+    return {
+        "attempt": entry["attempt"],
+        **normalized,
+        "artifact_sha256": value["artifact_sha256"],
+        "review_sha256": value["review_sha256"],
+        "candidate_rows_sha256": rows_sha256,
+        "binding_sha256": binding_sha256,
+        "available": value["available"],
+    }
+
+
+def _requirements_repair_next_action(
+    repair: dict[str, Any] | None,
+    *,
+    run_id: str | None,
+    exhausted: bool,
+) -> str:
+    attempt = repair.get("attempt") if isinstance(repair, dict) else None
+    findings = repair.get("findings") if isinstance(repair, dict) else None
+    available = repair.get("available") is True if isinstance(repair, dict) else False
+    command = None
+    if isinstance(run_id, str) and type(attempt) is int:
+        command = (
+            f'factory requirement-evidence --repo "<REPO>" --run "{run_id}" '
+            f"--attempt {attempt}"
+        )
+    if not available:
+        action = (
+            "The blocked candidate requirements are not verified as available in private local storage. "
+            "Do not assume their text can be viewed or resend an unchanged candidate. Compare only the pinned "
+            "issue and saved review evidence; if the candidate evidence is missing or inconsistent, preserve "
+            "the BLOCK and obtain new verified evidence before deciding the next step."
+        )
+    else:
+        guidance = {
+            "missing_behavior": "check whether the requirement omits behavior present in its pinned source evidence",
+            "incorrect_behavior": "check whether the requirement contradicts its cited source evidence",
+            "missing_constraint": "check whether a constraint supported by its cited source evidence is absent",
+            "unsupported_claim": "check whether the requirement claim has support in the pinned source evidence",
+            "ambiguous_requirement": "check whether the requirement has more than one materially different interpretation",
+        }
+        parts: list[str] = []
+        if isinstance(findings, list):
+            for finding in findings:
+                if not isinstance(finding, dict):
+                    continue
+                requirement_id = finding.get("requirement_id")
+                evidence_id = finding.get("evidence_id")
+                gap_kind = finding.get("gap_kind")
+                if gap_kind not in guidance:
+                    continue
+                pointer = requirement_id if isinstance(requirement_id, str) else "unidentified requirement"
+                if isinstance(evidence_id, str) and _REQUIREMENT_EVIDENCE_ID_RE.fullmatch(evidence_id):
+                    pointer = f"{pointer}/{evidence_id}"
+                parts.append(f"{pointer} ({gap_kind}): {guidance[gap_kind]}.")
+        if not parts:
+            parts.append(
+                "No structured finding identified an exact requirement and evidence pair; do not invent one. "
+                "Compare the pinned issue, candidate, and independent review directly."
+            )
+        if command is not None:
+            parts.append(f"View this attempt's locally stored candidate rows only with `{command}`.")
+            parts.append(
+                'For a scoped self-host run, append `--recipe "<RECIPE>" '
+                '--self-host-grant "<ABSOLUTE_GRANT>"` using the original matching files.'
+            )
+        parts.append(
+            "Change only confirmed mismatches, keep this independent review BLOCK in force, and obtain a fresh "
+            "independent review; this guidance does not approve requirements."
+        )
+        action = " ".join(parts)
+    if exhausted:
+        action = (
+            f"The {MAX_STAGE_ATTEMPTS}-attempt requirements limit is exhausted; do not retry this run. "
+            + action
+            + " Start a new run only after an operator decides the next step."
+        )
+    return action[:8_192]
+
+
 def _spec_repair_matches_acceptance_mapping(
     repair: Any, mapping: Any
 ) -> bool:
@@ -2295,6 +2481,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         spec_repair = _safe_history_spec_repair(entry)
                         if spec_repair is not None:
                             safe_attempt["spec_repair"] = spec_repair
+                    if name == "requirements":
+                        requirement_repair = _safe_history_requirement_repair(entry)
+                        if requirement_repair is not None:
+                            safe_attempt["requirement_repair"] = requirement_repair
                     safe_history.append(safe_attempt)
                 safe_stage["history"] = safe_history
             if safe_stage:
@@ -2404,6 +2594,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
     if isinstance(safe_gate, dict):
         unidentified_action = None
         spec_diagnostic_action_applied = False
+        latest_requirement_repair: dict[str, Any] | None = None
         if _has_analysis_review_reason(value, safe_gate, "analysis_evidence_mismatch"):
             unidentified_action = _ANALYSIS_EVIDENCE_MISMATCH_NEXT_ACTION
         elif _has_analysis_review_reason(value, safe_gate, "insufficient_context"):
@@ -2421,6 +2612,40 @@ def _safe_status(value: Any) -> dict[str, Any]:
             spec_diagnostics,
             summary.get("stages"),
         )
+        if (
+            safe_gate.get("stage") == "requirements"
+            and safe_gate.get("status") == "blocked"
+            and safe_gate.get("reason") == "review_blocked"
+        ):
+            raw_stages = value.get("stages")
+            raw_stage = raw_stages.get("requirements") if isinstance(raw_stages, dict) else None
+            raw_review = raw_stage.get("review") if isinstance(raw_stage, dict) else None
+            raw_history = raw_stage.get("history") if isinstance(raw_stage, dict) else None
+            raw_latest = raw_history[-1] if isinstance(raw_history, list) and raw_history else None
+            if (
+                isinstance(raw_stage, dict)
+                and raw_stage.get("status") == "blocked"
+                and isinstance(raw_review, dict)
+                and raw_review.get("reviewer_verdict") == "BLOCK"
+                and raw_review.get("checks_verdict") == "PASS"
+                and raw_review.get("stop_source") == "reviewer_only"
+                and raw_review.get("reason_code") == "requirement_mismatch"
+                and raw_review.get("failed_check_ids", []) == []
+                and isinstance(raw_latest, dict)
+                and raw_latest.get("status") == "blocked"
+                and raw_latest.get("reviewer_verdict") == "BLOCK"
+                and raw_latest.get("checks_verdict") == "PASS"
+                and raw_latest.get("stop_source") == "reviewer_only"
+                and raw_latest.get("reason_code") == "requirement_mismatch"
+            ):
+                safe_requirement_stage = summary.get("stages", {}).get("requirements")
+                safe_history = (
+                    safe_requirement_stage.get("history")
+                    if isinstance(safe_requirement_stage, dict)
+                    else None
+                )
+                safe_latest = safe_history[-1] if isinstance(safe_history, list) and safe_history else None
+                latest_requirement_repair = _safe_history_requirement_repair(safe_latest)
         if spec_diagnostics is not None:
             summary["spec_diagnostics"] = spec_diagnostics
             diagnostic_action = _spec_diagnostics_next_action(spec_diagnostics)
@@ -2504,6 +2729,30 @@ def _safe_status(value: Any) -> dict[str, Any]:
             )
             if repair_action is not None:
                 safe_gate["next_action"] = repair_action
+        if (
+            safe_gate.get("stage") == "requirements"
+            and safe_gate.get("status") == "blocked"
+            and safe_gate.get("reason") == "review_blocked"
+            and attempt_disposition in {"retryable", "limit"}
+            and latest_requirement_repair is not None
+        ):
+            safe_gate["next_action"] = _requirements_repair_next_action(
+                latest_requirement_repair,
+                run_id=summary.get("run_id"),
+                exhausted=attempt_disposition == "limit",
+            )
+        elif (
+            safe_gate.get("stage") == "requirements"
+            and safe_gate.get("status") == "blocked"
+            and safe_gate.get("reason") == "review_blocked"
+            and attempt_disposition in {"retryable", "limit"}
+            and latest_requirement_repair is None
+        ):
+            safe_gate["next_action"] = _requirements_repair_next_action(
+                None,
+                run_id=summary.get("run_id"),
+                exhausted=attempt_disposition == "limit",
+            )
     return summary
 
 
@@ -3525,7 +3774,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     if not isinstance(saved_clarification, dict):
                         intake_result = _triage_bound_issue(factory, repo, run_id, args)
                         if not _issue_triage_allows_work(intake_result):
-                            _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                            _pause_for_issue_triage(
+                                intake_result,
+                                repo,
+                                run_id,
+                                factory,
+                                event_sink,
+                            )
                             return 0
                 stage_result = _run_stage(factory, run_id, current_stage, event_sink)
                 if _is_clarification_wait(stage_result):
@@ -3555,7 +3810,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             ):
                 intake_result = _triage_bound_issue(factory, repo, run_id, args)
                 if not _issue_triage_allows_work(intake_result):
-                    _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                    _pause_for_issue_triage(
+                        intake_result,
+                        repo,
+                        run_id,
+                        factory,
+                        event_sink,
+                    )
                     return 0
             stage_result = _run_stage(
                 factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None)
@@ -3564,7 +3825,12 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                 _emit_clarification_wait(factory, run_id, stage_result)
                 return 0
             _emit_waiting_event(factory.status(run_id), event_sink)
-            _emit({"run_id": run_id, "result": _stage_summary(factory, run_id, args.phase)})
+            _emit(
+                {
+                    "run_id": run_id,
+                    "result": _stage_summary(factory, run_id, args.phase),
+                }
+            )
             return 0
 
         if args.command == "issue":
@@ -3588,7 +3854,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     if not isinstance(saved_clarification, dict):
                         intake_result = _triage_bound_issue(factory, repo, run_id, args)
                         if not _issue_triage_allows_work(intake_result):
-                            _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                            _pause_for_issue_triage(
+                                intake_result,
+                                repo,
+                                run_id,
+                                factory,
+                                event_sink,
+                            )
                             return 0
                 stage_result = _run_stage(factory, run_id, current_stage, event_sink)
                 if _is_clarification_wait(stage_result):
@@ -3608,6 +3880,30 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
 
         if args.command == "status":
             _emit({"run_id": run_id, "status": _safe_status(factory.status(run_id))})
+            return 0
+
+        if args.command == "requirement-evidence":
+            if args.self_host_grant is not None:
+                repo, _recipe, scoped_grant = _load_scoped_inputs(args)
+                scope_record = scoped_grant.record()
+            else:
+                if args.recipe is not None:
+                    raise ValueError("--recipe is accepted only with --self-host-grant")
+                repo = Repository(args.repo)
+                scope_record = None
+            rows = Store(repo.state_dir).requirement_evidence(
+                run_id,
+                args.attempt,
+                self_host=scope_record,
+            )
+            _emit(
+                {
+                    "run_id": run_id,
+                    "attempt": args.attempt,
+                    "available": True,
+                    "requirements": rows,
+                }
+            )
             return 0
 
         if args.command == "approval":
