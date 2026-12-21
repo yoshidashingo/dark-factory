@@ -205,6 +205,8 @@ Factoryはモデルに要求を送る前に禁止された機能が無効であ�
 
 ## ガイド
 
+[プロトタイプから本番への移行ガイド](docs/prototype-to-production/README.md)
+
 | 計画と受付 | 運用と受け渡し | 検証と配布 |
 | --- | --- | --- |
 | [ソースグラフと編集](docs/source-tools.md) | [運用コマンド](docs/operator-tools.md) | [評価用コーパス](docs/evaluation.md) |
