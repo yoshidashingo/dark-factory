@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -134,6 +135,21 @@ class SourcesTests(unittest.TestCase):
         with self.assertRaises(UnbornBranchNeedsReview) as branch_error:
             Repository(other_ref)
         self.assertEqual(branch_error.exception.factory_failure_class, "unborn_branch")
+
+        nested = corrupt_head / "src" / "deep"
+        nested.mkdir(parents=True)
+        with self.assertRaises(CorruptGitHead):
+            Repository(nested)
+
+        lost_ref = Path(self.temporary.name) / "lost-ref"
+        subprocess.run(["git", "clone", "-q", str(self.root), str(lost_ref)], check=True, capture_output=True)
+        git = lost_ref / ".git"
+        self.assertTrue((git / "logs" / "HEAD").stat().st_size)
+        shutil.rmtree(git / "refs")
+        (git / "refs" / "heads").mkdir(parents=True)
+        (git / "packed-refs").unlink(missing_ok=True)
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
 
         committed = Repository(self.root)
         self.assertEqual(committed.revision, self.repo.revision)

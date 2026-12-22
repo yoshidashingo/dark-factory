@@ -167,7 +167,7 @@ class UnbornBranchNeedsReview(SourceError):
     factory_failure_class = "unborn_branch"
 
     def __init__(self) -> None:
-        super().__init__("Git HEAD names an unborn branch in a repository with other refs")
+        super().__init__("Git HEAD names an unborn branch in a repository with other refs or history")
 
 
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -302,6 +302,15 @@ def _is_empty_unborn_repository(root: Path) -> bool:
         raise CorruptGitHead()
     if revision_list.stdout.strip():
         raise UnbornBranchNeedsReview()
+    # A branch that had commits leaves its log behind when its reference is lost.
+    log = git_run(root, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD", check=False)
+    try:
+        if log.returncode != 0 or Path(os.fsdecode(log.stdout.rstrip(b"\r\n"))).stat().st_size:
+            raise UnbornBranchNeedsReview()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise CorruptGitHead() from None
     return True
 
 
@@ -329,9 +338,11 @@ class Repository:
 
         root_result = git_run(candidate, "rev-parse", "--show-toplevel", check=False)
         if root_result.returncode != 0:
-            git_metadata = candidate / ".git"
-            if git_metadata.exists() or git_metadata.is_symlink():
-                raise CorruptGitHead()
+            # A damaged repository also hides from its own subdirectories.
+            for directory in (candidate, *candidate.parents):
+                git_metadata = directory / ".git"
+                if git_metadata.exists() or git_metadata.is_symlink():
+                    raise CorruptGitHead()
             raise NotGitRepository()
         try:
             root = Path(root_result.stdout.decode("utf-8", "strict").strip()).resolve(strict=True)
