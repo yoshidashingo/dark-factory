@@ -474,7 +474,7 @@ def _build(repo: sources.Repository, payload: dict, graph: dict) -> dict:
 
 # Printable for Python, but drawn as nothing or as an empty space.
 _BLANK = re.compile(
-    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
 )
 
 
@@ -518,7 +518,8 @@ def _confirmation_text(proposal: dict, graph: dict) -> str:
     def describe(new: dict, old: dict | None, fields: tuple[str, ...]) -> None:
         for field in fields:
             if old is not None and old[field] != new[field]:
-                lines.append(f"  {field}: {show(old[field])} -> {show(new[field])}")
+                # Separate lines, so right-to-left text cannot swap the two values.
+                lines.extend((f"  {field} was: {show(old[field])}", f"  {field} now: {show(new[field])}"))
             elif new[field] != []:
                 lines.append(f"  {field}: {show(new[field])}")
         lines.append("  evidence: " + evidence(new["evidence"]))

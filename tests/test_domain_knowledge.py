@@ -100,8 +100,8 @@ class DomainKnowledgeTests(unittest.TestCase):
         digest = dk.run(self.repo, "propose", changed)["approval_digest"]
         dk.run(self.repo, "apply", changed, digest, confirm=lambda *args: shown.append(args))
         text = shown[0][1]
-        for expected in (digest, self.repo.revision, "update entry order", '"購入の依頼" -> "新しい定義\\n',
-                         'aliases: ["オーダー"] -> []', "removes saved source", "- 注文: 購入の依頼",
+        for expected in (digest, self.repo.revision, "update entry order", 'text was: "購入の依頼"', 'text now: "新しい定義\\n',
+                         'aliases was: ["オーダー"]', "aliases now: []", "removes saved source", "- 注文: 購入の依頼",
                          "変更します", "add entry why", "統一のため", "add relation why supports order", "理由です"):
             self.assertIn(expected, text)
         # Saved text cannot forge a separate line of the prompt.
@@ -125,7 +125,7 @@ class DomainKnowledgeTests(unittest.TestCase):
         self.assertRegex(text, "keeps saved source [0-9a-f]{12} .*購入の依頼")
 
     def test_confirmation_makes_invisible_characters_visible(self):
-        hidden = "\u200b\u202e\u2028\x85\x7f\u3000\u3164\u2800\ufe0f\U000e0100"
+        hidden = "\u200b\u202e\u2028\x85\x7f\u3000\u3164\u2800\ufe0f\U00013441\U00016fe4\U0001d159\U000e0100"
         text = self.confirmed_text({"entries": [self.entry(text=f"注{hidden}文 注?文")], "edges": []})
         self.assertIn(f'text: "注{json.dumps(hidden)[1:-1]}文 注?文"', text)
         self.assertEqual(cli._terminal_safe(text), text)
@@ -147,6 +147,25 @@ class DomainKnowledgeTests(unittest.TestCase):
                        evidence={"user_quote": "取り下げます"})], "edges": []})
         self.assertEqual(text.count("keeps saved source"), 17)
         self.assertLess(len(text), cli._MAX_DETAIL_CHARS // 4)
+
+    def test_new_evidence_is_never_shortened_or_merged(self):
+        start = "同じ書き出し" * 10
+        text = self.confirmed_text({"entries": [
+            self.entry("one", label="一", evidence={"user_quote": start + "売上"}),
+            self.entry("two", label="二", evidence={"user_quote": start + "返金"})], "edges": []})
+        self.assertIn(start + "売上", text)
+        self.assertIn(start + "返金", text)
+        line = "- 長い定義: " + start + "結び"
+        (self.root / "long.md").write_text(line + "\n", encoding="utf-8")
+        self.git("add", "long.md")
+        self.git("commit", "-m", "long")
+        self.repo = sources.Repository(self.root)
+        evidence = {"path": "long.md", "start": 1, "end": 1, "quote": line}
+        self.assertIn(line, self.confirmed_text({"entries": [
+            self.entry("one", label="一", evidence=evidence)], "edges": []}))
+        text = self.confirmed_text({"entries": [
+            self.entry("one", label="一", evidence={"user_quote": "別の根拠"})], "edges": []})
+        self.assertIn(f"and {len(line) - 40} more characters", text)
 
     def test_change_during_confirmation_is_not_published(self):
         payload = {"entries": [self.entry()], "edges": []}
