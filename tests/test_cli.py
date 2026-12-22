@@ -1506,6 +1506,14 @@ class CliTests(unittest.TestCase):
                 if not closed:
                     self.assertIn(b"dark-factory-preview-left", os.read(reader, 4096))
                     os.close(reader)
+        if os.name != "nt":
+            # Started without standard error, Factory reports on standard output.
+            result = subprocess.run(
+                ["sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-c", code],
+                stdout=subprocess.PIPE, env=environment, check=False,
+            )
+            self.assertEqual(result.returncode, 129)
+            self.assertIn(b"dark-factory-preview-left", result.stdout)
 
     def test_self_host_identity_reports_runner_and_safe_python_context(self):
         fingerprint = "a" * 64

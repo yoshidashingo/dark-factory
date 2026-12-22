@@ -4356,7 +4356,8 @@ def main(
         if leftover is not None:
             try:
                 _emit({"error": "interrupted", "preview_leftover": leftover}, sys.stderr)
-                sys.stderr.flush()
+                if sys.stderr is not None:
+                    sys.stderr.flush()
             except OSError:
                 # The terminal may be gone after SIGHUP. Python would fail again
                 # at its last flush and replace the exit code.
