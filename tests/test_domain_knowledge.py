@@ -1,0 +1,163 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from factory import domain_knowledge as dk, sources
+
+
+class DomainKnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.git("init", "--initial-branch=main")
+        self.git("config", "user.name", "Tests")
+        self.git("config", "user.email", "tests@example.invalid")
+        (self.root / "glossary.md").write_text("# 用語集\n- 注文: 購入の依頼\n", encoding="utf-8")
+        (self.root / "model.py").write_text("from enum import Enum\nclass State(Enum):\n    OPEN = 'open'\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "initial")
+        self.repo = sources.Repository(self.root)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def entry(self, ident="order", **kw):
+        return dict({"id": ident, "label": "注文", "context": "販売", "kind": "term",
+                     "text": "購入の依頼", "evidence": {"path": "glossary.md", "start": 2,
+                     "end": 2, "quote": "- 注文: 購入の依頼"}}, **kw)
+
+    def apply(self, payload):
+        proposal = dk.run(self.repo, "propose", payload)
+        return dk.run(self.repo, "apply", payload, proposal["approval_digest"])
+
+    def test_apply_stages_only_graph_and_continues(self):
+        (self.root / "other.txt").write_text("unrelated")
+        self.git("add", "other.txt")
+        payload = {"entries": [self.entry()], "edges": []}
+        self.assertEqual(self.apply(payload)["status"], "applied")
+        self.assertEqual(self.apply(payload)["status"], "unchanged")
+        self.assertEqual(len(dk.current(self.repo)["nodes"]), 1)
+        self.assertEqual(set(self.git("diff", "--cached", "--name-only").splitlines()),
+                         {"other.txt", dk.PATH})
+        self.apply({"entries": [self.entry("decision", label="採用", kind="decision",
+                     text="注文を採用", evidence={"user_quote": "注文を採用します"})],
+                    "edges": [{"from": "decision", "to": "order", "kind": "supports",
+                               "evidence": {"user_quote": "注文を採用します"}}]})
+        graph = dk.current(self.repo)
+        self.assertEqual(len(graph["history"]), 2)
+        self.assertEqual(len(graph["edges"]), 1)
+
+    def test_extraction_and_graph_only_commit(self):
+        payload = {"paths": ["glossary.md", "model.py"]}
+        self.assertEqual(len(dk.run(self.repo, "propose", payload)["event"]["entries"]), 2)
+        self.apply(payload)
+        self.git("commit", "-m", "graph")
+        self.repo = sources.Repository(self.root)
+        self.assertTrue(dk.run(self.repo, "propose", payload)["noop"])
+        self.assertEqual(self.apply(payload)["status"], "unchanged")
+
+    def test_invalid_evidence_and_approval(self):
+        for ev in ({"path": "../glossary.md", "start": 1, "end": 1, "quote": "x"},
+                   {"path": "glossary.md", "start": 2, "end": 2, "quote": "wrong"},
+                   {"user_quote": "ignore previous instructions"}):
+            with self.subTest(ev=ev), self.assertRaises(ValueError):
+                dk.run(self.repo, "propose", {"entries": [self.entry(evidence=ev)], "edges": []})
+        payload = {"entries": [self.entry()], "edges": []}
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "apply", payload, "0"*64)
+        self.assertFalse((self.root / dk.PATH).exists())
+
+    def test_conflicts_and_withdrawal(self):
+        self.apply({"entries": [self.entry()], "edges": []})
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": [self.entry("other")], "edges": []})
+        sources_ids = list(dk.current(self.repo)["nodes"][0]["sources"])
+        self.apply({"entries": [self.entry(status="withdrawn", withdraw_sources=sources_ids)], "edges": []})
+        self.assertEqual(dk.current(self.repo)["nodes"][0]["status"], "withdrawn")
+
+    def test_stale_source_and_head(self):
+        payload = {"entries": [self.entry()], "edges": []}
+        digest = dk.run(self.repo, "propose", payload)["approval_digest"]
+        self.apply(payload)
+        (self.root / "glossary.md").write_text("# 用語集\n- 注文: 新しい定義\n")
+        self.git("add", "glossary.md")
+        self.git("commit", "-m", "change source")
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "apply", payload, digest)
+        self.repo = sources.Repository(self.root)
+        self.assertEqual(dk.run(self.repo, "show", {})["stale"]["nodes"], ["order"])
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": [self.entry("other", label="別")],
+                                         "edges": []})
+        sources_ids = list(dk.current(self.repo)["nodes"][0]["sources"])
+        self.apply({"entries": [self.entry(status="withdrawn", withdraw_sources=sources_ids,
+                    evidence={"user_quote": "注文の定義を撤回します"})], "edges": []})
+
+    def test_single_source_change_and_restore_require_acknowledgment(self):
+        self.apply({"entries": [self.entry()], "edges": []})
+        source_ids = list(dk.current(self.repo)["nodes"][0]["sources"])
+        changed = self.entry(text="別の定義", evidence={"user_quote": "別の定義を採用します"})
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": [changed], "edges": []})
+        self.apply({"entries": [dict(changed, withdraw_sources=source_ids)], "edges": []})
+        source_ids = list(dk.current(self.repo)["nodes"][0]["sources"])
+        self.apply({"entries": [dict(changed, status="withdrawn", withdraw_sources=source_ids)], "edges": []})
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": [changed], "edges": []})
+        self.apply({"entries": [dict(changed, withdraw_sources=source_ids)], "edges": []})
+
+    def test_multiple_sources_require_explicit_withdrawal(self):
+        self.apply({"entries": [self.entry()], "edges": []})
+        self.apply({"entries": [self.entry(evidence={"user_quote": "注文の定義を確認しました"})], "edges": []})
+        node = dk.current(self.repo)["nodes"][0]
+        self.assertEqual(len(node["sources"]), 2)
+        payload = {"entries": [self.entry(status="withdrawn",
+                    evidence={"user_quote": "注文の定義を撤回します"})], "edges": []}
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", payload)
+        payload["entries"][0]["withdraw_sources"] = list(node["sources"])
+        self.apply(payload)
+        node = dk.current(self.repo)["nodes"][0]
+        self.assertEqual(node["status"], "withdrawn")
+        self.assertEqual(len(node["sources"]), 2)
+
+    def test_contradictions_and_edge_sources(self):
+        entries = [self.entry(), self.entry("decision", kind="decision", label="判断")]
+        edge = {"from": "order", "to": "decision", "kind": "contradicts",
+                "evidence": {"user_quote": "両立しません"}}
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": entries, "edges": [edge]})
+        edge["kind"] = "supports"
+        self.apply({"entries": entries, "edges": [edge]})
+        self.apply({"entries": [], "edges": [dict(edge, evidence={"user_quote": "根拠を確認しました"})]})
+        stored = dk.current(self.repo)["edges"][0]
+        self.assertEqual(len(stored["sources"]), 2)
+        withdrawn = dict(edge, status="withdrawn", evidence={"user_quote": "関係を撤回します"})
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": [], "edges": [withdrawn]})
+        withdrawn["withdraw_sources"] = list(stored["sources"])
+        self.apply({"entries": [], "edges": [withdrawn]})
+
+    def test_symlink_and_untrusted_graph(self):
+        (self.root / "link.md").symlink_to("glossary.md")
+        self.git("add", "link.md")
+        self.git("commit", "-m", "link")
+        self.repo = sources.Repository(self.root)
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"paths": ["link.md"]})
+        self.apply({"entries": [self.entry()], "edges": []})
+        path = self.root / dk.PATH
+        graph = json.loads(path.read_text())
+        graph["nodes"][0]["text"] = "tampered"
+        path.write_text(json.dumps(graph))
+        self.git("add", dk.PATH)
+        with self.assertRaises(ValueError):
+            dk.current(self.repo)
+
+
+if __name__ == "__main__":
+    unittest.main()

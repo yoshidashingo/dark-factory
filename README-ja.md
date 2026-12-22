@@ -9,6 +9,10 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="README-ja.md">日本語</a>
 </p>
 
+## ドメイン知識と Issue の具体化
+
+[ドメインワークフロー](docs/domain-workflow.md)で根拠付き知識の提案と承認、依頼の質問・依存関係付き分割を行います。リモートの Issue は作成しません。
+
 ## インストールして試す
 
 GitとPython 3.11以降を用意し、公開リポジトリをcloneします。
@@ -25,6 +29,18 @@ git --version
 ```sh
 python3 plugins/factory/bin/factory workflow
 ```
+
+### リポジトリに残る知識
+
+承認済みの graph、issue、知識のメタデータはアプリのリポジトリにステージします。自動 commit・push は行いません。ローカル run や非公開ストアなしで、コミット済みの情報を確認できます。
+
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --issue-number 123
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --system example-service
+```
+
+表示は情報参照専用で、実行の承認には使えません。新しい clone でも過去のメタデータを保持して新たな承認を追加でき、実行権限は引き継ぎません。
 
 Claude Code、Codex、またはその両方から `factory:start` を使う場合は、利用するクライアントにこのローカルcheckoutを登録します。
 

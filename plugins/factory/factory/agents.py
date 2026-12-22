@@ -33,7 +33,7 @@ from .runtime_profile import (
 
 MODEL = "gpt-6-luna"
 EFFORT = "max"
-DEFAULT_TIMEOUT = 180.0
+DEFAULT_TIMEOUT = 1800.0
 MIN_TIMEOUT = 30
 MAX_TIMEOUT = 1_800
 SUPPORTED_CODEX_VERSION = "0.162.1"

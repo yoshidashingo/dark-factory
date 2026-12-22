@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import CodexAgents
-from . import clarification, delivery, issue_intake, knowledge, sources
+from . import clarification, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .runtime_profile import project_call_records
@@ -554,7 +556,7 @@ def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
         type=_agent_timeout,
         default=[],
         metavar="STAGE:ROLE=SECONDS",
-        help="operator timeout override from 30 to 1800 seconds (default 180); repeat per stage/role",
+        help="operator timeout override from 30 to 1800 seconds (default 1800); repeat per stage/role",
     )
     parser.add_argument(
         "--events",
@@ -728,6 +730,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--question", required=True, type=_clarification_id, help="exact current question ID"
     )
 
+    domain = commands.add_parser("domain", help="manage reviewed domain knowledge and issue refinement")
+    domain_actions = domain.add_subparsers(dest="domain_action", required=True)
+    for action in ("propose", "apply", "show", "grill", "split"):
+        operation = domain_actions.add_parser(action)
+        _add_repo(operation)
+        if action == "apply":
+            operation.add_argument("--approve", required=True, help="exact proposal digest")
+
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
     query = graph_commands.add_parser("query", help="find files and evidence edges")
@@ -737,6 +747,23 @@ def build_parser() -> argparse.ArgumentParser:
     export = graph_commands.add_parser("export", help="export reviewed graph metadata as JSON")
     _add_repo(export)
     _add_run(export)
+    materialize = graph_commands.add_parser("materialize", help="publish and stage reviewed graph metadata in the repository")
+    _add_repo(materialize)
+    _add_run(materialize)
+
+    assets = commands.add_parser("assets", help="inspect or materialize repository metadata")
+    asset_commands = assets.add_subparsers(dest="assets_command", required=True)
+    show = asset_commands.add_parser("show", help="read informational assets from the committed Git tree")
+    _add_repo(show)
+    selection = show.add_mutually_exclusive_group()
+    selection.add_argument("--issue-number", type=int, help="show one issue projection")
+    selection.add_argument("--system", help="show one system knowledge catalog")
+    show.add_argument("--term", help="find graph nodes and adjacent edges")
+    asset = asset_commands.add_parser("materialize", help="publish and stage approved issue metadata")
+    _add_repo(asset)
+    _add_run(asset)
+    asset.add_argument("--through", choices=STAGES[STAGES.index("requirements"):],
+                       help="last approved stage to include (default: latest approved)")
 
     serve = commands.add_parser("serve", help="serve a verified local review preview")
     _add_repo(serve)
@@ -3063,239 +3090,6 @@ def _safe_query(value: Any) -> dict[str, Any]:
     return result
 
 
-def _valid_graph_export_path(value: Any) -> bool:
-    if (
-        not isinstance(value, str)
-        or len(value) > 4_096
-        or not sources._safe_relative_path(value)
-        or any(ord(char) < 32 for char in value)
-    ):
-        return False
-    return all(not sources._windows_component_violations(part) for part in value.split("/"))
-
-
-def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
-    """Validate and project a reviewed graph to stable metadata-only JSON."""
-    if not isinstance(value, dict) or not _RUN_ID_RE.fullmatch(run_id):
-        raise ValueError("Factory returned invalid graph export data")
-
-    graph_schema_version = value.get("schema_version")
-    if graph_schema_version is None and "schema_version" not in value:
-        graph_schema_version = 1
-        expected_keys = {"revision", "nodes", "edges", "summary", "producer"}
-    elif type(graph_schema_version) is int and graph_schema_version == 1:
-        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
-    elif type(graph_schema_version) is int and graph_schema_version in {
-        2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
-    }:
-        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
-        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
-            expected_keys.add("symbol_graph")
-    else:
-        raise ValueError("Factory returned an unsupported graph schema")
-    if (
-        set(value) != expected_keys
-        or value.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
-    ):
-        raise ValueError("Factory returned an invalid reviewed graph artifact")
-
-    revision = value.get("revision")
-    summary = value.get("summary")
-    nodes = value.get("nodes")
-    edges = value.get("edges")
-    if not isinstance(revision, str) or not _OBJECT_ID_RE.fullmatch(revision):
-        raise ValueError("Factory returned an invalid graph revision")
-    expected_summary_keys = {"node_count", "edge_count", "omitted_edges"}
-    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-        expected_summary_keys.add("python_omissions")
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
-        expected_summary_keys.add("python_symbols")
-    if (
-        not isinstance(summary, dict)
-        or set(summary) != expected_summary_keys
-        or not isinstance(nodes, list)
-        or not isinstance(edges, list)
-        or len(nodes) > sources.MAX_SOURCE_FILES
-        or len(edges) > sources.MAX_GRAPH_EDGES
-    ):
-        raise ValueError("Factory returned invalid graph counts or collections")
-    safe_summary: dict[str, Any] = {}
-    for key in ("node_count", "edge_count", "omitted_edges"):
-        count = summary.get(key)
-        if type(count) is not int or not 0 <= count <= 2_147_483_647:
-            raise ValueError("Factory returned invalid graph counts")
-        safe_summary[key] = count
-    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-        omissions = summary.get("python_omissions")
-        if (
-            not isinstance(omissions, dict)
-            or set(omissions) != {"total", "counts", "details", "details_truncated"}
-            or type(omissions.get("total")) is not int
-            or not 0 <= omissions["total"] <= 2_147_483_647
-            or not isinstance(omissions.get("counts"), dict)
-            or not isinstance(omissions.get("details"), list)
-            or len(omissions["details"]) > sources.MAX_PYTHON_OMISSION_DETAILS
-            or type(omissions.get("details_truncated")) is not int
-            or omissions["details_truncated"] != max(0, omissions["total"] - len(omissions["details"]))
-        ):
-            raise ValueError("Factory returned invalid Python graph omissions")
-        omission_counts: dict[str, int] = {}
-        for reason, count in omissions["counts"].items():
-            if (
-                not isinstance(reason, str)
-                or not re.fullmatch(r"python_[a-z_]{1,63}", reason)
-                or type(count) is not int
-                or not 0 <= count <= 2_147_483_647
-            ):
-                raise ValueError("Factory returned invalid Python graph omission counts")
-            omission_counts[reason] = count
-        if sum(omission_counts.values()) != omissions["total"]:
-            raise ValueError("Factory Python graph omission counts do not reconcile")
-        omission_details = []
-        for item in omissions["details"]:
-            if (
-                not isinstance(item, dict)
-                or set(item) != {"path", "reason"}
-                or not _valid_graph_export_path(item.get("path"))
-                or item.get("reason") not in omission_counts
-            ):
-                raise ValueError("Factory returned invalid Python graph omission detail")
-            omission_details.append({"path": item["path"], "reason": item["reason"]})
-        safe_summary["python_omissions"] = {
-            "total": omissions["total"],
-            "counts": dict(sorted(omission_counts.items())),
-            "details": omission_details,
-            "details_truncated": omissions["details_truncated"],
-        }
-    safe_symbol_graph = None
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
-        try:
-            safe_symbol_graph = knowledge.validate_symbol_graph(value.get("symbol_graph"), revision)
-        except knowledge.KnowledgeError as exc:
-            raise ValueError("Factory returned an invalid Python symbol graph") from exc
-        raw_symbol_summary = summary.get("python_symbols")
-        symbol_summary = safe_symbol_graph["summary"]
-        expected_symbol_summary = {
-            key: symbol_summary[key]
-            for key in ("node_count", "edge_count", "definition_count", "reference_count")
-        }
-        if (
-            not isinstance(raw_symbol_summary, dict)
-            or set(raw_symbol_summary) != set(expected_symbol_summary) | {"omissions"}
-            or any(raw_symbol_summary.get(key) != item for key, item in expected_symbol_summary.items())
-            or raw_symbol_summary.get("omissions") != safe_symbol_graph["omissions"]
-        ):
-            raise ValueError("Factory Python symbol graph summary does not reconcile")
-        safe_summary["python_symbols"] = {
-            **expected_symbol_summary,
-            "omissions": safe_symbol_graph["omissions"],
-        }
-    if safe_summary["node_count"] != len(nodes) or safe_summary["edge_count"] != len(edges):
-        raise ValueError("Factory graph counts do not match the graph collections")
-
-    node_ids: set[str] = set()
-    node_paths: set[str] = set()
-    safe_nodes: list[dict[str, Any]] = []
-    required_node_keys = {"id", "kind", "path", "revision", "blob", "size", "excerpt"}
-    for node in nodes:
-        if not isinstance(node, dict) or set(node) != required_node_keys:
-            raise ValueError("Factory returned an invalid graph node")
-        path = node.get("path")
-        node_id = node.get("id")
-        blob = node.get("blob")
-        size = node.get("size")
-        excerpt = node.get("excerpt")
-        if (
-            not _valid_graph_export_path(path)
-            or not isinstance(node_id, str)
-            or node_id != "file:" + path
-            or node.get("kind") != "file"
-            or node.get("revision") != revision
-            or not isinstance(blob, str)
-            or not _OBJECT_ID_RE.fullmatch(blob)
-            or type(size) is not int
-            or not 0 <= size <= sources.MAX_BLOB_BYTES
-            or not isinstance(excerpt, str)
-            or len(excerpt) > sources.MAX_EXCERPT_CHARS
-            or node_id in node_ids
-            or path in node_paths
-        ):
-            raise ValueError("Factory returned an invalid graph node")
-        node_ids.add(node_id)
-        node_paths.add(path)
-        safe_nodes.append(
-            {"id": node_id, "kind": "file", "path": path, "blob": blob, "size": size}
-        )
-
-    safe_edges: list[dict[str, Any]] = []
-    edge_ids: set[str] = set()
-    expected_edge_keys = {"id", "kind", "source", "target", "revision", "evidence"}
-    expected_evidence_keys = {"revision", "path", "line", "text"}
-    if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-        expected_evidence_keys.add("provenance")
-    for edge in edges:
-        if not isinstance(edge, dict) or set(edge) != expected_edge_keys:
-            raise ValueError("Factory returned an invalid graph edge")
-        evidence = edge.get("evidence")
-        if not isinstance(evidence, dict) or set(evidence) != expected_evidence_keys:
-            raise ValueError("Factory returned invalid graph evidence")
-        source_id = edge.get("source")
-        target_id = edge.get("target")
-        kind = edge.get("kind")
-        evidence_path = evidence.get("path")
-        line = evidence.get("line")
-        text_value = evidence.get("text")
-        if (
-            not isinstance(edge.get("id"), str)
-            or not _EDGE_ID_RE.fullmatch(edge["id"])
-            or edge["id"] in edge_ids
-            or not isinstance(kind, str)
-            or kind not in {"imports", "tests", "documents"}
-            or not isinstance(source_id, str)
-            or not isinstance(target_id, str)
-            or source_id not in node_ids
-            or target_id not in node_ids
-            or edge.get("revision") != revision
-            or evidence.get("revision") != revision
-            or not _valid_graph_export_path(evidence_path)
-            or evidence_path != source_id.removeprefix("file:")
-            or type(line) is not int
-            or line < 1
-            or not isinstance(text_value, str)
-            or len(text_value) > 500
-        ):
-            raise ValueError("Factory returned an invalid graph edge")
-        safe_evidence: dict[str, Any] = {"revision": revision, "path": evidence_path, "line": line}
-        if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-            raw_provenance = evidence.get("provenance")
-            provenance = sources.graph_provenance(raw_provenance)
-            if provenance is None or set(raw_provenance) != {"classification", "method"}:
-                raise ValueError("Factory returned invalid graph provenance")
-            safe_evidence["provenance"] = provenance
-        edge_ids.add(edge["id"])
-        safe_edges.append(
-            {
-                "id": edge["id"],
-                "kind": kind,
-                "source": source_id,
-                "target": target_id,
-                "revision": revision,
-                "evidence": safe_evidence,
-            }
-        )
-
-    result = {
-        "schema_version": 1,
-        "graph_schema_version": graph_schema_version,
-        "run_id": run_id,
-        "revision": revision,
-        "summary": safe_summary,
-        "nodes": safe_nodes,
-        "edges": safe_edges,
-    }
-    if safe_symbol_graph is not None:
-        result["symbol_graph"] = safe_symbol_graph
-    return result
 
 
 def _emit(value: Any, stream: Any = None) -> None:
@@ -3732,6 +3526,86 @@ def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
     return result
 
 
+def _show_committed_asset(args: argparse.Namespace) -> dict[str, Any]:
+    """Read a fixed asset from a pinned commit without consulting local approvals."""
+    from .workflow import _validate_issue_asset
+
+    if args.term is not None and (args.issue_number is not None or args.system is not None):
+        raise ValueError("--term is available only for the graph")
+    if args.issue_number is not None:
+        if not 1 <= args.issue_number <= 2147483647:
+            raise ValueError("Invalid issue number")
+        kind, path = "issue", f".dark-factory/issues/issue-{args.issue_number}.json"
+    elif args.system is not None:
+        kind, path = "knowledge", knowledge._catalog_path(args.system)
+    else:
+        kind, path = "graph", knowledge._GRAPH_PATH
+    repo = Repository(args.repo)
+    tree = sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z",
+                           repo.revision, "--", path).stdout
+    records = tree.split(b"\0")
+    if len(records) != 2 or records[1] or not records[0]:
+        raise ValueError("Committed asset is missing or ambiguous")
+    metadata, separator, name = records[0].partition(b"\t")
+    fields = metadata.decode("ascii", "strict").split()
+    if (not separator or name != path.encode("ascii") or len(fields) != 3
+        or fields[:2] != ["100644", "blob"] or not _OBJECT_ID_RE.fullmatch(fields[2])):
+        raise ValueError("Committed asset is not a regular file")
+    oid = fields[2]
+    size = int(sources.git_run(repo.root, "cat-file", "-s", oid).stdout)
+    if not 0 < size <= knowledge._MAX_GRAPH_BYTES:
+        raise ValueError("Committed asset exceeds the size limit")
+    data = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
+    if len(data) != size:
+        raise ValueError("Committed asset size changed")
+    value = json.loads(data)
+    if not isinstance(value, dict) or knowledge._history_bytes(value) != data:
+        raise ValueError("Committed asset is not canonical JSON")
+    if kind == "graph":
+        knowledge._read_history(data)
+    elif kind == "issue":
+        _validate_issue_asset(value)
+        if value["issue_number"] != args.issue_number:
+            raise ValueError("Committed issue number does not match")
+    else:
+        knowledge._validate_catalog(value)
+        if value["system_sha256"] != hashlib.sha256(args.system.encode("ascii")).hexdigest():
+            raise ValueError("Committed system does not match")
+    result = {"trust": "untrusted_informational", "commit": repo.revision,
+              "path": path, "kind": kind}
+    if args.term is not None:
+        result["query"] = _safe_query(sources.query_graph(
+            dict(value, schema_version=value["graph_schema_version"]), args.term))
+    else:
+        result["asset"] = value
+    return result
+
+
+_MAX_DOMAIN_INPUT_BYTES = 65_536
+
+
+def _domain_payload() -> dict[str, Any]:
+    raw = sys.stdin.buffer.read(_MAX_DOMAIN_INPUT_BYTES + 1)
+    if len(raw) > _MAX_DOMAIN_INPUT_BYTES:
+        raise ValueError("domain input exceeds limit")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("invalid JSON number")
+
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant, parse_float=reject_constant)
+    if not isinstance(value, dict):
+        raise ValueError("domain input must be a JSON object")
+    return value
+
+
 def _dispatch(
     args: argparse.Namespace,
     factory_factory: Callable[..., Any] | None,
@@ -3742,6 +3616,16 @@ def _dispatch(
     current_stage: str | None = args.phase if args.command == "stage" else None
     run_initialized = False
     try:
+        if args.command == "domain":
+            payload = {} if args.domain_action == "show" else _domain_payload()
+            repo = Repository(args.repo)
+            handler = issue_refine if args.domain_action in ("grill", "split") else domain_knowledge
+            result = handler.run(repo, args.domain_action, payload, getattr(args, "approve", None))
+            _emit(result)
+            return 0
+        if args.command == "assets" and args.assets_command == "show":
+            _emit(_show_committed_asset(args))
+            return 0
         if args.command == "workflow":
             _emit(_workflow_definition())
             return 0
@@ -4191,6 +4075,14 @@ def _dispatch(
             _emit(_safe_graph_export(factory.export_graph(run_id), run_id))
             return 0
 
+        if args.command == "graph" and args.graph_command == "materialize":
+            _emit({"run_id": run_id, "graph_path": factory.materialize_graph(run_id)})
+            return 0
+
+        if args.command == "assets" and args.assets_command == "materialize":
+            _emit({"run_id": run_id, "issue_path": factory.materialize_issue(run_id, args.through)})
+            return 0
+
         if args.command == "serve":
             result = factory.serve(
                 run_id,
@@ -4267,11 +4159,28 @@ def _dispatch(
         )
         return 1
     except Exception as exc:
+        if args.command == "domain":
+            _emit({
+                "error": "domain_operation_failed",
+                "message": (
+                    "Check the JSON object, field values and evidence against the domain workflow guide. "
+                    "For apply, obtain a fresh proposal and use its exact approval digest."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
         diagnostic: dict[str, Any] = {
             "error": "operation_failed",
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
+        if isinstance(exc, knowledge.GraphPublicationError):
+            diagnostic["error"] = "graph_publication_failed"
+            if args.command == "graph":
+                diagnostic["message"] = "Check graph approval and directory conflicts, then run graph materialize for this run."
+            else:
+                diagnostic["error"] = "asset_publication_failed"
+                diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
         if args.command == "start" and not run_initialized:
             diagnostic.update(
                 {

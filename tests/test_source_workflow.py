@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from factory import cli, knowledge, sources, workflow
 from factory.sources import Repository
@@ -192,6 +193,220 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertEqual(second["revision"], pinned_revision)
         self.assertNotIn("WORKTREE_GRAPH_EXPORT_CANARY", second_json)
         self.assertNotIn("NEW_HEAD_GRAPH_EXPORT_CANARY", second_json)
+
+    def graph_at_head(self):
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        analysis.update(path_validation=sources.validate_committed_paths(repo, repo.revision),
+                        producer={"kind": "deterministic_source", "operation": "analyze"})
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+        return graph
+
+    def test_graph_publication_replay_approval_and_conflict(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("publication fixture")
+        repo = Repository(self.root)
+
+        class Reviewer:
+            def respond(self, stage, role, *_args):
+                if role != "reviewer":
+                    raise AssertionError(role)
+                return ({"verdict": "PASS", "evidence": ["Reviewed fixture."],
+                         "reason_code": "none", "feedback_ids": []},
+                        {"session_id": f"publish-{stage}"})
+
+        factory = workflow.Factory(repo, Reviewer())
+        run_id = factory.new_run()
+        factory.store.require_operator_approval(run_id, "graph")
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        path = self.root / ".dark-factory" / "graphs" / "graph.json"
+        self.assertFalse(path.exists())
+        with self.assertRaises(knowledge.GraphPublicationError):
+            factory.materialize_graph(run_id)
+        factory.approve_stage(run_id, "graph")
+        payload = path.read_bytes()
+        document = json.loads(payload)
+        self.assertNotIn("run_id", document)
+        self.assertEqual(document["revision"], repo.revision)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), ".dark-factory/graphs/graph.json")
+        self.assertEqual(self.git("diff", "--name-only"), "")
+        self.assertEqual(self.git("ls-files", "--others", "--exclude-standard"), "")
+        factory.run_stage(run_id, "graph")
+        self.assertEqual(path.read_bytes(), payload)
+        path.write_bytes(b"existing user data")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            factory.run_stage(run_id, "graph")
+        self.assertEqual(path.read_bytes(), b"existing user data")
+        self.assertEqual(self.git("show", ":.dark-factory/graphs/graph.json"), payload.decode().strip())
+
+    def test_graph_history_replay_change_and_stale_attempt(self):
+        self.write("app.py", "from lib import value\nRESULT = value()\n")
+        self.write("lib.py", "def value():\n    return 1\n")
+        self.commit("initial source")
+        original = self.graph_at_head()
+        path = self.root / ".dark-factory/graphs/graph.json"
+        relative = knowledge.materialize_graph(self.root, "a" * 32, original)
+        self.assertEqual(relative, ".dark-factory/graphs/graph.json")
+        first = json.loads(path.read_bytes())
+        self.assertNotIn("run_id", first)
+        self.assertEqual(first["revision"], original["revision"])
+        nested = dict(first)
+        nested.pop("revision")
+        self.assertNotIn('"revision"', json.dumps(nested))
+        self.assertFalse((path.parent / ".gitignore").exists())
+        self.assertEqual(path.read_text(), json.dumps(first, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        self.git("commit", "-m", "record graph")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        self.assertNotIn(".dark-factory/graphs/graph.json", [item["path"] for item in analysis["files"]])
+        self.assertNotIn(".dark-factory/graphs/graph.json",
+                         json.dumps(analysis["summary"]))
+        replay = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "b" * 32, replay)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(json.loads(path.read_bytes()), first)
+
+        self.write("extra.py", "OTHER = 42\n")
+        self.git("add", "extra.py")
+        self.git("commit", "-m", "add source")
+        changed = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "c" * 32, changed)
+        second = json.loads(path.read_bytes())
+        self.assertEqual(second["revision"], changed["revision"])
+        for group in ("edges",):
+            old_ids = {edge["id"] for edge in first[group]}
+            new_ids = {edge["id"] for edge in second[group]}
+            self.assertTrue(old_ids)
+            self.assertTrue(old_ids <= new_ids)
+        for old_nodes, new_nodes in (
+            (first["nodes"], second["nodes"]),
+            (first["symbol_graph"]["nodes"], second["symbol_graph"]["nodes"]),
+        ):
+            self.assertTrue({node["id"] for node in old_nodes} <= {node["id"] for node in new_nodes})
+        old_symbol_ids = {edge["id"] for edge in first["symbol_graph"]["edges"]}
+        new_symbol_ids = {edge["id"] for edge in second["symbol_graph"]["edges"]}
+        self.assertTrue(old_symbol_ids)
+        self.assertTrue(old_symbol_ids <= new_symbol_ids)
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "d" * 32, original)
+        self.assertEqual(json.loads(path.read_bytes()), second)
+        self.assertEqual(json.loads(self.git("show", ":.dark-factory/graphs/graph.json")), second)
+
+    def test_graph_staging_preserves_user_index_and_worktree(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.write("partial.txt", "original\n")
+        self.write("deleted.txt", "original\n")
+        self.commit("index fixture")
+        graph = self.graph_at_head()
+        self.write("partial.txt", "staged\n")
+        self.git("add", "partial.txt")
+        self.write("partial.txt", "unstaged\n")
+        (self.root / "deleted.txt").unlink()
+        before = self.git("ls-files", "--stage", "--", "partial.txt", "deleted.txt")
+        knowledge.materialize_graph(self.root, "a" * 32, graph)
+        self.assertEqual(self.git("ls-files", "--stage", "--", "partial.txt", "deleted.txt"), before)
+        self.assertEqual((self.root / "partial.txt").read_text(), "unstaged\n")
+        self.assertFalse((self.root / "deleted.txt").exists())
+        self.assertEqual(set(self.git("diff", "--cached", "--name-only").splitlines()),
+                         {"partial.txt", ".dark-factory/graphs/graph.json"})
+        self.assertEqual(set(self.git("diff", "--name-only").splitlines()), {"partial.txt", "deleted.txt"})
+
+    def test_graph_publication_preserves_user_graph_edits_and_staged_deletion(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("graph conflict fixture")
+        graph = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "a" * 32, graph)
+        self.git("commit", "-m", "record graph")
+        path = self.root / ".dark-factory/graphs/graph.json"
+        path.write_text("user working edit", encoding="utf-8")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "b" * 32, graph)
+        self.assertEqual(path.read_text(), "user working edit")
+        self.git("add", ".dark-factory/graphs/graph.json")
+        staged = self.git("ls-files", "--stage")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "c" * 32, graph)
+        self.assertEqual(self.git("ls-files", "--stage"), staged)
+        self.assertEqual(path.read_text(), "user working edit")
+        self.git("rm", "-f", ".dark-factory/graphs/graph.json")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "d" * 32, graph)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.git("diff", "--cached", "--name-status"),
+                         "D\t.dark-factory/graphs/graph.json")
+
+    def test_graph_publication_rolls_back_when_index_replacement_fails(self):
+        import os
+
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("rollback fixture")
+        path = self.root / ".dark-factory/graphs/graph.json"
+        original_replace = os.replace
+
+        def fail_index_replace(src, dst, **kwargs):
+            if Path(dst).name == "index":
+                raise OSError("injected index replacement failure")
+            return original_replace(src, dst, **kwargs)
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    knowledge.materialize_graph(self.root, "a" * 32, self.graph_at_head())
+                    self.git("commit", "-m", "record graph")
+                    self.write("app.py", "VALUE = 2\n")
+                    self.git("add", "app.py")
+                    self.git("commit", "-m", "change source")
+                graph = self.graph_at_head()
+                old_graph = path.read_bytes() if path.exists() else None
+                old_index = self.git("ls-files", "--stage")
+                with patch.object(knowledge.os, "replace", side_effect=fail_index_replace):
+                    with self.assertRaises(knowledge.KnowledgeError):
+                        knowledge.materialize_graph(self.root, "b" * 32, graph)
+                self.assertEqual(path.read_bytes() if path.exists() else None, old_graph)
+                self.assertEqual(self.git("ls-files", "--stage"), old_index)
+                self.assertFalse((self.root / ".git/index.lock").exists())
+
+    def test_graph_publication_legacy_parallel_and_unsafe_paths(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("legacy publication fixture")
+        graph = self.graph_at_head()
+        graph.pop("symbol_graph")
+        graph["schema_version"] = 2
+        graph["summary"] = {key: graph["summary"][key]
+                            for key in ("node_count", "edge_count", "omitted_edges")}
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            paths = list(executor.map(lambda _: knowledge.materialize_graph(self.root, "a" * 32, graph), range(16)))
+        self.assertEqual(set(paths), {".dark-factory/graphs/graph.json"})
+        path = self.root / paths[0]
+        self.assertEqual(json.loads(path.read_bytes())["graph_schema_version"], 2)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), paths[0])
+        path.unlink()
+        path.symlink_to(self.root / "app.py")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "b" * 32, graph)
+        self.assertEqual((self.root / "app.py").read_text(), "VALUE = 1\n")
+
+    def test_graph_publication_refuses_noncanonical_and_user_deleted_paths(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.write(".dark-factory/graphs/.gitignore",
+                   "/.gitignore\n/" + "[0-9a-f]" * 32 + ".json\n")
+        self.commit("legacy marker")
+        graph = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "a" * 32, graph)
+        self.git("commit", "-m", "record graph")
+        path = self.root / ".dark-factory/graphs/graph.json"
+        path.unlink()
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "b" * 32, graph)
+        self.assertFalse(path.exists())
+        (self.root / ".dark-factory").rename(self.root / ".DARK-FACTORY")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "c" * 32, graph)
 
     def test_analysis_review_validator_reconciles_counts_and_omitted_body_evidence(self):
         self.write("README.md", "safe included content\n")
@@ -398,6 +613,66 @@ class SourceWorkflowTests(unittest.TestCase):
             workflow.branch.validate_edits(repo, repo.revision, artifact["edits"])[0]["content"],
             "first line\r\nheading = 'new'\nlast line",
         )
+
+
+class PublicationGuardTests(unittest.TestCase):
+    setUp = SourceWorkflowTests.setUp
+    git = SourceWorkflowTests.git
+    write = SourceWorkflowTests.write
+
+    def setUp(self):
+        SourceWorkflowTests.setUp(self)
+        self.write("app.py", "value = 1\n")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "initial")
+        self.revision = self.git("rev-parse", "HEAD")
+        self.relative = ".dark-factory/issues/issue-1.json"
+
+    def publish(self, revision=None, value=1):
+        def validate(doc):
+            if set(doc) != {"revision", "value"}:
+                raise knowledge.GraphPublicationError("invalid fixture")
+            return doc["revision"]
+        return knowledge.publish_asset(self.root, self.relative,
+                                       {"revision": revision or self.revision, "value": value},
+                                       validate_existing=validate)
+
+    def test_future_revision_and_merge_state_rejected(self):
+        self.write("app.py", "value = 2\n")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "next")
+        future = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", self.revision)
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish(future)
+        self.write(".git/MERGE_HEAD", self.revision + "\n")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish()
+        self.assertFalse((self.root / self.relative).exists())
+
+    def test_special_index_flag_rejected(self):
+        self.git("update-index", "--assume-unchanged", "app.py")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish()
+
+    def test_unrecognized_staged_and_working_edits_rejected(self):
+        self.publish()
+        self.git("commit", "-qm", "publish")
+        self.write(self.relative, "user edit\n")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish(value=2)
+        self.git("add", self.relative)
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish(value=2)
+        self.assertEqual((self.root / self.relative).read_text(), "user edit\n")
+
+    def test_staged_factory_update_and_unchanged_index(self):
+        self.publish()
+        self.publish(value=2)
+        before = (self.root / ".git/index").read_bytes()
+        self.publish(value=2)
+        self.assertEqual(before, (self.root / ".git/index").read_bytes())
+        self.assertEqual(json.loads((self.root / self.relative).read_text())["value"], 2)
 
 
 if __name__ == "__main__":

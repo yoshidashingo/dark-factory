@@ -361,8 +361,17 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
 
         self.assertEqual(self.git_text("rev-parse", "HEAD"), self.base_revision)
         self.assertEqual(self.git_text("symbolic-ref", "--short", "HEAD"), self.initial_branch)
-        self.assertEqual(self.git("ls-files", "--stage").stdout, self.initial_index)
-        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all").stdout, "")
+        graph_path = ".dark-factory/graphs/graph.json"
+        self.assertEqual(
+            self.git("ls-files", "--stage", "--", ".", f":(exclude){graph_path}").stdout,
+            self.initial_index,
+        )
+        self.assertEqual(self.git("diff", "--cached", "--name-only").stdout.strip(), graph_path)
+        self.assertEqual(
+            self.git("status", "--porcelain", "--untracked-files=all").stdout,
+            f"A  {graph_path}\n",
+        )
+        self.assertTrue((self.repo_root / graph_path).is_file())
         self.assertEqual((self.repo_root / "index.html").read_bytes(), self.initial_page)
 
         with patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.auth_dir)}):
@@ -753,7 +762,7 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
     def assert_triage_adapter_evidence(self, run) -> dict[str, object]:
         adapter_calls = [call for call in run["process_calls"] if call[0] == "issue_triage"]
         self.assertEqual([call[1] for call in adapter_calls], ["worker", "reviewer"])
-        self.assertEqual([call[2] for call in adapter_calls], [180.0, 180.0])
+        self.assertEqual([call[2] for call in adapter_calls], [1800.0, 1800.0])
         self.assertTrue(all(call[3] for call in adapter_calls))
         self.assertEqual(
             [call[1] for call in run["process_calls"] if call[0] == "probe"],
@@ -766,8 +775,8 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
             [("issue_triage", "worker"), ("issue_triage", "reviewer")],
         )
         for record in records:
-            self.assertEqual(record["requested"]["timeout_seconds"], 180)
-            self.assertEqual(record["effective"]["timeout_seconds"], 180)
+            self.assertEqual(record["requested"]["timeout_seconds"], 1800)
+            self.assertEqual(record["effective"]["timeout_seconds"], 1800)
             self.assertEqual(record["observed"]["outcome"], "completed")
 
         factory = run["factory"]

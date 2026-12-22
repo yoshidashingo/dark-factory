@@ -3259,6 +3259,100 @@ def _check_record(identifier: str, passed: bool, detail: str) -> dict[str, Any]:
     return {"id": identifier, "passed": bool(passed), "detail": detail[:500]}
 
 
+def _issue_asset_path(value: Any) -> str:
+    if (not isinstance(value, str) or not knowledge._valid_graph_export_path(value)
+        or sources._is_sensitive_path(value)):
+        raise WorkflowError("Issue asset contains an unsafe path")
+    return value
+
+
+def _validate_issue_asset(value: Any) -> str:
+    """Validate the complete metadata projection before replacing a repository asset."""
+    base = {"schema_version", "repository", "issue_number", "revision", "through", "stage_sha256", "requirements"}
+    through = value.get("through") if isinstance(value, dict) else None
+    stages = STAGES[STAGES.index("requirements"):]
+    if through not in stages:
+        raise WorkflowError("Invalid issue asset stage")
+    selected = stages[:stages.index(through) + 1]
+    keys = base | ({"criteria"} if "spec" in selected else set()) | (
+        {"implementation_paths", "risk_band"} if "implement" in selected else set()
+    ) | ({"verification"} if "verify" in selected else set()) | (
+        {"report_status"} if "report" in selected else set()
+    )
+    if "verify" in selected and "verification_provenance" in value:
+        keys.add("verification_provenance")
+    if (set(value) != keys or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or not isinstance(value["repository"], str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*", value["repository"])
+        or type(value["issue_number"]) is not int or not 1 <= value["issue_number"] <= 2147483647
+        or not isinstance(value["revision"], str) or not _OID_RE.fullmatch(value["revision"])
+        or not isinstance(value["stage_sha256"], dict) or set(value["stage_sha256"]) != set(selected)
+        or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+               for v in value["stage_sha256"].values())):
+        raise WorkflowError("Invalid issue asset identity or stage evidence")
+    reqs = value["requirements"]
+    if not isinstance(reqs, list) or not 1 <= len(reqs) <= 12:
+        raise WorkflowError("Invalid issue asset requirements")
+    ids = set()
+    for item in reqs:
+        if (not isinstance(item, dict) or set(item) != {"id", "evidence_paths"}
+            or not isinstance(item["id"], str) or not _REQ_ID_RE.fullmatch(item["id"])
+            or item["id"] in ids or not isinstance(item["evidence_paths"], list)):
+            raise WorkflowError("Invalid issue asset requirement")
+        ids.add(item["id"])
+        for path in item["evidence_paths"]:
+            _issue_asset_path(path)
+    if "criteria" in value:
+        if not isinstance(value["criteria"], list) or not value["criteria"]:
+            raise WorkflowError("Invalid issue asset criteria")
+        seen = set()
+        for item in value["criteria"]:
+            if (not isinstance(item, dict) or set(item) != {"id", "requirement_id", "check_ids"}
+                or not isinstance(item["id"], str) or not _AC_ID_RE.fullmatch(item["id"])
+                or item["id"] in seen or item["requirement_id"] not in ids
+                or not isinstance(item["check_ids"], list)
+                or any(not isinstance(c, str) or not _CHECK_ID_RE.fullmatch(c) for c in item["check_ids"])):
+                raise WorkflowError("Invalid issue asset criterion")
+            seen.add(item["id"])
+    if "implementation_paths" in value:
+        if not isinstance(value["implementation_paths"], list) or value["risk_band"] not in {"low", "medium", "high", "unknown"}:
+            raise WorkflowError("Invalid issue asset implementation")
+        for path in value["implementation_paths"]:
+            _issue_asset_path(path)
+    if "verification" in value:
+        if not isinstance(value["verification"], list) or not value["verification"]:
+            raise WorkflowError("Invalid issue asset verification")
+        seen = set()
+        for item in value["verification"]:
+            if (not isinstance(item, dict) or set(item) != {"id", "category", "passed"}
+                or not isinstance(item["id"], str) or not _CHECK_ID_RE.fullmatch(item["id"])
+                or item["id"] in seen or item["category"] not in {"static", "acceptance", "red_team"}
+                or type(item["passed"]) is not bool):
+                raise WorkflowError("Invalid issue asset check")
+            seen.add(item["id"])
+    if "verification_provenance" in value:
+        provenance = value["verification_provenance"]
+        if (not isinstance(provenance, dict) or set(provenance) != {"commit", "snapshot_digest", "recipe_digest"}
+            or not isinstance(provenance["commit"], str) or not _OID_RE.fullmatch(provenance["commit"])
+            or any(not isinstance(provenance[k], str) or not re.fullmatch(r"[0-9a-f]{64}", provenance[k])
+                   for k in ("snapshot_digest", "recipe_digest"))):
+            raise WorkflowError("Invalid issue asset verification provenance")
+    if "report_status" in value and value["report_status"] != "passed":
+        raise WorkflowError("Invalid issue asset report status")
+    return value["revision"]
+
+
+def _issue_asset_can_replace(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    stages = STAGES[STAGES.index("requirements"):]
+    if stages.index(new["through"]) < stages.index(old["through"]):
+        return False
+    if old["revision"] != new["revision"]:
+        return True  # Publisher independently checks Git ancestry.
+    return all(new["stage_sha256"].get(k) == v for k, v in old["stage_sha256"].items()) and all(
+        new.get(k) == v for k, v in old.items() if k not in {"through", "stage_sha256"}
+    )
+
+
 class Factory:
     """Run reviewed stages against one immutable repository revision."""
 
@@ -3864,6 +3958,12 @@ class Factory:
         operator_record = approved.get("operator_approvals", {}).get(stage)
         if isinstance(operator_record, dict) and type(operator_record.get("approved_at_ms")) is int:
             result["approved_at_ms"] = operator_record["approved_at_ms"]
+        if stage == "graph" and result["approval_status"] == "approved":
+            result["graph_path"] = self.materialize_graph(run_id)
+        if stage in STAGES[STAGES.index("requirements"):] and result["approval_status"] in {"approved", "not_required"}:
+            issue_path = self._publish_issue_checkpoint(run_id, approved)
+            if issue_path is not None:
+                result["issue_path"] = issue_path
         current_risk_status = self.store.risk_approval_status(approved)
         if current_risk_status not in {"not_required", "not_ready"}:
             risk_record = approved.get("risk_approvals", {}).get("implement")
@@ -3888,6 +3988,11 @@ class Factory:
             raise StateError(f"Unknown stage: {stage!r}")
         state = self.store.load(run_id)
         self._check_self_host(state["revision"], state)
+        if STAGES.index(stage) > STAGES.index("graph") and (
+            state["stages"]["graph"].get("status") == "passed"
+            and (stage == "requirements" or state["stages"]["requirements"].get("status") != "passed")
+        ):
+            self.materialize_graph(run_id)
         clarification_state = state.get("clarification")
         if isinstance(clarification_state, dict):
             current_binding = build_clarification_binding(self.repo, run_id, state)
@@ -4036,6 +4141,12 @@ class Factory:
             self._remove_candidate_snapshot(candidate)
         if stage == "report":
             self._save_report(run_id, artifact)
+        if stage in STAGES[STAGES.index("requirements"):]:
+            self._publish_issue_checkpoint(run_id, self.store.load(run_id))
+        if stage == "graph":
+            state = self.store.load(run_id)
+            if self.store.operator_approval_status(state, "graph") in {"not_required", "approved"}:
+                self.materialize_graph(run_id)
         return artifact
 
     @staticmethod
@@ -4772,6 +4883,108 @@ class Factory:
     def export_graph(self, run_id: str) -> dict[str, Any]:
         """Return a reviewed graph only after its digest chain and pinned revision validate."""
         return self._approved_graph(run_id)
+
+    def materialize_graph(self, run_id: str) -> str:
+        """Publish only the reviewed, pinned and operator-approved graph."""
+        state = self.store.load(run_id)
+        self._check_self_host(state["revision"], state)
+        if self.store.operator_approval_status(state, "graph") not in {"not_required", "approved"}:
+            raise knowledge.GraphPublicationError("Graph publication requires current operator approval")
+        graph = self._approved_graph(run_id)
+        try:
+            return knowledge.materialize_graph(self.repo.root, run_id, graph)
+        except knowledge.KnowledgeError as exc:
+            raise knowledge.GraphPublicationError(
+                f"{exc}; resolve the conflict and run graph materialize"
+            ) from exc
+
+    def _publish_issue_checkpoint(self, run_id: str, state: dict[str, Any]) -> str | None:
+        """Publish the latest contiguous approved checkpoint for a live issue."""
+        issue = state.get("issue")
+        if (not isinstance(issue, dict) or issue.get("source_kind") != "github_read_only"
+            or state["stages"]["requirements"].get("status") != "passed"
+            or self.store.operator_approval_status(state, "requirements") not in {"not_required", "approved"}):
+            return None
+        return self.materialize_issue(run_id, automatic=True)
+
+    def materialize_issue(self, run_id: str, through: str | None = None, *, automatic: bool = False) -> str:
+        """Stage a metadata-only projection of the approved run in its target repository."""
+        state = self.store.load(run_id)
+        self._check_self_host(state["revision"], state)
+        issue = state.get("issue")
+        try:
+            owner, name, number, _ = issue_intake._issue_identity(issue)
+            origin = sources._github_origin(self.repo)
+        except (issue_intake.IssueIntakeError, sources.SourceError) as exc:
+            raise WorkflowError("Issue asset requires a canonical repository identity") from exc
+        repository = f"{owner}/{name}"
+        if origin != (owner, name):
+            raise WorkflowError("Issue asset does not match the target repository origin")
+        stages = STAGES[STAGES.index("requirements"):]
+        if through is not None and through not in stages:
+            raise WorkflowError("Invalid issue asset stage")
+        selected = []
+        artifacts = {}
+        for stage in stages:
+            record = state["stages"][stage]
+            if record.get("status") != "passed":
+                break
+            if self.store.operator_approval_status(state, stage) not in {"not_required", "approved"}:
+                break
+            if stage == "implement" and self.store.risk_approval_status(state) not in {"not_required", "approved"}:
+                break
+            artifacts[stage] = self.store.get_artifact(run_id, stage)
+            selected.append(stage)
+            if stage == through:
+                break
+        if not selected or (through is not None and selected[-1] != through):
+            raise WorkflowError("Issue asset requires current approved stage evidence")
+        asset = {
+            "schema_version": 1, "repository": repository, "issue_number": number,
+            "revision": state["revision"], "through": selected[-1],
+            "stage_sha256": {s: _canonical_digest(artifacts[s]) for s in selected},
+            "requirements": [
+                {"id": r["id"], "evidence_paths": sorted(set(r["evidence_paths"]))}
+                for r in artifacts["requirements"]["requirements"]
+            ],
+        }
+        if "spec" in artifacts:
+            asset["criteria"] = [
+                {k: c[k] for k in ("id", "requirement_id", "check_ids")}
+                for c in artifacts["spec"]["criteria"]
+            ]
+        if "implement" in artifacts:
+            asset["implementation_paths"] = sorted(e["path"] for e in artifacts["implement"]["edits"])
+            asset["risk_band"] = artifacts["implement"]["change_risk"]["band"]
+        if "verify" in artifacts:
+            asset["verification_provenance"] = {
+                k: artifacts["verify"][k] for k in ("commit", "snapshot_digest", "recipe_digest")
+            }
+            asset["verification"] = [
+                {k: c[k] for k in ("id", "category", "passed")} for c in artifacts["verify"]["checks"]
+            ]
+        if "report" in artifacts:
+            asset["report_status"] = "passed"
+        _validate_issue_asset(asset)
+        relative = f".dark-factory/issues/issue-{number}.json"
+        def validate_existing(value: dict[str, Any]) -> str:
+            revision = _validate_issue_asset(value)
+            if value["repository"] != repository or value["issue_number"] != number:
+                raise WorkflowError("Existing issue asset belongs to a different issue")
+            return revision
+        options: dict[str, Any] = {}
+        if automatic:
+            stages = STAGES[STAGES.index("requirements"):]
+            def skip_checkpoint(old: dict[str, Any], new: dict[str, Any]) -> bool:
+                if stages.index(old["through"]) > stages.index(new["through"]):
+                    return True
+                return (old["revision"] == new["revision"] and old["through"] == new["through"]
+                    and {k: v for k, v in old.items() if k != "stage_sha256"}
+                    == {k: v for k, v in new.items() if k != "stage_sha256"})
+            options["skip_if"] = skip_checkpoint
+        return knowledge.publish_asset(self.repo.root, relative, asset,
+                                       validate_existing=validate_existing, can_replace=_issue_asset_can_replace,
+                                       **options)
 
     def serve(
         self,

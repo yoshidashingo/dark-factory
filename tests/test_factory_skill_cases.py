@@ -7,11 +7,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/factory_skill_cases.json"
-SKILLS = {"factory:start", "factory:stage", "factory:issue", "factory:status", "factory:graph", "factory:serve"}
+SKILLS = {"factory:start", "factory:stage", "factory:issue", "factory:status", "factory:graph", "factory:serve", "factory:issue-refine", "factory:knowledge-update"}
 
 
 class FactorySkillCasesTests(unittest.TestCase):
-    def test_fixture_contract_covers_six_skills_and_separates_prediction_from_effects(self):
+    def test_fixture_contract_covers_all_skills_and_separates_prediction_from_effects(self):
         value = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(value["schema_version"], 1)
         self.assertEqual(value["candidate_validation_id"], "skill-eval")

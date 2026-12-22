@@ -276,6 +276,13 @@ class FixtureReviewAgents:
 
 
 class CliTests(unittest.TestCase):
+    def test_assets_materialize_parser(self):
+        args = cli.build_parser().parse_args(
+            ["assets", "materialize", "--repo", ".", "--run", RUN_ID, "--through", "spec"]
+        )
+        self.assertEqual(args.assets_command, "materialize")
+        self.assertEqual(args.through, "spec")
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -1637,6 +1644,104 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("start", result.stdout)
         self.assertIn("graph", result.stdout)
+
+
+
+class CommittedAssetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "source"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.root / "app.py").write_text("VALUE = 1\n")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "source")
+
+    def git(self, *args, root=None):
+        return subprocess.run(["git", "-C", str(root or self.root), *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write_asset(self, path, data):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
+
+    def commit_assets(self):
+        self.git("add", ".dark-factory")
+        self.git("commit", "-qm", "assets")
+
+    def show(self, root, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = cli.main(["assets", "show", "--repo", str(root), *args])
+        return status, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
+
+    def test_fresh_clone_reads_only_committed_graph_and_queries(self):
+        from factory import sources, knowledge
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        analysis.update(path_validation=sources.validate_committed_paths(repo, repo.revision),
+                        producer={"kind": "deterministic_source", "operation": "analyze"})
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+        payload = knowledge._history_bytes(knowledge._history_projection(graph, "a" * 32))
+        self.write_asset(knowledge._GRAPH_PATH, payload)
+        self.commit_assets()
+        clone = Path(self.temp.name) / "clone"
+        self.git("clone", "-q", "--no-local", str(self.root), str(clone))
+        asset = clone / knowledge._GRAPH_PATH
+        asset.write_text("dirty")
+        self.git("add", knowledge._GRAPH_PATH, root=clone)
+        status, result, err = self.show(clone)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(result["trust"], "untrusted_informational")
+        self.assertEqual(result["asset"], json.loads(payload))
+        status, result, err = self.show(clone, "--term", "app.py")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(result["query"]["hits"][0]["node"]["path"], "app.py")
+        self.assertFalse(Repository(clone).state_dir.exists())
+
+    def test_issue_catalog_identity_and_invalid_inputs(self):
+        import hashlib
+        from factory import knowledge
+        revision = Repository(self.root).revision
+        issue = {"schema_version": 1, "repository": "example/repo", "issue_number": 2,
+                 "revision": revision, "through": "requirements",
+                 "stage_sha256": {"requirements": "a" * 64},
+                 "requirements": [{"id": "REQ-001", "evidence_paths": ["app.py"]}]}
+        catalog = {"schema_version": 1, "system_sha256": hashlib.sha256(b"sample").hexdigest(),
+                   "revision": revision, "facts": [], "rules": [], "machine_rules": []}
+        self.write_asset(".dark-factory/issues/issue-2.json", knowledge._history_bytes(issue))
+        self.write_asset(knowledge._catalog_path("sample"), knowledge._history_bytes(catalog))
+        self.commit_assets()
+        for args, kind in ((["--issue-number", "2"], "issue"), (["--system", "sample"], "knowledge")):
+            status, result, err = self.show(self.root, *args)
+            self.assertEqual(status, 0, err)
+            self.assertEqual(result["kind"], kind)
+        for args in (["--issue-number", "0"], ["--issue-number", "3"],
+                     ["--system", "../sample"], ["--issue-number", "2", "--term", "x"]):
+            self.assertNotEqual(self.show(self.root, *args)[0], 0)
+
+    def test_reject_noncanonical_symlink_and_oversize(self):
+        from factory import knowledge
+        path = ".dark-factory/issues/issue-1.json"
+        target = self.write_asset(path, b'{"bad": true}\n')
+        self.commit_assets()
+        self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
+        from factory import sources
+        with patch.object(knowledge, "_MAX_GRAPH_BYTES", 4), \
+             patch.object(sources, "git_run", wraps=sources.git_run) as git:
+            self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
+            self.assertFalse(any(call.args[1:3] == ("cat-file", "blob")
+                                 for call in git.call_args_list))
+        target.unlink()
+        target.symlink_to("../../app.py")
+        self.commit_assets()
+        self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
 
 
 if __name__ == "__main__":  # pragma: no cover

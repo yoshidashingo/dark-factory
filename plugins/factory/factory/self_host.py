@@ -70,6 +70,8 @@ _EXECUTION_MODULE_NAMES = (
     "clarification",
     "cli",
     "delivery",
+    "domain_knowledge",
+    "issue_refine",
     "evidence_learning",
     "events",
     "issue_intake",
@@ -97,6 +99,8 @@ _RUNTIME_SOURCE_FILES = frozenset(
         "factory/clarification.py",
         "factory/cli.py",
         "factory/delivery.py",
+        "factory/domain_knowledge.py",
+        "factory/issue_refine.py",
         "factory/evidence_learning.py",
         "factory/events.py",
         "factory/issue_intake.py",
@@ -128,6 +132,7 @@ _ORDINARY_PATHS = frozenset(
         "docs/self-host-migration.md",
         "docs/self-hosting.md",
         "docs/source-tools.md",
+        "docs/domain-workflow.md",
         "docs/verification.md",
     }
 )
@@ -164,6 +169,9 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_branch.py",
         "tests/test_cli.py",
         "tests/test_delivery.py",
+        "tests/test_domain_cli.py",
+        "tests/test_domain_knowledge.py",
+        "tests/test_issue_refine.py",
         "tests/test_end_to_end.py",
         "tests/test_events.py",
         "tests/test_evidence_learning.py",
@@ -419,6 +427,8 @@ def _hard_deny_reason(path: str) -> str | None:
     components = [_control_component_key(part) for part in path.split("/")]
     if any(_SHORT_NAME_ALIAS_RE.fullmatch(part) for part in components):
         return "windows_short_name_alias"
+    if len(components) >= 2 and components[0] == ".dark-factory" and components[1] in {"graphs", "issues", "knowledge"}:
+        return "generated_graph_metadata"
     if any(part == "__pycache__" for part in components) or components[-1].endswith((".pyc", ".pyo")):
         return "python_bytecode"
     for index, part in enumerate(components):

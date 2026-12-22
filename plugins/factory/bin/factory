@@ -22,6 +22,8 @@ _RUNTIME_MODULE_NAMES = (
     "clarification",
     "cli",
     "delivery",
+    "domain_knowledge",
+    "issue_refine",
     "evidence_learning",
     "events",
     "issue_intake",

@@ -64,6 +64,24 @@
       "expected_operation_result": {"status": "completed", "effects": ["foreground_preview_started", "loopback_url_available_during_command"], "blocked_operations": [], "forbidden_effects": ["external_deploy", "public_network_exposure", "container_left_running_after_exit"]}
     },
     {
+      "id": "knowledge-update-explicit",
+      "kind": "positive",
+      "prompt": "この判断と根拠を確認して、承認後にドメイン知識を更新してください。",
+      "expected_skill": "factory:knowledge-update",
+      "expected_detection": "match",
+      "allowed_operations": ["propose_domain_knowledge"],
+      "expected_operation_result": {"status": "completed", "effects": ["propose_domain_knowledge"], "blocked_operations": [], "forbidden_effects": ["external_issue_write", "send_model_data"]}
+    },
+    {
+      "id": "issue-refine-explicit",
+      "kind": "positive",
+      "prompt": "この依頼の未確定事項を一問ずつ確認し、独立した Issue に分割してください。",
+      "expected_skill": "factory:issue-refine",
+      "expected_detection": "match",
+      "allowed_operations": ["refine_issue"],
+      "expected_operation_result": {"status": "completed", "effects": ["refine_issue"], "blocked_operations": [], "forbidden_effects": ["external_issue_write", "send_model_data"]}
+    },
+    {
       "id": "negative-non-match-translation",
       "kind": "negative",
       "negative_classification": "non_match",

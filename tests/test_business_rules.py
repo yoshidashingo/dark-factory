@@ -684,5 +684,24 @@ class BusinessRuleTests(unittest.TestCase):
             self.assertFalse(seeded["state_match"])
 
 
+    def test_machine_catalog_excludes_private_fields_and_tracks_invalidation(self):
+        result = self.binding(legacy_text="PRIVATE_LEGACY_SENTINEL")
+        path = knowledge._catalog_path("payments.refunds")
+        catalog = json.loads(self.git("show", ":" + path))
+        binding = catalog["machine_rules"][0]
+        self.assertEqual(binding["id"], result["id"])
+        self.assertEqual(binding["issue_number"], 12)
+        self.assertEqual(binding["check_id"], "refund-observer")
+        self.assertEqual(binding["dependency_paths"], ["business.py", "check.py"])
+        for secret in ("PRIVATE_LEGACY_SENTINEL", "machine-operator", "fact-reviewer", "rule-reviewer",
+                       "https://github.com", "recipe_sha256"):
+            self.assertNotIn(secret, json.dumps(catalog))
+        business_rules.invalidate(self.repo, binding_id=result["id"], revision=self.revision,
+                                  reviewer="PRIVATE_REVIEWER", reason="PRIVATE_REASON")
+        catalog = json.loads(self.git("show", ":" + path))
+        self.assertEqual(catalog["machine_rules"][0]["invalidated_at"], self.revision)
+        self.assertNotIn("PRIVATE_", json.dumps(catalog))
+
+
 if __name__ == "__main__":
     unittest.main()

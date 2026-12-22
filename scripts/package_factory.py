@@ -23,7 +23,7 @@ from typing import Iterable
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "0.14.12"
 TARGETS = ("codex", "claude-code")
-SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
+SKILLS = ("start", "stage", "issue", "status", "graph", "serve", "issue-refine", "knowledge-update")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
 CLAUDE_MARKETPLACE = ".claude-plugin/marketplace.json"
 CODEX_PLUGIN = "plugins/factory/plugin.json"
@@ -321,7 +321,7 @@ def _package_paths(
     if set(skill_files) != expected_skills:
         missing = sorted(expected_skills - set(skill_files))
         extra = sorted(set(skill_files) - expected_skills)
-        raise PackageError(f"Expected exactly six skills; missing={missing}, extra={extra}")
+        raise PackageError(f"Expected the configured skills; missing={missing}, extra={extra}")
     if not python_files:
         raise PackageError("The committed Factory Python package is empty")
     required_inputs = {"README.md", "formal/lakefile.toml"}

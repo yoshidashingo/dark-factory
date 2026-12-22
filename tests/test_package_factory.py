@@ -54,6 +54,7 @@ def create_fixture_repository(
         "docs/change-risk.md": "# Change risk\n",
         "docs/clarification.md": "# Clarification\n",
         "docs/delivery.md": "Delivery\n",
+        "docs/domain-workflow.md": "Domain workflow\n",
         "docs/evidence-learning.md": "# Evidence learning\n",
         "docs/verification.md": "Verification\n",
         "docs/lean.md": "Lean\n",

@@ -815,5 +815,123 @@ class SourceKnowledgeTests(unittest.TestCase):
             )
 
 
+    def test_catalog_staging_replay_invalidation_and_recovery(self):
+        system = "service-a"
+        self.write("unrelated.txt", "staged separately")
+        self.git("add", "--", "unrelated.txt")
+        arguments = dict(system=system, revision=self.revision, path="README.md", start_line=1,
+                         end_line=1, text="PRIVATE_FACT_SENTINEL", reviewer="PRIVATE_REVIEWER_SENTINEL",
+                         approved=True)
+        with patch.object(knowledge, "publish_asset", side_effect=knowledge.KnowledgeError("publication failed")):
+            with self.assertRaises(knowledge.KnowledgeError):
+                knowledge.add_fact(self.repo, **arguments)
+        fact = knowledge.add_fact(self.repo, **arguments)
+        rule = knowledge.add_rule(self.repo, system=system, fact_id=fact["id"],
+                                  text="PRIVATE_RULE_SENTINEL", reviewer="PRIVATE_REVIEWER_SENTINEL", approved=True)
+        path = knowledge._catalog_path(system)
+        catalog = json.loads(self.git("show", ":" + path))
+        self.assertEqual(catalog["facts"][0]["id"], fact["id"])
+        self.assertEqual(catalog["rules"][0]["id"], rule["id"])
+        self.assertNotIn("PRIVATE_", json.dumps(catalog))
+        self.assertEqual(self.git("show", ":unrelated.txt"), "staged separately")
+        knowledge.invalidate_knowledge(self.repo, system=system, record_id=fact["id"], revision=self.revision,
+                                       reviewer="PRIVATE_REVIEWER_SENTINEL", reason="PRIVATE_REASON_SENTINEL")
+        catalog = json.loads(self.git("show", ":" + path))
+        self.assertEqual(catalog["facts"][0]["invalidated_at"], self.revision)
+        self.assertNotIn("PRIVATE_", json.dumps(catalog))
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "plugins/factory"))
+        result = subprocess.run(["python3", "-m", "factory.knowledge", "materialize", "--repo", str(self.root),
+                                 "--system", system], env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout)["path"], path)
+        self.assertFalse((self.root / knowledge._catalog_path("service-b")).exists())
+
+    def test_catalog_rejects_partial_private_history(self):
+        fact = knowledge.add_fact(self.repo, system="service-a", revision=self.revision, path="README.md",
+                                  start_line=1, end_line=1, text="Reviewed evidence", reviewer="operator", approved=True)
+        path = knowledge._private_knowledge_dir(self.repo) / "facts.json"
+        saved = path.read_bytes()
+        path.unlink()
+        try:
+            with self.assertRaises(knowledge.KnowledgeError):
+                knowledge.materialize_knowledge(self.repo, system="service-a")
+            catalog = json.loads(self.git("show", ":" + knowledge._catalog_path("service-a")))
+            self.assertEqual(catalog["facts"][0]["id"], fact["id"])
+        finally:
+            path.write_bytes(saved)
+            path.chmod(0o600)
+
+
+    def test_catalog_excludes_other_branch_approvals(self):
+        self.git("switch", "-c", "feature")
+        self.write("feature.md", "Feature evidence.\n")
+        self.commit("feature evidence")
+        feature = Repository(self.root)
+        with patch.object(knowledge, "publish_asset", side_effect=knowledge.KnowledgeError("publication failed")):
+            with self.assertRaises(knowledge.KnowledgeError):
+                knowledge.add_fact(feature, system="service-a", revision=feature.revision, path="feature.md",
+                                   start_line=1, end_line=1, text="Feature-only fact", reviewer="operator", approved=True)
+        self.git("switch", "main")
+        main = Repository(self.root)
+        fact = knowledge.add_fact(main, system="service-a", revision=main.revision, path="README.md",
+                                  start_line=1, end_line=1, text="Main fact", reviewer="operator", approved=True)
+        catalog = json.loads(self.git("show", ":" + knowledge._catalog_path("service-a")))
+        self.assertEqual([item["id"] for item in catalog["facts"]], [fact["id"]])
+
+
+    def test_catalog_does_not_disclose_url_shaped_system(self):
+        system = "https://example.invalid/private-project"
+        knowledge.add_fact(self.repo, system=system, revision=self.revision, path="README.md",
+                           start_line=1, end_line=1, text="Reviewed evidence", reviewer="operator", approved=True)
+        path = knowledge._catalog_path(system)
+        data = self.git("show", ":" + path)
+        self.assertNotIn(system, data)
+        self.assertNotIn("example.invalid", data)
+        self.assertEqual(json.loads(data)["system_sha256"], hashlib.sha256(system.encode("ascii")).hexdigest())
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "plugins/factory"))
+        result = subprocess.run(["python3", "-m", "factory.knowledge", "materialize", "--repo", str(self.root),
+                                 "--system", system], env=env, capture_output=True, text=True, check=True)
+        self.assertNotIn(system, result.stdout)
+        self.assertEqual(json.loads(result.stdout)["path"], path)
+
+
+    def test_fresh_clone_extends_catalog_without_importing_approval(self):
+        system = "service-a"
+        old = knowledge.add_fact(self.repo, system=system, revision=self.revision, path="README.md",
+                                 start_line=1, end_line=1, text="Original private fact", reviewer="operator", approved=True)
+        rule = knowledge.add_rule(self.repo, system=system, fact_id=old["id"], text="Original private rule",
+                                  reviewer="operator", approved=True)
+        knowledge.invalidate_knowledge(self.repo, system=system, record_id=old["id"], revision=self.revision,
+                                       reviewer="operator", reason="Superseded")
+        self.git("commit", "-m", "Publish catalog")
+        clone = Path(self.temporary.name) / "clone"
+        subprocess.run(["git", "clone", "--quiet", str(self.root), str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.email", "tests@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(clone), "config", "user.name", "Tests"], check=True)
+        repo = Repository(clone)
+        path = knowledge._catalog_path(system)
+        self.assertEqual(knowledge.list_knowledge(repo, system=system, revision=repo.revision)["facts"], [])
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.add_rule(repo, system=system, fact_id=old["id"], text="Unapproved import",
+                               reviewer="operator", approved=True)
+        new = knowledge.add_fact(repo, system=system, revision=repo.revision, path="README.md",
+                                 start_line=1, end_line=1, text="New approved fact", reviewer="new-operator", approved=True)
+        catalog = json.loads((clone / path).read_text())
+        facts = {item["id"]: item for item in catalog["facts"]}
+        self.assertEqual(set(facts), {old["id"], new["id"]})
+        self.assertEqual(facts[old["id"]]["invalidated_at"], self.revision)
+        self.assertEqual(catalog["rules"][0]["id"], rule["id"])
+        self.assertEqual([f["id"] for f in knowledge.list_knowledge(repo, system=system, revision=repo.revision)["facts"]],
+                         [new["id"]])
+        knowledge.add_rule(repo, system=system, fact_id=new["id"], text="New approved rule",
+                           reviewer="new-operator", approved=True)
+        subprocess.run(["git", "-C", str(clone), "commit", "-m", "Extend catalog"], check=True, capture_output=True)
+        repo = Repository(clone)
+        knowledge.add_fact(repo, system=system, revision=repo.revision, path="src/module.py",
+                           start_line=1, end_line=1, text="Further approved fact", reviewer="new-operator", approved=True)
+        catalog = json.loads((clone / path).read_text())
+        self.assertEqual(len(catalog["facts"]), 3)
+        self.assertEqual(len(catalog["rules"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

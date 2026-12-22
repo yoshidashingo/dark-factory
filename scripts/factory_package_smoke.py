@@ -694,7 +694,7 @@ def _install_codex(
         "enabled": enabled,
         "skills": sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md")),
         "cli_visible_skills": cli_visible,
-        "skill_visibility_evidence": "Codex CLI list confirms the plugin is installed and enabled; its reported installedPath contains the six loaded SKILL.md files.",
+        "skill_visibility_evidence": "Codex CLI list confirms the plugin is installed and enabled; its reported installedPath contains the configured SKILL.md files.",
         **runner,
     }
 
@@ -738,7 +738,7 @@ def _install_claude(
     visible = sorted(skill for skill in SKILLS if skill in details.stdout.casefold())
     if visible != sorted(SKILLS):
         raise SmokeError(
-            "Claude plugin details did not list all six Factory skills; observed details="
+            "Claude plugin details did not list all configured Factory skills; observed details="
             + details.stdout.strip()[-2000:]
         )
     runner = _verify_installed_runner(package, loaded, env, workdir)
@@ -786,9 +786,9 @@ def smoke(
             install_result = _install_claude(claude_cli, marketplace, home, root, package)
         required_skills = sorted(SKILLS)
         if install_result["skills"] != required_skills:
-            raise SmokeError("Installed plugin does not contain all six Factory skills")
+            raise SmokeError("Installed plugin does not contain all configured Factory skills")
         if install_result["cli_visible_skills"] != required_skills:
-            raise SmokeError("Native CLI does not expose all six Factory skills")
+            raise SmokeError("Native CLI does not expose all configured Factory skills")
         if install_result["runner_identity"].get("runner_sha256") is None:
             raise SmokeError("Installed Factory runner identity was not verified")
         report["result"] = "isolated-install-passed"

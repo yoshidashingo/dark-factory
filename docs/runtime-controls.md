@@ -16,7 +16,7 @@ The key is created on the first approved preview outside the repository and Git 
 
 ## Timeouts, attempts, and progress
 
-Each agent call has a 180 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
+Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
 
 ```text
 factory stage implement --repo . --run <RUN_ID> --agent-timeout implement:worker=300 --allow-model-data

@@ -1950,6 +1950,174 @@ class WorkflowTests(unittest.TestCase):
                 create_branch.assert_not_called()
         self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["status"], "failed")
 
+    def test_issue_asset_requires_matching_origin_and_approved_stages(self):
+        run_id = self.factory.new_run()
+        with self.assertRaises((WorkflowError, StateError)):
+            self.factory.materialize_issue(run_id)
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        self.factory.run_stage(run_id, "requirements")
+        with self.assertRaises(WorkflowError):
+            self.factory.materialize_issue(run_id)
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        self.factory.require_operator_approval(run_id, "requirements")
+        with self.assertRaises(WorkflowError):
+            self.factory.materialize_issue(run_id)
+        self.factory.approve_stage(run_id, "requirements")
+        relative = self.factory.materialize_issue(run_id)
+        self.assertEqual(relative, ".dark-factory/issues/issue-7.json")
+        asset = json.loads((self.repo_root / relative).read_text())
+        self.assertEqual(asset["through"], "requirements")
+        self.assertEqual(asset["requirements"][0]["id"], "REQ-001")
+        self.assertNotIn("Change the checkout page heading.", json.dumps(asset))
+        self.assertNotIn("Update the checkout heading", json.dumps(asset))
+        self.assertEqual(self.factory.materialize_issue(run_id), relative)
+        self.factory.run_stage(run_id, "spec")
+        self.factory.run_stage(run_id, "implement")
+        self.factory.materialize_issue(run_id)
+        upgraded = json.loads((self.repo_root / relative).read_text())
+        self.assertEqual(upgraded["through"], "implement")
+        self.assertEqual(upgraded["implementation_paths"], ["index.html"])
+        self.assertEqual(upgraded["criteria"][0]["check_ids"], ["review-heading"])
+        with self.assertRaises(Exception):
+            self.factory.materialize_issue(run_id, "requirements")
+        staged = self.git_text("diff", "--cached", "--name-only").splitlines()
+        self.assertIn(relative, staged)
+        self.assertNotIn("index.html", staged)
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            for stage in ("preview", "verify", "report"):
+                self.factory.run_stage(run_id, stage)
+        self.factory.materialize_issue(run_id)
+        complete = json.loads((self.repo_root / relative).read_text())
+        self.assertEqual(complete["through"], "report")
+        self.assertEqual(complete["report_status"], "passed")
+        verified = self.factory.store.get_artifact(run_id, "verify")
+        self.assertEqual(complete["verification_provenance"], {
+            k: verified[k] for k in ("commit", "snapshot_digest", "recipe_digest")
+        })
+        invalid = copy.deepcopy(complete)
+        invalid["verification_provenance"]["commit"] = "invalid"
+        with self.assertRaises(WorkflowError):
+            workflow._validate_issue_asset(invalid)
+        legacy = copy.deepcopy(complete)
+        del legacy["verification_provenance"]
+        self.assertEqual(workflow._validate_issue_asset(legacy), complete["revision"])
+        self.assertTrue(all(check["passed"] for check in complete["verification"]))
+        self.assertNotIn("Checkout review", json.dumps(complete))
+        self.assertNotIn("http://", json.dumps(complete))
+        self.assertNotIn("content", complete)
+        self.assertEqual(self.factory.materialize_issue(run_id), relative)
+
+    def test_new_revision_preserves_completed_issue_until_replacement_is_ready(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+
+        def start_run():
+            run = self.factory.new_run()
+            self.run_before_issue(run)
+            with patch("factory.workflow.sources.read_issue", return_value=issue):
+                self.factory.bind_issue(run, "example/project#7")
+            self.triage_bound_issue(self.factory, run)
+            return run
+
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            first = start_run()
+            old_factory = self.factory
+            for stage in STAGES[2:]:
+                self.factory.run_stage(first, stage)
+            original = asset.read_bytes()
+            first_revision = json.loads(original)["revision"]
+            self.git("commit", "-m", "Save approved factory assets")
+            self.repo = Repository(self.repo_root)
+            self.factory = Factory(self.repo, self.agent, recipe())
+            second = start_run()
+            self.assertNotEqual(self.repo.revision, first_revision)
+            for stage in STAGES[2:-1]:
+                self.factory.run_stage(second, stage)
+                self.assertEqual(asset.read_bytes(), original)
+            self.factory.run_stage(second, "report")
+        replacement = json.loads(asset.read_text())
+        self.assertEqual(replacement["through"], "report")
+        self.assertEqual(replacement["revision"], self.repo.revision)
+        self.assertNotEqual(asset.read_bytes(), original)
+        published = asset.read_bytes()
+        old_factory.materialize_issue(first, "requirements", automatic=True)
+        self.assertEqual(asset.read_bytes(), published)
+        with self.assertRaises(Exception):
+            old_factory.materialize_issue(first, "requirements")
+        self.assertEqual(asset.read_bytes(), published)
+        self.assertIn(".dark-factory/issues/issue-7.json",
+                      self.git_text("diff", "--cached", "--name-only").splitlines())
+
+    def test_issue_checkpoint_waits_for_implementation_risk_approval(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        with patch("factory.workflow.sources.read_issue", return_value=issue):
+            self.factory.bind_issue(run_id, "example/project#7")
+        self.triage_bound_issue(self.factory, run_id)
+        for stage in ("requirements", "spec"):
+            self.factory.run_stage(run_id, stage)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        with patch.object(self.factory.store, "risk_approval_status", return_value="pending"):
+            self.factory.run_stage(run_id, "implement")
+            self.assertEqual(json.loads(asset.read_text())["through"], "spec")
+            with self.assertRaises(WorkflowError):
+                self.factory.materialize_issue(run_id, "implement")
+        self.factory.require_operator_approval(run_id, "implement")
+        self.factory.approve_stage(run_id, "implement")
+        self.assertEqual(json.loads(asset.read_text())["through"], "implement")
+
+    def test_github_issue_asset_is_published_on_report(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        with patch("factory.workflow.sources.read_issue", return_value=issue):
+            self.factory.bind_issue(run_id, "example/project#7")
+        self.triage_bound_issue(self.factory, run_id)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            for stage in STAGES[2:]:
+                self.factory.run_stage(run_id, stage)
+                self.assertEqual(json.loads(asset.read_text())["through"], stage)
+        self.assertEqual(json.loads(asset.read_text())["through"], "report")
+        original = asset.read_bytes()
+        self.factory.run_stage(run_id, "requirements")
+        self.assertEqual(asset.read_bytes(), original)
+        get_artifact = self.factory.store.get_artifact
+
+        def rerun_artifact(run, stage):
+            artifact = get_artifact(run, stage)
+            if stage == "requirements":
+                artifact["summary"] = "A different summary for the same structured requirements."
+            return artifact
+
+        with patch.object(self.factory.store, "get_artifact", side_effect=rerun_artifact):
+            self.factory.materialize_issue(run_id, automatic=True)
+        self.assertEqual(asset.read_bytes(), original)
+
+    def test_github_issue_asset_is_published_after_report_approval(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        with patch("factory.workflow.sources.read_issue", return_value=issue):
+            self.factory.bind_issue(run_id, "example/project#7")
+        self.triage_bound_issue(self.factory, run_id)
+        self.factory.require_operator_approval(run_id, "report")
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            for stage in STAGES[2:]:
+                self.factory.run_stage(run_id, stage)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        self.assertEqual(json.loads(asset.read_text())["through"], "verify")
+        self.factory.approve_stage(run_id, "report")
+        self.assertEqual(json.loads(asset.read_text())["through"], "report")
+        self.assertIn(".dark-factory/issues/issue-7.json", self.git_text("diff", "--cached", "--name-only").splitlines())
+
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):

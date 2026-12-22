@@ -9,6 +9,10 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="README-ja.md">日本語</a>
 </p>
 
+## Domain knowledge and issue refinement
+
+Use [the domain workflow](docs/domain-workflow.md) to propose evidence-backed knowledge, approve its digest, and refine requests into dependent issues. The commands work locally and do not create remote issues.
+
 ## Install and try it
 
 Install Git and Python 3.11 or later. Clone the public repository.
@@ -25,6 +29,21 @@ Start with the read-only workflow overview. It prints the stages and gates witho
 ```sh
 python3 plugins/factory/bin/factory workflow
 ```
+
+### Repository knowledge
+
+Approved graph, issue and knowledge metadata is staged in the application
+repository for reuse. Factory never commits or pushes it automatically.
+Read committed metadata without a local run or private store.
+
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --issue-number 123
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --system example-service
+```
+
+These views are informational and cannot authorize a run. New approvals can
+extend the committed catalog in a fresh clone without inheriting authorization.
 
 To use `factory:start` from Claude Code, Codex, or both, register this local checkout with each client you use.
 

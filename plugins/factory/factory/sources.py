@@ -206,6 +206,8 @@ def git_run(
     *args: str,
     timeout: float = DEFAULT_COMMAND_TIMEOUT,
     check: bool = True,
+    input_data: bytes | None = None,
+    index_file: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run Git with an argv vector in ``root`` and a bounded timeout.
 
@@ -232,8 +234,11 @@ def git_run(
         ):
             environment.pop(key, None)
         environment["GIT_NO_LAZY_FETCH"] = "1"
+        if index_file is not None:
+            environment["GIT_INDEX_FILE"] = str(index_file)
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(cwd), *args],
+            input=input_data,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
@@ -372,6 +377,15 @@ class Repository:
         return self._revision
 
 
+def is_generated_asset_path(path: str) -> bool:
+    """Recognize factory publication paths excluded from source evidence."""
+    return bool(
+        path in {".dark-factory/graphs/graph.json", ".dark-factory/domain/knowledge.json"}
+        or re.fullmatch(r"\.dark-factory/issues/issue-[1-9][0-9]*\.json", path)
+        or re.fullmatch(r"\.dark-factory/knowledge/system-[0-9a-f]{64}\.json", path)
+    )
+
+
 def analyze(repo: Repository, revision: str) -> dict[str, Any]:
     """Return bounded text excerpts for regular files in a committed tree.
 
@@ -426,8 +440,10 @@ def analyze(repo: Repository, revision: str) -> dict[str, Any]:
     for record in tree_result.stdout.split(b"\0"):
         if not record:
             continue
-        tracked_entries += 1
         metadata, separator, raw_path = record.partition(b"\t")
+        if is_generated_asset_path(raw_path.decode("utf-8", "replace")):
+            continue
+        tracked_entries += 1
         if not separator:
             raise SourceError("Git returned an invalid tree entry")
         try:
@@ -561,7 +577,10 @@ def validate_committed_paths(repo: Repository, revision: str) -> dict[str, Any]:
         _, separator, raw_path = record.partition(b"\t")
         if not separator:
             raise SourceError("Git returned an invalid tree entry")
-        path_count += 1
+        # Count the source entries used by analyze, while checking every path
+        # (including generated assets) for naming violations and collisions.
+        if not is_generated_asset_path(raw_path.decode("utf-8", "replace")):
+            path_count += 1
         try:
             path = raw_path.decode("utf-8", "strict")
         except UnicodeDecodeError:

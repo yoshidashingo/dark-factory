@@ -178,6 +178,7 @@ class CodexAgentsTests(unittest.TestCase):
             )
 
         process = instances[0]
+        self.assertEqual(process.wait_timeouts, [1800.0])
         argv = process.argv
         self.assertEqual(response, {"answer": "ok"})
         self.assertEqual(
@@ -198,9 +199,9 @@ class CodexAgentsTests(unittest.TestCase):
                     "requested": {
                         "model": "gpt-6-luna",
                         "effort": "max",
-                        "timeout_seconds": 180,
+                        "timeout_seconds": 1800,
                     },
-                    "effective": {"timeout_seconds": 180},
+                    "effective": {"timeout_seconds": 1800},
                     "observed": {
                         "elapsed_ms": metadata["runtime_record"]["observed"]["elapsed_ms"],
                         "outcome": "completed",
@@ -301,7 +302,7 @@ class CodexAgentsTests(unittest.TestCase):
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
         self.assertNotIn("secret source fragment", str(raised.exception))
         self.assertEqual(raised.exception.runtime_record["observed"]["outcome"], "timed_out")
-        self.assertEqual(raised.exception.runtime_record["requested"]["timeout_seconds"], 180)
+        self.assertEqual(raised.exception.runtime_record["requested"]["timeout_seconds"], 1800)
 
     def test_all_factory_wire_schemas_use_recursive_strict_object_rules(self):
         workflow_schemas = {
