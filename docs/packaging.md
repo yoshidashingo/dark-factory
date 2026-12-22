@@ -22,7 +22,7 @@ The report records the operating system, architecture, Python and Git versions u
 
 ### Check an update from an older release
 
-`--upgrade-from` installs an older release first, replaces the contents of the same registered marketplace, and updates the plugin with the native CLI. Build the older ZIP with the packager of its own tagged commit.
+`--upgrade-from` installs an older build first, replaces the contents of the same registered marketplace, and updates the plugin with the native CLI. Build the older ZIP with the packager of its own tagged commit.
 
 ```sh
 python3 scripts/factory_package_smoke.py --target codex \
@@ -30,6 +30,10 @@ python3 scripts/factory_package_smoke.py --target codex \
   --upgrade-from dist/factory-0.14.11-codex.zip
 ```
 
-The report's `install.upgrade.from` holds the version, source commit, enabled state and loaded path before the update; `install` holds them after it. The check fails if the old version is still listed, if a file of the old version remains in the loaded plugin, if a file differs from the new ZIP, or if the plugin is not enabled. `previous_copy_remains` says whether the CLI kept an unused copy of the old version. The check finds skills; it does not run them with a model. So far the update path has been tested only with a stand-in CLI, not with the real Codex or Claude Code CLI.
+The report's `install.upgrade.from` holds the version, source commit, enabled state and loaded path before the update; `install` holds them after it. The check fails if the old version is still listed, if a file of the old version remains in the loaded plugin, if a file differs from the new ZIP, or if the plugin is not enabled. `previous_copy_remains` says whether the CLI kept an unused copy of the old version. The check finds skills; it does not run them with a model.
+
+The older ZIP may also be another build of the same version, for example an earlier candidate. Codex replaces the files when `plugin add` runs again. Claude Code compares only version numbers: `plugin update` then succeeds with "already at the latest version" and keeps the old files, so the check records `update_command_replaced_files: false` and goes on with `plugin uninstall` and `plugin install`. Do the same by hand when you replace a build without a new version number. Claude Code may read a plugin of a local marketplace directly from its folder (`readFromFolder`), so both that folder and the installed copy are compared with the ZIP.
+
+A response without an explicit `enabled: true` fails the check. Observed on 2026-12-22 on macOS arm64 with Codex CLI 0.162.1 and Claude Code 2.1.351 in temporary profiles; other versions and systems were not tested.
 
 Codex archives contain `.agents/plugins/marketplace.json` and `plugins/factory/plugin.json`. Claude Code archives contain `.claude-plugin/marketplace.json`, the shared `plugins/factory/plugin.json` runtime identity, and `plugins/factory/.claude-plugin/plugin.json`; the marketplace references `./plugins/factory` relative to its root. Both targets retain the same executable launcher, which finds its plugin root from its own location. Skills use `${CLAUDE_PLUGIN_ROOT}` under Claude Code and the loaded skill path under Codex.

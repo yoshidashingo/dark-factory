@@ -178,9 +178,11 @@ def install():
     source = Path(data["root"]) / "plugins/factory"
     manifest = "plugin.json" if codex else ".claude-plugin/plugin.json"
     version = json.loads((source / manifest).read_text())["version"]
-    if bug == "not updated" and "path" in data:
+    if data.get("path") and (bug == "not updated" or (not codex and version == data["version"])):
         return
-    target = home / "cache" / ("same" if bug else version)
+    target = home / "cache" / ("same" if bug == "old files stay" else version)
+    if bug != "old files stay":
+        shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(source, target, dirs_exist_ok=True)
     data.update(version=version, path=str(target))
 if args == ["--version"]:
@@ -192,9 +194,19 @@ elif args[1:3] == ["marketplace", "update"]:
 elif args[1] in ("add", "install", "update"):
     install()
     print(json.dumps({"installedPath": data["path"]}))
+elif args[1] == "uninstall":
+    shutil.rmtree(data["path"])
+    data.pop("path")
 elif args[1] == "list":
-    print(json.dumps([{"id": "factory@dark-factory", "version": data["version"],
-                       "enabled": bug != "disabled", "installPath": data["path"]}]))
+    row = {"id": "factory@dark-factory", "version": data["version"],
+           "enabled": bug != "disabled", "installPath": data["path"]}
+    if bug == "no enabled state":
+        row.pop("enabled")
+    if bug == "enabled is text":
+        row["enabled"] = "true"
+    if not codex:
+        row["readFromFolder"] = data["root"] + ("/other" if bug == "other folder" else "/plugins/factory")
+    print(json.dumps([row]))
 elif args[1] == "details":
     print(" ".join(p.parent.name for p in Path(data["path"]).glob("skills/*/SKILL.md")))
 state.write_text(json.dumps(data))
@@ -216,7 +228,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def upgrade(self, target, bug="", *, old_version="0.14.11"):
+    def upgrade(self, target, bug="", *, old_version="0.14.11", install_only=False):
         cli = self.root / "cli"
         cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
         cli.chmod(0o755)
@@ -234,7 +246,8 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             omit={f"plugins/factory/skills/{name}/SKILL.md" for name in ("issue-refine", "knowledge-update")}
             | {"plugins/factory/factory/domain_knowledge.py"},
         )
-        return smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli), upgrade_from=old)
+        return smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli),
+                                  upgrade_from=None if install_only else old)
 
     def test_update_replaces_the_old_release_for_both_targets(self):
         for target in package_factory.TARGETS:
@@ -252,14 +265,35 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
 
     def test_failed_updates_are_detected(self):
         for target in package_factory.TARGETS:
-            for bug, message in (("not updated", "version"), ("old files stay", "inventory differs"),
-                                 ("disabled", "not enabled")):
+            bugs = [("not updated", "version"), ("old files stay", "inventory differs"), ("disabled", "is not enabled"),
+                    ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state")]
+            if target == "claude-code":
+                bugs.append(("other folder", "cannot be verified"))
+            for bug, message in bugs:
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
                     self.upgrade(target, bug)
 
+    def test_new_installation_needs_an_explicit_enabled_state(self):
+        for target in package_factory.TARGETS:
+            for bug in ("no enabled state", "enabled is text"):
+                with self.subTest(target=target, bug=bug), self.assertRaisesRegex(
+                    smoke_module.SmokeError, "no enabled state in the CLI response"
+                ):
+                    self.upgrade(target, bug, install_only=True)
+            self.assertEqual(self.upgrade(target, install_only=True)["result"], "isolated-install-passed")
+
     def test_previous_package_must_be_another_intact_release(self):
-        with self.assertRaisesRegex(smoke_module.SmokeError, "other than"):
-            self.upgrade("codex", old_version=package_factory.VERSION)
+        for target in package_factory.TARGETS:
+            report = self.upgrade(target, old_version=package_factory.VERSION)["install"]
+            self.assertTrue(report["upgrade"]["same_version"])
+            self.assertFalse(report["upgrade"]["loaded_path_changed"])
+            if target == "claude-code":
+                # The update command reports success without replacing the files.
+                self.assertFalse(report["upgrade"]["from"]["update_command_replaced_files"])
+        with self.assertRaisesRegex(smoke_module.SmokeError, "found 0"):
+            self.upgrade("codex", "not updated", old_version=package_factory.VERSION)
+        with self.assertRaisesRegex(smoke_module.SmokeError, "build other than"):
+            smoke_module.smoke(self.root / "new.zip", target="codex", upgrade_from=self.root / "new.zip")
         with self.assertRaisesRegex(smoke_module.SmokeError, "older release"):
             self.upgrade("codex", old_version="9.9.9")
         with self.assertRaisesRegex(smoke_module.SmokeError, "static-only"):

@@ -123,8 +123,8 @@ def _validate_identity(
         raise SmokeError("Provenance target does not match the requested target")
     version = metadata.get("version")
     if previous:
-        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version) or version == VERSION:
-            raise SmokeError(f"The previous package must have a version other than {VERSION}")
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise SmokeError("The previous package must have a release version")
     elif version != VERSION:
         raise SmokeError(f"Package version must be {VERSION}")
     source = metadata.get("source_commit")
@@ -567,6 +567,32 @@ def _plugin_enabled(listing: Any) -> bool | None:
     return None
 
 
+def _require_enabled(cli: str, listing: Any, output: str) -> bool:
+    """Accept only an explicit true; a response without the state proves nothing."""
+    enabled = _plugin_enabled(listing)
+    if enabled is not True:
+        problem = "is not enabled" if enabled is False else "has no enabled state in the CLI response"
+        raise SmokeError(f"{cli}: the installed Factory plugin {problem}; observed list={output.strip()[-2000:]}")
+    return enabled
+
+
+def _verify_source_folder(record: dict[str, Any], package: dict[str, Any], env: dict[str, str]) -> str | None:
+    """Claude Code may load a local plugin from this folder instead of the installed copy."""
+    folder = record.get("readFromFolder")
+    if folder is None:
+        return None
+    if not isinstance(folder, str) or not folder:
+        raise SmokeError("Claude Code reported an invalid plugin folder")
+    path = Path(folder).resolve()
+    if Path(env["HOME"]).resolve().parent not in path.parents:
+        raise SmokeError("Claude Code reads the plugin from a folder outside the temporary profile")
+    try:
+        verify_loaded_payload(package, path)
+    except OSError as exc:
+        raise SmokeError("Claude Code reads the plugin from a folder that cannot be verified") from exc
+    return folder
+
+
 def _reported_install_path(record: dict[str, Any]) -> Path | None:
     for key in ("installedPath", "installPath"):
         value = record.get(key)
@@ -740,9 +766,7 @@ def _installed_state(
     record = _factory_plugin_record(listing)
     if record is None or record.get("version") != package["version"]:
         raise SmokeError("Native CLI did not list the previous Factory version")
-    enabled = _plugin_enabled(listing)
-    if enabled is not True:
-        raise SmokeError("The previous Factory version was not enabled")
+    enabled = _require_enabled("Previous Factory version", listing, json.dumps(record))
     loaded = _find_installed_plugin(
         config_root, target, version=package["version"], expected_skills=_packaged_skills(package["contents"])
     )
@@ -769,6 +793,15 @@ def _replace_marketplace(package: dict[str, Any], marketplace_root: Path) -> Non
     extract_validated(package, marketplace_root)
 
 
+def _payload_matches(package: dict[str, Any], versions: Path) -> bool:
+    """Tell whether the installed copy of this version already has the new bytes."""
+    try:
+        verify_loaded_payload(package, versions / package["version"])
+    except (OSError, SmokeError):
+        return False
+    return True
+
+
 def _upgrade_record(before: dict[str, Any], listing: Any, loaded: Path) -> dict[str, Any]:
     """Fail if the CLI still lists the old release after the update."""
     versions = {
@@ -780,6 +813,7 @@ def _upgrade_record(before: dict[str, Any], listing: Any, loaded: Path) -> dict[
     old_path = Path(before["loaded_path"])
     return {
         "from": before,
+        "same_version": before["version"] == VERSION,
         # This tool registers it once and replaces its files; the CLI is not asked to confirm that.
         "marketplace": {"name": "dark-factory", "registered_again": False, "observed_from_cli": False},
         # A copy the CLI keeps is harmless while it is not the loaded path.
@@ -822,12 +856,7 @@ def _install_codex(
         raise SmokeError("Codex CLI lists a different Factory package version")
     loaded = _find_installed_plugin(codex_home, "codex")
     _assert_installed_path(_reported_install_path(install_record), loaded)
-    enabled = _plugin_enabled(listing)
-    if enabled is not True:
-        raise SmokeError(
-            "Codex plugin install did not expose enabled=true; observed list="
-            + list_result.stdout.strip()[-2000:]
-        )
+    enabled = _require_enabled("Codex", listing, list_result.stdout)
     runner = _verify_installed_runner(package, loaded, env, workdir)
     cli_visible = sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md"))
     return {
@@ -885,6 +914,14 @@ def _install_claude(
         add_plugin = _run(
             [binary, "plugin", "update", "factory@dark-factory", "--scope", "user"], env, workdir
         )
+        before["update_command_replaced_files"] = _payload_matches(package, Path(before["loaded_path"]).parent)
+        if previous["version"] == package["version"]:
+            # The CLI compares version numbers only, so this update keeps the old files.
+            _run([binary, "plugin", "uninstall", "factory@dark-factory", "--scope", "user", "--yes"], env, workdir)
+            add_plugin = _run(
+                [binary, "plugin", "install", "factory@dark-factory", "--scope", "user", "--yes", "--json"],
+                env, workdir,
+            )
     list_result = _run([binary, "plugin", "list", "--json"], env, workdir)
     listing = _json_from_result(list_result)
     plugin_record = _factory_plugin_record(listing)
@@ -892,12 +929,8 @@ def _install_claude(
         raise SmokeError("Claude Code CLI did not list the expected Factory version")
     loaded = _find_installed_plugin(config_root, "claude-code")
     _assert_installed_path(_reported_install_path(plugin_record), loaded)
-    enabled = _plugin_enabled(listing)
-    if enabled is not True:
-        raise SmokeError(
-            "Claude Code plugin install did not expose enabled=true; observed list="
-            + list_result.stdout.strip()[-2000:]
-        )
+    enabled = _require_enabled("Claude Code", listing, list_result.stdout)
+    source_folder = _verify_source_folder(plugin_record, package, env)
     details = _run([binary, "plugin", "details", "factory@dark-factory"], env, workdir)
     visible = _listed_skills(details.stdout)
     if visible != sorted(SKILLS):
@@ -913,6 +946,7 @@ def _install_claude(
         "list_result": list_result.stdout.strip(),
         "details_result": details.stdout.strip(),
         "loaded_path": str(loaded),
+        "source_folder": source_folder,
         "enabled": enabled,
         "skills": sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md")),
         "cli_visible_skills": visible,
@@ -957,8 +991,10 @@ def smoke(
     if previous is not None:
         if static_only:
             raise SmokeError("--upgrade-from needs an installation; do not combine it with --static-only")
-        if _release_number(previous["version"]) >= _release_number(package["version"]):
+        if _release_number(previous["version"]) > _release_number(package["version"]):
             raise SmokeError("--upgrade-from needs an older release than --zip")
+        if previous["zip_sha256"] == package["zip_sha256"]:
+            raise SmokeError("--upgrade-from needs a build other than --zip")
     report["environment"] = _environment()
     report["result"] = "static-validation-passed"
     if static_only:
@@ -993,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--static-only", action="store_true", help="Validate without installing a local CLI plugin")
     parser.add_argument(
         "--upgrade-from", type=Path, metavar="ZIP",
-        help="Install this older release first, then update it to --zip in the same temporary profile",
+        help="Install this older release, or another build of the same version, first, then update it to --zip in the same temporary profile",
     )
     parser.add_argument("--codex-cli", default="codex")
     parser.add_argument("--claude-cli", default="claude")
