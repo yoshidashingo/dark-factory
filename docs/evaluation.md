@@ -50,7 +50,7 @@ report は fixture score と model observation score を別々の項目に保持
 
 3. **結果を記録する。** 許可を得た範囲で別途実行し、入力と試行ごとに新しいレビュアーsessionを使います。記録は `schema_version: 2`、`source_kind: "model_observation"`、計画ファイルのSHA-256を示す `plan_sha256`、`configurations` を持ちます。
    - 実行した構成は `{"id", "status": "evaluated", "results"}` とし、各結果に `input_id`、`trial`、`verdict`、`reviewer_session_id`、`observed_model`、`observed_effort`、`duration_ms`、`cost_usd` を記録します。
-   - 回答を得られなかった試行は省かず、`verdict` を `null` にします。欠陥の見落としとして数えます。取得できない観測値、時間、費用も `null` にします。
+   - 回答を得られなかった試行は省かず、`verdict` を `null` にします。欠陥版では見落としとして数え、正常版では誤検出と合わせて `max_false_block_rate` の上限と比べます。取得できない観測値、時間、費用も `null` にします。
    - 許可されないなどの理由で実行しない構成は `{"id", "status": "not_evaluated", "reason"}` とします。
 
 4. **集計する。**
@@ -59,7 +59,7 @@ report は fixture score と model observation score を別々の項目に保持
    python3 scripts/factory_review_eval.py score --plan plan.json --observations results.json
    ```
 
-出力は構成ごとに、検出率、重大度別の見落とし、誤検出率（いずれも件数と95%区間）、時間、費用、要求した設定と観測した設定の一致数を示します。要求と異なるモデルや推論設定で実行された結果が混ざる構成は `not_comparable` です。計画外の構成、欠けた試行、共有されたsession、計画やcorpusの差し替えは拒否します。
+出力は構成ごとに、検出率、重大度別の見落とし、誤検出率（いずれも件数と95%区間）、時間、費用、要求した設定と観測した設定の一致数を示します。要求と異なるモデルや推論設定で実行された結果が混ざる構成は `not_comparable` です。モデルや推論設定を観測できなかった件数は `unobserved` に示しますが、それだけでは結果を変えません。計画外の構成、欠けた試行、共有されたsession、計画やcorpusとハッシュが一致しない記録は拒否します。計画をレビューの前に作ったかどうかは確認できないため、計画を先にコミットするなどの記録を残してください。
 
 `criteria_met` は事前に決めた基準を満たしたことだけを示します。既定モデルの変更を承認するものではなく、判断は人が行います（`decision: human_review_required`）。入力は自己申告で、記録の真正性は確認しません。
 

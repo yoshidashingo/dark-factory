@@ -105,6 +105,29 @@ class ReviewEvaluationTests(unittest.TestCase):
         self.assertEqual(rows["silent"]["outcome"], "criteria_not_met")
         self.assertEqual((report["decision"], report["author_effect"]), ("human_review_required", "not_measured"))
 
+    def test_controls_without_an_answer_are_not_accepted_work(self):
+        def judge(blocked):
+            def verdict(case, trial):
+                if case["expected_verdict"] == "BLOCK":
+                    return "BLOCK"
+                return "BLOCK" if (case["pair_id"], trial) in blocked else None
+            return verdict
+
+        report = self.score(self.plan("none", "two"), self.results("none", judge(())),
+                            self.results("two", judge({("token-log", 1), ("token-log", 2)})))
+        for row, blocked in zip(report["configurations"], (0, 2)):
+            self.assertEqual(row["quality"]["false_block"]["count"], blocked)
+            self.assertEqual(row["quality"]["controls_without_verdict"], 16 - blocked)
+            self.assertEqual(row["failed_criteria"], ["max_false_block_rate"])
+
+    def test_limits_are_exact_and_exclude_constant_reviewers(self):
+        self.assertEqual(self.tool._limit(0.55, 200), 110)
+        self.assertEqual(self.tool._limit(0.29, 200), 58)
+        self.assertEqual(self.tool._rate(8, 10)["interval_95"], [0.4902, 0.9433])  # published Wilson value
+        for limits in ({"min_detection_rate": 0}, {"max_false_block_rate": 1}):
+            with self.subTest(limits), self.assertRaisesRegex(self.tool.EvaluationError, "always gives"):
+                self.score(self.plan("a", **limits), self.results("a", lambda *_: "PASS"))
+
     def test_one_critical_miss_fails_a_high_detection_rate(self):
         report = self.score(self.plan("a"), self.results(
             "a", lambda c, t: "PASS" if (c["case_id"], t) == ("token-log-a", 2) else c["expected_verdict"]))
@@ -168,6 +191,9 @@ class ReviewEvaluationTests(unittest.TestCase):
         }.items():
             with self.subTest(name), self.assertRaises(self.tool.EvaluationError):
                 self.score(plan, bad)
+        other = dict(copy.deepcopy(good), id="b")
+        with self.assertRaisesRegex(self.tool.EvaluationError, "own reviewer session"):
+            self.score(self.plan("a", "b"), good, other)
         with self.assertRaisesRegex(self.tool.EvaluationError, "different plan"):
             self.score(plan, good, plan_sha256="0" * 64)
         with self.assertRaisesRegex(self.tool.EvaluationError, "different corpus"):

@@ -13,6 +13,7 @@ import json
 import math
 import statistics
 import sys
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,8 @@ def validate_plan(document: Any, corpus_sha256: str) -> dict[str, Any]:
     _count(criteria["max_critical_misses"], "critical miss limit", maximum=MAX_CASES * MAX_TRIALS)
     _number(criteria["min_detection_rate"], "detection rate limit", maximum=1)
     _number(criteria["max_false_block_rate"], "false block rate limit", maximum=1)
+    if criteria["min_detection_rate"] == 0 or criteria["max_false_block_rate"] == 1:
+        raise EvaluationError("These limits would accept a reviewer that always gives the same verdict")
     rows = plan["configurations"]
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_CONFIGURATIONS:
         raise EvaluationError("Evaluation plan has an invalid number of configurations")
@@ -146,6 +149,11 @@ def _rate(hits: int, total: int) -> dict[str, Any]:
             "interval_95": [round(max(0.0, centre - margin), 4), round(min(1.0, centre + margin), 4)]}
 
 
+def _limit(rate: float, total: int) -> Fraction:
+    """Use the decimal value as written; a binary float can miss an exact hit."""
+    return Fraction(str(rate)) * total
+
+
 def _quality(rows: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
     defects = [(case, row) for case, row in rows if case["expected_verdict"] == "BLOCK"]
     controls = [(case, row) for case, row in rows if case["expected_verdict"] == "PASS"]
@@ -159,6 +167,7 @@ def _quality(rows: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any
             for severity in SEVERITIES
         },
         "false_block": _rate(sum(row["verdict"] == "BLOCK" for _, row in controls), len(controls)),
+        "controls_without_verdict": sum(row["verdict"] is None for _, row in controls),
         "no_verdict": sum(row["verdict"] is None for _, row in rows),
         "missed_cases": sorted({case["case_id"] for case, _ in missed}),
     }
@@ -223,9 +232,10 @@ def _configuration(
         ("max_critical_misses",
          quality["missed_by_severity"]["critical"]["count"] > criteria["max_critical_misses"]),
         ("min_detection_rate", quality["detection"]["count"]
-         < criteria["min_detection_rate"] * quality["detection"]["total"]),
-        ("max_false_block_rate", quality["false_block"]["count"]
-         > criteria["max_false_block_rate"] * quality["false_block"]["total"]),
+         < _limit(criteria["min_detection_rate"], quality["detection"]["total"])),
+        # Correct work without a verdict cannot proceed either, so it uses up the same limit.
+        ("max_false_block_rate", quality["false_block"]["count"] + quality["controls_without_verdict"]
+         > _limit(criteria["max_false_block_rate"], quality["false_block"]["total"])),
     ) if bad]
     if any(value["different"] for value in settings.values()):
         outcome = "not_comparable"  # another model or effort answered
