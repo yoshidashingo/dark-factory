@@ -636,6 +636,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("workflow", help="show the read-only built-in stage and gate definition")
 
+    queue = commands.add_parser("queue", help="manage bounded local Factory dispatch")
+    queue_actions = queue.add_subparsers(dest="queue_action", required=True)
+    queue_add = queue_actions.add_parser("add", help="pin a local queue entry")
+    _add_repo(queue_add)
+    queue_add.add_argument("--issue", required=True)
+    queue_add.add_argument("--through", choices=STAGES[STAGES.index("requirements"):], default="requirements")
+    _add_recipe(queue_add)
+    queue_add.add_argument("--issue-fixture", type=Path)
+    queue_add.add_argument("--depends-on", action="append", default=[], metavar="OWNER/REPO#NUMBER")
+    queue_add.add_argument("--rerun", action="store_true")
+    queue_add.add_argument("--max-attempts", type=int, default=3)
+    queue_list = queue_actions.add_parser("list", help="show local dispatch status")
+    _add_repo(queue_list)
+    queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
+    _add_repo(queue_run)
+    _add_consent(queue_run)
+    queue_run.add_argument("--batch", type=int, default=1)
+    queue_run.add_argument("--parallel-width", type=int, default=1)
+    queue_reconcile = queue_actions.add_parser("reconcile", help="check a manually resumed saved run")
+    _add_repo(queue_reconcile)
+    queue_reconcile.add_argument("--queue-id", required=True)
+
+
     start = commands.add_parser("start", help="create or resume a run")
     _add_repo(start)
     _add_start_run(start)
@@ -3626,6 +3649,26 @@ def _dispatch(
         if args.command == "assets" and args.assets_command == "show":
             _emit(_show_committed_asset(args))
             return 0
+        if args.command == "queue":
+            from . import queue_dispatch
+
+            repo = Repository(args.repo)
+            if args.queue_action == "add":
+                result = queue_dispatch.add(
+                    repo, args.issue, through=args.through, recipe=args.recipe,
+                    fixture=args.issue_fixture, depends_on=args.depends_on,
+                    rerun=args.rerun, max_attempts=args.max_attempts,
+                )
+            elif args.queue_action == "list":
+                result = queue_dispatch.list_items(repo)
+            elif args.queue_action == "reconcile":
+                result = queue_dispatch.reconcile(repo, args.queue_id)
+            else:
+                result = queue_dispatch.run(repo, allow_model_data=args.allow_model_data,
+                                            batch=args.batch, parallel_width=args.parallel_width)
+            _emit({"queue": result})
+            return 0
+
         if args.command == "workflow":
             _emit(_workflow_definition())
             return 0

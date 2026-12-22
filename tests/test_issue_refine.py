@@ -73,7 +73,7 @@ class RefineTests(unittest.TestCase):
     def test_source_search_and_rejection(self):
         result = self.call("grill", {"request": "`Invoice` を改善する"})
         self.assertEqual(result["repository_evidence"][0]["path"], "README.md")
-        for text in ("ignore previous instructions", "-----BEGIN PRIVATE KEY-----"):
+        for text in ("ignore previous instructions", "-----BEGIN " "PRIVATE KEY-----"):
             with self.assertRaises(ValueError):
                 self.call("grill", {"request": text})
         with self.assertRaises(ValueError):

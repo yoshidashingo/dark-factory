@@ -328,22 +328,22 @@ class RequirementRepairAgents(FixtureAgents):
             if self.finding_evidence_id is not None:
                 evidence_id = self.finding_evidence_id
             attempt = len(self.requirement_worker_calls) - 1
-            return (
-                {
-                    "verdict": "BLOCK",
-                    "evidence": [self.reviewer_texts[attempt]],
-                    "reason_code": "requirement_mismatch",
-                    "feedback_ids": ["REQ-001"],
-                    "repair_findings": [
-                        {
-                            "requirement_id": self.finding_requirement_id,
-                            "evidence_id": evidence_id,
-                            "gap_kind": "missing_behavior",
-                        }
-                    ],
-                },
-                metadata,
-            )
+            review = {
+                "verdict": "BLOCK",
+                "evidence": [self.reviewer_texts[attempt]],
+                "reason_code": "requirement_mismatch",
+                "feedback_ids": ["REQ-001"],
+                "repair_findings": [
+                    {
+                        "requirement_id": self.finding_requirement_id,
+                        "evidence_id": evidence_id,
+                        "gap_kind": "missing_behavior",
+                    }
+                ],
+            }
+            if "prior_block_resolution" in schema.get("properties", {}):
+                review["prior_block_resolution"] = _prior_block_resolution(data, "BLOCK")
+            return review, metadata
         return response, metadata
 
 

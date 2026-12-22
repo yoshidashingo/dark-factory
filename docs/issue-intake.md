@@ -110,6 +110,33 @@ python3 scripts/factory_issue_triage.py queue finish --repo <REPO> --queue-id <Q
   --lease-token <LEASE_TOKEN> --success
 ```
 
+### Automatic dispatch
+
+Use the installed CLI to pin an issue to the current checkout and a target stage. The issue must belong to the repository. Recipe and fixture files must be outside the repository and are bound by content hash.
+
+```sh
+factory queue add --repo /path/to/repo --issue example/project#12 --through report --recipe /path/to/recipe.json
+factory queue list --repo /path/to/repo
+factory queue run --repo /path/to/repo --batch 4 --parallel-width 2 --allow-model-data
+```
+
+If #12 stops for approval, use the normal Factory approval and resume commands, then reconcile the saved run. After its verified candidate is integrated into the checkout, register the dependent against that new base.
+
+```sh
+factory queue add --repo /path/to/repo --issue example/project#13 --depends-on example/project#12
+factory queue run --repo /path/to/repo --batch 4 --allow-model-data
+```
+
+Adding and listing are local. Running requires explicit consent to send bounded stage data to the configured model. A batch runs sequentially. The width limits simultaneous claims across dispatcher processes and manual claims in the same queue. The batch and width are bounded to 1–64.
+
+The ordinary Factory issue decision, independent reviews, clarification and operator approvals remain in force. A stopped run is held with a reason and its run ID. Independent entries can continue. Only failures before a run ID is bound are retried automatically in later batches, up to `--max-attempts` (default 3). A run with uncertain execution is never automatically restarted. An interrupted dispatcher is detected by its process lock on the next queue run and held for inspection. A surviving child may still be running.
+
+Dependencies require a verified report and a candidate commit already integrated into the dependent base. Passing requirements alone does not satisfy a dependency. After integration, enqueue the dependent against the new base if its old pin is stale. Cycles and excessive dependency graphs are held for correction. Explicit `--rerun` creates a new generation only when the prior automatic entry permits it.
+
+After inspecting a held run, use the ordinary Factory commands and required approvals to resume it. Once the original target has passed with the pinned inputs, use `factory queue reconcile --repo /path/to/repo --queue-id QUEUE_ID` to verify the saved evidence and mark it done. Reconciliation never invokes a model or approves a gate. If no run ID exists or the inputs changed, inspect the binding and add a correctly pinned entry instead.
+
+The standalone manual queue remains available for existing entries. Automatic entries cannot be claimed or finished manually. Manual claims now prioritize untouched work over retries. Manual leases retain their existing expiry behavior.
+
 ## Local evidence and verification
 
 Decision history, release events, bounded intake snapshots, revision links, and queue rows live in `issue-intake.sqlite3` under the repository's Git common-directory `dark-factory` state directory. The eight built-in stage records are unchanged. `factory status` projects the current decision gate without model calls or creating this database when none exists.

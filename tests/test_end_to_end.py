@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import multiprocessing
 import os
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ from factory import agents as agent_adapter, cli, delivery, issue_intake, workfl
 from factory.agents import CodexAgents
 from factory.preview import _IMAGE_ID_RE
 from factory.sources import Repository
-from factory.state import STAGES
+from factory.state import STAGES, Store
 from factory.workflow import Factory
 
 
@@ -927,6 +928,196 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
         self.assertEqual(state["stages"]["requirements"]["attempts"], 0)
         self.assertEqual(state["stages"]["spec"]["attempts"], 0)
         self.assertFalse(any(call[0] in {"requirements", "spec", "implement"} for call in run["synthetic_calls"]))
+
+
+class QueueAcceptanceAgents:
+    def __init__(self):
+        self.calls = []
+        self.on_review = None
+
+    def respond(self, stage, role, instructions, data, schema):
+        session = f"queue-fixture-{len(self.calls) + 1}"
+        self.calls.append((stage, role, session))
+        meta = {"session_id": session, "requested_model": "fixture", "requested_effort": "deterministic"}
+        if stage == "issue_triage":
+            issue = data["issue"] if role == "worker" else data["triage_input"]["issue"]
+            outcome = "hold" if issue["number"] == 1 else "adopt"
+            if role == "worker":
+                return {"decision": outcome, "rationale": "Synthetic bounded issue.",
+                        "reasons": ["Fixture evidence."], "dependencies": [],
+                        "estimate_minutes": 30, "reconsideration": "Review if scope changes."}, meta
+            return {"verdict": "PASS", "decision": outcome, "rationale": "Independent fixture review."}, meta
+        if role == "reviewer":
+            if self.on_review:
+                self.on_review(stage)
+            blocked = stage == "requirements" and getattr(self, "block_requirements", False)
+            response = {"verdict": "BLOCK" if blocked else "PASS",
+                        "evidence": ["Independent fixture review."],
+                        "reason_code": "requirement_mismatch" if blocked else "none",
+                        "feedback_ids": ["REQ-001"] if blocked else []}
+            if "repair_findings" in schema.get("properties", {}):
+                response["repair_findings"] = []
+            return response, meta
+        if stage == "requirements":
+            return {"summary": "Update the checkout heading.",
+                    "requirements": [{"id": "REQ-001", "text": "Update the checkout heading.",
+                                      "source": "issue", "evidence_paths": ["index.html"]}],
+                    "open_questions": [], "assumptions": [], "clarification_resolutions": []}, meta
+        raise AssertionError(f"Unexpected worker stage {stage}")
+
+
+def queue_acceptance_dispatch_process(repo, auth, barrier, results):
+    with (
+        patch("factory.cli.CodexAgents", return_value=QueueAcceptanceAgents()),
+        patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": auth}),
+    ):
+        barrier.wait(timeout=20)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["queue", "run", "--repo", repo, "--allow-model-data"])
+        results.put((code, err.getvalue()))
+
+
+class QueueAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "--initial-branch=main")
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        (self.repo / "index.html").write_text("<h1>Checkout</h1>\n")
+        (self.repo / "README.md").write_text("# Synthetic checkout\n")
+        self.git("add", "index.html", "README.md")
+        self.git("commit", "-m", "Fixture")
+        self.agents = QueueAcceptanceAgents()
+        p = patch("factory.cli.CodexAgents", return_value=self.agents)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.root / "auth")})
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch("factory.workflow._default_snapshot_root", return_value=self.root / "snapshots")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def command(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(args))
+        return code, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
+
+    def add(self, number, *extra):
+        fixture = self.root / f"issue-{number}.json"
+        fixture.write_text(json.dumps({"number": number, "title": "Update checkout heading",
+            "body": "Update the checkout heading.", "state": "OPEN",
+            "url": f"https://github.com/example/project/issues/{number}",
+            "repository": "example/project"}))
+        code, result, err = self.command("queue", "add", "--repo", str(self.repo),
+            "--issue", f"example/project#{number}", "--issue-fixture", str(fixture), *extra)
+        self.assertEqual((code, err), (0, ""))
+        return result["queue"]
+
+    def run_queue(self, *args):
+        code, result, err = self.command("queue", "run", "--repo", str(self.repo), *args)
+        self.assertEqual((code, err), (0, ""))
+        return result["queue"]
+
+    def test_independent_work_continues_after_hold_and_dependency_waits(self):
+        for number in (1, 2):
+            self.add(number)
+        self.add(3, "--depends-on", "example/project#1")
+        with self.assertRaises(SystemExit) as rejected:
+            self.command("queue", "run", "--repo", str(self.repo))
+        self.assertNotEqual(rejected.exception.code, 0)
+        self.assertEqual(self.agents.calls, [])
+        rows = self.run_queue("--allow-model-data", "--batch", "3")
+        by_id = {r["issue"]: r for r in rows}
+        self.assertEqual(by_id["example/project#1"]["status"], "held", rows)
+        self.assertEqual(by_id["example/project#2"]["status"], "done", rows)
+        self.assertEqual(by_id["example/project#3"]["status"], "queued", rows)
+        store = Store(Repository(self.repo).state_dir)
+        run_id = by_id["example/project#2"]["run_id"]
+        state = store.load(run_id)
+        self.assertEqual(state["stages"]["requirements"]["status"], "passed")
+        self.assertEqual(state["stages"]["requirements"]["history"][-1]["reviewer_verdict"], "PASS")
+        self.assertEqual([role for stage, role, _ in self.agents.calls if stage == "issue_triage"],
+                         ["worker", "reviewer", "worker", "reviewer"])
+        before = list(self.agents.calls)
+        again = self.run_queue("--allow-model-data", "--batch", "3")
+        self.assertEqual(self.agents.calls, before)
+        self.assertEqual(again, rows)
+
+    def test_independent_block_stops_without_approval_or_relaunch(self):
+        self.agents.block_requirements = True
+        self.add(2)
+        rows = self.run_queue("--allow-model-data", "--batch", "2")
+        self.assertEqual(rows[0]["status"], "held", rows)
+        state = Store(Repository(self.repo).state_dir).load(rows[0]["run_id"])
+        self.assertNotEqual(state["stages"]["requirements"]["status"], "passed")
+        self.assertEqual(state["stages"]["requirements"]["history"][-1]["reviewer_verdict"], "BLOCK")
+        self.assertEqual(state["stages"]["requirements"]["history"][-1]["stop_source"], "reviewer_only")
+        before = list(self.agents.calls)
+        self.run_queue("--allow-model-data")
+        self.assertEqual(self.agents.calls, before)
+
+    def test_concurrent_dispatch_does_not_duplicate_a_run(self):
+        self.add(2)
+        context = multiprocessing.get_context("spawn")
+        barrier, results = context.Barrier(2), context.Queue()
+        processes = [context.Process(target=queue_acceptance_dispatch_process,
+            args=(str(self.repo), str(self.root / "auth"), barrier, results)) for _ in range(2)]
+        for process in processes:
+            process.start()
+        try:
+            for process in processes:
+                process.join(timeout=30)
+                self.assertFalse(process.is_alive())
+                self.assertEqual(process.exitcode, 0)
+            self.assertEqual([results.get(timeout=5) for _ in processes], [(0, ""), (0, "")])
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+            results.close()
+        code, result, err = self.command("queue", "list", "--repo", str(self.repo))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(result["queue"]), 1)
+        row = result["queue"][0]
+        self.assertEqual((row["status"], row["attempts"]), ("done", 1), row)
+        self.assertEqual(Store(Repository(self.repo).state_dir).load(row["run_id"])
+                         ["stages"]["requirements"]["status"], "passed")
+
+    def test_explicit_operator_gate_cannot_be_approved_by_queue(self):
+        self.add(2, "--through", "spec")
+        def require_gate(stage):
+            if stage == "graph":
+                code, result, err = self.command("queue", "list", "--repo", str(self.repo))
+                self.assertEqual((code, err), (0, ""))
+                run_id = result["queue"][0]["run_id"]
+                code, result, err = self.command("approval", "require", "--repo", str(self.repo),
+                                                 "--run", run_id, "--stage", "requirements")
+                self.assertEqual((code, err), (0, ""))
+        self.agents.on_review = require_gate
+        rows = self.run_queue("--allow-model-data")
+        self.assertEqual(rows[0]["status"], "held", rows)
+        store = Store(Repository(self.repo).state_dir)
+        state = store.load(rows[0]["run_id"])
+        self.assertEqual(rows[0]["reason"], "approval_pending")
+        self.assertEqual(state["stages"]["requirements"]["status"], "passed")
+        self.assertEqual(store.operator_approval_status(state, "requirements"), "pending")
+        self.assertTrue(any(stage == "requirements" for stage, _, _ in self.agents.calls))
+        self.assertFalse(any(stage == "spec" for stage, _, _ in self.agents.calls))
+        self.assertNotEqual(state["stages"]["spec"]["status"], "passed")
+        self.assertEqual(state["stages"]["spec"]["status"], "pending")
 
 
 if __name__ == "__main__":

@@ -197,6 +197,10 @@ Reviews and checks can miss problems. Have a person confirm expected behavior ag
 
 If `stop_gate` appears, `reason` explains why the run stopped. Follow `next_action` only when present. A status check never resumes a run or grants approval.
 
+## Local issue queue
+
+Add pinned issues with `factory queue add`, inspect them with `factory queue list`, and run a bounded batch with `factory queue run --allow-model-data`. Model data consent and normal human approvals remain required. Stopped runs are held for inspection and independent entries can continue. See the [queue guide](docs/issue-intake.md#automatic-dispatch).
+
 ## Runtime requirements
 
 | Operation | Requirement |

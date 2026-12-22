@@ -207,6 +207,10 @@ flowchart TB
 
 状態に `stop_gate` が含まれる場合、`reason` に停止理由が表示されます。`next_action` は記録されている場合だけ実行してください。状態表示だけで実行を再開したり、承認したりすることはありません。
 
+## ローカルの Issue キュー
+
+`factory queue add` で Issue を登録し、`factory queue list` で確認できます。 `factory queue run --allow-model-data` で有限件を実行します。モデル送信への明示同意と通常の人の承認が必要です。停止した案件は保留し、独立した案件を続行できます。詳しくは[キューの手引き](docs/issue-intake.md#automatic-dispatch)を参照してください。
+
 ## 実行環境
 
 | 操作 | 必要な環境 |

@@ -38,6 +38,7 @@ MAX_TRIAGE_CONTEXT_BYTES = 64_000
 MAX_REASON_CHARS = 1_200
 MAX_REASONS = 8
 MAX_DEPENDENCIES = 32
+_GIT_QUEUE_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 MAX_QUEUE_WIDTH = 64
 MAX_QUEUE_ATTEMPTS = 10
 MAX_QUEUE_LEASE_SECONDS = 86_400
@@ -1155,6 +1156,14 @@ class IssueIntakeStore:
                 UNIQUE(repo_key, issue_id, base_revision, generation)
             )""",
             "CREATE INDEX IF NOT EXISTS intake_queue_ready ON intake_queue(status, seq)",
+            """CREATE TABLE IF NOT EXISTS intake_dispatch (
+                queue_id TEXT PRIMARY KEY REFERENCES intake_queue(queue_id),
+                config TEXT NOT NULL,
+                run_id TEXT,
+                owner TEXT,
+                dependencies TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL
+            )""",
         )
         for statement in statements:
             db.execute(statement)
@@ -1809,6 +1818,7 @@ class IssueIntakeStore:
         *,
         rerun: bool = False,
         max_attempts: int = 3,
+        _dispatch_config: str | None = None,
     ) -> dict[str, Any]:
         """Atomically deduplicate a local issue/base request."""
 
@@ -1827,6 +1837,14 @@ class IssueIntakeStore:
                     (repo_key, issue_id, base_revision),
                 ).fetchone()
                 current_generation = generation_row[0]
+                if rerun and db.execute(
+                    "SELECT 1 FROM intake_queue q JOIN intake_dispatch d ON d.queue_id=q.queue_id "
+                    "WHERE q.repo_key=? AND q.issue_id=? AND q.base_revision=? "
+                    "AND (q.status IN ('queued','claimed') OR "
+                    "(q.status!='done' AND d.run_id IS NOT NULL AND d.reason!='dependency_cycle')) LIMIT 1",
+                    (repo_key, issue_id, base_revision),
+                ).fetchone():
+                    raise IssueIntakeError("previous automatic dispatch requires inspection before rerun")
                 generation = (current_generation + 1) if rerun and current_generation is not None else (1 if rerun else 0)
                 row = db.execute(
                     "SELECT queue_id, repo_key, issue_id, base_revision, generation, status, attempts, max_attempts, created_at_ms, updated_at_ms "
@@ -1834,6 +1852,12 @@ class IssueIntakeStore:
                     (repo_key, issue_id, base_revision, generation),
                 ).fetchone()
                 if row is not None:
+                    if _dispatch_config is not None:
+                        binding = db.execute(
+                            "SELECT config FROM intake_dispatch WHERE queue_id=?", (row[0],)
+                        ).fetchone()
+                        if binding is None or binding[0] != _dispatch_config or row[7] != max_attempts:
+                            raise IssueIntakeError("queue entry has a different or manual binding")
                     db.commit()
                     return _queue_row(row, created=False)
                 record = {
@@ -1857,6 +1881,11 @@ class IssueIntakeStore:
                         max_attempts, now, now,
                     ),
                 )
+                if _dispatch_config is not None:
+                    db.execute(
+                        "INSERT INTO intake_dispatch(queue_id, config, reason) VALUES (?, ?, 'queued')",
+                        (record["queue_id"], _dispatch_config),
+                    )
                 db.commit()
                 record["created"] = True
                 return record
@@ -1887,7 +1916,8 @@ class IssueIntakeStore:
             try:
                 db.execute("BEGIN IMMEDIATE")
                 self._schema(db)
-                expired_where = "status='claimed' AND lease_until_ms<=?"
+                expired_where = ("status='claimed' AND lease_until_ms<=? AND NOT EXISTS "
+                                 "(SELECT 1 FROM intake_dispatch d WHERE d.queue_id=intake_queue.queue_id)")
                 expired_args: list[Any] = [now]
                 if repo_key is not None:
                     expired_where += " AND repo_key=?"
@@ -1906,12 +1936,14 @@ class IssueIntakeStore:
                 if active >= parallel_width:
                     db.commit()
                     return None
-                ready_sql = "SELECT queue_id, repo_key, issue_id, base_revision, generation, attempts, max_attempts FROM intake_queue WHERE status='queued'"
+                ready_sql = ("SELECT queue_id, repo_key, issue_id, base_revision, generation, attempts, max_attempts "
+                             "FROM intake_queue WHERE status='queued' AND NOT EXISTS "
+                             "(SELECT 1 FROM intake_dispatch d WHERE d.queue_id=intake_queue.queue_id)")
                 ready_args: list[Any] = []
                 if repo_key is not None:
                     ready_sql += " AND repo_key=?"
                     ready_args.append(repo_key)
-                ready_sql += " ORDER BY seq LIMIT 1"
+                ready_sql += " ORDER BY attempts, seq LIMIT 1"
                 row = db.execute(ready_sql, ready_args).fetchone()
                 if row is None:
                     db.commit()
@@ -1969,6 +2001,8 @@ class IssueIntakeStore:
                     "SELECT status, lease_token, attempts, max_attempts, lease_until_ms FROM intake_queue WHERE queue_id=?",
                     (queue_id,),
                 ).fetchone()
+                if db.execute("SELECT 1 FROM intake_dispatch WHERE queue_id=?", (queue_id,)).fetchone():
+                    raise IssueIntakeError("queue entry is managed by automatic dispatch")
                 if row is None or row[0] != "claimed" or row[1] != lease_token or row[4] is None or row[4] <= now:
                     raise IssueIntakeError("queue lease is stale")
                 status = "done" if succeeded else ("queued" if row[2] < row[3] else "failed")
