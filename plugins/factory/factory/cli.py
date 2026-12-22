@@ -2539,6 +2539,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "attempt": attempt,
                         "status": attempt_status,
                     }
+                    failures = entry.get("lease_renewal_failures")
+                    if type(failures) is int and 0 < failures <= 10_000:
+                        safe_attempt["lease_renewal_failures"] = failures
                     if attempt_status == "interrupted":
                         interruption_reason = entry.get("interruption_reason")
                         if interruption_reason not in {

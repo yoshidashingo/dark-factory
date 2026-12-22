@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -111,6 +112,11 @@ class AgentError(ValueError):
     """Raised when a Codex request or its response cannot be trusted."""
 
     runtime_record: dict[str, Any] | None = None
+
+
+# Set by the owner of a stage when its result can no longer be saved.
+STOP_REQUESTED: ContextVar[threading.Event | None] = ContextVar("factory_agent_stop", default=None)
+_STOP_POLL_SECONDS = 0.5
 
 
 class AgentTimeoutError(AgentError):
@@ -741,6 +747,9 @@ def _run_bounded_process(
         or not 0.1 <= timeout_seconds <= MAX_TIMEOUT
     ):
         raise AgentError("Codex timeout is outside the configured limit")
+    stop = STOP_REQUESTED.get()
+    if stop is not None and stop.is_set():
+        raise AgentError("Codex request was not started because the stage lost its ownership")
     try:
         process = subprocess.Popen(
             argv,
@@ -822,13 +831,29 @@ def _run_bounded_process(
     ]
     writer = threading.Thread(target=send, daemon=True)
     timed_out = False
+    stopped = False
+
+    def wait() -> int:
+        nonlocal stopped
+        if stop is None:
+            return process.wait(timeout=timeout_seconds)
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                return process.wait(timeout=max(0.0, min(remaining, _STOP_POLL_SECONDS)))
+            except subprocess.TimeoutExpired:
+                stopped = stop.is_set()
+                if stopped or remaining <= _STOP_POLL_SECONDS:
+                    raise
+
     try:
         for thread in (*readers, writer):
             thread.start()
         try:
-            returncode = process.wait(timeout=timeout_seconds)
+            returncode = wait()
         except subprocess.TimeoutExpired:
-            timed_out = True
+            timed_out = not stopped
             kill()
             try:
                 returncode = process.wait(timeout=5)
@@ -851,6 +876,8 @@ def _run_bounded_process(
     if threads_stuck:
         # A leftover child still holds the CLI's pipes.
         kill()
+    if stopped:
+        raise AgentError("Codex request was stopped because the stage lost its ownership")
     if timed_out:
         raise AgentTimeoutError("Codex request timed out")
     if overflow.is_set():

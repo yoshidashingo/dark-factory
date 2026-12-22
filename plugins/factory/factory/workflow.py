@@ -247,6 +247,9 @@ def _status_attempt(
             if cause_code in {"orphaned_process", "keyboard_interrupt", "system_exit"}
             else "unknown"
         )
+    failures = entry.get("lease_renewal_failures")
+    if type(failures) is int and failures > 0:
+        result["lease_renewal_failures"] = failures
     runtime = runtime_profile.project_call_records(entry.get("runtime"), stage=stage)
     if runtime:
         result["runtime"] = runtime

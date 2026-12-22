@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import clarification, retry_policy, self_host as _self_host, sources
+from .agents import STOP_REQUESTED
 
 
 STAGES = (
@@ -111,6 +112,7 @@ _BUSY_TIMEOUT_MS = 30_000
 _MAX_CAUSE_LENGTH = 1_000
 _STAGE_LEASE_SECONDS = 180
 _STAGE_HEARTBEAT_SECONDS = 30
+_MAX_RENEWAL_FAILURES = 10_000
 _MAX_REVIEW_IDS = 10
 # Current maximum is 133: 100 configured checks, 20 acceptance criteria,
 # 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
@@ -323,9 +325,11 @@ class _LeaseHeartbeat:
         self.stage = stage
         self.token = token
         self.stopped = threading.Event()
+        self.lost = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def __enter__(self) -> "_LeaseHeartbeat":
+        self.reset_token = STOP_REQUESTED.set(self.lost)
         self.thread.start()
         return self
 
@@ -335,15 +339,20 @@ class _LeaseHeartbeat:
                 self.store._renew_attempt(self.run_id, self.stage, self.token)
             except StageOwnershipLostError:
                 # Another owner replaced the lease. Renewal can never succeed
-                # again, and finalization rejects this attempt's token.
+                # again, and finalization rejects this attempt's token. Stop a
+                # model call in progress, because its result would be discarded.
+                self.lost.set()
                 return
             except Exception:
                 # A transient failure (for example a busy database) must not end
                 # renewal for the rest of a long model call. Finalization still
                 # checks the fencing token, and the OS lock is still held.
+                failures = self.store._renewal_failures
+                failures[self.token] = min(failures.get(self.token, 0) + 1, _MAX_RENEWAL_FAILURES)
                 continue
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        STOP_REQUESTED.reset(self.reset_token)
         self.stopped.set()
         self.thread.join(timeout=_STAGE_HEARTBEAT_SECONDS + 1)
 
@@ -2135,6 +2144,7 @@ class Store:
             raise StateError("state_dir must be an absolute pathlib.Path")
         self.state_dir = state_dir
         self.runs_dir = state_dir / "runs"
+        self._renewal_failures: dict[str, int] = {}
 
     def create(
         self,
@@ -3678,9 +3688,8 @@ class Store:
                     db.rollback()
                 raise
 
-    @staticmethod
     def _owned_attempt(
-        state: dict[str, Any], stage: str, token: str
+        self, state: dict[str, Any], stage: str, token: str
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         record = state["stages"].get(stage)
         lease = record.get("active_lease") if isinstance(record, dict) else None
@@ -3699,6 +3708,9 @@ class Store:
             or history[-1].get("token_sha256") != token_digest
         ):
             raise StageOwnershipLostError("Stage ownership lease was lost")
+        failures = self._renewal_failures.get(token)
+        if failures:
+            history[-1]["lease_renewal_failures"] = failures
         return record, history[-1], lease
 
     def _finalize_reviewed_attempt(
@@ -4327,6 +4339,11 @@ class Store:
                     }
                 if "reference_ids" in entry:
                     allowed_history_keys.add("reference_ids")
+                if "lease_renewal_failures" in entry:
+                    failures = entry["lease_renewal_failures"]
+                    if type(failures) is not int or not 1 <= failures <= _MAX_RENEWAL_FAILURES:
+                        raise StateError(f"Invalid lease renewal record for stage {stage}")
+                    allowed_history_keys.add("lease_renewal_failures")
                 for key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
                     if key in entry:
                         allowed_history_keys.add(key)

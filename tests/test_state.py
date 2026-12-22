@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from factory import agents
 from factory.state import (
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
@@ -849,7 +851,9 @@ class StoreTests(unittest.TestCase):
             settled = len(renewals)
             time.sleep(0.1)
         self.assertEqual(len(renewals), settled)
-        self.assertEqual(self.store.load(self.run_id)["stages"]["analyze"]["status"], "passed")
+        record = Store(self.store.state_dir).load(self.run_id)["stages"]["analyze"]
+        self.assertEqual(record["status"], "passed")
+        self.assertEqual(record["history"][-1]["lease_renewal_failures"], 1)
 
     def test_lease_renewal_ends_after_stage_failure(self):
         renewals = []
@@ -912,6 +916,36 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(record["status"], "running")
         self.assertNotIn("artifact", record)
         self.assertEqual(record["history"][-1]["token_sha256"], replacement[0])
+
+    def test_model_call_is_stopped_when_ownership_is_lost(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_path = Path(temporary) / "pid"
+
+            def call(script):
+                agents._run_bounded(
+                    [sys.executable, "-c", script, str(pid_path)], cwd=Path(temporary),
+                    environment=os.environ.copy(), request=b"", timeout_seconds=60,
+                )
+
+            def produce(_state):
+                self._replace_owner()
+                with self.assertRaisesRegex(agents.AgentError, "stopped because the stage lost"):
+                    call("import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(60)")
+                # A retry inside the lost attempt must not start another call.
+                pid = int(pid_path.read_text())
+                pid_path.unlink()
+                with self.assertRaisesRegex(agents.AgentError, "not started"):
+                    call("import sys; open(sys.argv[1],'w').write('started')")
+                self.assertFalse(pid_path.exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                raise RuntimeError("synthetic end of the lost attempt")
+
+            started = time.monotonic()
+            with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 1), self.assertRaises(StageOwnershipLostError):
+                self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+            self.assertLess(time.monotonic() - started, 20)
+        self.assertIsNone(agents.STOP_REQUESTED.get())
 
     def test_attempt_that_lost_ownership_during_review_cannot_save(self):
         def review(_artifact, _state):

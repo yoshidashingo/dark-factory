@@ -160,6 +160,13 @@ class ModelProcessStopTests(unittest.TestCase):
             self.run_worker(2)
         self.assert_stopped(self.pids())
 
+    def test_timeout_still_applies_while_ownership_is_watched(self):
+        token = agents.STOP_REQUESTED.set(threading.Event())
+        self.addCleanup(agents.STOP_REQUESTED.reset, token)
+        with self.assertRaises(agents.AgentTimeoutError):
+            self.run_worker(2)
+        self.assert_stopped(self.pids())
+
     def test_termination_signal_stops_the_cli_and_restores_the_handler(self):
         def terminate():
             self.pids()
