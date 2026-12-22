@@ -15,6 +15,8 @@ import os
 import re
 import stat
 import sys
+import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
@@ -1981,6 +1983,57 @@ class GraphPublicationError(KnowledgeError):
     """A bounded graph publication failure requiring operator attention."""
 
 
+_publication_condition = threading.Condition()
+_publication_queues: dict[tuple[int, int], list[object]] = {}
+
+
+def _reset_publication_queues() -> None:
+    global _publication_condition, _publication_queues
+    _publication_condition = threading.Condition()
+    _publication_queues = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_publication_queues)
+
+
+def _publication_turn(root_fd: int, deadline: float) -> tuple[tuple[int, int], object]:
+    info = os.fstat(root_fd)
+    key = (info.st_dev, info.st_ino)
+    ticket = object()
+    with _publication_condition:
+        queue = _publication_queues.setdefault(key, [])
+        queue.append(ticket)
+        try:
+            while queue[0] is not ticket:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GraphPublicationError("Another publisher is still active")
+                _publication_condition.wait(remaining)
+            if time.monotonic() >= deadline:
+                raise GraphPublicationError("Another publisher is still active")
+        except BaseException:
+            queue.remove(ticket)
+            if not queue:
+                del _publication_queues[key]
+            _publication_condition.notify_all()
+            raise
+    return key, ticket
+
+
+def _release_publication_turn(turn: tuple[tuple[int, int], object]) -> None:
+    key, ticket = turn
+    with _publication_condition:
+        queue = _publication_queues.get(key)
+        # A forked child has a fresh queue and cannot release its parent's ticket.
+        if queue is None or ticket not in queue:
+            return
+        queue.remove(ticket)
+        if not queue:
+            del _publication_queues[key]
+        _publication_condition.notify_all()
+
+
 _GRAPH_PATH = ".dark-factory/graphs/graph.json"
 _MAX_GRAPH_BYTES = 128 * 1024 * 1024
 
@@ -2070,7 +2123,6 @@ def publish_asset(
     """Publish canonical reviewed metadata and stage only its reserved path."""
     import fcntl
     import shutil
-    import time
 
     if not sources.is_generated_asset_path(relative):
         raise GraphPublicationError("Unsupported publication path")
@@ -2087,8 +2139,29 @@ def publish_asset(
     def key(name: str) -> str:
         return unicodedata.normalize("NFC", name).casefold()
 
-    def git_path(name: str) -> Path:
-        return Path(git("rev-parse", "--path-format=absolute", "--git-path", name).stdout.decode().strip())
+    def git_paths(names: tuple[str, ...]) -> dict[str, Path]:
+        # Git emits one raw path per line. Reject ambiguous output, including
+        # paths containing line breaks, before using any of the results.
+        args = tuple(arg for name in names for arg in ("--git-path", name))
+        raw = git("rev-parse", "--path-format=absolute", *args).stdout
+        try:
+            lines = raw.decode("utf-8", "strict").split("\n")
+            if len(lines) != len(names) + 1 or lines[-1] != "":
+                raise ValueError()
+            paths = {}
+            for name, line in zip(names, lines):
+                path = Path(line)
+                if (not path.is_absolute() or any(ord(c) < 32 for c in line)
+                        or path.name != name):
+                    raise ValueError()
+                paths[name] = path
+            return paths
+        except (UnicodeError, ValueError):
+            raise GraphPublicationError("Git returned unsafe administrative paths") from None
+
+    def ancestor(older: str, newer: str) -> bool:
+        # Callers have already established that the identical commit exists.
+        return older == newer or git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
     def decode(data: bytes) -> dict[str, Any]:
         try:
@@ -2108,15 +2181,21 @@ def publish_asset(
     descriptors: list[int] = []
     lock_path = None
     lock_owned = False
+    turn = None
+    root_locked = False
+    owner_pid = os.getpid()
+    active_error = None
     try:
         if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY")):
             raise GraphPublicationError("Safe publication is unavailable")
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         descriptors.append(root_fd)
         deadline = time.monotonic() + 10
+        turn = _publication_turn(root_fd, deadline)
         while True:
             try:
                 fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                root_locked = True
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -2136,7 +2215,10 @@ def publish_asset(
         filename = parts[-1]
         checked(fd, filename)
 
-        index_path = git_path("index")
+        operations = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                      "rebase-apply", "sequencer")
+        admin_paths = git_paths(("index", *operations))
+        index_path = admin_paths["index"]
         lock_path = Path(str(index_path) + ".lock")
         lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         lock_owned = True
@@ -2146,12 +2228,11 @@ def publish_asset(
         with index_path.open("rb") as src, lock_path.open("wb") as dst:
             shutil.copyfileobj(src, dst)
 
-        for operation in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
-                          "rebase-apply", "sequencer"):
-            if git_path(operation).exists():
+        for operation in operations:
+            if admin_paths[operation].exists():
                 raise GraphPublicationError("Finish the active Git operation before publication")
         head = git("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
-        if git("merge-base", "--is-ancestor", revision, head, check=False).returncode != 0:
+        if not ancestor(revision, head):
             raise GraphPublicationError("Publication revision is not an ancestor of HEAD")
         if git("rev-parse", "--shared-index-path").stdout.strip():
             raise GraphPublicationError("Publication does not support a split index")
@@ -2223,7 +2304,7 @@ def publish_asset(
         old = decode(head_blob) if head_blob is not None else None
         if old is not None:
             old_revision = validate_existing(old)
-            if git("merge-base", "--is-ancestor", old_revision, revision, check=False).returncode != 0:
+            if not ancestor(old_revision, revision):
                 if skip_if is None or not skip_if(old, candidate):
                     raise GraphPublicationError("Publication revision is older or has diverged")
         staged = decode(index_blob) if index_blob is not None else None
@@ -2269,19 +2350,17 @@ def publish_asset(
         skip = False
         if previous is not None:
             previous_revision = validate_existing(previous)
-            if git("merge-base", "--is-ancestor", previous_revision, head, check=False).returncode != 0:
+            if not ancestor(previous_revision, head):
                 raise GraphPublicationError("Existing publication does not belong to this branch")
-            if old is not None and git("merge-base", "--is-ancestor", validate_existing(old),
-                                       previous_revision, check=False).returncode != 0:
+            if old is not None and not ancestor(validate_existing(old), previous_revision):
                 raise GraphPublicationError("Staged publication has diverged from HEAD")
             if skip_if is not None and skip_if(previous, candidate):
                 # A superseded checkpoint may come from either direction on the
                 # same history. Divergent histories must still fail closed.
                 skip = (
-                    git("merge-base", "--is-ancestor", revision, previous_revision, check=False).returncode == 0
-                    or git("merge-base", "--is-ancestor", previous_revision, revision, check=False).returncode == 0
+                    ancestor(revision, previous_revision) or ancestor(previous_revision, revision)
                 )
-            if not skip and git("merge-base", "--is-ancestor", previous_revision, revision, check=False).returncode != 0:
+            if not skip and not ancestor(previous_revision, revision):
                 raise GraphPublicationError("Publication revision is older or has diverged")
             if skip:
                 pass
@@ -2373,12 +2452,34 @@ def publish_asset(
                 pass
         return relative
     except (OSError, UnicodeError, NotImplementedError, SourceError) as exc:
-        raise GraphPublicationError("Publication failed; check Git locks and path conflicts") from exc
+        active_error = GraphPublicationError("Publication failed; check Git locks and path conflicts")
+        raise active_error from exc
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
-        if lock_owned and lock_path is not None:
-            lock_path.unlink(missing_ok=True)
+        cleanup_error = None
+
+        def cleanup(function: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+            nonlocal cleanup_error
+            try:
+                function(*args, **kwargs)
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+
+        if lock_owned and lock_path is not None and os.getpid() == owner_pid:
+            cleanup(lock_path.unlink, missing_ok=True)
         for descriptor in reversed(descriptors):
-            os.close(descriptor)
+            if root_locked and descriptor == root_fd and os.getpid() == owner_pid:
+                cleanup(fcntl.flock, descriptor, fcntl.LOCK_UN)
+            cleanup(os.close, descriptor)
+        if turn is not None:
+            cleanup(_release_publication_turn, turn)
+        if cleanup_error is not None:
+            if active_error is None:
+                raise cleanup_error
+            active_error.add_note("Publication cleanup failed: " + type(cleanup_error).__name__)
 
 
 if __name__ == "__main__":

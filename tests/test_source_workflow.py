@@ -675,5 +675,196 @@ class PublicationGuardTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / self.relative).read_text())["value"], 2)
 
 
+class GraphPublicationPathTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SourceWorkflowTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.write("app.py", "VALUE = 1\n")
+        self.fixture.commit("publication paths")
+        self.graph = self.fixture.graph_at_head()
+
+    def assert_root_unlocked(self):
+        import fcntl
+        import os
+
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(knowledge._publication_queues)
+        finally:
+            os.close(fd)
+
+    def test_cleanup_unlink_failure_preserves_primary_and_releases_root(self):
+        original_git = sources.git_run
+        original_unlink = Path.unlink
+
+        def fail_git(root, *args, **kwargs):
+            if "ls-files" in args:
+                raise sources.SourceError("synthetic failure")
+            return original_git(root, *args, **kwargs)
+
+        def fail_unlink(path, *args, **kwargs):
+            if path.name == "index.lock":
+                raise OSError("synthetic cleanup failure")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(sources, "git_run", side_effect=fail_git), patch.object(Path, "unlink", fail_unlink):
+            with self.assertRaisesRegex(knowledge.GraphPublicationError, "Publication failed") as error:
+                knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+        self.assertIn("Publication cleanup failed: OSError", error.exception.__notes__)
+        self.assert_root_unlocked()
+        # The deliberately failed unlink leaves a lock for the operator to remove.
+        (self.fixture.root / ".git/index.lock").unlink()
+        knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+
+    def test_cleanup_close_failure_is_reported_and_releases_turn(self):
+        import os
+
+        original_close = os.close
+        root_stat = self.fixture.root.stat()
+        failed = []
+
+        def fail_root_close(fd):
+            info = os.fstat(fd)
+            is_root = (info.st_dev, info.st_ino) == (root_stat.st_dev, root_stat.st_ino)
+            original_close(fd)
+            if is_root and not failed:
+                failed.append(True)
+                raise OSError("synthetic close failure")
+
+        with patch.object(knowledge.os, "close", side_effect=fail_root_close):
+            try:
+                raise ValueError("synthetic outer exception")
+            except ValueError:
+                with self.assertRaisesRegex(OSError, "synthetic close failure"):
+                    knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+        self.assertTrue(failed)
+        self.assert_root_unlocked()
+        knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+
+    def test_forked_queue_does_not_release_parent_ticket(self):
+        import os
+        import time
+
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        turn = knowledge._publication_turn(fd, time.monotonic() + 5)
+        try:
+            with patch.object(knowledge, "_publication_queues", {}):
+                knowledge._release_publication_turn(turn)
+                self.assertFalse(knowledge._publication_queues)
+        finally:
+            knowledge._release_publication_turn(turn)
+
+    def test_publication_turn_fifo_timeout_cleanup_and_distinct_roots(self):
+        import os
+        import threading
+        import time
+
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        other_fd = os.open(self.fixture.root.parent, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.addCleanup(os.close, other_fd)
+        first = knowledge._publication_turn(fd, time.monotonic() + 15)
+        acquired = []
+        errors = []
+
+        def wait_for_turn(number, timeout):
+            try:
+                turn = knowledge._publication_turn(fd, time.monotonic() + timeout)
+                try:
+                    acquired.append(number)
+                finally:
+                    knowledge._release_publication_turn(turn)
+            except knowledge.GraphPublicationError:
+                errors.append(number)
+
+        threads = []
+        try:
+            for number in range(3):
+                thread = threading.Thread(target=wait_for_turn, args=(number, 2 if number == 1 else 15))
+                thread.start()
+                threads.append(thread)
+                deadline = time.monotonic() + 5
+                while True:
+                    with knowledge._publication_condition:
+                        size = len(knowledge._publication_queues.get(first[0], []))
+                    if size == number + 2:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("publication waiter did not enqueue")
+                    time.sleep(0.001)
+            other = knowledge._publication_turn(other_fd, time.monotonic() + 1)
+            knowledge._release_publication_turn(other)
+            threads[1].join(5)
+            self.assertEqual(errors, [1])
+        finally:
+            knowledge._release_publication_turn(first)
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(acquired, [0, 2])
+        self.assertNotIn(first[0], knowledge._publication_queues)
+
+    def test_administrative_paths_batched_and_identical_commits_skip_ancestry(self):
+        calls = []
+        original = sources.git_run
+
+        def record(root, *args, **kwargs):
+            calls.append(args)
+            return original(root, *args, **kwargs)
+
+        with patch.object(sources, "git_run", side_effect=record):
+            knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+            knowledge.materialize_graph(self.fixture.root, "b" * 32, self.graph)
+        queries = [args for args in calls if "--git-path" in args]
+        self.assertEqual(len(queries), 2)
+        self.assertTrue(all(args.count("--git-path") == 7 for args in queries))
+        self.assertFalse(any("merge-base" in args for args in calls))
+
+    def test_malformed_administrative_paths_fail_closed(self):
+        original = sources.git_run
+        for corruption in ("extra_line", "relative", "control", "invalid_utf8", "wrong_name"):
+            with self.subTest(corruption=corruption):
+                def corrupt(root, *args, **kwargs):
+                    result = original(root, *args, **kwargs)
+                    if "--git-path" not in args:
+                        return result
+                    lines = result.stdout.split(b"\n")
+                    if corruption == "extra_line":
+                        lines.insert(0, b"/tmp/extra")
+                    elif corruption == "relative":
+                        lines[0] = b"index"
+                    elif corruption == "control":
+                        lines[0] = b"/tmp/\t/index"
+                    elif corruption == "invalid_utf8":
+                        lines[0] = b"/tmp/\xff/index"
+                    else:
+                        lines[0] = b"/tmp/other"
+                    return subprocess.CompletedProcess(result.args, result.returncode, b"\n".join(lines))
+
+                with patch.object(sources, "git_run", side_effect=corrupt):
+                    with self.assertRaisesRegex(knowledge.GraphPublicationError, "unsafe administrative paths"):
+                        knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+                self.assertFalse((self.fixture.root / ".git/index.lock").exists())
+
+    def test_linked_worktree_uses_its_own_index_and_preserves_partial_stage(self):
+        root = self.fixture.root
+        linked = root.parent / "linked worktree"
+        self.fixture.git("worktree", "add", "--detach", str(linked), "HEAD")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(linked), *args], check=True, capture_output=True).stdout
+
+        (linked / "other.txt").write_text("staged\n")
+        git("add", "other.txt")
+        (linked / "other.txt").write_text("unstaged\n")
+        knowledge.materialize_graph(linked, "a" * 32, self.graph)
+        self.assertEqual(git("show", ":other.txt"), b"staged\n")
+        self.assertEqual((linked / "other.txt").read_text(), "unstaged\n")
+        self.assertEqual(self.fixture.git("diff", "--cached", "--name-only"), "")
+        self.assertIn(b".dark-factory/graphs/graph.json", git("diff", "--cached", "--name-only"))
+
+
 if __name__ == "__main__":
     unittest.main()
