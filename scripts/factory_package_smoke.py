@@ -913,10 +913,11 @@ def _install_claude(
         add_plugin = _run(
             [binary, "plugin", "update", "factory@dark-factory", "--scope", "user"], env, workdir
         )
-        before["update_command_output"] = add_plugin.stdout.strip()[-2000:].replace(str(home.parent), "<temporary>")
+        before["update_command_output"] = add_plugin.stdout.strip()[-2000:].replace(
+            str(home.parent.resolve()), "<temporary>").replace(str(home.parent), "<temporary>")
         before["update_command_replaced_files"] = _payload_matches(package, Path(before["loaded_path"]).parent)
         if previous["version"] == package["version"]:
-            # The CLI compares version numbers only, so this update keeps the old files.
+            # Observed: with an unchanged version the update leaves the installed copy as it was.
             _run([binary, "plugin", "uninstall", "factory@dark-factory", "--scope", "user", "--yes"], env, workdir)
             add_plugin = _run(
                 [binary, "plugin", "install", "factory@dark-factory", "--scope", "user", "--yes", "--json"],

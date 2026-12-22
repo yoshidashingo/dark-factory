@@ -2007,6 +2007,8 @@ class WorkflowTests(unittest.TestCase):
                 self.factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
             self.factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
         after_block, after_mismatch = feedback
+        request = [c for c in self.agent.calls if c["stage"] == "requirements" and c["role"] == "worker"][-1]
+        self.assertIn("means that an earlier attempt was refused", request["instructions"])
         self.assertTrue(after_block)
         self.assertNotIn("failure_class", after_block)
         self.assertEqual(after_mismatch["failure_class"], "requirement_evidence_path_mismatch")
