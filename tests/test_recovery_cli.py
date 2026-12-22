@@ -115,11 +115,13 @@ class _RequirementRetryAgents(FixtureAgents):
     def __init__(self):
         super().__init__()
         self.requirements_workers = 0
+        self.requirements_requests = []
         self.requirements_reviewers = 0
 
     def respond(self, stage, role, instructions, data, schema):
         if stage == "requirements" and role == "worker":
             self.requirements_workers += 1
+            self.requirements_requests.append((instructions, data["prior_attempt_feedback"]))
             if self.requirements_workers == 2:
                 raise AgentTimeoutError("SYNTHETIC_TIMEOUT_PROSE_SENTINEL")
             if self.requirements_workers == 3:
@@ -779,6 +781,14 @@ class RecoveryCliTests(unittest.TestCase):
                 invoke_factory_cli(stage_args)
             self.assertEqual(agents.requirements_workers, 3)
             self.assertEqual(agents.requirements_reviewers, 0)
+            # Each retry says what was wrong, also after the timeout, without the path.
+            first, *retries = agents.requirements_requests
+            self.assertIsNone(first[1])
+            self.assertNotIn("requirement_evidence_path_mismatch", first[0])
+            for instructions, feedback in retries:
+                self.assertEqual(feedback, {"failure_class": "requirement_evidence_path_mismatch"})
+                self.assertIn("exactly from a path in source_files", instructions)
+                self.assertNotIn("PRIVATE_SYNTHETIC_PATH_SENTINEL", instructions)
             final_state = factory.store.load(run_id)
             final_stage = final_state["stages"]["requirements"]
             self.assertEqual(final_stage["attempts"], MAX_STAGE_ATTEMPTS)

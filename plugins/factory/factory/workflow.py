@@ -381,6 +381,16 @@ class RequirementEvidencePathMismatchError(WorkflowError):
         super().__init__("Requirement evidence must cite files in the approved source context")
 
 
+def _cited_unapproved_path_last_time(state: dict[str, Any]) -> bool:
+    """Tell whether the latest attempt that got an answer was refused for its evidence paths."""
+    history = state.get("stages", {}).get("requirements", {}).get("history")
+    for entry in reversed(history if isinstance(history, list) else []):
+        if entry.get("status") == "interrupted" or entry.get("failure_class") == "model_timeout":
+            continue
+        return entry.get("failure_class") == RequirementEvidencePathMismatchError.factory_failure_class
+    return False
+
+
 class EditRejectedError(WorkflowError):
     """Raised when the implementation edit validator rejects a worker proposal."""
 
@@ -5734,6 +5744,18 @@ class Factory:
                 ),
             ),
         }
+        if _cited_unapproved_path_last_time(state):
+            # Without this, every retry sends the request that just failed.
+            worker_data["prior_attempt_feedback"] = {
+                **(worker_data["prior_attempt_feedback"] or {}),
+                "failure_class": RequirementEvidencePathMismatchError.factory_failure_class,
+            }
+            requirements_instructions += (
+                " prior_attempt_feedback.failure_class requirement_evidence_path_mismatch means that the previous "
+                "attempt was refused because evidence_paths named a file outside the supplied context. Copy every "
+                "evidence_paths value exactly from a path in source_files; do not cite a path that only the issue or "
+                "file contents mention."
+            )
         if business_rule_bundle is not None:
             reserved_requirements, _reserved_criteria = self._business_rule_reserved_ids(
                 business_rule_bundle
