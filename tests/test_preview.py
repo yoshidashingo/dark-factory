@@ -436,6 +436,10 @@ elif kind == 'ps' and name:
             with patch.object(preview, "_docker", side_effect=outcome), self.assertRaises(PreviewError):
                 preview._start_container()
             self.assertFalse(preview._start_unconfirmed)
+        # One that passed its time limit may still produce the container.
+        with patch.object(preview, "_docker", return_value=dict(refused, timed_out=True)), self.assertRaises(PreviewError):
+            preview._start_container()
+        self.assertTrue(preview._start_unconfirmed)
 
     def test_input_that_nobody_reads_does_not_delay_the_result(self):
         child = "import os,sys,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)"
