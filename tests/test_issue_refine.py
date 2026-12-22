@@ -49,7 +49,7 @@ class RefineTests(unittest.TestCase):
         p["answers"] = [{"question_id": q["id"], "answer": "経理担当者の請求額確認"}]
         proposal = self.call("grill", p)["knowledge_proposal"]
         review = domain_knowledge.run(self.repo, "propose", proposal)
-        domain_knowledge.run(self.repo, "apply", proposal, review["approval_digest"])
+        domain_knowledge.run(self.repo, "apply", proposal, review["approval_digest"], confirm=lambda *_: None)
         result = self.call("grill", {"request": p["request"]})
         self.assertEqual(result["decisions"][0]["source"], "existing")
         self.assertNotEqual(result["question"]["id"], q["id"])
@@ -143,7 +143,8 @@ class RefineTests(unittest.TestCase):
             answers.append({"question_id": q["id"], "answer": answer})
         result = self.call("grill", dict(p, answers=answers))
         proposal = result["knowledge_proposal"]
-        domain_knowledge.run(self.repo, "apply", proposal, result["knowledge_review"]["approval_digest"])
+        domain_knowledge.run(self.repo, "apply", proposal, result["knowledge_review"]["approval_digest"],
+                             confirm=lambda *_: None)
         p["plan"] = [{"id": "register", "title": "登録", "goal": "注文を登録する",
                       "acceptance": ["注文が保存される"], "checks": ["注文を保存して比較する"],
                       "out_of_scope": ["取消"], "depends_on": []}]

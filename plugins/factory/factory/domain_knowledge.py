@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 from . import knowledge, sources
@@ -471,7 +472,50 @@ def _build(repo: sources.Repository, payload: dict, graph: dict) -> dict:
             "noop": not entries and not added_edges}
 
 
-def run(repo: sources.Repository, action: str, payload: dict, approval: str | None = None) -> dict:
+def _confirmation_text(proposal: dict, graph: dict) -> str:
+    """Render every value that would be saved, beside the value it replaces.
+
+    Values are JSON strings, so a line break or a fake prompt inside a value
+    cannot pass for another line of the confirmation.
+    """
+    def show(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False)
+
+    def evidence(value: dict) -> str:
+        if "user_quote" in value:
+            return "claimed user statement (confirm that you said it): " + show(value["user_quote"])
+        return f"{show(value['path'])} lines {value['start']}-{value['end']} at {value['revision']}: {show(value['quote'])}"
+
+    def describe(new: dict, old: dict | None, fields: tuple[str, ...]) -> None:
+        for field in fields:
+            if old is not None and old[field] != new[field]:
+                lines.append(f"  {field}: {show(old[field])} -> {show(new[field])}")
+            elif new[field] != []:
+                lines.append(f"  {field}: {show(new[field])}")
+        lines.append("  evidence: " + evidence(new["evidence"]))
+        for key, value in new["sources"].items():
+            if value != new["evidence"]:
+                lines.append("  also keeps source: " + evidence(value))
+        for key in sorted(set(old["sources"] if old else ()) - set(new["sources"])):
+            lines.append("  removes source: " + evidence(old["sources"][key]))
+
+    event = proposal["event"]
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    edges = {(e["from"], e["to"], e["kind"]): e for e in graph["edges"]}
+    lines = [f"approval digest: {proposal['approval_digest']}", f"commit: {event['revision']}"]
+    for item in event["entries"]:
+        old = nodes.get(item["id"])
+        lines.append(f"{'update' if old else 'add'} entry {item['id']}")
+        describe(item, old, ("status", "kind", "context", "label", "text", "aliases", "prohibited"))
+    for item in event["edges"]:
+        old = edges.get((item["from"], item["to"], item["kind"]))
+        lines.append(f"{'update' if old else 'add'} relation {item['from']} {item['kind']} {item['to']}")
+        describe(item, old, ("status",))
+    return "\n".join(lines)
+
+
+def run(repo: sources.Repository, action: str, payload: dict, approval: str | None = None,
+        *, confirm: Callable[[str, str], None] | None = None) -> dict:
     graph = current(repo)
     if action == "show":
         if payload != {} or approval is not None:
@@ -488,6 +532,12 @@ def run(repo: sources.Repository, action: str, payload: dict, approval: str | No
         raise ValueError("Approval digest missing or stale; propose and review again")
     if proposal["noop"]:
         return {"status": "unchanged", "path": PATH}
+    # The digest only identifies the proposal; anyone who can propose can
+    # compute it. A person must confirm the content. ``confirm`` raises unless
+    # that happened, and publication below rechecks HEAD and the baseline.
+    if confirm is None:
+        raise ValueError("Applying knowledge requires human confirmation")
+    confirm("save domain knowledge", _confirmation_text(proposal, graph))
     event = dict(proposal["event"], approval_digest=approval)
     nodes = {n["id"]: n for n in graph["nodes"]}
     edges = {(e["from"],e["to"],e["kind"]):e for e in graph["edges"]}

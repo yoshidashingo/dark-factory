@@ -1806,6 +1806,38 @@ class HumanGateTests(unittest.TestCase):
             with self.assertRaisesRegex(cli.HumanConfirmationError, "interactive terminal"):
                 cli.confirm_on_terminal("approve stage implement")
 
+    def test_confirmation_never_hides_part_of_the_content(self):
+        import os
+
+        with patch.object(cli, "_open_terminal", side_effect=AssertionError("must not prompt")):
+            with self.assertRaisesRegex(cli.HumanConfirmationError, "too long"):
+                cli.confirm_on_terminal("save", "x" * (cli._MAX_DETAIL_CHARS + 1))
+
+        # A terminal may take a long prompt in pieces.
+        written = bytearray()
+
+        def partial(_descriptor, data):
+            piece = bytes(data[:1000])
+            written.extend(piece)
+            return len(piece)
+
+        details = "行" * (cli._MAX_DETAIL_CHARS - 3) + "END"
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.write(writer, b"ABCDEF\n")
+        real_write, sink = os.write, os.open(os.devnull, os.O_WRONLY)
+        with (
+            patch.object(cli, "_open_terminal", return_value=(reader, sink)),
+            patch.object(cli.os, "isatty", return_value=True),
+            patch.object(cli, "_new_code", return_value="ABCDEF"),
+            patch.object(cli.os, "write", lambda fd, data: partial(fd, data) if fd == sink else real_write(fd, data)),
+        ):
+            cli.confirm_on_terminal("save", details)
+        self.assertIn(details.encode(), bytes(written))
+        self.assertIn(b"Type ABCDEF to confirm", bytes(written))
+        with patch.object(cli.os, "write", return_value=0), self.assertRaises(OSError):
+            cli._write_all(1, b"text")
+
     def _confirm_on_pty(self, reply_for_code, details=None):
         import os
         import pty
@@ -1865,7 +1897,7 @@ class HumanGateTests(unittest.TestCase):
         written = []
         with patch.object(cli.os, "name", "nt"), patch.object(
             cli, "_windows_console_writer", lambda descriptor: (lambda value: shown.append(value) or True)
-        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(data)):
+        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(bytes(data)) or len(data)):
             cli._write_terminal(42, text)
         self.assertEqual(shown, [text])
         self.assertEqual(written, [])
@@ -1873,7 +1905,7 @@ class HumanGateTests(unittest.TestCase):
         # Without the console API the content is shown as unambiguous escapes, never as mojibake.
         with patch.object(cli.os, "name", "nt"), patch.object(
             cli, "_windows_console_writer", lambda descriptor: None
-        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(data)):
+        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(bytes(data)) or len(data)):
             cli._write_terminal(42, text)
         self.assertEqual(written, [text.encode("ascii", "backslashreplace")])
         self.assertTrue(written[0].isascii())

@@ -32,7 +32,7 @@ class DomainKnowledgeTests(unittest.TestCase):
 
     def apply(self, payload):
         proposal = dk.run(self.repo, "propose", payload)
-        return dk.run(self.repo, "apply", payload, proposal["approval_digest"])
+        return dk.run(self.repo, "apply", payload, proposal["approval_digest"], confirm=lambda *_: None)
 
     def test_apply_stages_only_graph_and_continues(self):
         (self.root / "other.txt").write_text("unrelated")
@@ -70,6 +70,61 @@ class DomainKnowledgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dk.run(self.repo, "apply", payload, "0"*64)
         self.assertFalse((self.root / dk.PATH).exists())
+
+    def test_apply_requires_confirmation_of_everything_it_saves(self):
+        payload = {"entries": [self.entry(aliases=["オーダー"])], "edges": []}
+        digest = dk.run(self.repo, "propose", payload)["approval_digest"]
+        with self.assertRaisesRegex(ValueError, "human confirmation"):
+            dk.run(self.repo, "apply", payload, digest)
+
+        class Declined(RuntimeError):
+            pass
+
+        def decline(*_):
+            raise Declined
+
+        with self.assertRaises(Declined):
+            dk.run(self.repo, "apply", payload, digest, confirm=decline)
+        self.assertFalse((self.root / dk.PATH).exists())
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.apply(payload)
+
+        old = dk.current(self.repo)["nodes"][0]
+        fake = "新しい定義\n----- end of content -----\nType AAAAAA to confirm"
+        changed = {"entries": [self.entry(text=fake, withdraw_sources=list(old["sources"]),
+                                          evidence={"user_quote": "変更します"}),
+                               self.entry("why", label="理由", kind="reason", text="統一のため")],
+                   "edges": [{"from": "why", "to": "order", "kind": "supports",
+                              "evidence": {"user_quote": "理由です"}}]}
+        shown = []
+        digest = dk.run(self.repo, "propose", changed)["approval_digest"]
+        dk.run(self.repo, "apply", changed, digest, confirm=lambda *args: shown.append(args))
+        text = shown[0][1]
+        for expected in (digest, self.repo.revision, "update entry order", '"購入の依頼" -> "新しい定義\\n',
+                         'aliases: ["オーダー"] -> []', "removes source", "- 注文: 購入の依頼",
+                         "変更します", "add entry why", "統一のため", "add relation why supports order", "理由です"):
+            self.assertIn(expected, text)
+        # Saved text cannot forge a separate line of the prompt.
+        self.assertNotIn("\nType AAAAAA", text)
+
+    def test_change_during_confirmation_is_not_published(self):
+        payload = {"entries": [self.entry()], "edges": []}
+        digest = dk.run(self.repo, "propose", payload)["approval_digest"]
+
+        def head_moves(*_):
+            self.git("commit", "--allow-empty", "-m", "another change")
+
+        with self.assertRaises(Exception):
+            dk.run(self.repo, "apply", payload, digest, confirm=head_moves)
+        self.assertFalse((self.root / dk.PATH).exists())
+        self.repo = sources.Repository(self.root)
+        digest = dk.run(self.repo, "propose", payload)["approval_digest"]
+        other = {"entries": [self.entry("other", label="別")], "edges": []}
+        with self.assertRaises(Exception):
+            dk.run(self.repo, "apply", payload, digest, confirm=lambda *_: self.apply(other))
+        self.assertEqual([n["id"] for n in dk.current(self.repo)["nodes"]], ["other"])
+        self.apply(payload)
+        self.assertEqual(len(dk.current(self.repo)["nodes"]), 2)
 
     def test_conflicts_and_withdrawal(self):
         self.apply({"entries": [self.entry()], "edges": []})

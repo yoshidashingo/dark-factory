@@ -69,9 +69,12 @@ the same request and questions on each call.
 Add `"answers":[{"question_id":"rounding","answer":"明細ごと"}]` after the
 human answers. Return the next question and wait again. When a response
 includes `knowledge_proposal`, present its contents for review. The response's
-`knowledge_review.approval_digest` identifies the proposal. Only after explicit
-human approval, pass the exact proposal to `domain apply --repo <repo>
---approve <digest>` on stdin. A changed proposal requires a fresh review.
+`knowledge_review.approval_digest` identifies the proposal. Save the exact
+proposal to a local file, then ask the person who approved it to run `domain apply
+--repo <repo> --approve <digest>` with that file on stdin, in their own
+interactive terminal. The command shows the content and a one-time code there.
+Never run it for them, drive a pseudo-terminal or ask for the code. A changed
+proposal requires a fresh review.
 The graph is the record. Do not create ADR or other documentation files.
 Continue with the same request and answers. A matching active decision may
 resolve a question, but does not authorize execution.

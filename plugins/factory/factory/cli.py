@@ -263,7 +263,7 @@ _TTY_PATH = "/dev/tty"
 
 _WINDOWS_CONSOLE_INPUT = "CONIN$"
 _WINDOWS_CONSOLE_OUTPUT = "CONOUT$"
-_MAX_DETAIL_CHARS = 9_000
+_MAX_DETAIL_CHARS = 60_000
 
 HumanConfirmer = Callable[[str, "str | None"], None]
 
@@ -290,7 +290,7 @@ def _terminal_safe(text: str) -> str:
     """Neutralize control characters so shown content cannot rewrite the prompt."""
     return "".join(
         character if character in "\n\t" or (character.isprintable()) else "?"
-        for character in text[:_MAX_DETAIL_CHARS]
+        for character in text
     )
 
 
@@ -367,9 +367,19 @@ def _write_terminal(descriptor: int, text: str) -> None:
         writer = _windows_console_writer(descriptor)
         if writer is not None and writer(text):
             return
-        os.write(descriptor, text.encode("ascii", "backslashreplace"))
+        _write_all(descriptor, text.encode("ascii", "backslashreplace"))
         return
-    os.write(descriptor, text.encode("utf-8", "replace"))
+    _write_all(descriptor, text.encode("utf-8", "replace"))
+
+
+def _write_all(descriptor: int, data: bytes) -> None:
+    """A terminal may accept only part of a long write; show all of it or fail."""
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("terminal did not accept the prompt")
+        view = view[written:]
 
 
 def confirm_on_terminal(action: str, details: str | None = None) -> None:
@@ -383,6 +393,9 @@ def confirm_on_terminal(action: str, details: str | None = None) -> None:
 
     if not isinstance(action, str) or not action or len(action) > 200:
         raise HumanConfirmationError("Human confirmation action is invalid")
+    if details is not None and len(details) > _MAX_DETAIL_CHARS:
+        # Never ask a person to confirm content that the prompt would cut off.
+        raise HumanConfirmationError("Content is too long to confirm at once; split it and retry")
     try:
         reader, writer = _open_terminal()
     except OSError as exc:
@@ -3664,8 +3677,13 @@ def _dispatch(
         if args.command == "domain":
             payload = {} if args.domain_action == "show" else _domain_payload()
             repo = Repository(args.repo)
-            handler = issue_refine if args.domain_action in ("grill", "split") else domain_knowledge
-            result = handler.run(repo, args.domain_action, payload, getattr(args, "approve", None))
+            if args.domain_action in ("grill", "split"):
+                result = issue_refine.run(repo, args.domain_action, payload)
+            else:
+                result = domain_knowledge.run(
+                    repo, args.domain_action, payload, getattr(args, "approve", None),
+                    confirm=confirm_human if args.domain_action == "apply" else None,
+                )
             _emit(result)
             return 0
         if args.command == "assets" and args.assets_command == "show":
@@ -4224,6 +4242,16 @@ def _dispatch(
         )
         return 1
     except Exception as exc:
+        if args.command == "domain" and isinstance(exc, HumanConfirmationError):
+            _emit({
+                "error": "human_confirmation_required",
+                "message": (
+                    f"{exc}. Nothing was saved. The person who reviewed the proposal must run the same domain "
+                    "apply command in their own interactive terminal and type the code shown there."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
         if args.command == "domain":
             _emit({
                 "error": "domain_operation_failed",

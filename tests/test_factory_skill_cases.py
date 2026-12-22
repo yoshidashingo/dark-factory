@@ -84,12 +84,14 @@ class FactorySkillCasesTests(unittest.TestCase):
             "issue-refine": (
                 "Do not fetch an issue or send data externally without the user's authorization",
                 "Wait for the human's answer",
-                "Only after explicit human approval, pass the exact proposal to `domain apply",
+                "ask the person who approved it to run `domain apply",
+                "Never run it for them",
                 "Do not create issues or start Factory runs automatically",
             ),
             "knowledge-update": (
                 "An assistant suggestion, unresolved question, or inferred agreement is not a user decision",
                 "Obtain explicit approval of that digest",
+                "Never run apply for the user",
                 "It does not commit, push or publish",
             ),
         }
