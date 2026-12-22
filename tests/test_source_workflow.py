@@ -757,6 +757,37 @@ class GraphPublicationPathTests(unittest.TestCase):
         finally:
             knowledge._release_publication_turn(turn)
 
+    def test_publication_waits_for_the_queue_and_for_another_process(self):
+        import fcntl
+        import os
+        import time
+
+        real_turn, real_clock = knowledge._publication_turn, time.monotonic
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def publish():
+            return knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+
+        held = real_turn(fd, real_clock() + 5)
+        try:
+            with patch.object(
+                knowledge, "_publication_turn", side_effect=lambda root, _deadline: real_turn(root, real_clock() + 0.1)
+            ), self.assertRaisesRegex(knowledge.GraphPublicationError, "Another publisher"):
+                publish()
+        finally:
+            knowledge._release_publication_turn(held)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch.object(knowledge.time, "monotonic", side_effect=lambda: real_clock() * 50), self.assertRaisesRegex(
+                knowledge.GraphPublicationError, "Another publisher"
+            ):
+                publish()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertFalse((self.fixture.root / ".git/index.lock").exists())
+        publish()
+
     def test_publication_turn_fifo_timeout_cleanup_and_distinct_roots(self):
         import os
         import threading

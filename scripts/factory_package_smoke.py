@@ -545,6 +545,8 @@ def _walk_json(value: Any):
 
 
 def _factory_plugin_record(listing: Any) -> dict[str, Any] | None:
+    """Return the only Factory record; with several, none of them says what is loaded."""
+    records = []
     for value in _walk_json(listing):
         plugin_id = value.get("pluginId") or value.get("id")
         name = value.get("name")
@@ -552,19 +554,16 @@ def _factory_plugin_record(listing: Any) -> dict[str, Any] | None:
         if plugin_id == "factory@dark-factory" or (
             name == "factory" and marketplace == "dark-factory"
         ):
-            return value
-    return None
+            records.append(value)
+    if len(records) > 1:
+        raise SmokeError(f"The native CLI lists {len(records)} Factory plugin records; expected one")
+    return records[0] if records else None
 
 
 def _plugin_enabled(listing: Any) -> bool | None:
     record = _factory_plugin_record(listing)
-    if record is None:
-        return None
-    for key in ("enabled", "isEnabled", "is_enabled", "active"):
-        enabled = record.get(key)
-        if isinstance(enabled, bool):
-            return enabled
-    return None
+    enabled = None if record is None else record.get("enabled")
+    return enabled if isinstance(enabled, bool) else None
 
 
 def _require_enabled(cli: str, listing: Any, output: str) -> bool:
@@ -802,14 +801,14 @@ def _payload_matches(package: dict[str, Any], versions: Path) -> bool:
     return True
 
 
-def _upgrade_record(before: dict[str, Any], listing: Any, loaded: Path) -> dict[str, Any]:
-    """Fail if the CLI still lists the old release after the update."""
-    versions = {
-        value["version"] for value in _walk_json(listing)
-        if _factory_plugin_record(value) is value and isinstance(value.get("version"), str)
+def _plugin_members(package: dict[str, Any]) -> set[tuple[str, str, Any]]:
+    return {
+        (member["path"], member["sha256"], member["mode"])
+        for member in package["members"] if member["path"].startswith("plugins/factory/")
     }
-    if versions != {VERSION}:
-        raise SmokeError("Native CLI still lists the previous Factory version after the update")
+
+
+def _upgrade_record(before: dict[str, Any], loaded: Path) -> dict[str, Any]:
     old_path = Path(before["loaded_path"])
     return {
         "from": before,
@@ -870,7 +869,7 @@ def _install_codex(
         "cli_visible_skills": cli_visible,
         "skill_visibility_evidence": "Codex CLI list confirms the plugin is installed and enabled; its reported installedPath contains the configured SKILL.md files.",
         **runner,
-        **({"upgrade": _upgrade_record(before, listing, loaded)} if before else {}),
+        **({"upgrade": _upgrade_record(before, loaded)} if before else {}),
     }
 
 
@@ -914,6 +913,7 @@ def _install_claude(
         add_plugin = _run(
             [binary, "plugin", "update", "factory@dark-factory", "--scope", "user"], env, workdir
         )
+        before["update_command_output"] = add_plugin.stdout.strip()[-2000:].replace(str(home.parent), "<temporary>")
         before["update_command_replaced_files"] = _payload_matches(package, Path(before["loaded_path"]).parent)
         if previous["version"] == package["version"]:
             # The CLI compares version numbers only, so this update keeps the old files.
@@ -951,7 +951,7 @@ def _install_claude(
         "skills": sorted(path.parent.name for path in loaded.glob("skills/*/SKILL.md")),
         "cli_visible_skills": visible,
         **runner,
-        **({"upgrade": _upgrade_record(before, listing, loaded)} if before else {}),
+        **({"upgrade": _upgrade_record(before, loaded)} if before else {}),
     }
 
 
@@ -995,6 +995,8 @@ def smoke(
             raise SmokeError("--upgrade-from needs an older release than --zip")
         if previous["zip_sha256"] == package["zip_sha256"]:
             raise SmokeError("--upgrade-from needs a build other than --zip")
+        if _plugin_members(previous) == _plugin_members(package):
+            raise SmokeError("--upgrade-from has the same plugin files as --zip, so an update would prove nothing")
     report["environment"] = _environment()
     report["result"] = "static-validation-passed"
     if static_only:

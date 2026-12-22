@@ -203,10 +203,17 @@ elif args[1] == "list":
     if bug == "no enabled state":
         row.pop("enabled")
     if bug == "enabled is text":
-        row["enabled"] = "true"
+        row.update(enabled="true", isEnabled=True)
+    if bug == "enabled is null":
+        row.update(enabled=None, active=True)
+    if bug == "no enabled state":
+        row["active"] = True
     if not codex:
-        row["readFromFolder"] = data["root"] + ("/other" if bug == "other folder" else "/plugins/factory")
-    rows = [row, {**row, "version": "0.14.11"}] if bug == "old version still listed" else [row]
+        row["readFromFolder"] = {"other folder": data["root"] + "/other", "outside folder": "/usr/lib"}.get(
+            bug, data["root"] + "/plugins/factory")
+    rows = [{"id": "other@dark-factory", "version": "1.0", "enabled": True}, row]
+    if bug == "two records":
+        rows.append({**row, "scope": "project", "enabled": False})
     print(json.dumps(rows))
 elif args[1] == "details":
     print(" ".join(p.parent.name for p in Path(data["path"]).glob("skills/*/SKILL.md")))
@@ -260,6 +267,9 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 self.assertEqual((before["version"], before["enabled"]), ("0.14.11", True))
                 self.assertNotEqual(before["loaded_path"], install["loaded_path"])
                 self.assertTrue(install["upgrade"]["previous_copy_remains"])
+                if target == "claude-code":
+                    self.assertTrue(before["update_command_replaced_files"])
+                    self.assertIn("installedPath", before["update_command_output"])
                 self.assertEqual(install["skills"], sorted(package_factory.SKILLS))
                 self.assertEqual(install["fallback"], "not_exercised")
                 self.assertTrue(report["environment"]["system"])
@@ -268,16 +278,16 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         for target in package_factory.TARGETS:
             bugs = [("not updated", "version"), ("old files stay", "inventory differs"), ("disabled", "is not enabled"),
                     ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state"),
-                    ("old version still listed", "still lists the previous")]
+                    ("enabled is null", "no enabled state"), ("two records", "2 Factory plugin records")]
             if target == "claude-code":
-                bugs.append(("other folder", "cannot be verified"))
+                bugs += [("other folder", "cannot be verified"), ("outside folder", "outside the temporary profile")]
             for bug, message in bugs:
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
                     self.upgrade(target, bug)
 
     def test_new_installation_needs_an_explicit_enabled_state(self):
         for target in package_factory.TARGETS:
-            for bug in ("no enabled state", "enabled is text"):
+            for bug in ("no enabled state", "enabled is text", "enabled is null"):
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(
                     smoke_module.SmokeError, "no enabled state in the CLI response"
                 ):
@@ -294,6 +304,25 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 self.assertFalse(report["upgrade"]["from"]["update_command_replaced_files"])
         with self.assertRaisesRegex(smoke_module.SmokeError, "found 0"):
             self.upgrade("codex", "not updated", old_version=package_factory.VERSION)
+        # One file differs, or none does: neither may pass as an update when nothing was replaced.
+        cli = self.root / "cli"
+        for target in package_factory.TARGETS:
+            for bug, note, message in (("not updated", b"x = 1\n", "bytes|inventory"), ("", None, "same plugin files")):
+                cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
+                launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+                changed = {"plugins/factory/factory/risk.py": note} if note else {}
+                new = write_test_zip(self.root / "one-new.zip", target=target, member_overrides=launcher)
+                old = write_test_zip(self.root / "one-old.zip", target=target,
+                                     member_overrides={**launcher, **changed, "README.md": b"older\n"})
+                # Keep the stand-in from reinstalling, as a CLI with a stale cache would.
+                if target == "claude-code":
+                    cli.write_text(cli.read_text().replace('data.pop("path")', "pass").replace(
+                        'shutil.rmtree(data["path"])', "pass"), encoding="utf-8")
+                with self.subTest(target=target, message=message), self.assertRaisesRegex(
+                    smoke_module.SmokeError, message
+                ):
+                    smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli), upgrade_from=old)
+        self.upgrade("codex")  # writes new.zip and old.zip again
         with self.assertRaisesRegex(smoke_module.SmokeError, "build other than"):
             smoke_module.smoke(self.root / "new.zip", target="codex", upgrade_from=self.root / "new.zip")
         with self.assertRaisesRegex(smoke_module.SmokeError, "older release"):
