@@ -21,6 +21,8 @@ cat /private/clarification-answer.txt | python3 plugins/factory/bin/factory clar
   --repo /path/to/application --run RUN_ID --question QUESTION_ID
 ```
 
+`clarify answer`は人による回答であることの確認として、利用者自身の対話端末に一度限りのコードを表示し、その入力を求めます。端末がない実行（モデル駆動のクライアントからの実行など）は拒否し、回答を保存しません。エージェントは質問を提示し、このcommandを利用者に渡して実行してもらいます。
+
 回答は同じrun・質問に結び付けてローカルrun stateに保存されます。answer commandはmodelを呼ばず、回答を出力しません。`status`も質問文や回答文を表示しません。回答本文は最大2,000文字で、credentialと判断される文字列や制御文字を拒否します。機密情報やcredentialを回答に含めないでください。
 
 回答後は、新しいrunやIssueを作らず、元の開始範囲で同じrunを再開します。すでに明示したmodel-data consentを同じ範囲で使う場合は、確認を繰り返さず、実行時に必要な`--allow-model-data`を付けます。保存した回答と前回の要件候補は、再開したrequirements workerへ送られます。送信への同意がまだない場合は再開して送信せず、同意を確認します。

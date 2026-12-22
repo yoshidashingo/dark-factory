@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import secrets
 import shlex
 import sys
 from pathlib import Path
@@ -233,6 +235,180 @@ def _serve_ttl(value: str) -> int:
     if not 1 <= seconds <= 86_400:
         raise argparse.ArgumentTypeError("TTL must be from 1 through 86400 seconds")
     return seconds
+
+
+
+# --- Human gate -------------------------------------------------------------
+# Operator approvals, issue HOLD releases and clarification answers are the
+# human gates of the workflow. A model-driven client normally runs commands
+# without a controlling terminal, so it cannot satisfy this check by itself. A
+# person running the command in their own terminal sees a one-time code there
+# and types it back. This is a local procedural control, not authentication:
+# a process that deliberately allocates and drives a pseudo-terminal can still
+# answer the challenge, which is outside the supported workflow.
+
+# Unambiguous uppercase characters (no 0/O, 1/I/L).
+_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+_CODE_LENGTH = 6
+_MAX_REPLY_BYTES = 64
+_TTY_PATH = "/dev/tty"
+
+_WINDOWS_CONSOLE_INPUT = "CONIN$"
+_WINDOWS_CONSOLE_OUTPUT = "CONOUT$"
+_MAX_DETAIL_CHARS = 9_000
+
+HumanConfirmer = Callable[[str, "str | None"], None]
+
+
+class HumanConfirmationError(RuntimeError):
+    """Raised when an operation that needs a person could not be confirmed."""
+
+
+def _new_code() -> str:
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+
+
+def _read_line(descriptor: int) -> bytes:
+    received = bytearray()
+    while len(received) <= _MAX_REPLY_BYTES:
+        chunk = os.read(descriptor, 1)
+        if not chunk or chunk in {b"\n", b"\r"}:
+            break
+        received.extend(chunk)
+    return bytes(received)
+
+
+def _terminal_safe(text: str) -> str:
+    """Neutralize control characters so shown content cannot rewrite the prompt."""
+    return "".join(
+        character if character in "\n\t" or (character.isprintable()) else "?"
+        for character in text[:_MAX_DETAIL_CHARS]
+    )
+
+
+def _open_terminal() -> tuple[int, int]:
+    """Open the person's interactive terminal, never stdin/stdout."""
+    if os.name == "nt":
+        reader = os.open(_WINDOWS_CONSOLE_INPUT, os.O_RDONLY)
+        try:
+            writer = os.open(_WINDOWS_CONSOLE_OUTPUT, os.O_WRONLY)
+        except OSError:
+            os.close(reader)
+            raise
+        return reader, writer
+    descriptor = os.open(_TTY_PATH, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    return descriptor, descriptor
+
+
+_CONSOLE_CHUNK_UNITS = 4096
+
+
+def _write_utf16_units(write_units: Callable[[bytes, int], int], text: str) -> bool:
+    """Write ``text`` as UTF-16 code units, advancing by the units actually written.
+
+    ``write_units(buffer, count)`` writes up to ``count`` UTF-16-LE units from
+    ``buffer`` and returns how many it wrote (0 on failure).  Characters outside
+    the BMP take two units, so counting Python code points would truncate them.
+    """
+    data = text.encode("utf-16-le")
+    total = len(data) // 2
+    offset = 0
+    while offset < total:
+        count = min(_CONSOLE_CHUNK_UNITS, total - offset)
+        if count > 1 and offset + count < total:
+            last = int.from_bytes(data[2 * (offset + count - 1):2 * (offset + count)], "little")
+            if 0xD800 <= last <= 0xDBFF:
+                count -= 1  # never split a surrogate pair across calls
+        written = write_units(data[2 * offset:2 * (offset + count)], count)
+        if not isinstance(written, int) or written <= 0 or written > count:
+            return False
+        offset += written
+    return True
+
+
+def _windows_console_writer(descriptor: int) -> Callable[[str], bool] | None:
+    """Return a WriteConsoleW-based writer for a Windows console descriptor."""
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = msvcrt.get_osfhandle(descriptor)
+        write_console = ctypes.windll.kernel32.WriteConsoleW
+    except (ImportError, AttributeError, OSError):
+        return None
+
+    def write_units(buffer: bytes, count: int) -> int:
+        written = wintypes.DWORD()
+        raw = ctypes.create_string_buffer(buffer, len(buffer))
+        if not write_console(handle, raw, count, ctypes.byref(written), None):
+            return 0
+        return int(written.value)
+
+    return lambda text: _write_utf16_units(write_units, text)
+
+
+def _write_terminal(descriptor: int, text: str) -> None:
+    """Write prompt text so the person sees exactly what is being confirmed.
+
+    On Windows a byte write uses the console output code page, which can garble
+    non-ASCII answers or rollback plans.  Use the console's Unicode API there,
+    and if it is unavailable show non-ASCII characters as escapes instead.
+    """
+    if os.name == "nt":
+        writer = _windows_console_writer(descriptor)
+        if writer is not None and writer(text):
+            return
+        os.write(descriptor, text.encode("ascii", "backslashreplace"))
+        return
+    os.write(descriptor, text.encode("utf-8", "replace"))
+
+
+def confirm_on_terminal(action: str, details: str | None = None) -> None:
+    """Show the action and its exact content on the terminal and require a one-time code.
+
+    Standard input and output are not used, so piped answers or rollback plans
+    remain separate from the confirmation and the code never reaches the
+    command's JSON output. ``details`` is the exact content that will be saved
+    or approved, so the person confirms what they have seen.
+    """
+
+    if not isinstance(action, str) or not action or len(action) > 200:
+        raise HumanConfirmationError("Human confirmation action is invalid")
+    try:
+        reader, writer = _open_terminal()
+    except OSError as exc:
+        raise HumanConfirmationError(
+            "This operation must be run by a person in an interactive terminal"
+        ) from exc
+    try:
+        if not os.isatty(reader) or not os.isatty(writer):
+            raise HumanConfirmationError(
+                "This operation must be run by a person in an interactive terminal"
+            )
+        code = _new_code()
+        prompt = f"\nFactory human confirmation: {_terminal_safe(action)}\n"
+        if details is not None:
+            prompt += "----- content to confirm -----\n" + _terminal_safe(details)
+            prompt += "\n----- end of content -----\n"
+        prompt += f"Type {code} to confirm, or press Enter to cancel: "
+        _write_terminal(writer, prompt)
+        reply = _read_line(reader)
+        os.write(writer, b"\n")
+    except HumanConfirmationError:
+        raise
+    except OSError as exc:
+        raise HumanConfirmationError("Human confirmation could not be read") from exc
+    finally:
+        os.close(reader)
+        if writer != reader:
+            os.close(writer)
+    try:
+        typed = reply.decode("utf-8", "strict").strip()
+    except UnicodeDecodeError as exc:
+        raise HumanConfirmationError("Human confirmation was not confirmed") from exc
+    if not secrets.compare_digest(typed.upper().encode("utf-8"), code.encode("ascii")):
+        raise HumanConfirmationError("Human confirmation was not confirmed")
 
 
 def _rollback_plan_input(value: str) -> str:
@@ -3172,7 +3348,8 @@ def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
     if reason == "change_risk_approval_required":
         safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
         return (
-            "Only after the user explicitly authorizes rollback approval, pass a concrete rollback plan on stdin: "
+            "Rollback approval is a human gate: the user runs this in their own interactive terminal and types "
+            "the confirmation code shown there; an agent cannot approve it. Pass a concrete rollback plan on stdin: "
             "cat <rollback-plan-file> | factory approval approve --repo <PATH> --run "
             f"{safe_run_id} --stage implement --rollback-plan -"
         )
@@ -3555,7 +3732,12 @@ def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
     return result
 
 
-def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
+def _dispatch(
+    args: argparse.Namespace,
+    factory_factory: Callable[..., Any] | None,
+    human_confirmer: HumanConfirmer | None = None,
+) -> int:
+    confirm_human = human_confirmer or confirm_on_terminal
     run_id: str | None = getattr(args, "run", None)
     current_stage: str | None = args.phase if args.command == "stage" else None
     run_initialized = False
@@ -3605,6 +3787,9 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                 ):
                     raise ValueError("Question ID is stale, already answered, or belongs to another run")
                 answer = _read_clarification_answer(sys.stdin)
+                confirm_human(
+                    f"answer clarification {args.question} for run {run_id}", answer
+                )
                 result = store.record_clarification_answer(
                     run_id,
                     args.question,
@@ -3710,6 +3895,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             state = Store(repo.state_dir).load(run_id)
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
+            confirm_human(
+                f"release issue HOLD {args.decision_id} for run {run_id}",
+                f"actor: {args.actor}\nbasis: {args.basis}",
+            )
             release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
                 run_id,
                 state["issue_sha256"],
@@ -3978,6 +4167,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     _rollback_plan_input(args.rollback_plan)
                     if args.rollback_plan is not None
                     else None
+                )
+                confirm_human(
+                    f"approve stage {args.stage} for run {run_id}",
+                    None if rollback_plan is None else f"rollback plan:\n{rollback_plan}",
                 )
                 if rollback_plan is None:
                     result = factory.approve_stage(run_id, args.stage)

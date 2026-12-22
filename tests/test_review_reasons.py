@@ -37,6 +37,27 @@ _ISSUE = {
 _IMAGE = "sha256:defc416e30ac8d460653bf04736f88ec608448d463a9bd1f75a1ecc1ee091b8c"
 
 
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
+
 class FixedReviewAgent:
     def __init__(self, verdict: str, reason_code: str, feedback_ids: list[str] | None = None):
         self.verdict = verdict
@@ -62,6 +83,8 @@ class FixedReviewAgent:
         }
         if "repair_findings" in schema.get("properties", {}):
             response["repair_findings"] = []
+        if "prior_block_resolution" in schema.get("properties", {}):
+            response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
         return (
             response,
             {"session_id": f"review-{stage}-{self.sequence}"},
@@ -187,6 +210,8 @@ class SpecRepairAgent:
             }
             if "repair_findings" in schema.get("properties", {}):
                 response["repair_findings"] = []
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
             return (
                 response,
                 {"session_id": f"spec-reviewer-{len(self.calls)}"},
@@ -303,6 +328,8 @@ class StructuredSpecRepairFlowAgent:
                     if verdict == "BLOCK"
                     else []
                 )
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
             return response, {"session_id": session_id}
 
         raise AssertionError(f"unexpected role: {role}")
@@ -1879,6 +1906,8 @@ class ReviewReasonContractTests(unittest.TestCase):
                     }
                     if "repair_findings" in schema.get("properties", {}):
                         response["repair_findings"] = []
+                    if "prior_block_resolution" in schema.get("properties", {}):
+                        response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
                     return response, {"session_id": "legacy-format-reviewer"}
                 return super().respond(stage, role, instructions, data, schema)
 
