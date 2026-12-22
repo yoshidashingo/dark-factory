@@ -8,6 +8,8 @@ import unicodedata
 
 from . import domain_knowledge, sources
 
+_DEPENDS_RE = re.compile(r"\s*\[depends:\s*[0-9, ]+\][。.!！]?$", re.I)
+
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
@@ -144,7 +146,7 @@ def _questions(payload, graph, request):
         previous = [ident]
     if len(clauses) > 1 and not any(_acceptance_question(q) for q in raw):
         for clause in clauses:
-            clean = re.sub(r"\s*\[depends:\s*[0-9, ]+\][。.!！]?$", "", clause, flags=re.I).strip()
+            clean = _DEPENDS_RE.sub("", clause).strip()
             if any(clean in line or line in clean for line in acceptance_lines):
                 continue
             ident = "acceptance-" + _digest(clean)[:12]
@@ -279,10 +281,14 @@ def _plan(raw):
         raise ValueError("Plan must have one to sixteen changes")
     by_id = {}
     for item in raw:
-        if not isinstance(item, dict) or set(item) != {
+        if not isinstance(item, dict) or set(item) - {"covers"} != {
             "id", "title", "goal", "acceptance", "checks", "out_of_scope", "depends_on"
         }:
             raise ValueError("Invalid change plan fields")
+        covers = item.get("covers", [])
+        if (not isinstance(covers, list) or any(not isinstance(c, str) for c in covers)
+                or len(set(covers)) != len(covers)):
+            raise ValueError("Invalid requirement coverage")
         ident = item["id"]
         if not isinstance(ident, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", ident) or ident in by_id:
             raise ValueError("Invalid or duplicate change ID")
@@ -338,10 +344,16 @@ def _repository_evidence(repo, request):
 
 
 def _clauses(request):
+    return _scan(request)[:4]
+
+
+def _scan(request):
+    """Return clauses, exclusions, acceptance, background, unrecognized work and fallback use."""
     body = request["body"]
     # Fenced code is excluded from task inference. Its contents are never executed.
     body = re.sub(r"(?ms)^\s*```.*?^\s*```[^\n]*", "", body)
     lines, exclusions, acceptance, background = [], [], [], []
+    unrecognized = []
     section = "work"
     for line in body.splitlines():
         heading = re.match(r"^\s*#{1,6}\s*(.+)", line)
@@ -356,9 +368,12 @@ def _clauses(request):
             else:
                 section = "work"
             continue
+        raw_line = line
         line = re.sub(r"^\s*(?:[-*+]\s+|[0-9]+[.)、]\s*)", "", line).strip()
         if not line:
             continue
+        # A list item with no recognized action still names requested work.
+        listed = line != raw_line.strip()
         if section == "exclude":
             exclusions.append(line)
             continue
@@ -374,21 +389,91 @@ def _clauses(request):
         for sentence in sentences:
             if sentence.endswith(("?", "？", "ですか。")):
                 continue
-            action = re.sub(r"\s*\[depends:\s*[0-9, ]+\][。.!！]?$", "", sentence, flags=re.I)
+            action = _DEPENDS_RE.sub("", sentence)
             if re.search(r"(?:する|します|できる|を追加|を変更|を修正|を表示|を取得|を保存|を検証|を削除)[。.!！]?$|^(?:add|fix|remove|show|read|validate|support|implement|prevent|enable|disable|store|return|expose)\b", action, re.I):
                 lines.append(sentence)
             else:
                 background.append(sentence)
+                unrecognized.append((sentence, listed))
     if len(lines) > 16:
         raise ValueError("Too many candidate tasks; narrow the request")
-    if not lines:
-        fallback = request["title"] or " ".join(background)
-        lines = [fallback] if fallback else []
+    fallback = not lines
+    if fallback:
+        text = request["title"] or " ".join(background)
+        lines = [text] if text else []
         background = []
-    return list(dict.fromkeys(lines)), exclusions, acceptance, background
+    return list(dict.fromkeys(lines)), exclusions, acceptance, background, unrecognized, fallback
 
 
-def _split(request, decisions, evidence, graph, plan=None, questions_for_split=()):
+def _requirements(request):
+    """Identify what the request asks for so that a split can be compared to it.
+
+    ``change`` items are recognized actions and list items of a work section.
+    ``acceptance`` items are its stated conditions. ``unclassified`` sentences
+    may be context or a change the recognizer missed, so they are reported
+    rather than assumed to be either. IDs depend only on kind and text, so they
+    survive reordering. One sentence naming several changes is one item.
+    """
+    clauses, _, acceptance, _, unrecognized, fallback = _scan(request)
+    listed = [text for text, is_listed in unrecognized if is_listed]
+    found = {}
+
+    def add(kind, text):
+        ident = "req-" + _digest([kind, text])[:12]
+        found.setdefault(ident, {"id": ident, "kind": kind, "text": text})
+
+    # A fallback title or joined text only stands in for items that are absent.
+    if not (fallback and listed):
+        for clause in clauses:
+            add("change", _DEPENDS_RE.sub("", clause).strip())
+    for text in listed:
+        add("change", text)
+    for text, is_listed in unrecognized:
+        if not is_listed and not any(text in clause for clause in clauses):
+            add("unclassified", text)
+    for text in acceptance:
+        add("acceptance", text)
+    if len(found) > 64:
+        raise ValueError("Too many request items; narrow the request")
+    return list(found.values())
+
+
+def _coverage(requirements, mapping, exclusions, declared):
+    """Compare the request items with the drafts; never infer a missing link."""
+    known = {r["id"] for r in requirements}
+    if not isinstance(exclusions, list) or len(exclusions) > len(requirements):
+        raise ValueError("Invalid requirement exclusions")
+    reasons = {}
+    for item in exclusions:
+        if (not isinstance(item, dict) or set(item) != {"requirement", "reason"}
+                or not isinstance(item["requirement"], str) or item["requirement"] in reasons):
+            raise ValueError("Invalid requirement exclusions")
+        reasons[item["requirement"]] = _text(item["reason"], 1000)
+    covered = {ident for covers in mapping.values() for ident in covers}
+    if (covered | set(reasons)) - known:
+        raise ValueError("Unknown requirement ID")
+    if covered & set(reasons):
+        raise ValueError("A requirement cannot be both covered and excluded")
+    items = []
+    for r in requirements:
+        item = dict(r, covered_by=[i for i, covers in mapping.items() if r["id"] in covers])
+        if r["id"] in reasons:
+            item["excluded_reason"] = reasons[r["id"]]
+        items.append(item)
+    open_items = [i for i in items if not i["covered_by"] and "excluded_reason" not in i]
+    open_changes = [i for i in open_items if i["kind"] == "change"]
+    # A plan without any declared link cannot omit part of a one-change request,
+    # but nothing confirms the link either.
+    single = not declared and sum(i["kind"] == "change" for i in items) == 1
+    # "mapped" reports declared links only. It does not prove that a draft
+    # implements the item, which stays a human review decision.
+    status = ("mapped" if not open_items else
+              "incomplete" if open_changes and not single else "unconfirmed")
+    return {"status": status, "requirements": items,
+            "unmapped": [i["id"] for i in open_items]}
+
+
+def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(), requirements=()):
     nodes = {n["id"]: n for n in graph.get("nodes", [])}
     knowledge = []
     for ident in evidence:
@@ -447,8 +532,14 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
                             "goal": clause + ("\n背景 " + " ".join(background) if background else "")
                             + ("\n目的・範囲 " + " / ".join(context) if context else ""),
                             "acceptance": checks, "checks": [],
-                            "out_of_scope": exclusions, "depends_on": deps})
+                            "out_of_scope": exclusions, "depends_on": deps,
+                            # Background text is copied into every draft, so
+                            # it does not count as covering a requested item.
+                            "covers": [r["id"] for r in requirements
+                                       if (r["text"] in checks if r["kind"] == "acceptance"
+                                           else r["text"] in clause)]})
     refs = ([request["url"]] if request["url"] else []) + evidence
+    texts = {r["id"]: r["text"] for r in requirements}
     tasks = []
     for change in changes:
         def bullets(values, fallback):
@@ -465,16 +556,21 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
             ("未決事項", "- 提案の範囲と根拠の適用をレビューする。具体的な検証入力が未確定なら実装前に確認する。"),
             ("依存", ", ".join(change["depends_on"]) or "なし"),
         ]
+        covers = change.get("covers", [])
+        if any(c not in texts for c in covers):
+            raise ValueError("Unknown requirement ID")
+        sections.insert(1, ("元要求との対応", bullets([f"{c}: {texts[c]}" for c in covers],
+                                                "対応する元要求が未指定。確認が必要。")))
         body = "\n\n".join(f"## {heading}\n{text}" for heading, text in sections)
         tasks.append({"id": change["id"], "title": change["title"], "body": body,
-                      "depends_on": change["depends_on"], "source_refs": refs})
+                      "depends_on": change["depends_on"], "source_refs": refs, "covers": covers})
     return tasks
 
 
 def run(repo, action, payload, approval=None):
     if approval is not None or action not in {"grill", "split"}:
         raise ValueError("Unsupported refinement action or approval")
-    if not isinstance(payload, dict) or set(payload) - {"request", "questions", "answers", "plan"}:
+    if not isinstance(payload, dict) or set(payload) - {"request", "questions", "answers", "plan", "exclusions"}:
         raise ValueError("Invalid refinement payload")
     request = _request(payload.get("request"))
     graph = domain_knowledge.current(repo)
@@ -491,14 +587,30 @@ def run(repo, action, payload, approval=None):
                 "stale": stale}
     result = _decisions(repo, payload, graph, request)
     result["repository_evidence"] = _repository_evidence(repo, request)
+    requirements = _requirements(request)
+    result["requirements"] = requirements
     if action == "split" and result["status"] == "ready":
-        result["issues"] = _split(request, result["decisions"], result["evidence"], graph,
-                                  payload.get("plan"), questions_for_split)
+        plan = payload.get("plan")
+        issues = _split(request, result["decisions"], result["evidence"], graph,
+                        plan, questions_for_split, requirements)
+        exclusions = payload.get("exclusions", [])
+        declared = plan is None or bool(exclusions) or any("covers" in item for item in plan)
+        coverage = _coverage(requirements, {i["id"]: i["covers"] for i in issues},
+                             exclusions, declared)
+        result["coverage"] = coverage
+        if coverage["status"] == "incomplete":
+            result["status"] = "blocked"
+            result["reason"] = ("子Issueとの対応を確認できない元要求があります。plan の covers で対応を示すか、"
+                                "exclusions に対象外とする理由を記録してください。")
+            return result
+        result["issues"] = issues
         for issue in result["issues"]:
             locations = [f"{s['path']}:{s['line']}@{s['revision']}" for s in result["repository_evidence"]]
             issue["source_refs"].extend(locations)
             if locations:
                 issue["body"] += "\n\n## リポジトリの照合候補\n" + "\n".join(f"- {s}" for s in locations)
         result["status"] = "proposed"
+        if coverage["status"] != "mapped":
+            result["coverage_notice"] = "対応が未確認の元要求があります。coverage.unmapped を確認してください。"
         result["handoff"] = "Review each draft and its dependencies before creating GitHub issues or binding an exact issue to Factory."
     return result

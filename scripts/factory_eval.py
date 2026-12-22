@@ -472,7 +472,7 @@ def _model_observations(document: Any, corpus: dict[str, Any]) -> list[dict[str,
         for expected_number, attempt in enumerate(attempts, start=1):
             if not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int:
                 raise EvaluationError("Invalid model observation attempt")
-            if attempt["verdict"] not in {"PASS", "BLOCK"}:
+            if attempt.get("verdict") not in ("PASS", "BLOCK"):
                 raise EvaluationError("Invalid model observation verdict")
             digest = attempt.get("artifact_digest")
             if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):

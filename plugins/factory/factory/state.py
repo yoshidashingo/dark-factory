@@ -193,6 +193,10 @@ class StateError(ValueError):
     """Raised when a run state is invalid or a stage gate is not satisfied."""
 
 
+class StageOwnershipLostError(StateError):
+    """Raised when an attempt no longer owns its stage; its result is discarded."""
+
+
 @dataclass
 class _StageRetry:
     """Per-call receipt for one persisted transient-failure retry."""
@@ -329,10 +333,15 @@ class _LeaseHeartbeat:
         while not self.stopped.wait(_STAGE_HEARTBEAT_SECONDS):
             try:
                 self.store._renew_attempt(self.run_id, self.stage, self.token)
-            except Exception:
-                # Finalization still checks the fencing token. A heartbeat failure
-                # cannot grant a second process ownership while the OS lock is held.
+            except StageOwnershipLostError:
+                # Another owner replaced the lease. Renewal can never succeed
+                # again, and finalization rejects this attempt's token.
                 return
+            except Exception:
+                # A transient failure (for example a busy database) must not end
+                # renewal for the rest of a long model call. Finalization still
+                # checks the fencing token, and the OS lock is still held.
+                continue
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         self.stopped.set()
@@ -3567,7 +3576,7 @@ class Store:
                     or record.get("status") != "running"
                     or lease.get("token") != token
                 ):
-                    raise StateError("Stage ownership lease was lost")
+                    raise StageOwnershipLostError("Stage ownership lease was lost")
                 lease["expires_at_ms"] = int(time.time() * 1_000) + _STAGE_LEASE_SECONDS * 1_000
                 self._write_state(db, state)
                 db.commit()
@@ -3689,7 +3698,7 @@ class Store:
             or history[-1].get("status") != "running"
             or history[-1].get("token_sha256") != token_digest
         ):
-            raise StateError("Stage ownership lease was lost")
+            raise StageOwnershipLostError("Stage ownership lease was lost")
         return record, history[-1], lease
 
     def _finalize_reviewed_attempt(

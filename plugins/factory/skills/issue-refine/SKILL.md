@@ -98,6 +98,17 @@ results, exclusions, dependencies and unresolved questions. Example stdin for
 }
 ```
 
+`grill` and `split` return `requirements`, the items found in the request, each
+with a stable `id`. Kinds are `change`, `acceptance` and `unclassified`. Add
+`"covers":["<requirement-id>"]` to each plan change that addresses an item. An
+item may appear in several changes. When the user decides to leave an item out,
+add `"exclusions":[{"requirement":"<requirement-id>","reason":"..."}]` beside
+the plan with the user's reason. Never invent an exclusion. If `split` returns
+`blocked` with `coverage.status` `incomplete`, show the `unmapped` items and
+ask how to handle them. `unconfirmed` means a link is still open and must be
+raised with the user. `mapped` records declared links only. One sentence that
+names several changes is a single item, so check compound sentences yourself.
+
 For multiple changes, use their IDs in `depends_on`. Include the same
 `questions` and `answers` if used during grilling. Review the returned
 `issues`, source references and open questions with the user. These are

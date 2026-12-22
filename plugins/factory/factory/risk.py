@@ -70,20 +70,41 @@ _STATIC_DATA_SUFFIXES = frozenset(
 _STATIC_METADATA_NAMES = frozenset(
     {".editorconfig", ".gitattributes", ".gitignore", ".gitmodules", ".coveragerc", "authors", "license", "makefile", "notice"}
 )
+# Bump whenever a rule change can raise the band of an already saved report.
+REPORT_SCHEMA_VERSION = 2
 _SENSITIVE_SIGNALS = {
     "payment_or_refund_signal": re.compile(
-        r"(?i)(?<![a-z0-9])(?:payments?|refunds?|billing|charges?|payouts?|"
-        r"settlement|ledger|invoices?|subscriptions?)(?![a-z0-9])|"
-        r"支払い|決済|返金|請求|課金|精算|台帳|振込|送金|売上|定期購入"
+        r"(?i)(?<![a-z0-9])(?:payments?|refund(?:s|ed|ing|able)?|billing|billable|"
+        r"charges?|chargebacks?|payouts?|settlement|ledger|invoices?|subscriptions?|"
+        r"credit[ _-]?cards?|paypal)(?![a-z0-9])|"
+        # ``stripe`` alone is also a visual pattern, so require an import form.
+        r"(?<![a-z0-9])(?:import|from)\s+stripe(?![a-z0-9])|['\"]stripe['\"]|"
+        r"支払|決済|返金|請求|課金|精算|台帳|振込|送金|売上|定期購入"
     ),
     "authentication_signal": re.compile(
-        r"(?i)(?<![a-z0-9])(?:auth(?:entication|orization)?|credentials?|sessions?|"
-        r"tokens?|identity|login|passwords?)(?![a-z0-9])|"
-        r"認証|認可|資格情報|セッション|トークン|本人確認|ログイン|パスワード|アクセス制御"
+        r"(?i)(?<![a-z0-9])(?:auth|authenticat(?:e|es|ed|ing|ion|or)|"
+        r"(?:un)?authori[sz](?:e|es|ed|er|ing|ation)|credentials?|sessions?|"
+        r"tokens?|identity|login|logout|sign[ _-]?in|passwords?|passwd|passphrases?|"
+        r"jwt|oauth2?|oidc|saml|csrf|rbac|acls?|is[ _]admin|"
+        # ``PermissionError`` handling is ordinary file I/O, not access control.
+        r"permissions?(?![ _-]?(?:error|denied))|"
+        r"access[ _]control|(?:api|secret|private)[ _-]?keys?|client[ _]secrets?)(?![a-z0-9])|"
+        r"認証|認可|資格情報|セッション|トークン|本人確認|ログイン|ログアウト|"
+        r"パスワード|暗証番号|アクセス制御|権限"
     ),
     "database_signal": re.compile(
-        r"(?i)(?<![a-z0-9])(?:database|db|sql|migration|schema|sqlite|postgres(?:ql)?|"
-        r"mysql|redis|orm)(?![a-z0-9])|"
+        r"(?i)(?<![a-z0-9])(?:databases?|db|sql|migrations?|migrate[ds]?|schemas?|sqlite|"
+        r"postgres(?:ql)?|mysql|mariadb|psycopg[0-9]?|mongo(?:db|ose)?|dynamodb|firestore|"
+        r"redis|orm|prisma|knex)(?![a-z0-9])|"
+        # SQL statements are data access even when no database word is nearby.
+        # Lowercase prose such as "delete from the list" must stay unmatched,
+        # so the short forms are case-sensitive and the rest need SQL syntax.
+        r"(?<![a-z0-9])(?-i:SELECT\s[^;]{0,300}?\sFROM|INSERT\s+INTO|DELETE\s+FROM)(?![a-z0-9])|"
+        r"(?<![a-z0-9])(?:select\s+\*\s+from|(?:create|alter|drop|truncate)\s+table|"
+        r"delete\s+from\s+[\w.\"`]{1,128}\s+where|"
+        r"update\s+[\w.\"`]{1,128}\s+set)(?![a-z0-9])|"
+        r"(?<![a-z0-9])insert\s+into\s+[\w.\"`]{1,128}\s*(?:\(|values(?![a-z0-9]))|"
+        r"(?<![a-z0-9])cursor\s*\.\s*execute(?:many|script)?\s*\(|"
         r"データベース|データ保存|DB移行|マイグレーション|スキーマ|永続化|SQL"
     ),
 }
@@ -394,7 +415,7 @@ def validate_change_risk(
         return False
     if (
         type(report.get("schema_version")) is not int
-        or report["schema_version"] != 1
+        or report["schema_version"] not in {1, REPORT_SCHEMA_VERSION}
         or report.get("band") not in _BANDS
         or report.get("base_revision") != base_revision
         or not isinstance(base_revision, str)
@@ -431,6 +452,12 @@ def validate_change_risk(
     if bool(report["omissions"]) != (report["band"] == "unknown"):
         return False
     if report["band"] == "low" and reasons != ["inert_document_only"]:
+        return False
+    # Version 1 reports predate the current sensitive-signal rules, so their
+    # "medium" may hide a change that is now high.  The saved report cannot be
+    # reclassified without its sources; require a fresh assessment instead.
+    # Its other bands already carry equal or stricter gates under both versions.
+    if report["schema_version"] == 1 and report["band"] == "medium":
         return False
     # Reports saved before verification-control edits were classified high (or
     # altered since) must not let such edits skip the high-risk approval path.
@@ -793,7 +820,7 @@ def assess_change_risk(
         band = "medium"
 
     report = {
-        "schema_version": 1,
+        "schema_version": REPORT_SCHEMA_VERSION,
         "band": band,
         "reasons": sorted(reasons),
         "base_revision": base_revision,

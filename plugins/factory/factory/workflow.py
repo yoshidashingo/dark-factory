@@ -4172,6 +4172,61 @@ class Factory:
         except Exception:
             pass
 
+    def _prior_requirement_findings(
+        self, run_id: str, state: dict[str, Any], artifact: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Tie each blocked requirement to its own attempt for the retry reviewer.
+
+        The obligation's bare IDs are ambiguous once a retry renumbers its
+        requirements. No blocked text is copied into the review request.
+        """
+        current = artifact.get("requirements")
+        current = [
+            item
+            for item in (current if isinstance(current, list) else [])
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and isinstance(item.get("text"), str)
+        ]
+        record = state.get("stages", {}).get("requirements")
+        history = record.get("history") if isinstance(record, dict) else None
+        result: list[dict[str, Any]] = []
+        for entry in history if isinstance(history, list) else []:
+            if not isinstance(entry, dict) or entry.get("status") != "blocked":
+                continue
+            context = self.store.requirement_repair_context(run_id, entry)
+            if context is None:
+                continue
+            blocked: dict[str, str] | None = None
+            if context.get("available") is True:
+                try:
+                    blocked = {
+                        row["requirement_id"]: row["text"].strip()
+                        for row in self.store.requirement_evidence(
+                            run_id, context["attempt"], self_host=state.get("self_host")
+                        )
+                    }
+                except (StateError, OSError):
+                    blocked = None
+            for finding in context["findings"]:
+                identifier = finding.get("requirement_id")
+                text = blocked.get(identifier) if blocked is not None else None
+                result.append(
+                    {
+                        "attempt": context["attempt"],
+                        "artifact_sha256": context["artifact_sha256"],
+                        "requirement_id": identifier,
+                        "evidence_id": finding.get("evidence_id"),
+                        "gap_kind": finding.get("gap_kind"),
+                        "unchanged_requirement_ids": (
+                            [item["id"] for item in current if item["text"].strip() == text]
+                            if text is not None
+                            else None
+                        ),
+                    }
+                )
+        return result
+
     @staticmethod
     def _retry_feedback(
         state: dict[str, Any],
@@ -4480,7 +4535,15 @@ class Factory:
                 else:
                     reason = "review_blocked" if record["status"] == "blocked" else "stage_failed"
             elif record["status"] == "running":
-                reason = "stage_running"
+                lease = record.get("active_lease")
+                expires = lease.get("expires_at_ms") if isinstance(lease, dict) else None
+                # A live owner renews its lease. Read-only status reports the
+                # expiry but never takes over or rewrites the attempt.
+                reason = (
+                    "stage_lease_expired"
+                    if type(expires) is int and expires < int(time.time() * 1_000)
+                    else "stage_running"
+                )
             elif record["status"] == "interrupted":
                 reason = "verification_interrupted" if stage == "verify" else "stage_interrupted"
             elif stage == "requirements" and state["issue"] is None:
@@ -8999,6 +9062,18 @@ class Factory:
                 "allowed only when the prior BLOCK is resolved. Do not assume a change fixed a finding "
                 "without current evidence."
             )
+            if stage == "requirements" and run_id is not None:
+                findings = self._prior_requirement_findings(run_id, state, artifact)
+                if findings:
+                    data["prior_block_findings"] = findings
+                    base_instructions += (
+                        " Requirement IDs belong to one attempt only and may name different text now. "
+                        "Judge each prior_block_findings item by its evidence_id and gap_kind, not by "
+                        "its requirement_id alone. unchanged_requirement_ids lists current requirements "
+                        "whose text is identical to the blocked requirement, whatever their ID; null "
+                        "means the host could not compare them. Do not clear a finding because its old "
+                        "ID now names different text."
+                    )
         prior_block_audit: dict[str, Any] | None = None
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
         graph_recheck_audit: dict[str, Any] | None = None

@@ -173,6 +173,77 @@ class RefineTests(unittest.TestCase):
             for issue in result["issues"]:
                 self.assertIn("登録した注文が一覧に表示される", issue["body"])
 
+    ABC = "注文を登録する。\n注文を表示する。\n注文を出力する。"
+
+    def plan(self, **covers):
+        return [{"id": i, "title": i, "goal": "注文を扱う", "acceptance": ["結果を確認できる"],
+                 "checks": ["入力と結果を比較する"], "out_of_scope": [], "depends_on": [],
+                 "covers": c} for i, c in covers.items()]
+
+    def ids(self, request):
+        return [r["id"] for r in self.call("grill", {"request": request})["requirements"]]
+
+    def test_plan_that_omits_one_requested_change_is_blocked(self):
+        a, b, c = self.ids(self.ABC)
+        result = self.call("split", {"request": self.ABC, "plan": self.plan(first=[a], second=[b])})
+        self.assertEqual(result["status"], "blocked")
+        self.assertNotIn("issues", result)
+        self.assertEqual(result["coverage"]["status"], "incomplete")
+        self.assertEqual(result["coverage"]["unmapped"], [c])
+        self.assertEqual(result["coverage"]["requirements"][2]["text"], "注文を出力する。")
+
+    def test_one_requirement_may_need_several_drafts(self):
+        a, b, c = self.ids(self.ABC)
+        result = self.call("split", {
+            "request": self.ABC, "plan": self.plan(api=[a, b], ui=[b, c])})
+        self.assertEqual((result["status"], result["coverage"]["status"]), ("proposed", "mapped"))
+        self.assertEqual(result["coverage"]["requirements"][1]["covered_by"], ["api", "ui"])
+        self.assertIn(f"{b}: 注文を表示する。", result["issues"][1]["body"])
+        self.assertEqual(result["issues"][1]["covers"], [b, c])
+
+    def test_exclusion_needs_a_reason_and_stays_visible(self):
+        a, b, c = self.ids(self.ABC)
+        payload = {"request": self.ABC, "plan": self.plan(first=[a, b]),
+                   "exclusions": [{"requirement": c, "reason": "次の版で扱う"}]}
+        result = self.call("split", payload)
+        self.assertEqual((result["status"], result["coverage"]["status"]), ("proposed", "mapped"))
+        self.assertEqual(result["coverage"]["requirements"][2]["excluded_reason"], "次の版で扱う")
+        for exclusions in ([{"requirement": c, "reason": " "}], [{"requirement": c}],
+                           [{"requirement": "req-unknown", "reason": "x"}],
+                           [{"requirement": a, "reason": "x"}], {"requirement": c}):
+            with self.subTest(exclusions=exclusions), self.assertRaises(ValueError):
+                self.call("split", dict(payload, exclusions=exclusions))
+        with self.assertRaises(ValueError):
+            self.call("split", {"request": self.ABC, "plan": self.plan(first=["req-unknown"])})
+
+    def test_plan_without_links_is_never_reported_as_mapped(self):
+        def unlinked(request):
+            plan = self.plan(only=[])
+            del plan[0]["covers"]
+            return self.call("split", {"request": request, "plan": plan})
+        self.assertEqual(unlinked(self.ABC)["status"], "blocked")
+        single = unlinked("注文を登録する")
+        self.assertEqual((single["status"], single["coverage"]["status"]), ("proposed", "unconfirmed"))
+        self.assertIn("coverage_notice", single)
+
+    def test_requirement_ids_survive_reordering(self):
+        reordered = "注文を出力する。\n注文を登録する。\n注文を表示する。"
+        self.assertEqual(sorted(self.ids(self.ABC)), sorted(self.ids(reordered)))
+
+    def test_unrecognized_list_item_and_prose_are_reported(self):
+        body = ("## 目的\n確認\n## 対象外\n取消\n## 作業\n- 注文を登録する\n- CSV出力\n"
+                "現在は手作業。\n## 受け入れ条件\n注文を登録する操作で一覧に表示される")
+        result = self.call("split", {"request": body})
+        # Previously the list item became background and the draft was proposed.
+        self.assertEqual(result["status"], "blocked")
+        kinds = {r["text"]: r["kind"] for r in result["requirements"]}
+        self.assertEqual(kinds["CSV出力"], "change")
+        self.assertEqual(kinds["現在は手作業。"], "unclassified")
+        without = self.call("split", {"request": body.replace("- CSV出力\n", "")})
+        self.assertEqual((without["status"], without["coverage"]["status"]), ("proposed", "unconfirmed"))
+        plain = self.call("split", {"request": body.replace("- CSV出力\n現在は手作業。\n", "")})
+        self.assertEqual((plain["status"], plain["coverage"]["status"]), ("proposed", "mapped"))
+
 
 if __name__ == "__main__":
     unittest.main()

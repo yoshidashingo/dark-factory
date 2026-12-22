@@ -648,6 +648,132 @@ class WorkflowTests(unittest.TestCase):
             )
             db.commit()
 
+    def _requirements_ready(self, agents):
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        return factory, run_id
+
+    def _safe_status(self, factory, run_id):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args: factory,
+            )
+        return json.loads(output.getvalue())["status"]
+
+    def test_retry_reviewer_sees_a_blocked_requirement_that_was_only_renumbered(self):
+        class SwappedAgents(FixtureAgents):
+            workers = 0
+            review_data = None
+
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage != "requirements":
+                    return response, metadata
+                if role == "worker":
+                    self.workers += 1
+                    first = dict(response["requirements"][0], id="REQ-001")
+                    second = dict(first, id="REQ-002")
+                    texts = ["synthetic blocked claim", "synthetic accepted claim"]
+                    if self.workers > 1:
+                        texts.reverse()
+                        response["summary"] = "Reordered requirements."
+                    first["text"], second["text"] = texts
+                    response["requirements"] = [first, second]
+                    return response, metadata
+                self.review_data = copy.deepcopy(data)
+                evidence_id = data["prerequisites"]["requirement_evidence"][0]["id"]
+                if self.workers == 1:
+                    return {
+                        "verdict": "BLOCK",
+                        "evidence": ["Requirement evidence was compared."],
+                        "reason_code": "requirement_mismatch",
+                        "feedback_ids": ["REQ-001"],
+                        "repair_findings": [
+                            {
+                                "requirement_id": "REQ-001",
+                                "evidence_id": evidence_id,
+                                "gap_kind": "unsupported_claim",
+                            }
+                        ],
+                    }, metadata
+                response["prior_block_resolution"] = _prior_block_resolution(data, "PASS")
+                return response, metadata
+
+        agents = SwappedAgents()
+        factory, run_id = self._requirements_ready(agents)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements")
+        self.assertNotIn("prior_block_findings", agents.review_data)
+        blocked = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+
+        findings = agents.review_data["prior_block_findings"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["attempt"], 1)
+        self.assertEqual(findings[0]["artifact_sha256"], blocked["artifact_sha256"])
+        self.assertEqual(findings[0]["requirement_id"], "REQ-001")
+        self.assertEqual(findings[0]["gap_kind"], "unsupported_claim")
+        # REQ-001 now names the accepted text; the blocked text moved to REQ-002.
+        self.assertEqual(findings[0]["unchanged_requirement_ids"], ["REQ-002"])
+        self.assertNotIn("synthetic blocked claim", json.dumps(findings))
+        status = json.dumps(self._safe_status(factory, run_id))
+        self.assertNotIn("synthetic blocked claim", status)
+        self.assertNotIn("unchanged_requirement_ids", status)
+
+    def test_other_requirements_block_keeps_its_own_guidance(self):
+        class ContextAgents(FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if (stage, role) == ("requirements", "reviewer"):
+                    response = {
+                        "verdict": "BLOCK",
+                        "evidence": ["Supplied context was reviewed."],
+                        "reason_code": "insufficient_context",
+                        "feedback_ids": ["REQ-001"],
+                        "repair_findings": [],
+                    }
+                return response, metadata
+
+        factory, run_id = self._requirements_ready(ContextAgents())
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements")
+        gate = self._safe_status(factory, run_id)["stop_gate"]
+        self.assertEqual(gate["reason"], "review_blocked")
+        self.assertIn("failed check IDs", gate["next_action"])
+        self.assertNotIn("candidate requirements are not verified", gate["next_action"])
+
+    def test_status_reports_an_expired_lease_without_changing_the_run(self):
+        observed = {}
+        test = self
+
+        class RunningAgents(FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                if (stage, role) == ("requirements", "worker"):
+                    before = factory.store.load(run_id)
+                    observed["live"] = test._safe_status(factory, run_id)["stop_gate"]
+                    with patch(
+                        "factory.workflow.time.time",
+                        return_value=before["stages"]["requirements"]["active_lease"][
+                            "expires_at_ms"
+                        ] / 1_000 + 1,
+                    ):
+                        observed["expired"] = test._safe_status(factory, run_id)["stop_gate"]
+                    observed["unchanged"] = factory.store.load(run_id) == before
+                return super().respond(stage, role, instructions, data, schema)
+
+        factory, run_id = self._requirements_ready(RunningAgents())
+        factory.run_stage(run_id, "requirements")
+        self.assertEqual(observed["live"]["reason"], "stage_running")
+        self.assertEqual(observed["expired"]["reason"], "stage_lease_expired")
+        self.assertIn("process has stopped", observed["expired"]["next_action"])
+        self.assertTrue(observed["unchanged"])
+
     def test_direct_requirements_and_later_reviews_share_released_selected_issue_input(self):
         prepared = self._long_issue_operator_hold()
         stdout, stderr = io.StringIO(), io.StringIO()

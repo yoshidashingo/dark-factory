@@ -702,6 +702,16 @@ def _install_codex(
     }
 
 
+def _listed_skills(details: str) -> list[str]:
+    """Return configured skills named as whole tokens, so issue-refine is not issue."""
+    text = details.casefold()
+    return sorted(
+        skill
+        for skill in SKILLS
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(skill)}(?![a-z0-9_-])", text)
+    )
+
+
 def _install_claude(
     binary: str,
     marketplace_root: Path,
@@ -738,7 +748,7 @@ def _install_claude(
             + list_result.stdout.strip()[-2000:]
         )
     details = _run([binary, "plugin", "details", "factory@dark-factory"], env, workdir)
-    visible = sorted(skill for skill in SKILLS if skill in details.stdout.casefold())
+    visible = _listed_skills(details.stdout)
     if visible != sorted(SKILLS):
         raise SmokeError(
             "Claude plugin details did not list all configured Factory skills; observed details="

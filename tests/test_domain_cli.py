@@ -49,6 +49,13 @@ class DomainCliTests(unittest.TestCase):
              "out_of_scope": ["取消"], "depends_on": ["issue-1"]},
         ]
 
+    def link_plan(self, request):
+        """Link each draft to the request item that ``grill`` identified."""
+        requirements = self.call("grill", request)["requirements"]
+        self.assertEqual([r["kind"] for r in requirements], ["change", "change"])
+        for item, requirement in zip(request["plan"], requirements):
+            item["covers"] = [requirement["id"]]
+
     def test_rejects_invalid_input_without_echoing_it(self):
         for raw in (b'{"request":"sensitive","request":"x"}', b'[]', b'{"x":NaN}',
                     b'\xff', b'x' * 65537):
@@ -78,6 +85,7 @@ class DomainCliTests(unittest.TestCase):
                     "change_cost": "後からの変更は画面と検証に影響する"}
         request = {"request": "注文を登録する。\n注文の結果を表示する [depends: 1]",
                    "questions": [question], "plan": self.order_plan()}
+        self.link_plan(request)
         first = self.call("grill", request)
         self.assertEqual(first["status"], "question")
         self.assertEqual(first["question"]["id"], "scope")
@@ -107,6 +115,7 @@ class DomainCliTests(unittest.TestCase):
                     "change_cost": "後からの変更は画面と検証に影響する"}
         request = {"request": "注文を登録する。\n注文の結果を表示する [depends: 1]",
                    "questions": [question], "plan": self.order_plan()}
+        self.link_plan(request)
         self.assertEqual(self.call("grill", request)["status"], "question")
         answered = dict(request, answers=[{"question_id": "scope", "answer": "登録のみ"}])
         ready = self.call("grill", answered)

@@ -165,6 +165,13 @@ def write_test_zip(
 
 
 class FactoryPackageSmokeTests(unittest.TestCase):
+    def test_listed_skills_match_whole_names(self):
+        names = sorted(smoke_module.SKILLS)
+        self.assertEqual(smoke_module._listed_skills("Skills: " + ", ".join(names)), names)
+        without_issue = ", ".join(name for name in names if name != "issue")
+        self.assertIn("issue-refine", without_issue)
+        self.assertNotIn("issue", smoke_module._listed_skills(without_issue))
+
     def test_reads_native_cli_install_and_enabled_shapes(self):
         codex_listing = {
             "installed": [{

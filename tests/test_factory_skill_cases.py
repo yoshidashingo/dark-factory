@@ -59,6 +59,47 @@ class FactorySkillCasesTests(unittest.TestCase):
             self.assertEqual(result["effects"], [])
             self.assertTrue(result["blocked_operations"])
 
+    def test_local_drafting_skills_have_non_match_and_missing_consent_cases(self):
+        cases = json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"]
+        for skill in ("factory:issue-refine", "factory:knowledge-update"):
+            with self.subTest(skill=skill):
+                near = [c for c in cases if c.get("near_skill") == skill]
+                self.assertTrue(near)
+                self.assertTrue(all(c["negative_classification"] == "non_match" for c in near))
+                missing = [
+                    c for c in cases
+                    if c["expected_skill"] == skill
+                    and c.get("negative_classification") == "missing_consent"
+                ]
+                self.assertTrue(missing)
+                for case in missing:
+                    self.assertIn(
+                        "domain_knowledge_applied",
+                        case["expected_operation_result"]["forbidden_effects"],
+                    )
+
+    def test_packaged_skill_text_keeps_its_consent_boundaries(self):
+        """Text check only: it does not observe how a model triggers or acts."""
+        required = {
+            "issue-refine": (
+                "Do not fetch an issue or send data externally without the user's authorization",
+                "Wait for the human's answer",
+                "Only after explicit human approval, pass the exact proposal to `domain apply",
+                "Do not create issues or start Factory runs automatically",
+            ),
+            "knowledge-update": (
+                "An assistant suggestion, unresolved question, or inferred agreement is not a user decision",
+                "Obtain explicit approval of that digest",
+                "It does not commit, push or publish",
+            ),
+        }
+        for skill, clauses in required.items():
+            text = (ROOT / "plugins/factory/skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+            normalized = " ".join(text.split())
+            for clause in clauses:
+                with self.subTest(skill=skill, clause=clause):
+                    self.assertIn(clause, normalized)
+
 
 if __name__ == "__main__":
     unittest.main()

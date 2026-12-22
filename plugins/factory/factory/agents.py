@@ -16,12 +16,14 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import clarification
 from .runtime_profile import (
@@ -678,7 +680,51 @@ def _read_events(raw: bytes) -> dict[str, Any]:
     return result
 
 
+@contextmanager
+def _exit_on_termination() -> Iterator[None]:
+    """Turn a default-fatal termination signal into SystemExit while a CLI runs.
+
+    The CLI leads its own session, so a closed terminal or a ``kill`` of Factory
+    no longer reaches it. Unwinding lets the caller stop it and record the
+    interruption. A handler installed by the host process is left alone.
+    """
+    installed: list[int] = []
+
+    def leave(number: int, _frame: Any) -> None:
+        raise SystemExit(128 + number)
+
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is signal.SIG_DFL:
+                signal.signal(number, leave)
+                installed.append(number)
+    try:
+        yield
+    finally:
+        for number in installed:
+            signal.signal(number, signal.SIG_DFL)
+
+
 def _run_bounded(
+    argv: list[str],
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+    request: bytes,
+    timeout_seconds: float | None = None,
+) -> tuple[int, bytes, bytes]:
+    with _exit_on_termination():
+        return _run_bounded_process(
+            argv,
+            cwd=cwd,
+            environment=environment,
+            request=request,
+            timeout_seconds=timeout_seconds,
+        )
+
+
+def _run_bounded_process(
     argv: list[str],
     *,
     cwd: Path,
@@ -704,6 +750,8 @@ def _run_bounded(
             cwd=str(cwd),
             env=environment,
             close_fds=True,
+            # Lead a process group so a stop also reaches the CLI's children.
+            start_new_session=True,
         )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise AgentError("Codex CLI could not be started") from exc
@@ -722,9 +770,15 @@ def _run_bounded(
             if killed:
                 return
             killed = True
+        # Windows has no process groups to signal; only the CLI itself stops.
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
         try:
             process.kill()
-        except (OSError, ProcessLookupError):
+        except OSError:
             pass
 
     def drain(name: str, stream: Any) -> None:
@@ -782,10 +836,22 @@ def _run_bounded(
     except OSError as exc:
         kill()
         raise AgentError("Codex CLI execution failed") from exc
+    except BaseException:
+        # The CLI runs in its own session, so a terminal interrupt does not
+        # reach it. Stop it before the interrupted attempt is recorded.
+        kill()
+        try:
+            process.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise
 
     for thread in (*readers, writer):
         thread.join(timeout=1)
     threads_stuck = any(thread.is_alive() for thread in (*readers, writer))
+    if threads_stuck:
+        # A leftover child still holds the CLI's pipes.
+        kill()
     if timed_out:
         raise AgentTimeoutError("Codex request timed out")
     if overflow.is_set():

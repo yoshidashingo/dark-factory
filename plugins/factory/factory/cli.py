@@ -65,6 +65,7 @@ _STOP_REASONS = {
     "stage_interrupted": "stage_interrupted",
     "stage is currently running under an active lease": "stage_running",
     "stage_running": "stage_running",
+    "stage_lease_expired": "stage_lease_expired",
     "requirements are waiting for operator clarification": "clarification_required",
     "clarification_required": "clarification_required",
     "operator_approval_required": "operator_approval_required",
@@ -140,6 +141,11 @@ _STATUS_STOP_ACTIONS = {
         "then explicitly rerun this stage for a new review."
     ),
     "stage_running": "An active stage lease is recorded; check status again after its owner finishes.",
+    "stage_lease_expired": (
+        "The recorded stage owner stopped renewing its lease, so its process has probably ended. Confirm that "
+        "process has stopped, then explicitly rerun this stage with its approved inputs. The interrupted attempt "
+        "counts toward the stage attempt limit."
+    ),
     "stage_pending": "Review the prerequisite gate and proceed only when its required inputs and approvals are ready.",
     "verification_unknown": (
         "Review the bounded verification diagnostics and saved attempt metadata before choosing "
@@ -2825,6 +2831,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
         unidentified_action = None
         spec_diagnostic_action_applied = False
         latest_requirement_repair: dict[str, Any] | None = None
+        other_requirement_block = False
         if _has_analysis_review_reason(value, safe_gate, "analysis_evidence_mismatch"):
             unidentified_action = _ANALYSIS_EVIDENCE_MISMATCH_NEXT_ACTION
         elif _has_analysis_review_reason(value, safe_gate, "insufficient_context"):
@@ -2852,6 +2859,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
             raw_review = raw_stage.get("review") if isinstance(raw_stage, dict) else None
             raw_history = raw_stage.get("history") if isinstance(raw_stage, dict) else None
             raw_latest = raw_history[-1] if isinstance(raw_history, list) and raw_history else None
+            # Candidate-text guidance fits only a requirement mismatch. A BLOCK
+            # with another recorded reason keeps its own feedback and check IDs.
+            other_requirement_block = isinstance(raw_review, dict) and (
+                isinstance(raw_review.get("reason_code"), str)
+                and raw_review["reason_code"] != "requirement_mismatch"
+                or bool(raw_review.get("failed_check_ids"))
+            )
             if (
                 isinstance(raw_stage, dict)
                 and raw_stage.get("status") == "blocked"
@@ -2977,6 +2991,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
             and safe_gate.get("reason") == "review_blocked"
             and attempt_disposition in {"retryable", "limit"}
             and latest_requirement_repair is None
+            and not other_requirement_block
         ):
             safe_gate["next_action"] = _requirements_repair_next_action(
                 None,

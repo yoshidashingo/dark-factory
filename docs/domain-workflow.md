@@ -59,11 +59,13 @@ DIGEST="確認した approval_digest"
 "$FACTORY" domain show --repo "$APP"
 ```
 
+`grill` と `split` は依頼から読み取った変更、受け入れ条件、未分類の文を `requirements` に ID 付きで返します。計画の各変更には、対応する ID を `covers` に指定します。対象外とする項目は、理由を添えて最上位の `exclusions`（`[{"requirement":"req-…","reason":"…"}]`）に記録します。変更項目の対応漏れがある計画は `blocked` となり、`coverage.unmapped` に漏れた項目が示されます。`mapped` は宣言された対応がそろったことを示すだけで、内容の十分性は人が確認します。一文に複数の変更を書いた場合は一項目として扱われるため、行を分けて記述してください。
+
 次の入力では質問を一問返します。
 
 ```sh
 cat > "$APP/refine.json" <<'JSON'
-{"request": "注文を登録する。\n注文の結果を表示する", "questions": [{"id": "scope", "question": "取消も対象ですか。", "recommendation": "登録のみ", "options": ["登録のみ", "取消も含む"], "depends_on": [], "context": "受注画面の範囲", "tradeoff": "取消を含めると工数が増える", "change_cost": "後からの変更は画面と検証に影響する"}], "plan": [{"id": "issue-1", "title": "注文登録", "goal": "注文を登録する", "acceptance": ["注文が登録される"], "checks": ["登録結果を確認する"], "out_of_scope": ["取消"], "depends_on": []}, {"id": "issue-2", "title": "結果表示", "goal": "注文の結果を表示する", "acceptance": ["登録結果が表示される"], "checks": ["表示結果を確認する"], "out_of_scope": ["取消"], "depends_on": ["issue-1"]}]}
+{"request": "注文を登録する。\n注文の結果を表示する", "questions": [{"id": "scope", "question": "取消も対象ですか。", "recommendation": "登録のみ", "options": ["登録のみ", "取消も含む"], "depends_on": [], "context": "受注画面の範囲", "tradeoff": "取消を含めると工数が増える", "change_cost": "後からの変更は画面と検証に影響する"}], "plan": [{"id": "issue-1", "title": "注文登録", "goal": "注文を登録する", "acceptance": ["注文が登録される"], "checks": ["登録結果を確認する"], "out_of_scope": ["取消"], "depends_on": [], "covers": ["req-81446fe60421"]}, {"id": "issue-2", "title": "結果表示", "goal": "注文の結果を表示する", "acceptance": ["登録結果が表示される"], "checks": ["表示結果を確認する"], "out_of_scope": ["取消"], "depends_on": ["issue-1"], "covers": ["req-15f566850921"]}]}
 JSON
 REFINE_EXAMPLE="$APP/refine.json"
 "$FACTORY" domain grill --repo "$APP" < "$APP/refine.json"

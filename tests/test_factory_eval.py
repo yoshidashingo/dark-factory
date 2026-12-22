@@ -94,6 +94,15 @@ class FactoryEvaluationTests(unittest.TestCase):
         self.assertFalse(second_attempt["checks"]["reviewer_session_changed"])
         self.assertLess(rescored["model_observation"]["score"]["percent"], 100.0)
 
+        for verdict in (None, "MAYBE", ["PASS"]):
+            malformed = copy.deepcopy(observation)
+            attempt = malformed["cases"][0]["attempts"][0]
+            del attempt["verdict"]
+            if verdict is not None:
+                attempt["verdict"] = verdict
+            with self.subTest(verdict=verdict), self.assertRaises(self.evaluator.EvaluationError):
+                self.evaluator.evaluate(self.corpus_document, malformed)
+
     def test_cli_defaults_to_fixture_only_and_marks_model_results_not_supplied(self):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

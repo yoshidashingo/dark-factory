@@ -19,6 +19,13 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 | `high` | 支払い、認証、DBに関する兆候、型付き業務ルール、または検証を左右するファイルの変更などを検出 | 影響範囲のcheck、`implement`の通常reviewを1件目に含む独立review合計2件のPASS、運用者のrollback承認がpreview前に必要 |
 | `unknown` | 調査上限を超えた、またはgraphや解析範囲の欠落が残る | `high`と同じreview・rollback承認が必要。欠落は承認で免除できず、解消するまでpreviewできない |
 
+高リスクの兆候は、識別子（`is_authenticated`、`jwt`、`permission`、`api_key`など）、SQL文（`DELETE FROM`、`drop table`、`cursor.execute(`など）、パスの語（`migrations/`など）、日本語の語（`権限`、`支払`など）で検出します。
+語の一致による検出なので、別の名前で書かれた認証・支払い・DB処理は見落とす可能性があり、`medium`は安全を意味しません。
+`role`、`cookie`、`price`、`transaction`のように通常の変更にも多い語と、暗号化、動的な評価、CI設定は対象外です。
+
+risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。
+現在は`2`です。`1`の`medium`は旧規則で判定されているため無効とし、previewへ進めません。新しいrunで判定し直してください。
+
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
 
 テストやcheckの結果を左右するファイルの変更は`verification_control_signal`として`high`に分類します。

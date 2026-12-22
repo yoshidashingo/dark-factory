@@ -429,6 +429,92 @@ class ChangeRiskTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(risk.is_verification_control_path(path))
 
+    # Each entry was "medium" (no second review, no operator approval) before
+    # the rule was added. The expected signal is the reason it must be "high".
+    MISSED_HIGH_RISK_CONTENT = (
+        ("if not user.is_authenticated:\n    raise ValueError\n", "authentication_signal"),
+        ("user = authenticate(name)\n", "authentication_signal"),
+        ("claims = jwt.decode(value)\n", "authentication_signal"),
+        ("allowed = user.is_admin\n", "authentication_signal"),
+        ("def has_permission(user):\n    return True\n", "authentication_signal"),
+        ("API_KEY = load()\n", "authentication_signal"),
+        ("# 管理者の権限を確認する\n", "authentication_signal"),
+        ("rows = run('SELECT id, name FROM users')\n", "database_signal"),
+        ("run('DELETE FROM orders')\n", "database_signal"),
+        ("run('drop table orders')\n", "database_signal"),
+        ("run('update orders set state = 1')\n", "database_signal"),
+        ("cursor.execute(query)\n", "database_signal"),
+        ("client = connect_mongodb()\n", "database_signal"),
+        ("refunded = True\n", "payment_or_refund_signal"),
+        ("store(credit_card)\n", "payment_or_refund_signal"),
+        ("import stripe\n", "payment_or_refund_signal"),
+        ("# 支払額を計算する\n", "payment_or_refund_signal"),
+    )
+    # Ordinary changes that share letters or words with the rules above.
+    ORDINARY_CONTENT = (
+        "author = 'x'\n",
+        "words = tokenize(text)\n",
+        "try:\n    read()\nexcept PermissionError:\n    pass\n",
+        "# select an item from the list, then delete from the cache\n",
+        "# update the view and set the title\n",
+        "options = html_select(name)\n",
+        "stripe_width = 4\n",
+        "surcharge = recharge(battery)\n",
+        "table = create(rows)\n",
+        "# git checkout main\n",
+    )
+
+    def test_reproduced_missed_changes_now_require_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        for content, signal in self.MISSED_HIGH_RISK_CONTENT:
+            with self.subTest(content=content):
+                report = self.assess(
+                    [{"path": "src/arith.py", "content": content}], repo=self.repo
+                )
+                self.assertEqual(report["band"], "high")
+                self.assertIn(signal, report["reasons"])
+
+    def test_migration_path_requires_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        report = self.assess(
+            [{"path": "src/migrations/0002_change.py", "content": "steps = []\n"}],
+            repo=self.repo,
+        )
+        self.assertEqual(report["band"], "high")
+        self.assertIn("database_signal", report["reasons"])
+
+    def test_ordinary_changes_stay_medium(self) -> None:
+        self._add_plain_module_with_test()
+        for content in self.ORDINARY_CONTENT:
+            with self.subTest(content=content):
+                report = self.assess(
+                    [{"path": "src/arith.py", "content": content}], repo=self.repo
+                )
+                self.assertEqual(report["band"], "medium", report["reasons"])
+
+    def test_medium_report_from_older_signal_rules_is_invalid(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
+        report = self.assess(edits, repo=self.repo)
+        arguments = {
+            "base_revision": self.revision,
+            "graph_digest": _digest(self.graph),
+            "edit_digest": _digest(edits),
+            "recipe_digest": self.recipe_digest,
+        }
+        self.assertEqual((report["schema_version"], report["band"]), (2, "medium"))
+        self.assertTrue(risk.validate_change_risk(report, **arguments))
+        older = dict(report, schema_version=1)
+        self.assertFalse(risk.validate_change_risk(older, **arguments))
+        self.assertIsNone(risk.change_risk_digest(older))
+        # A saved high report already carries every gate, so it stays readable.
+        high = dict(older, band="high", reasons=sorted([*older["reasons"], "database_signal"]))
+        self.assertTrue(risk.validate_change_risk(high, **arguments))
+        for version in (0, 3, True, "2"):
+            self.assertFalse(
+                risk.validate_change_risk(dict(report, schema_version=version), **arguments)
+            )
+
     def test_sensitive_change_uses_base_and_candidate_reverse_import_union(self) -> None:
         edits = [
             {
