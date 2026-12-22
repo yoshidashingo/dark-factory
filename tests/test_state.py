@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents
+from factory import agents, preview
 from factory.state import (
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
@@ -951,6 +951,16 @@ class StoreTests(unittest.TestCase):
                 self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
             self.assertLess(time.monotonic() - started, 20)
         self.assertIsNone(agents.STOP_REQUESTED.get())
+
+    def test_preview_command_is_stopped_when_ownership_is_lost(self):
+        def produce(_state):
+            self._replace_owner()
+            preview._bounded_process([sys.executable, "-c", "import time; time.sleep(60)"], timeout=60)
+
+        started = time.monotonic()
+        with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 1), self.assertRaises(StageOwnershipLostError):
+            self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+        self.assertLess(time.monotonic() - started, 20)
 
     def test_attempt_that_lost_ownership_during_review_cannot_save(self):
         def review(_artifact, _state):

@@ -1,14 +1,19 @@
 import http.client
 import json
 import os
+import shutil
+import signal
 import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from factory.agents import STOP_REQUESTED
 from factory.preview import (
     PreviewDeployment,
     PreviewError,
@@ -235,6 +240,124 @@ class PreviewRecipeTests(unittest.TestCase):
         )
         self.assertTrue(timed["timed_out"])
         self.assertNotEqual(timed["returncode"], 0)
+
+    def test_time_limit_ends_even_when_a_child_holds_the_output(self):
+        cases = {
+            "command already exited": "sleep 20 & echo $! > \"$1\"; exit 0",
+            "child ignores SIGTERM": "(trap '' TERM; sleep 20; sleep 20) & echo $! > \"$1\"; wait",
+        }
+        for name, script in cases.items():
+            with self.subTest(name=name):
+                pid_path = Path(self.temporary.name) / "pid"
+                started = time.monotonic()
+                result = _bounded_process(["sh", "-c", script, "sh", str(pid_path)], timeout=0.5)
+                self.assertLess(time.monotonic() - started, 8)
+                self.assertTrue(result["timed_out"])
+                self._assert_gone(int(pid_path.read_text()))
+
+        # A child in its own session is not stopped, but cannot delay the result.
+        child = "import os,sys,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)"
+        parent = "import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]])"
+        started = time.monotonic()
+        result = _bounded_process([sys.executable, "-c", parent, child], timeout=2)
+        os.kill(int(result["stdout"]), signal.SIGKILL)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(result["timed_out"])
+
+    def _assert_gone(self, pid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.02)
+        os.kill(pid, signal.SIGKILL)
+        self.fail("child process is still running")
+
+    def _fake_docker(self, *, hang):
+        """Put a recording ``docker`` first in PATH; ``hang`` names the slow command."""
+        root = Path(self.temporary.name) / f"docker-{hang}"
+        root.mkdir()
+        script = root / "docker"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            f"import pathlib, sys, time\nroot = pathlib.Path({str(root)!r})\nhang = {hang!r}\n"
+            "args = sys.argv[3:]\n"
+            "kind = args[0] if args[0] != 'exec' else 'check' if '--workdir' in args else 'health'\n"
+            "with (root / 'log').open('a') as log: log.write(' '.join([kind, args[-1]]) + '\\n')\n"
+            "if kind == 'run':\n"
+            "    name = next(a for a in args if a.startswith('--name='))[7:]\n"
+            "    (root / 'container').write_text(name)\n"
+            "if kind == hang: (root / 'hanging').touch(); time.sleep(20)\n"
+            "if kind == 'image': print('{}' if 'json' in args[-1] else 'sha256:' + 'a' * 64)\n"
+            "elif kind == 'run': print('b' * 64)\n"
+            "elif kind == 'health': print(200)\n"
+            "elif kind == 'rm': (root / 'container').unlink()\n"
+            "elif kind == 'ps' and (root / 'container').exists(): print((root / 'container').read_text())\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        environment = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}")
+        patcher = patch("factory.preview._check_local_docker", return_value=("local", "unix:///unused", environment))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return root
+
+    def test_lost_ownership_stops_the_preview_and_still_removes_its_container(self):
+        checks = [
+            {"id": f"check-{name}", "category": "static", "description": "slow", "argv": ["tool", name]}
+            for name in ("first", "second")
+        ]
+        scenario = [dict(checks[0], argv=["python3", "-I", "/factory-holdout/a.py"], timeout_seconds=30)]
+        holdout = Path(self.temporary.name) / "holdout"
+        holdout.mkdir()
+        (holdout / "a.py").write_text("pass\n", encoding="utf-8")
+        snapshot = Path(self.temporary.name) / "snapshot"
+        snapshot.mkdir()
+        for hang, action in (("run", "run_checks"), ("health", "run_checks"),
+                             ("check", "run_checks"), ("check", "run_holdout_checks")):
+            with self.subTest(hang=hang, action=action):
+                root = self._fake_docker(hang=hang)
+                stop = threading.Event()
+
+                def lose():
+                    deadline = time.monotonic() + 10
+                    while not (root / "hanging").exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    stop.set()
+
+                token = STOP_REQUESTED.set(stop)
+                try:
+                    preview = PreviewDeployment(snapshot, _recipe(checks=checks), holdout_snapshot=holdout)
+                    threading.Thread(target=lose, daemon=True).start()
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(PreviewError, "stopped because the stage lost"), preview as opened:
+                        if action == "run_checks":
+                            opened.run_checks()
+                        else:
+                            opened.run_holdout_checks(scenario)
+                    self.assertLess(time.monotonic() - started, 15)
+                    # Only the removal ignored the request; it is still in force.
+                    self.assertIs(STOP_REQUESTED.get(), stop)
+                    with self.assertRaisesRegex(PreviewError, "not started"):
+                        _bounded_process(["true"], timeout=1)
+                finally:
+                    STOP_REQUESTED.reset(token)
+                log = (root / "log").read_text(encoding="utf-8").splitlines()
+                self.assertEqual([line.split()[0] for line in log[-3:]], ["stop", "rm", "ps"])
+                self.assertEqual(sum(line.startswith("check ") for line in log), hang == "check")
+                self.assertFalse((root / "container").exists())
+                self.assertEqual(preview.cleanup_status["status"], "removed")
+                shutil.rmtree(root)
+
+    def test_removal_is_not_confirmed_by_a_listing_that_timed_out(self):
+        preview = PreviewDeployment.__new__(PreviewDeployment)
+        preview.container_id, preview.container_name = "a" * 64, "dark-factory-preview-x"
+        done = {"returncode": 0, "stdout": "", "timed_out": False}
+        with patch.object(preview, "_docker", side_effect=[done, done, dict(done, timed_out=True)]):
+            preview._remove_container()
+        self.assertEqual(preview.cleanup_status["status"], "unknown")
 
     def test_check_evidence_omits_untrusted_output_and_failure_is_not_passed(self):
         recipe = _recipe(
