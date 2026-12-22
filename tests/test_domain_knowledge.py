@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from factory import domain_knowledge as dk, sources
+from factory import cli, domain_knowledge as dk, sources
 
 
 class DomainKnowledgeTests(unittest.TestCase):
@@ -101,11 +101,52 @@ class DomainKnowledgeTests(unittest.TestCase):
         dk.run(self.repo, "apply", changed, digest, confirm=lambda *args: shown.append(args))
         text = shown[0][1]
         for expected in (digest, self.repo.revision, "update entry order", '"購入の依頼" -> "新しい定義\\n',
-                         'aliases: ["オーダー"] -> []', "removes source", "- 注文: 購入の依頼",
+                         'aliases: ["オーダー"] -> []', "removes saved source", "- 注文: 購入の依頼",
                          "変更します", "add entry why", "統一のため", "add relation why supports order", "理由です"):
             self.assertIn(expected, text)
         # Saved text cannot forge a separate line of the prompt.
         self.assertNotIn("\nType AAAAAA", text)
+
+    def confirmed_text(self, payload):
+        shown = []
+        digest = dk.run(self.repo, "propose", payload)["approval_digest"]
+        dk.run(self.repo, "apply", payload, digest, confirm=lambda _action, text: shown.append(text))
+        return shown[0]
+
+    def test_confirmation_shows_each_kind_of_value(self):
+        text = self.confirmed_text({"entries": [
+            self.entry(prohibited=["禁止語"], context="受注の文脈")], "edges": []})
+        for expected in ('kind: "term"', 'prohibited: ["禁止語"]', 'context: "受注の文脈"', 'label: "注文"'):
+            self.assertIn(expected, text)
+        text = self.confirmed_text({"entries": [
+            self.entry(prohibited=["禁止語"], context="受注の文脈",
+                       evidence={"user_quote": "追加の根拠"})], "edges": []})
+        self.assertIn("追加の根拠", text)
+        self.assertRegex(text, "keeps saved source [0-9a-f]{12} .*購入の依頼")
+
+    def test_confirmation_makes_invisible_characters_visible(self):
+        hidden = "\u200b\u202e\u2028\x85\x7f\u3000\u3164\u2800\ufe0f\U000e0100"
+        text = self.confirmed_text({"entries": [self.entry(text=f"注{hidden}文 注?文")], "edges": []})
+        self.assertIn(f'text: "注{json.dumps(hidden)[1:-1]}文 注?文"', text)
+        self.assertEqual(cli._terminal_safe(text), text)
+
+    def test_shared_and_already_saved_evidence_stays_within_the_limit(self):
+        quote = "根拠" * 600
+        text = self.confirmed_text({"entries": [
+            self.entry(f"term-{number}", label=f"語{number}", evidence={"user_quote": quote})
+            for number in range(24)], "edges": []})
+        self.assertEqual(text.count(quote), 1)
+        self.assertEqual(text.count("same as [1]"), 23)
+        for number in range(17):
+            text = self.confirmed_text({"entries": [
+                self.entry("many", label="多", evidence={"user_quote": f"{number} " + quote})], "edges": []})
+        self.assertLess(len(text), cli._MAX_DETAIL_CHARS // 4)
+        sources = list(next(n for n in dk.current(self.repo)["nodes"] if n["id"] == "many")["sources"])
+        text = self.confirmed_text({"entries": [
+            self.entry("many", label="多", status="withdrawn", withdraw_sources=sources,
+                       evidence={"user_quote": "取り下げます"})], "edges": []})
+        self.assertEqual(text.count("keeps saved source"), 17)
+        self.assertLess(len(text), cli._MAX_DETAIL_CHARS // 4)
 
     def test_change_during_confirmation_is_not_published(self):
         payload = {"entries": [self.entry()], "edges": []}

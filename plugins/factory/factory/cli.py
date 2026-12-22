@@ -272,6 +272,10 @@ class HumanConfirmationError(RuntimeError):
     """Raised when an operation that needs a person could not be confirmed."""
 
 
+class ConfirmationTooLongError(HumanConfirmationError):
+    """The content cannot be shown in full, so nobody is asked to confirm it."""
+
+
 def _new_code() -> str:
     return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
 
@@ -395,7 +399,7 @@ def confirm_on_terminal(action: str, details: str | None = None) -> None:
         raise HumanConfirmationError("Human confirmation action is invalid")
     if details is not None and len(details) > _MAX_DETAIL_CHARS:
         # Never ask a person to confirm content that the prompt would cut off.
-        raise HumanConfirmationError("Content is too long to confirm at once; split it and retry")
+        raise ConfirmationTooLongError("Content is too long to confirm at once; split it and retry")
     try:
         reader, writer = _open_terminal()
     except OSError as exc:
@@ -4248,6 +4252,17 @@ def _dispatch(
                 "message": f"{exc}. Run this step there, for example in WSL.",
                 "error_type": type(exc).__name__,
                 **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
+            }, sys.stderr)
+            return 1
+        if args.command == "domain" and isinstance(exc, ConfirmationTooLongError):
+            _emit({
+                "error": "confirmation_too_long",
+                "message": (
+                    "The proposal is too long to show in full. Nothing was saved. "
+                    "Propose fewer entries at a time and apply each proposal. "
+                    "For one large document, give its entries explicitly instead of its path."
+                ),
+                "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
         if args.command == "domain" and isinstance(exc, HumanConfirmationError):

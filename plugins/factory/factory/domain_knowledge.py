@@ -472,19 +472,48 @@ def _build(repo: sources.Repository, payload: dict, graph: dict) -> dict:
             "noop": not entries and not added_edges}
 
 
+# Printable for Python, but drawn as nothing or as an empty space.
+_BLANK = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
+
+
+def _visible(value: Any) -> str:
+    """Write a value as JSON, with characters that cannot be seen as escapes."""
+    return "".join(
+        character if character.isprintable() and not _BLANK.match(character) else json.dumps(character)[1:-1]
+        for character in json.dumps(value, ensure_ascii=False)
+    )
+
+
 def _confirmation_text(proposal: dict, graph: dict) -> str:
     """Render every value that would be saved, beside the value it replaces.
 
     Values are JSON strings, so a line break or a fake prompt inside a value
-    cannot pass for another line of the confirmation.
+    cannot pass for another line of the confirmation. New evidence is printed
+    in full once and then cited by number. Sources that are already saved are
+    shortened, so an entry with many of them can still be confirmed.
     """
-    def show(value: Any) -> str:
-        return json.dumps(value, ensure_ascii=False)
+    show = _visible
+    printed: dict[str, int] = {}
 
     def evidence(value: dict) -> str:
+        key = _bytes(value).decode()
+        if key in printed:
+            return f"same as [{printed[key]}]"
+        printed[key] = len(printed) + 1
+        number = f"[{printed[key]}] "
         if "user_quote" in value:
-            return "claimed user statement (confirm that you said it): " + show(value["user_quote"])
-        return f"{show(value['path'])} lines {value['start']}-{value['end']} at {value['revision']}: {show(value['quote'])}"
+            return number + "claimed user statement (confirm that you said it): " + show(value["user_quote"])
+        return (f"{number}{show(value['path'])} lines {value['start']}-{value['end']} at {value['revision']}: "
+                f"{show(value['quote'])}")
+
+    def saved(key: str, value: dict) -> str:
+        quote = value.get("user_quote", value.get("quote"))
+        where = "user statement" if "user_quote" in value else (
+            f"{show(value['path'])} lines {value['start']}-{value['end']}")
+        short = show(quote) if len(quote) <= 40 else show(quote[:40]) + f" and {len(quote) - 40} more characters"
+        return f"{key[:12]} {where}: {short}"
 
     def describe(new: dict, old: dict | None, fields: tuple[str, ...]) -> None:
         for field in fields:
@@ -494,10 +523,14 @@ def _confirmation_text(proposal: dict, graph: dict) -> str:
                 lines.append(f"  {field}: {show(new[field])}")
         lines.append("  evidence: " + evidence(new["evidence"]))
         for key, value in new["sources"].items():
-            if value != new["evidence"]:
-                lines.append("  also keeps source: " + evidence(value))
+            if value == new["evidence"]:
+                continue
+            if old is not None and old["sources"].get(key) == value:
+                lines.append("  keeps saved source " + saved(key, value))
+            else:
+                lines.append("  also adds source: " + evidence(value))
         for key in sorted(set(old["sources"] if old else ()) - set(new["sources"])):
-            lines.append("  removes source: " + evidence(old["sources"][key]))
+            lines.append("  removes saved source " + saved(key, old["sources"][key]))
 
     event = proposal["event"]
     nodes = {n["id"]: n for n in graph["nodes"]}

@@ -201,6 +201,18 @@ class DomainCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["nodes"], [])
 
+    def test_too_long_proposal_asks_for_a_smaller_one(self):
+        # Hidden characters are written as escapes, so the text grows on the screen.
+        proposal = {"entries": [{"id": f"term-{n}", "label": f"語{n}", "context": "受注", "kind": "term",
+                                 "text": "説明", "evidence": {"user_quote": f"{n} a" + "\u200b" * 1_300}}
+                                for n in range(9)], "edges": []}
+        digest = self.call("propose", proposal)["approval_digest"]
+        before = self.knowledge_state()
+        refused = self.call("apply", proposal, "--approve", digest, success=False, reply="code")
+        self.assertEqual(refused["error"], "confirmation_too_long")
+        self.assertIn("fewer entries", refused["message"])
+        self.assertEqual(self.knowledge_state(), before)
+
     def test_apply_needs_a_person_and_can_be_resumed(self):
         proposal = {"entries": [{"id": "order", "label": "注文", "context": "受注",
                                  "kind": "term", "text": "購入依頼",

@@ -91,7 +91,7 @@ changes, evidence, conflicts and approval digest. Obtain explicit approval of
 that digest. Save the same payload to a local file and give the user the apply
 command above, with that file and `--approve <digest>`, to run in their own
 interactive terminal. It shows every value to be saved and a one-time code that
-the user types back. Without a terminal it is refused and nothing is saved.
+the user types back. For `confirmation_too_long`, propose fewer entries at a time. Without a terminal it is refused and nothing is saved.
 Never run apply for the user, drive a pseudo-terminal or ask for the code. Check
 the result with show. A changed HEAD, baseline or source requires a fresh
 proposal and approval. The command stages only the generated domain
