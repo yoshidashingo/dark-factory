@@ -260,6 +260,10 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
     def test_previous_package_must_be_another_intact_release(self):
         with self.assertRaisesRegex(smoke_module.SmokeError, "other than"):
             self.upgrade("codex", old_version=package_factory.VERSION)
+        with self.assertRaisesRegex(smoke_module.SmokeError, "older release"):
+            self.upgrade("codex", old_version="9.9.9")
+        with self.assertRaisesRegex(smoke_module.SmokeError, "static-only"):
+            smoke_module.smoke(self.root / "new.zip", target="codex", static_only=True, upgrade_from=self.root / "old.zip")
         old = write_test_zip(self.root / "bad.zip", metadata_overrides={"version": "0.14.11", "zip_sha256": "0" * 64})
         with self.assertRaisesRegex(smoke_module.SmokeError, "SHA-256"):
             smoke_module.inspect_previous_package(old, target="codex")

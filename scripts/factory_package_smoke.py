@@ -757,6 +757,12 @@ def _installed_state(
     }
 
 
+def _release_number(version: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+        raise SmokeError("Release version must contain only numbers and dots")
+    return tuple(map(int, version.split(".")))
+
+
 def _replace_marketplace(package: dict[str, Any], marketplace_root: Path) -> None:
     """Update the registered marketplace in place, as a checkout update would."""
     shutil.rmtree(marketplace_root)
@@ -774,7 +780,8 @@ def _upgrade_record(before: dict[str, Any], listing: Any, loaded: Path) -> dict[
     old_path = Path(before["loaded_path"])
     return {
         "from": before,
-        "marketplace": "dark-factory (same registration before and after)",
+        # This tool registers it once and replaces its files; the CLI is not asked to confirm that.
+        "marketplace": {"name": "dark-factory", "registered_again": False, "observed_from_cli": False},
         # A copy the CLI keeps is harmless while it is not the loaded path.
         "previous_copy_remains": old_path != loaded and old_path.exists(),
         "loaded_path_changed": old_path != loaded,
@@ -947,6 +954,11 @@ def smoke(
     )
     report = {key: value for key, value in package.items() if key not in {"members", "contents"}}
     previous = None if upgrade_from is None else inspect_previous_package(upgrade_from, target=target)
+    if previous is not None:
+        if static_only:
+            raise SmokeError("--upgrade-from needs an installation; do not combine it with --static-only")
+        if _release_number(previous["version"]) >= _release_number(package["version"]):
+            raise SmokeError("--upgrade-from needs an older release than --zip")
     report["environment"] = _environment()
     report["result"] = "static-validation-passed"
     if static_only:
