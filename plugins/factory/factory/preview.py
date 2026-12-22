@@ -59,6 +59,8 @@ HEALTH_REQUEST_TIMEOUT = 2.0
 _DOCKER_TIMEOUT = 15.0
 # How long to read leftover output once a command had to be stopped.
 _STOPPED_DRAIN_SECONDS = 1.0
+# How long to look for a container whose ``docker run`` was cut short.
+_START_SETTLE_SECONDS = 10.0
 _IMAGE_INSPECT_FORMAT = "{{.Id}}"
 _CONTEXT_ENDPOINT_FORMAT = "{{.Endpoints.docker.Host}}"
 
@@ -154,6 +156,10 @@ class PreviewError(ValueError):
 
 class PreviewStoppedError(PreviewError):
     """Raised when a command ends early because its stage lost the run."""
+
+    def __init__(self, message: str, *, started: bool):
+        super().__init__(message)
+        self.started = started
 
 
 def safe_diagnostic_fields(value: Any) -> dict[str, str]:
@@ -808,7 +814,7 @@ def _bounded_process(
         raise PreviewError("local preview input exceeds its byte limit")
     stop = STOP_REQUESTED.get()
     if stop is not None and stop.is_set():
-        raise PreviewStoppedError("local preview command was not started because the stage lost its ownership")
+        raise PreviewStoppedError("local preview command was not started because the stage lost its ownership", started=False)
     started = time.monotonic()
     try:
         process = subprocess.Popen(
@@ -901,16 +907,17 @@ def _bounded_process(
                 stream.close()
             except OSError:
                 pass
-        if process.stdin is not None:
+        if input_thread_started:
+            assert input_thread is not None
+            input_thread.join(timeout=0.2)
+        # Closing would wait for a writer that a leftover child still blocks.
+        if process.stdin is not None and not (input_thread_started and input_thread.is_alive()):
             try:
                 process.stdin.close()
             except OSError:
                 pass
-        if input_thread_started:
-            assert input_thread is not None
-            input_thread.join(timeout=0.2)
     if stopped:
-        raise PreviewStoppedError("local preview command was stopped because the stage lost its ownership")
+        raise PreviewStoppedError("local preview command was stopped because the stage lost its ownership", started=True)
 
     def decode(name: str) -> str:
         return bytes(captured[name]).decode("utf-8", "replace")
@@ -1130,6 +1137,12 @@ _CSP = (
 class PreviewDeployment:
     """A scoped Docker preview with unconditional stop/remove cleanup."""
 
+    # ``docker run`` was cut short, so its container may still appear.
+    _start_unconfirmed = False
+    # A check passed its time limit. Stopping the Docker CLI does not stop the
+    # process inside the container, so the container must not be used again.
+    _runaway_check = False
+
     def __init__(
         self,
         snapshot: Path | str,
@@ -1165,8 +1178,7 @@ class PreviewDeployment:
         )
         self.context: str | None = None
         self._docker_host: str | None = None
-        owner_suffix = f"-{run_id}" if run_id is not None else ""
-        self.container_name = f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
+        self.container_name = self._new_container_name()
         self.container_id: str | None = None
         self.image_id: str | None = None
         self.health: dict[str, Any] = {
@@ -1229,17 +1241,46 @@ class PreviewDeployment:
         except BaseException as exc:
             self.close(raise_on_failure=False)
             if self.cleanup_status.get("status") not in {"removed", "not_started"}:
-                raise PreviewError("preview startup failed and container cleanup could not be confirmed") from exc
+                error = PreviewError("preview startup failed and container cleanup could not be confirmed")
+                self._note_leftover(error)
+                raise error from exc
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
         self.close(raise_on_failure=exc_type is None)
         if exc is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
-            try:
-                exc.add_note("Preview container cleanup could not be confirmed.")
-            except AttributeError:
-                pass
+            self._note_leftover(exc)
         return False
+
+    def _new_container_name(self) -> str:
+        owner_suffix = f"-{self.run_id}" if self.run_id is not None else ""
+        return f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
+
+    def _note_leftover(self, error: BaseException) -> None:
+        """Let the CLI name a container that may still exist, whatever error it reports."""
+        error.add_note("Preview container cleanup could not be confirmed.")
+        error.preview_leftover = {  # type: ignore[attr-defined]
+            "container": self.container_name,
+            "status": self.cleanup_status.get("status"),
+        }
+
+    def _exec_check(self, *args: str, **options: Any) -> dict[str, Any]:
+        result = self._docker("exec", *args, **options)
+        if result.get("timed_out"):
+            self._runaway_check = True
+        return result
+
+    def _ensure_clean_container(self) -> None:
+        """Replace the container when an earlier check may still run inside it."""
+        if not self._runaway_check:
+            return
+        self._remove_container()
+        if self.cleanup_status.get("status") != "removed":
+            raise PreviewError("preview container with a timed-out check could not be removed")
+        self.container_name = self._new_container_name()
+        self._start_container()
+        self._wait_healthy()
+        self._runaway_check = False
 
     def _docker(
         self,
@@ -1302,7 +1343,13 @@ class PreviewDeployment:
                     ["--label", f"dark-factory.expires_at={self.expires_at}"]
                 )
         command.extend([self.image_id, *self.recipe["argv"][1:]])
-        result = self._docker(*command, timeout=60.0)
+        self._start_unconfirmed = True
+        try:
+            result = self._docker(*command, timeout=60.0)
+        except PreviewError as exc:
+            self._start_unconfirmed = isinstance(exc, PreviewStoppedError) and exc.started
+            raise
+        self._start_unconfirmed = bool(result["timed_out"])
         container_id = result["stdout"].strip()
         if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
             raise PreviewError("Docker preview container could not be started")
@@ -1414,8 +1461,8 @@ class PreviewDeployment:
             raise PreviewError("preview deployment is not running")
         evidence: list[dict[str, Any]] = []
         for check in checks:
+            self._ensure_clean_container()
             command = [
-                "exec",
                 "--workdir",
                 "/workspace",
                 self.container_id,
@@ -1423,7 +1470,7 @@ class PreviewDeployment:
             ]
             started = time.monotonic()
             try:
-                result = self._docker(
+                result = self._exec_check(
                     *command,
                     timeout=check["timeout_seconds"],
                     output_limit=MAX_EVIDENCE_BYTES,
@@ -1537,11 +1584,12 @@ class PreviewDeployment:
         ).encode("ascii", "strict")
         if len(payload) > 4_096:
             raise PreviewError("business rule observer input exceeds its byte limit")
+        self._ensure_clean_container()
         command = [
-            "exec", "-i", "--workdir", "/workspace", self.container_id,
+            "-i", "--workdir", "/workspace", self.container_id,
             *configured[0]["argv"],
         ]
-        result = self._docker(
+        result = self._exec_check(
             *command,
             timeout=configured[0]["timeout_seconds"],
             output_limit=MAX_OBSERVER_OUTPUT_BYTES,
@@ -1595,8 +1643,8 @@ class PreviewDeployment:
             ):
                 raise PreviewError("operator scenario script is not present in its separate mount")
             seen.add(identifier)
+            self._ensure_clean_container()
             command = [
-                "exec",
                 "--workdir",
                 "/workspace",
                 self.container_id,
@@ -1604,7 +1652,7 @@ class PreviewDeployment:
             ]
             started = time.monotonic()
             try:
-                result = self._docker(
+                result = self._exec_check(
                     *command,
                     timeout=normalized["timeout_seconds"],
                     output_limit=MAX_EVIDENCE_BYTES,
@@ -1716,17 +1764,29 @@ class PreviewDeployment:
             if raise_on_failure:
                 raise PreviewError("preview container cleanup could not be confirmed")
             return
+        self._remove_container()
+        if raise_on_failure and self.cleanup_status.get("status") != "removed":
+            error = PreviewError("preview container cleanup could not be confirmed")
+            self._note_leftover(error)
+            raise error
+
+    def _remove_container(self) -> None:
         # The container belongs to this attempt alone, so it is removed even
         # after the stage lost its ownership.
         token = STOP_REQUESTED.set(None)
         try:
-            self._remove_container()
+            # Docker may still be creating a container whose client was stopped.
+            # Until it has been seen once, an empty listing proves nothing.
+            deadline = time.monotonic() + (_START_SETTLE_SECONDS if self._start_unconfirmed else 0.0)
+            while True:
+                self._try_remove_container()
+                if self.cleanup_status["status"] == "removed" or time.monotonic() >= deadline:
+                    return
+                time.sleep(0.5)
         finally:
             STOP_REQUESTED.reset(token)
-        if raise_on_failure and self.cleanup_status.get("status") != "removed":
-            raise PreviewError("preview container cleanup could not be confirmed")
 
-    def _remove_container(self) -> None:
+    def _try_remove_container(self) -> None:
         target = self.container_id or self.container_name
         stop_result: dict[str, Any] | None = None
         remove_result: dict[str, Any] | None = None
@@ -1755,8 +1815,18 @@ class PreviewDeployment:
             for line in state["stdout"].splitlines()
             if line.strip()
         }
-        listed = state["returncode"] == 0 and not state.get("timed_out")
-        if listed and self.container_name not in returned_names:
+        listed = state["returncode"] == 0 and not state.get("timed_out") and not state.get("stdout_truncated")
+        present = self.container_name in returned_names
+        # Docker prints the name of a container that it stopped or removed.
+        # Its exit code is not enough: a forced removal of nothing succeeds.
+        if present or any(
+            result is not None and result["returncode"] == 0 and target in result["stdout"].split()
+            for result in (stop_result, remove_result)
+        ):
+            self._start_unconfirmed = False
+        if listed and not present and self._start_unconfirmed:
+            self.cleanup_status = {"status": "unknown", "reason": "an interrupted start may still create the container"}
+        elif listed and not present:
             self.cleanup_status = {
                 "status": "removed",
                 "stop_exit_code": None if stop_result is None else stop_result["returncode"],
@@ -1765,8 +1835,8 @@ class PreviewDeployment:
             self.container_id = None
         else:
             self.cleanup_status = {
-                "status": "failed" if listed else "unknown",
-                "reason": "container still exists" if listed else "Docker removal state unavailable",
+                "status": "failed" if present else "unknown",
+                "reason": "container still exists" if present else "Docker removal state unavailable",
             }
 
 

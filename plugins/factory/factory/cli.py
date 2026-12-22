@@ -3157,6 +3157,19 @@ def _safe_query(value: Any) -> dict[str, Any]:
 
 
 
+def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
+    """Find the preview container that a failed operation may have left behind."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        value = getattr(current, "preview_leftover", None)
+        if isinstance(value, dict):
+            return {"container": value.get("container"), "status": value.get("status")}
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _emit(value: Any, stream: Any = None) -> None:
     if stream is None:
         stream = sys.stdout
@@ -4315,6 +4328,9 @@ def _dispatch(
             diagnostic["run_id"] = run_id
         if current_stage is not None and not (args.command == "start" and not run_initialized):
             diagnostic["stage"] = current_stage
+        leftover = _preview_leftover(exc)
+        if leftover is not None:
+            diagnostic["preview_leftover"] = leftover
         _emit(diagnostic, sys.stderr)
         return 1
 

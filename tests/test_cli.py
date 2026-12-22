@@ -910,6 +910,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertEqual(json.loads(stderr)["error"], "operation_failed")
 
+    def test_failed_operation_names_a_preview_container_that_was_left_behind(self):
+        cause = ValueError("private detail")
+        cause.preview_leftover = {"container": "dark-factory-preview-left", "status": "failed", "extra": "x"}
+        error = RuntimeError("private detail")
+        error.__cause__ = cause
+        for raised, expected in ((error, {"container": "dark-factory-preview-left", "status": "failed"}),
+                                 (RuntimeError("private detail"), None)):
+            with patch.object(self.factory, "export_graph", side_effect=raised):
+                code, _stdout, stderr = self.run_cli(["graph", "export", "--repo", ".", "--run", RUN_ID])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(stderr).get("preview_leftover"), expected)
+            self.assertNotIn("private detail", stderr)
+
     def test_graph_export_rejects_duplicate_edges_and_unsupported_schema(self):
         duplicate = self.factory.export_graph(RUN_ID)
         duplicate["edges"].append(dict(duplicate["edges"][0]))

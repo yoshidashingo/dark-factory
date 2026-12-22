@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, preview
+from factory import agents, cli, preview
 from factory.state import (
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
@@ -961,6 +961,28 @@ class StoreTests(unittest.TestCase):
         with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 1), self.assertRaises(StageOwnershipLostError):
             self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
         self.assertLess(time.monotonic() - started, 20)
+
+    def test_lost_ownership_does_not_hide_a_container_that_was_left_behind(self):
+        def produce(_state):
+            self._replace_owner()
+            deployment = preview.PreviewDeployment.__new__(preview.PreviewDeployment)
+            deployment._closed, deployment._start_attempted = False, True
+            deployment._proxy = deployment._proxy_thread = None
+            deployment.context, deployment._docker_host, deployment._environment = "local", "unix:///unused", {}
+            deployment.container_id, deployment.container_name = "a" * 64, "dark-factory-preview-left"
+            with patch.object(deployment, "_docker", side_effect=preview.PreviewError("no answer")):
+                try:
+                    raise preview.PreviewStoppedError("synthetic stop", started=True)
+                except preview.PreviewStoppedError as exc:
+                    deployment.__exit__(type(exc), exc, exc.__traceback__)
+                    raise
+
+        with self.assertRaises(StageOwnershipLostError) as caught:
+            self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+        self.assertEqual(
+            cli._preview_leftover(caught.exception),
+            {"container": "dark-factory-preview-left", "status": "unknown"},
+        )
 
     def test_attempt_that_lost_ownership_during_review_cannot_save(self):
         def review(_artifact, _state):
