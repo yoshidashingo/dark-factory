@@ -413,6 +413,16 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(json.loads(output)["trust"], "local_integrity_only")
 
     def test_medium_run_judged_by_older_risk_rules_cannot_create_a_receipt(self):
+        issued = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        evidence = issued["verification"]["change_risk"]
+        evidence["report"]["schema_version"] = 1
+        evidence["report_sha256"] = delivery.canonical_sha256(evidence["report"])
+        evidence["regression_evidence"]["change_risk_digest"] = evidence["report_sha256"]
+        issued.pop("receipt_sha256")
+        issued["receipt_sha256"] = delivery.canonical_sha256(issued)
+        with self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
+            delivery.verify_receipt(issued)
+
         implement = self.artifacts["implement"]
         verify = self.artifacts["verify"]
         for version in (risk.REPORT_SCHEMA_VERSION, 1):

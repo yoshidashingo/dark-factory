@@ -821,21 +821,23 @@ def _run_bounded_process(
         threading.Thread(target=drain, args=("stderr", process.stderr), daemon=True),
     ]
     writer = threading.Thread(target=send, daemon=True)
-    for thread in (*readers, writer):
-        thread.start()
     timed_out = False
     try:
-        returncode = process.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        kill()
+        for thread in (*readers, writer):
+            thread.start()
         try:
-            returncode = process.wait(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
-            returncode = -1
-    except OSError as exc:
-        kill()
-        raise AgentError("Codex CLI execution failed") from exc
+            returncode = process.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill()
+            try:
+                returncode = process.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                returncode = -1
+        except OSError as exc:
+            raise AgentError("Codex CLI execution failed") from exc
+        for thread in (*readers, writer):
+            thread.join(timeout=1)
     except BaseException:
         # The CLI runs in its own session, so a terminal interrupt does not
         # reach it. Stop it before the interrupted attempt is recorded.
@@ -845,9 +847,6 @@ def _run_bounded_process(
         except (subprocess.TimeoutExpired, OSError):
             pass
         raise
-
-    for thread in (*readers, writer):
-        thread.join(timeout=1)
     threads_stuck = any(thread.is_alive() for thread in (*readers, writer))
     if threads_stuck:
         # A leftover child still holds the CLI's pipes.

@@ -242,7 +242,60 @@ class RefineTests(unittest.TestCase):
         without = self.call("split", {"request": body.replace("- CSV出力\n", "")})
         self.assertEqual((without["status"], without["coverage"]["status"]), ("proposed", "unconfirmed"))
         plain = self.call("split", {"request": body.replace("- CSV出力\n現在は手作業。\n", "")})
-        self.assertEqual((plain["status"], plain["coverage"]["status"]), ("proposed", "mapped"))
+        # Even a stated purpose may name a change, so it stays open for review.
+        self.assertEqual((plain["status"], plain["coverage"]["status"]), ("proposed", "unconfirmed"))
+        self.assertEqual({r["text"] for r in plain["requirements"] if r["id"] in plain["coverage"]["unmapped"]},
+                         {"確認"})
+
+    def test_no_request_text_disappears_from_a_mapped_split(self):
+        cases = {
+            "prose before a list": ("PDF出力も必要。\n- CSV出力", ["PDF出力も必要。", "CSV出力"]),
+            "several sentences before a list": (
+                "管理者だけが削除可能。\n監査ログ必須。\n- CSV出力\n- 一覧画面",
+                ["管理者だけが削除可能。", "監査ログ必須。", "CSV出力", "一覧画面"]),
+            "title": ({"title": "CSV出力を追加", "body": "注文を登録する"}, ["CSV出力を追加", "注文を登録する"]),
+            "title replaced by a list": ({"title": "PDF出力", "body": "- CSV出力"}, ["PDF出力", "CSV出力"]),
+            "title repeated beside a list": (
+                {"title": "注文を登録する", "body": "注文を登録する\n- CSV出力"}, ["注文を登録する", "CSV出力"]),
+            "work headings": ("## 作業\n注文を登録する\n### 注文を削除する\n### CSV出力を追加",
+                              ["注文を登録する", "注文を削除する", "CSV出力を追加"]),
+            "mixed background heading": ("## 背景と要望\n- 注文を削除する\n## 作業\n注文を登録する",
+                                         ["注文を削除する", "注文を登録する"]),
+            "mixed exclusion heading": ("## 対象と対象外\n- 注文を削除する\n## 作業\n注文を登録する",
+                                        ["注文を削除する", "注文を登録する"]),
+            "short prose inside another clause": ("CSV出力を追加\nCSV", ["CSV出力を追加", "CSV"]),
+            "code block": ("注文を登録する\n\n```\nCSV出力\n```", ["注文を登録する", "コードブロック1（1行、未照合）: CSV出力"]),
+        }
+        for name, (request, expected) in cases.items():
+            with self.subTest(name):
+                requirements = self.call("grill", {"request": request})["requirements"]
+                self.assertEqual(sorted(r["text"] for r in requirements), sorted(expected))
+                changes = [r["id"] for r in requirements if r["kind"] == "change"]
+                result = self.call("split", {"request": request, "plan": self.plan(all=changes)})
+                self.assertEqual(result["status"], "proposed")
+                if len(changes) < len(requirements):
+                    self.assertEqual(result["coverage"]["status"], "unconfirmed")
+                    self.assertIn("coverage_notice", result)
+                everything = self.call("split", {
+                    "request": request, "plan": self.plan(all=[r["id"] for r in requirements])})
+                self.assertEqual(everything["coverage"]["status"], "mapped")
+
+    def test_context_does_not_block_a_split(self):
+        for body in ("- 注文を登録する。現状は手作業。", "## 現状\n- 手作業\n## 作業\n- 注文を登録する",
+                     "- 注文を登録する\n- https://example.com/spec"):
+            with self.subTest(body=body):
+                result = self.call("split", {
+                    "request": body + "\n## 目的\n確認\n## 対象外\n取消\n## 受け入れ条件\n一覧に表示される"})
+                self.assertEqual((result["status"], result["coverage"]["status"]), ("proposed", "unconfirmed"))
+
+    def test_listed_item_is_not_covered_by_a_longer_clause(self):
+        result = self.call("split", {"request": (
+            "## 目的\n確認\n## 対象外\n取消\n## 作業\n- CSV出力\nCSV出力を表示する\n## 受け入れ条件\n一覧に表示される")})
+        self.assertEqual(result["status"], "blocked")
+
+    def test_long_acceptance_list_is_accepted(self):
+        body = "注文を登録する\n## 受け入れ条件\n" + "\n".join(f"- 条件{i}" for i in range(70))
+        self.assertEqual(len(self.call("grill", {"request": body})["requirements"]), 71)
 
 
 if __name__ == "__main__":

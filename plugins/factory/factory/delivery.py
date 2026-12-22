@@ -780,6 +780,9 @@ def _verify_receipt_change_risk(
     report = value.get("report")
     report_digest = value.get("report_sha256")
     band = report.get("band") if isinstance(report, dict) else None
+    # Not evidence of tampering: the rules that judged this report are obsolete.
+    if band == "medium" and report.get("schema_version") == 1:
+        raise DeliveryError("Receipt was judged by older change-risk rules; reassess the change in a new run")
     approval = value.get("approval")
     rollback_digest = value.get("rollback_plan_sha256")
     if (

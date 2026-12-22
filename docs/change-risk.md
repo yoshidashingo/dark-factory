@@ -20,12 +20,13 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 | `unknown` | 調査上限を超えた、またはgraphや解析範囲の欠落が残る | `high`と同じreview・rollback承認が必要。欠落は承認で免除できず、解消するまでpreviewできない |
 
 高リスクの兆候は、識別子（`is_authenticated`、`jwt`、`permission`、`api_key`など）、SQL文（`DELETE FROM`、`drop table`、`cursor.execute(`など）、パスの語（`migrations/`など）、日本語の語（`権限`、`支払`など）で検出します。
+小文字の`select 列 from 表`は通常の英文と区別できないため、`select * from`以外は検出しません。
 語の一致による検出なので、別の名前で書かれた認証・支払い・DB処理は見落とす可能性があり、`medium`は安全を意味しません。
 `role`、`cookie`、`price`、`transaction`のように通常の変更にも多い語と、暗号化、動的な評価、CI設定は対象外です。
 
 risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。
 現在は`2`です。`1`の`medium`は旧規則で判定されているため無効とし、previewへ進めません。新しいrunで判定し直してください。
-verifyまで完了したrunも対象です。版`1`の`medium`を持つrunからは、receiptとdraft PR計画を新しく作れません。
+verifyまで完了したrunも対象です。版`1`の`medium`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
 
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
 

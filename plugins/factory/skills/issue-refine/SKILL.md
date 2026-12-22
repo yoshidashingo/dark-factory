@@ -99,7 +99,9 @@ results, exclusions, dependencies and unresolved questions. Example stdin for
 ```
 
 `grill` and `split` return `requirements`, the items found in the request, each
-with a stable `id`. Kinds are `change`, `acceptance` and `unclassified`. Add
+with a stable `id`. Kinds are `change`, `acceptance` and `unclassified`. The
+last kind holds background, headings, the title and code blocks that may or may
+not name a change; decide each with the user. Add
 `"covers":["<requirement-id>"]` to each plan change that addresses an item. An
 item may appear in several changes. When the user decides to leave an item out,
 add `"exclusions":[{"requirement":"<requirement-id>","reason":"..."}]` beside

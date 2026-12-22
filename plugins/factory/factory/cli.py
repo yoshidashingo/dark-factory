@@ -144,7 +144,7 @@ _STATUS_STOP_ACTIONS = {
     "stage_lease_expired": (
         "The recorded stage owner stopped renewing its lease, so its process has probably ended. Confirm that "
         "process has stopped, then explicitly rerun this stage with its approved inputs. The interrupted attempt "
-        "counts toward the stage attempt limit."
+        "counts toward the stage attempt limit; if that limit is reached, start a new run instead."
     ),
     "stage_pending": "Review the prerequisite gate and proceed only when its required inputs and approvals are ready.",
     "verification_unknown": (

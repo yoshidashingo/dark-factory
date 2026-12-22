@@ -59,7 +59,7 @@ DIGEST="確認した approval_digest"
 "$FACTORY" domain show --repo "$APP"
 ```
 
-`grill` と `split` は依頼から読み取った変更、受け入れ条件、未分類の文を `requirements` に ID 付きで返します。計画の各変更には、対応する ID を `covers` に指定します。対象外とする項目は、理由を添えて最上位の `exclusions`（`[{"requirement":"req-…","reason":"…"}]`）に記録します。変更項目の対応漏れがある計画は `blocked` となり、`coverage.unmapped` に漏れた項目が示されます。`mapped` は宣言された対応がそろったことを示すだけで、内容の十分性は人が確認します。一文に複数の変更を書いた場合は一項目として扱われるため、行を分けて記述してください。
+`grill` と `split` は依頼から読み取った変更、受け入れ条件、未分類の文を `requirements` に ID 付きで返します。計画の各変更には、対応する ID を `covers` に指定します。対象外とする項目は、理由を添えて最上位の `exclusions`（`[{"requirement":"req-…","reason":"…"}]`）に記録します。背景、見出し、題名、コードブロックなど、変更かどうか判断できない記述は `unclassified` とします。対応が示されるまでは `unconfirmed` と `coverage_notice` で知らせ、`mapped` とは判定しません。変更項目の対応漏れがある計画は `blocked` となり、`coverage.unmapped` に漏れた項目が示されます。`mapped` は宣言された対応がそろったことを示すだけで、内容の十分性は人が確認します。一文に複数の変更を書いた場合は一項目として扱われるため、行を分けて記述してください。
 
 次の入力では質問を一問返します。
 

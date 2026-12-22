@@ -1182,6 +1182,9 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             wrong_reason = copy.deepcopy(status)
             wrong_reason["stages"]["requirements"]["review"]["reason_code"] = "other"
             controls.append(("different review reason", wrong_reason))
+            wrong_checks = copy.deepcopy(status)
+            wrong_checks["stages"]["requirements"]["review"]["failed_check_ids"] = ["other_check"]
+            controls.append(("different failed checks", wrong_checks))
             missing_history_id = copy.deepcopy(status)
             del missing_history_id["stages"]["requirements"]["history"][-1]["emitted_check_ids"]
             controls.append(("missing emitted check IDs", missing_history_id))

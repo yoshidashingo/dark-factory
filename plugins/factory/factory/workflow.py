@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -4206,7 +4207,7 @@ class Factory:
                             run_id, context["attempt"], self_host=state.get("self_host")
                         )
                     }
-                except (StateError, OSError):
+                except (StateError, OSError, sqlite3.Error):
                     blocked = None
             for finding in context["findings"]:
                 identifier = finding.get("requirement_id")

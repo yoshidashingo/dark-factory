@@ -175,6 +175,49 @@ class ModelProcessStopTests(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
         self.assert_stopped(self.pids())
 
+    def test_termination_while_starting_or_joining_threads_stops_the_cli(self):
+        real = {"start": threading.Thread.start, "join": threading.Thread.join}
+        cases = [("start", signal.SIGTERM), ("start", signal.SIGHUP), ("join", signal.SIGTERM)]
+        for method, number in cases:
+            with self.subTest(method=method, signal=number):
+                self.pids_path.unlink(missing_ok=True)
+                sent = []
+
+                def interrupted(thread, *args, **kwargs):
+                    if not sent:
+                        sent.append(self.pids())
+                        os.kill(os.getpid(), number)
+                    return real[method](thread, *args, **kwargs)
+
+                def wait(process, timeout=None):
+                    # Let the joining case pass the leader's own wait.
+                    return 0 if method == "join" and not sent else real_wait(process, timeout)
+
+                real_wait = subprocess.Popen.wait
+                with (
+                    patch.object(threading.Thread, method, interrupted),
+                    patch.object(subprocess.Popen, "wait", wait),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    self.run_worker(30)
+                self.assertEqual(stopped.exception.code, 128 + number)
+                self.assertIs(signal.getsignal(number), signal.SIG_DFL)
+                self.assert_stopped(sent[0])
+
+    def test_child_that_keeps_the_pipes_open_is_stopped(self):
+        script = (
+            "import os, subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(sys.argv[1], 'w').write(str(child.pid))\n"
+        )
+        with self.assertRaisesRegex(agents.AgentError, "could not be read safely"):
+            agents._run_bounded(
+                [sys.executable, "-c", script, str(self.pids_path)],
+                cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                request=b"", timeout_seconds=30,
+            )
+        self.assert_stopped(self.pids())
+
     def test_keyboard_interrupt_stops_the_cli_and_its_children(self):
         real_wait = subprocess.Popen.wait
         interrupted = []

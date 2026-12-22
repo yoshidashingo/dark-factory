@@ -347,94 +347,136 @@ def _clauses(request):
     return _scan(request)[:4]
 
 
+# Headings that only name a section. Any other work heading may name a change.
+_SECTION_NAMES = frozenset((
+    "作業", "作業内容", "変更", "変更内容", "変更点", "要望", "要件", "要求", "依頼", "依頼内容", "対応内容",
+    "やること", "タスク", "概要", "詳細", "内容", "現状", "現状の動作", "参考", "参考資料", "参考リンク", "関連", "関連リンク",
+    "補足", "備考", "task", "tasks", "change", "changes", "work", "request", "requirements", "summary", "overview",
+    "description", "details", "current state", "current behavior", "reference", "references", "links", "notes"))
+_CONTEXT_NAMES = ("現状", "参考", "関連", "補足", "備考", "current", "reference", "links", "notes")
+_ONLY_EXCLUSIONS = re.compile(r"(?:今回の?)?(?:対象外|out of scope|(?:scope )?exclusions?)(?:の?(?:項目|範囲|事項|作業))?")
+_ONLY_LINK = re.compile(r"(?:\[[^\]]*\]\()?https?://\S+")
+_ACTION = re.compile(
+    r"(?:する|します|できる|を追加|を変更|を修正|を表示|を取得|を保存|を検証|を削除)[。.!！]?$|"
+    r"^(?:add|fix|remove|show|read|validate|support|implement|prevent|enable|disable|store|return|expose)\b", re.I)
+
+
 def _scan(request):
-    """Return clauses, exclusions, acceptance, background, unrecognized work and fallback use."""
-    body = request["body"]
-    # Fenced code is excluded from task inference. Its contents are never executed.
-    body = re.sub(r"(?ms)^\s*```.*?^\s*```[^\n]*", "", body)
-    lines, exclusions, acceptance, background = [], [], [], []
-    unrecognized = []
-    section = "work"
+    """Return clauses, exclusions, acceptance, background, listed work, open text and fallback use.
+
+    Every line of the request ends in one of these results, except questions
+    (asked separately) and bare section names. ``open`` text may be context or
+    a change the recognizer missed.
+    """
+    lines, exclusions, acceptance, background, listed, unclear = [], [], [], [], [], []
+    fences = []
+
+    def fence(match):
+        # Fenced code is excluded from task inference and never executed, but a
+        # reader must know that its content was not compared.
+        content = [x.strip() for x in match.group().strip().splitlines()[1:-1] if x.strip()]
+        if content:
+            fences.append(len(content))
+            unclear.append(f"コードブロック{len(fences)}（{len(content)}行、未照合）: {content[0][:200]}")
+        return ""
+
+    body = re.sub(r"(?ms)^\s*```.*?^\s*```[^\n]*", fence, request["body"])
+    section, context_only, mixed_exclusion = "work", False, False
     for line in body.splitlines():
         heading = re.match(r"^\s*#{1,6}\s*(.+)", line)
         if heading:
-            name = heading.group(1).strip().casefold()
+            title = heading.group(1).strip()
+            name = title.casefold().rstrip(":：")
+            context_only = mixed_exclusion = False
             if any(x in name for x in ("対象外", "out of scope", "exclusion")):
                 section = "exclude"
+                mixed_exclusion = not _ONLY_EXCLUSIONS.fullmatch(name)
             elif any(x in name for x in ("受け入れ", "受入", "acceptance")):
                 section = "acceptance"
             elif any(x in name for x in ("背景", "context", "background", "目的", "purpose")):
                 section = "background"
             else:
                 section = "work"
+                context_only = name in _SECTION_NAMES and any(x in name for x in _CONTEXT_NAMES)
+                if name not in _SECTION_NAMES:
+                    unclear.append(title)
             continue
         raw_line = line
         line = re.sub(r"^\s*(?:[-*+]\s+|[0-9]+[.)、]\s*)", "", line).strip()
         if not line:
             continue
-        # A list item with no recognized action still names requested work.
-        listed = line != raw_line.strip()
         if section == "exclude":
             exclusions.append(line)
+            if mixed_exclusion:
+                unclear.append(line)
             continue
         if section == "acceptance":
             acceptance.append(line)
             continue
         if section == "background":
             background.append(line)
+            unclear.append(line)
             continue
         # A sentence is a candidate change only when it describes an action.
         # Context and explanatory sentences stay with the change.
         sentences = [x.strip() for x in re.split(r"(?<=[。！？])\s*|(?<=[.!?])\s+(?=[A-Z])", line) if x.strip()]
+        sentences = [x for x in sentences if not x.endswith(("?", "？", "ですか。"))]
+        actions = [x for x in sentences if _ACTION.search(_DEPENDS_RE.sub("", x))]
+        # A list item with no recognized action still names requested work,
+        # unless its section or form says that it is context.
+        names_work = (line != raw_line.strip() and not actions and not context_only
+                      and not _ONLY_LINK.fullmatch(line))
         for sentence in sentences:
-            if sentence.endswith(("?", "？", "ですか。")):
-                continue
-            action = _DEPENDS_RE.sub("", sentence)
-            if re.search(r"(?:する|します|できる|を追加|を変更|を修正|を表示|を取得|を保存|を検証|を削除)[。.!！]?$|^(?:add|fix|remove|show|read|validate|support|implement|prevent|enable|disable|store|return|expose)\b", action, re.I):
+            if sentence in actions:
                 lines.append(sentence)
             else:
                 background.append(sentence)
-                unrecognized.append((sentence, listed))
+                (listed if names_work else unclear).append(sentence)
     if len(lines) > 16:
         raise ValueError("Too many candidate tasks; narrow the request")
+    title = request["title"]
     fallback = not lines
     if fallback:
-        text = request["title"] or " ".join(background)
+        if not listed and not title:
+            # The joined text is itself the one requested change.
+            unclear = [x for x in unclear if x not in background]
+        # The title or joined text stands in for a missing action sentence.
+        text = title or " ".join(background)
         lines = [text] if text else []
         background = []
-    return list(dict.fromkeys(lines)), exclusions, acceptance, background, unrecognized, fallback
+    if title:
+        unclear.append(title)
+    return list(dict.fromkeys(lines)), exclusions, acceptance, background, listed, unclear, fallback
 
 
 def _requirements(request):
     """Identify what the request asks for so that a split can be compared to it.
 
     ``change`` items are recognized actions and list items of a work section.
-    ``acceptance`` items are its stated conditions. ``unclassified`` sentences
-    may be context or a change the recognizer missed, so they are reported
-    rather than assumed to be either. IDs depend only on kind and text, so they
-    survive reordering. One sentence naming several changes is one item.
+    ``acceptance`` items are its stated conditions. ``unclassified`` text may be
+    context or a change the recognizer missed, so it is reported rather than
+    assumed to be either. IDs depend only on kind and text, so they survive
+    reordering. One sentence naming several changes is one item.
     """
-    clauses, _, acceptance, _, unrecognized, fallback = _scan(request)
-    listed = [text for text, is_listed in unrecognized if is_listed]
+    clauses, _, acceptance, _, listed, unclear, fallback = _scan(request)
     found = {}
 
     def add(kind, text):
         ident = "req-" + _digest([kind, text])[:12]
         found.setdefault(ident, {"id": ident, "kind": kind, "text": text})
 
-    # A fallback title or joined text only stands in for items that are absent.
+    # List items replace a title or joined text that stood in for them.
     if not (fallback and listed):
         for clause in clauses:
             add("change", _DEPENDS_RE.sub("", clause).strip())
     for text in listed:
         add("change", text)
-    for text, is_listed in unrecognized:
-        if not is_listed and not any(text in clause for clause in clauses):
-            add("unclassified", text)
     for text in acceptance:
         add("acceptance", text)
-    if len(found) > 64:
-        raise ValueError("Too many request items; narrow the request")
+    known = {r["text"] for r in found.values()}
+    for text in unclear:
+        if text not in known and re.search(r"\w", text):
+            add("unclassified", text)
     return list(found.values())
 
 
@@ -537,7 +579,7 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
                             # it does not count as covering a requested item.
                             "covers": [r["id"] for r in requirements
                                        if (r["text"] in checks if r["kind"] == "acceptance"
-                                           else r["text"] in clause)]})
+                                           else r["text"] == clause)]})
     refs = ([request["url"]] if request["url"] else []) + evidence
     texts = {r["id"]: r["text"] for r in requirements}
     tasks = []
