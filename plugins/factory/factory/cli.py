@@ -4242,6 +4242,14 @@ def _dispatch(
         )
         return 1
     except Exception as exc:
+        if isinstance(exc, sources.UnsupportedPlatformError):
+            _emit({
+                "error": "unsupported_platform",
+                "message": f"{exc}. Run this step there, for example in WSL.",
+                "error_type": type(exc).__name__,
+                **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
+            }, sys.stderr)
+            return 1
         if args.command == "domain" and isinstance(exc, HumanConfirmationError):
             _emit({
                 "error": "human_confirmation_required",
@@ -4298,6 +4306,11 @@ def main(
     *,
     factory_factory: Callable[..., Any] | None = None,
 ) -> int:
+    # Redirected output otherwise uses the Windows code page, which cannot hold
+    # every character and is not valid JSON for the program that reads it.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
     return _dispatch(args, factory_factory)
 

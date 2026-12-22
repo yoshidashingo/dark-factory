@@ -130,6 +130,10 @@ class SourceError(ValueError):
     """Raised when a source reference is invalid or cannot be read safely."""
 
 
+class UnsupportedPlatformError(RuntimeError):
+    """This operation has no safe implementation on the current platform."""
+
+
 class InitialCommitRequired(SourceError):
     """Raised only for a valid, empty Git repository with an unborn branch."""
 

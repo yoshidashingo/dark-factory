@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 import tempfile
 import unittest
 import warnings
@@ -164,7 +166,121 @@ def write_test_zip(
     return path
 
 
+# Stands in for both CLIs. FAKE_CLI_BUG makes an update go wrong in one way.
+_FAKE_CLI = """#!%s -B
+import json, os, shutil, sys
+from pathlib import Path
+codex = "CODEX_HOME" in os.environ
+home = Path(os.environ["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"])
+state, args, bug = home / "state.json", sys.argv[1:], %r
+data = json.loads(state.read_text()) if state.exists() else {}
+def install():
+    source = Path(data["root"]) / "plugins/factory"
+    manifest = "plugin.json" if codex else ".claude-plugin/plugin.json"
+    version = json.loads((source / manifest).read_text())["version"]
+    if bug == "not updated" and "path" in data:
+        return
+    target = home / "cache" / ("same" if bug else version)
+    shutil.copytree(source, target, dirs_exist_ok=True)
+    data.update(version=version, path=str(target))
+if args == ["--version"]:
+    print("fake 1.0")
+elif args[1:3] == ["marketplace", "add"]:
+    data["root"] = args[3]
+elif args[1:3] == ["marketplace", "update"]:
+    pass
+elif args[1] in ("add", "install", "update"):
+    install()
+    print(json.dumps({"installedPath": data["path"]}))
+elif args[1] == "list":
+    print(json.dumps([{"id": "factory@dark-factory", "version": data["version"],
+                       "enabled": bug != "disabled", "installPath": data["path"]}]))
+elif args[1] == "details":
+    print(" ".join(p.parent.name for p in Path(data["path"]).glob("skills/*/SKILL.md")))
+state.write_text(json.dumps(data))
+"""
+_FAKE_LAUNCHER = b"""#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"runner_sha256": "a" * 64, "python": {"python_version": "3.14.0", "isolated": True,
+      "no_site": True, "dont_write_bytecode": True}}) if "identity" in sys.argv else "usage: factory")
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the fake CLI starts by its shebang line")
+class FactoryPackageUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        patcher = mock.patch.object(smoke_module, "_fallback_launcher_env", return_value="not part of this test")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def upgrade(self, target, bug="", *, old_version="0.14.11"):
+        cli = self.root / "cli"
+        cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
+        cli.chmod(0o755)
+        launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+        new = write_test_zip(self.root / "new.zip", target=target, member_overrides=launcher)
+        manifests = {package_factory.CODEX_PLUGIN}
+        if target == "claude-code":
+            manifests.add(package_factory.CLAUDE_PLUGIN)
+        manifest = json.dumps({"name": "factory", "version": old_version}).encode()
+        old = write_test_zip(
+            self.root / "old.zip", target=target,
+            member_overrides={**launcher, **dict.fromkeys(manifests, manifest)},
+            metadata_overrides={"version": old_version},
+            extra_members=[("plugins/factory/factory/removed_later.py", b"OLD = True\n")],
+            omit={f"plugins/factory/skills/{name}/SKILL.md" for name in ("issue-refine", "knowledge-update")}
+            | {"plugins/factory/factory/domain_knowledge.py"},
+        )
+        return smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli), upgrade_from=old)
+
+    def test_update_replaces_the_old_release_for_both_targets(self):
+        for target in package_factory.TARGETS:
+            with self.subTest(target):
+                report = self.upgrade(target)
+                self.assertEqual(report["result"], "isolated-upgrade-passed")
+                install = report["install"]
+                before = install["upgrade"]["from"]
+                self.assertEqual((before["version"], before["enabled"]), ("0.14.11", True))
+                self.assertNotEqual(before["loaded_path"], install["loaded_path"])
+                self.assertTrue(install["upgrade"]["previous_copy_remains"])
+                self.assertEqual(install["skills"], sorted(package_factory.SKILLS))
+                self.assertEqual(install["fallback"], "not_exercised")
+                self.assertTrue(report["environment"]["system"])
+
+    def test_failed_updates_are_detected(self):
+        for target in package_factory.TARGETS:
+            for bug, message in (("not updated", "version"), ("old files stay", "inventory differs"),
+                                 ("disabled", "not enabled")):
+                with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
+                    self.upgrade(target, bug)
+
+    def test_previous_package_must_be_another_intact_release(self):
+        with self.assertRaisesRegex(smoke_module.SmokeError, "other than"):
+            self.upgrade("codex", old_version=package_factory.VERSION)
+        old = write_test_zip(self.root / "bad.zip", metadata_overrides={"version": "0.14.11", "zip_sha256": "0" * 64})
+        with self.assertRaisesRegex(smoke_module.SmokeError, "SHA-256"):
+            smoke_module.inspect_previous_package(old, target="codex")
+
+
 class FactoryPackageSmokeTests(unittest.TestCase):
+    def test_file_modes_are_compared_only_where_they_exist(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = smoke_module.inspect_package(write_test_zip(Path(temporary) / "factory.zip"), target="codex")
+            plugin = smoke_module.extract_validated(package, Path(temporary) / "out") / "plugins/factory"
+            changed = plugin / "factory/risk.py"
+            changed.chmod(0o600)
+            if os.name == "posix":
+                with self.assertRaisesRegex(smoke_module.SmokeError, "mode differ"):
+                    smoke_module.verify_loaded_payload(package, plugin)
+            with mock.patch.object(smoke_module, "_checks_file_modes", return_value=False):
+                smoke_module.verify_loaded_payload(package, plugin)
+                changed.write_bytes(b"changed")
+                with self.assertRaisesRegex(smoke_module.SmokeError, "bytes"):
+                    smoke_module.verify_loaded_payload(package, plugin)
+
     def test_listed_skills_match_whole_names(self):
         names = sorted(smoke_module.SKILLS)
         self.assertEqual(smoke_module._listed_skills("Skills: " + ", ".join(names)), names)

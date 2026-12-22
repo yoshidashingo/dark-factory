@@ -15,7 +15,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 
 ## インストールして試す
 
-GitとPython 3.11以降を用意し、公開リポジトリをcloneします。
+macOSまたはLinuxにGitとPython 3.11以降を用意し（Windowsでは WSL を使います。[対応環境](docs/runtime-controls.md#platforms)）、公開リポジトリをcloneします。
 
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git

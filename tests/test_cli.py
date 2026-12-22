@@ -1748,6 +1748,19 @@ if __name__ == "__main__":  # pragma: no cover
     unittest.main()
 
 
+class UnsupportedPlatformTests(unittest.TestCase):
+    def test_the_platform_limit_is_named(self):
+        for command in (["domain", "show", "--repo", "/x"],
+                        ["graph", "materialize", "--repo", "/x", "--run", "a" * 32]):
+            stderr = io.StringIO()
+            with self.subTest(command[0]), patch.object(
+                cli, "Repository", side_effect=cli.sources.UnsupportedPlatformError("Needs macOS or Linux")
+            ), contextlib.redirect_stderr(stderr):
+                self.assertEqual(cli.main(command), 1)
+            self.assertEqual(json.loads(stderr.getvalue())["error"], "unsupported_platform")
+            self.assertIn("macOS or Linux", stderr.getvalue())
+
+
 class HumanGateTests(unittest.TestCase):
     """Human gates must not be satisfiable by a client without a person at a terminal."""
 

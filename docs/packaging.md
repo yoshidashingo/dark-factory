@@ -16,6 +16,20 @@ python3 scripts/package_factory.py --target claude-code \
 
 For each ZIP, the packager writes a detached file named `<zip-name>.provenance.json`. It lists the target, version, source commit, ZIP SHA-256, and each member's path, Git mode, size, and SHA-256. This metadata is an integrity record, not a digital signature.
 
-`scripts/factory_package_smoke.py` validates provenance and all archive members before extraction. It rejects unsafe, duplicate, case-fold-colliding, or Unicode-normalization-colliding paths; Windows-reserved names, invalid characters, and trailing spaces or periods; missing manifests; target or version mismatches; and changed ZIP or member bytes. After these checks it installs the plugin using the intended native CLI under a temporary home and config directory, compares every installed plugin byte and mode with the ZIP, checks the installed plugin path, enabled state, and eight skills, then invokes both `factory --help` and `factory self-host identity`. The identity result must have a valid runner fingerprint and confirm isolated Python 3.11 or newer; the smoke run exercises launcher fallback when an older system Python is available. Use `--static-only` to run archive checks without installation.
+`scripts/factory_package_smoke.py` validates provenance and all archive members before extraction. It rejects unsafe, duplicate, case-fold-colliding, or Unicode-normalization-colliding paths; Windows-reserved names, invalid characters, and trailing spaces or periods; missing manifests; target or version mismatches; and changed ZIP or member bytes. After these checks it installs the plugin using the intended native CLI under a temporary home and config directory, compares every installed plugin byte and mode with the ZIP, checks the installed plugin path, enabled state, and eight skills, then invokes both `factory --help` and `factory self-host identity`. The identity result must have a valid runner fingerprint and confirm isolated Python 3.11 or newer; the smoke run exercises launcher fallback when an older system Python is available, and otherwise records `fallback: not_exercised` with the reason. Use `--static-only` to run archive checks without installation.
+
+The report records the operating system, architecture, Python and Git versions under `environment`. A result covers only that platform. On Windows, file modes do not exist and are not compared (`installed_modes_verified: false`), and the launcher is started with the current Python. This Windows path has been tested only with substitutes, not on a Windows computer.
+
+### Check an update from an older release
+
+`--upgrade-from` installs an older release first, replaces the contents of the same registered marketplace, and updates the plugin with the native CLI. Build the older ZIP with the packager of its own tagged commit.
+
+```sh
+python3 scripts/factory_package_smoke.py --target codex \
+  --zip dist/factory-0.14.13-codex.zip \
+  --upgrade-from dist/factory-0.14.11-codex.zip
+```
+
+The report's `install.upgrade.from` holds the version, source commit, enabled state and loaded path before the update; `install` holds them after it. The check fails if the old version is still listed, if a file of the old version remains in the loaded plugin, if a file differs from the new ZIP, or if the plugin is not enabled. `previous_copy_remains` says whether the CLI kept an unused copy of the old version. The check finds skills; it does not run them with a model.
 
 Codex archives contain `.agents/plugins/marketplace.json` and `plugins/factory/plugin.json`. Claude Code archives contain `.claude-plugin/marketplace.json`, the shared `plugins/factory/plugin.json` runtime identity, and `plugins/factory/.claude-plugin/plugin.json`; the marketplace references `./plugins/factory` relative to its root. Both targets retain the same executable launcher, which finds its plugin root from its own location. Skills use `${CLAUDE_PLUGIN_ROOT}` under Claude Code and the loaded skill path under Codex.

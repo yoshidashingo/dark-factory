@@ -2059,6 +2059,12 @@ def materialize_graph(root: Path, run_id: str, graph: dict[str, Any]) -> str:
     return publish_asset(root, _GRAPH_PATH, candidate, validate_existing=validate)
 
 
+def require_publication_support() -> None:
+    """Publication needs directory handles and advisory locks that Windows lacks."""
+    if os.name != "posix" or not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY")):
+        raise sources.UnsupportedPlatformError("Saving files to the repository requires macOS or Linux")
+
+
 def publish_asset(
     root: Path, relative: str, candidate: dict[str, Any], *,
     validate_existing: Callable[[dict[str, Any]], str],
@@ -2068,6 +2074,7 @@ def publish_asset(
     check_baseline: Callable[[dict[str, Any] | None, str], None] | None = None,
 ) -> str:
     """Publish canonical reviewed metadata and stage only its reserved path."""
+    require_publication_support()
     import fcntl
     import shutil
     import time
@@ -2109,8 +2116,6 @@ def publish_asset(
     lock_path = None
     lock_owned = False
     try:
-        if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY")):
-            raise GraphPublicationError("Safe publication is unavailable")
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         descriptors.append(root_fd)
         deadline = time.monotonic() + 10

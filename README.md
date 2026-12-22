@@ -15,7 +15,7 @@ Use [the domain workflow](docs/domain-workflow.md) to propose evidence-backed kn
 
 ## Install and try it
 
-Install Git and Python 3.11 or later. Clone the public repository.
+Install Git and Python 3.11 or later on macOS or Linux (on Windows, use WSL; see [platforms](docs/runtime-controls.md#platforms)). Clone the public repository.
 
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git

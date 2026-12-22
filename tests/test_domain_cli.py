@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -177,6 +178,28 @@ class DomainCliTests(unittest.TestCase):
         path = self.repo / ".dark-factory/domain/knowledge.json"
         return (path.read_bytes() if path.exists() else None, self.git("status", "--porcelain"),
                 self.git("ls-files", "--stage"))
+
+    def test_output_is_utf8_whatever_the_console_code_page(self):
+        environment = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+        for command in ([sys.executable, "-B", str(FACTORY)], [str(FACTORY)]):
+            result = subprocess.run([*command, "domain", "propose", "--repo", str(self.repo)], env=environment,
+                                    input=json.dumps({"entries": [{
+                                        "id": "order", "label": "注文", "context": "受注", "kind": "term",
+                                        "text": "購入依頼", "evidence": {"user_quote": "架空の発言"}}],
+                                        "edges": []}).encode(), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("購入依頼", result.stdout.decode("utf-8"))
+
+    def test_launcher_and_repository_paths_may_hold_spaces_and_japanese(self):
+        root = self.repo / "配布 確認"
+        plugin = root / "プラグイン 本体"
+        shutil.copytree(FACTORY.resolve().parents[1], plugin, ignore=shutil.ignore_patterns("__pycache__"))
+        repository = root / "注文 アプリ"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(repository)], check=True)
+        result = subprocess.run([sys.executable, "-B", str(plugin / "bin/factory"), "domain", "show",
+                                 "--repo", str(repository)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["nodes"], [])
 
     def test_apply_needs_a_person_and_can_be_resumed(self):
         proposal = {"entries": [{"id": "order", "label": "注文", "context": "受注",

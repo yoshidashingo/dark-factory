@@ -11,6 +11,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
@@ -519,6 +520,20 @@ class WorkflowTests(unittest.TestCase):
         run_id = factory.new_run()
         factory.run_stage(run_id, "analyze")
         return factory, agents, run_id
+
+    def test_unsupported_platform_stops_before_a_model_call(self):
+        run_id = self.factory.new_run()
+        self.factory.run_stage(run_id, "analyze")
+        calls = len(self.agent.calls)
+        with patch.object(workflow.knowledge, "os", SimpleNamespace(name="nt")):
+            with self.assertRaisesRegex(workflow.sources.UnsupportedPlatformError, "macOS or Linux"):
+                self.factory.run_stage(run_id, "graph")
+        with patch.object(workflow.runtime_auth, "supported", return_value=False):
+            for stage in ("preview", "verify"):
+                with self.assertRaises(workflow.sources.UnsupportedPlatformError):
+                    self.factory.run_stage(run_id, stage)
+        self.assertEqual(len(self.agent.calls), calls)
+        self.factory.run_stage(run_id, "graph")
 
     def triage_bound_issue(self, factory, run_id):
         result = factory.triage_issue_intake(run_id)

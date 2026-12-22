@@ -21,6 +21,15 @@ class RuntimeAuthError(ValueError):
     """Raised when a preview artifact cannot be authenticated safely."""
 
 
+def supported() -> bool:
+    """Tell whether this platform can prove that only the operator reads the key.
+
+    Windows reports made-up POSIX modes and no owner. Skipping the check there
+    would accept a key that other users can read, so previews stay unavailable.
+    """
+    return hasattr(os, "getuid")
+
+
 _KEY_BYTES = 32
 _AUTH_VERSION = 1
 
@@ -103,6 +112,8 @@ def load_key(
     changing local state. Existing keys with broad permissions, wrong type,
     wrong owner, or unexpected length fail closed.
     """
+    if not supported():
+        raise RuntimeAuthError("Runtime authorization key access cannot be checked on this platform")
     path = _checked_path(key_path, repo_root=repo_root, state_dir=state_dir)
     parent = path.parent
     if not parent.exists():
@@ -165,7 +176,7 @@ def load_key(
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise RuntimeAuthError("Runtime authorization key is not a regular file")
-        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        if info.st_uid != os.getuid():
             raise RuntimeAuthError("Runtime authorization key has a different owner")
         if stat.S_IMODE(info.st_mode) & 0o077:
             raise RuntimeAuthError("Runtime authorization key permissions are too broad")

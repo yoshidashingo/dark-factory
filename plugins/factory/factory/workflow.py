@@ -3987,6 +3987,11 @@ class Factory:
     ) -> dict[str, Any]:
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
+        # Stop before a model call or container whose result could not be used.
+        if stage != "analyze":
+            knowledge.require_publication_support()
+        if stage in {"preview", "verify"} and not runtime_auth.supported():
+            raise sources.UnsupportedPlatformError("Preview and verify require macOS or Linux")
         state = self.store.load(run_id)
         self._check_self_host(state["revision"], state)
         if STAGES.index(stage) > STAGES.index("graph") and (

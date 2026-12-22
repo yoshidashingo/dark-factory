@@ -532,6 +532,7 @@ def run(repo: sources.Repository, action: str, payload: dict, approval: str | No
         raise ValueError("Approval digest missing or stale; propose and review again")
     if proposal["noop"]:
         return {"status": "unchanged", "path": PATH}
+    knowledge.require_publication_support()  # before asking a person to confirm
     # The digest only identifies the proposal; anyone who can propose can
     # compute it. A person must confirm the content. ``confirm`` raises unless
     # that happened, and publication below rechecks HEAD and the baseline.

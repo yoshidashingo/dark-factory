@@ -12,7 +12,13 @@ factory serve --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json --ttl-
 factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
 ```
 
-The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, the XDG configuration directory on Linux, or `%LOCALAPPDATA%\dark-factory\runtime-auth.key` on Windows. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
+The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, or the XDG configuration directory on Linux. Windows is not supported for preview and verify, because Factory cannot check there that only the operator can read the key. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
+
+## Platforms
+
+Run the stages on macOS or Linux, including WSL. Saving a graph, an issue record, or domain knowledge to the repository needs directory handles and locks that native Windows does not offer. On native Windows, `graph` and later stages and `domain apply` stop with `error: unsupported_platform` before they call a model, start a container, or ask a person to confirm. Read-only commands such as `assets show` and `domain show` are not blocked, but no part of Factory has been verified on a native Windows computer.
+
+JSON output is always UTF-8, also when redirected on a system with another code page.
 
 ## Timeouts, attempts, and progress
 
