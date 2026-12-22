@@ -141,6 +141,17 @@ class SourcesTests(unittest.TestCase):
         with self.assertRaises(CorruptGitHead):
             Repository(nested)
 
+        # Places without a worktree of their own beside or inside a healthy repository.
+        bare = self.root / "nested.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        empty_metadata = Path(self.temporary.name) / "empty-metadata"
+        (empty_metadata / ".git").mkdir(parents=True)
+        (empty_metadata / "below").mkdir()
+        for place in (self.root / ".git", self.root / ".git" / "refs", bare, empty_metadata / "below"):
+            with self.subTest(place.name), self.assertRaises(NotGitRepository):
+                Repository(place)
+        shutil.rmtree(bare)
+
         lost_ref = Path(self.temporary.name) / "lost-ref"
         subprocess.run(["git", "clone", "-q", str(self.root), str(lost_ref)], check=True, capture_output=True)
         git = lost_ref / ".git"

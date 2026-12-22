@@ -385,11 +385,11 @@ class RequirementEvidencePathMismatchError(WorkflowError):
 
 
 def _cited_unapproved_path_last_time(state: dict[str, Any]) -> bool:
-    """Tell whether the latest attempt that got an answer was refused for its evidence paths."""
+    """Tell whether the latest attempt known to have an answer was refused for its evidence paths."""
     history = state.get("stages", {}).get("requirements", {}).get("history")
     for entry in reversed(history if isinstance(history, list) else []):
-        if entry.get("status") == "interrupted" or entry.get("failure_class") == "model_timeout":
-            continue
+        if entry.get("status") == "interrupted" or entry.get("failure_class") in {"model_timeout", "unknown"}:
+            continue  # "unknown" includes a model CLI that did not start or answer
         return entry.get("failure_class") == RequirementEvidencePathMismatchError.factory_failure_class
     return False
 
@@ -3824,6 +3824,8 @@ class Factory:
     ) -> dict[str, Any]:
         """Persist a worker decision and fresh independent issue review."""
 
+        # Every stage that uses this decision needs publication, so ask no model without it.
+        knowledge.require_publication_support()
         state = self.store.load(run_id)
         self._check_self_host(state["revision"], state)
         issue = state.get("issue")

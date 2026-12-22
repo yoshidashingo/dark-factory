@@ -257,6 +257,21 @@ def git_run(
     return result
 
 
+def _is_below_damaged_repository(directory: Path) -> bool:
+    """Tell whether the nearest repository above fails at its own root too.
+
+    A healthy one means that the directory is outside its worktree for another
+    reason, for example because it is Git metadata or a bare repository.
+    """
+    for parent in directory.parents:
+        metadata = parent / ".git"
+        if metadata.is_file() or metadata.is_symlink() or any(
+            (metadata / name).exists() for name in ("HEAD", "objects", "refs")
+        ):
+            return git_run(parent, "rev-parse", "--show-toplevel", check=False).returncode != 0
+    return False
+
+
 def _is_empty_unborn_repository(root: Path) -> bool:
     """Recognize only an initialized, empty repository whose HEAD names a branch.
 
@@ -303,9 +318,10 @@ def _is_empty_unborn_repository(root: Path) -> bool:
     if revision_list.stdout.strip():
         raise UnbornBranchNeedsReview()
     # A branch that had commits leaves its log behind when its reference is lost.
-    log = git_run(root, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD", check=False)
+    log = git_run(root, "rev-parse", "--git-path", "logs/HEAD", check=False)
     try:
-        if log.returncode != 0 or Path(os.fsdecode(log.stdout.rstrip(b"\r\n"))).stat().st_size:
+        # The path is relative to root, where Git ran, unless it is absolute.
+        if log.returncode != 0 or (root / os.fsdecode(log.stdout.rstrip(b"\r\n"))).stat().st_size:
             raise UnbornBranchNeedsReview()
     except FileNotFoundError:
         pass
@@ -338,11 +354,9 @@ class Repository:
 
         root_result = git_run(candidate, "rev-parse", "--show-toplevel", check=False)
         if root_result.returncode != 0:
-            # A damaged repository also hides from its own subdirectories.
-            for directory in (candidate, *candidate.parents):
-                git_metadata = directory / ".git"
-                if git_metadata.exists() or git_metadata.is_symlink():
-                    raise CorruptGitHead()
+            git_metadata = candidate / ".git"
+            if git_metadata.exists() or git_metadata.is_symlink() or _is_below_damaged_repository(candidate):
+                raise CorruptGitHead()
             raise NotGitRepository()
         try:
             root = Path(root_result.stdout.decode("utf-8", "strict").strip()).resolve(strict=True)

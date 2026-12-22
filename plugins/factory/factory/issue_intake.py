@@ -1052,6 +1052,31 @@ def _project_decision_record(record: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def _saved_decision_input_sha256(decision: dict[str, Any], issue_sha256: str) -> str:
+    decision_id = decision.get("decision_id")
+    if (
+        not isinstance(decision_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", decision_id)
+        or decision.get("issue_sha256") != issue_sha256
+    ):
+        raise IssueIntakeError("saved issue decision identity is invalid")
+    return _sha256(decision.get("input_sha256"), "input_sha256")
+
+
+def _selected_issue_for_decision(
+    decision: dict[str, Any], issue: dict[str, Any], snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the selected input only if the saved decision was made on exactly that input."""
+    provenance, selected_issue = _validate_triage_snapshot_for_issue(issue, snapshot)
+    projected = _project_decision_record(decision)
+    if (
+        projected.get("provenance") != provenance
+        or projected.get("input_sha256") != decision.get("input_sha256")
+    ):
+        raise IssueIntakeError("saved issue decision does not match its selected input")
+    return selected_issue
+
+
 class IssueIntakeStore:
     """Append-only decision, release, snapshot, revision, and queue history."""
 
@@ -1251,26 +1276,11 @@ class IssueIntakeStore:
         decision = self.latest_decision(run_id, issue_sha)
         if decision is None:
             return None
-        projected_decision = _project_decision_record(decision)
-        decision_id = decision.get("decision_id")
-        if (
-            not isinstance(decision_id, str)
-            or not re.fullmatch(r"[0-9a-f]{32}", decision_id)
-            or decision.get("issue_sha256") != issue_sha
-        ):
-            raise IssueIntakeError("saved issue decision identity is invalid")
-        input_sha = _sha256(decision.get("input_sha256"), "input_sha256")
+        input_sha = _saved_decision_input_sha256(decision, issue_sha)
         snapshot = self.get_input_snapshot(run_id, issue_sha, input_sha)
         if snapshot is None:
             return None
-        provenance, selected_issue = _validate_triage_snapshot_for_issue(
-            stable_issue, snapshot
-        )
-        if (
-            projected_decision.get("provenance") != provenance
-            or projected_decision.get("input_sha256") != input_sha
-        ):
-            raise IssueIntakeError("saved issue decision does not match its selected input")
+        selected_issue = _selected_issue_for_decision(decision, stable_issue, snapshot)
         segments = selected_issue["body_segments"]
         excerpt_parts = [item["text"] for item in segments]
         comment_snapshot = selected_issue.get("comments")
@@ -1439,13 +1449,9 @@ class IssueIntakeStore:
                     gate_reason = "issue_input_snapshot_invalid"
                 elif issue is not None:
                     try:
-                        checked, _selected = _validate_triage_snapshot_for_issue(
-                            _validated_issue(issue), snapshot
-                        )
-                        intact = _project_decision_record(decision).get("provenance") == checked
+                        _saved_decision_input_sha256(decision, issue_sha256)
+                        _selected_issue_for_decision(decision, _validated_issue(issue), snapshot)
                     except (IssueIntakeError, KeyError, TypeError, ValueError):
-                        intact = False
-                    if not intact:
                         allowed = False
                         gate_reason = "issue_input_snapshot_invalid"
         if allowed and decision.get("release_id") is not None:

@@ -534,6 +534,26 @@ class WorkflowTests(unittest.TestCase):
                     self.factory.run_stage(run_id, stage)
         self.assertEqual(len(self.agent.calls), calls)
         self.factory.run_stage(run_id, "graph")
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        calls = len(self.agent.calls)
+        stderr = io.StringIO()
+        with patch.object(workflow.knowledge, "os", SimpleNamespace(name="nt")), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["stage", "requirements", "--repo", str(self.repo_root), "--run", run_id, "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: self.factory)
+        self.assertEqual((code, json.loads(stderr.getvalue())["error"]), (1, "unsupported_platform"))
+        self.assertEqual(len(self.agent.calls), calls)
+        self.assertNotIn("issue_intake", self.factory.status(run_id))  # no decision was saved
+
+    def test_path_refusal_is_remembered_only_until_the_next_answer(self):
+        refused = {"status": "failed", "failure_class": "requirement_evidence_path_mismatch"}
+        for later, expected in (
+            ([], True), ([{"status": "failed", "failure_class": "unknown"}], True),
+            ([{"status": "failed", "failure_class": "model_timeout"}, {"status": "interrupted"}], True),
+            ([{"status": "blocked"}], False), ([{"status": "failed", "failure_class": "response_contract"}], False),
+        ):
+            state = {"stages": {"requirements": {"history": [refused, *later]}}}
+            self.assertIs(workflow._cited_unapproved_path_last_time(state), expected, later)
 
     def triage_bound_issue(self, factory, run_id):
         result = factory.triage_issue_intake(run_id)
@@ -664,15 +684,37 @@ class WorkflowTests(unittest.TestCase):
             db.commit()
 
     def test_status_does_not_allow_work_on_a_damaged_saved_input(self):
-        for mutation in (None, "body_text", "comment_id", "comment_text"):
+        for mutation in (None, "body_text", "comment_id", "comment_text", "decision_id", "provenance"):
             with self.subTest(mutation=mutation):
                 prepared = self._adopt_long_issue_with_selected_input()
-                if mutation:
+                if mutation in {"decision_id", "provenance"}:
+                    self._replace_saved_decision_field(prepared, mutation)
+                elif mutation:
                     self._replace_saved_intake_snapshot(prepared, mutation=mutation)
                 gate = prepared["factory"].status(prepared["run_id"])["issue_intake"]["gate"]
                 self.assertEqual(gate, {
                     "allowed": mutation is None,
                     "reason": "issue_input_snapshot_invalid" if mutation else "independently_reviewed_adopt"})
+                # The next stage uses the same check.
+                store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+                if mutation:
+                    with self.assertRaises(issue_intake.IssueIntakeError):
+                        store.decision_input_snapshot(prepared["run_id"], prepared["issue"])
+                else:
+                    self.assertIsNotNone(store.decision_input_snapshot(prepared["run_id"], prepared["issue"]))
+
+    def _replace_saved_decision_field(self, prepared, field):
+        with closing(sqlite3.connect(issue_intake.IssueIntakeStore(self.repo.state_dir).path)) as db:
+            seq, raw = db.execute("SELECT seq, payload FROM intake_decisions WHERE run_id=? ORDER BY seq DESC LIMIT 1",
+                                  (prepared["run_id"],)).fetchone()
+            payload = json.loads(raw)
+            if field == "decision_id":
+                payload["decision_id"] = "damaged"
+            else:
+                payload["provenance"]["issue_sha256"] = "0" * 64
+            db.execute("UPDATE intake_decisions SET payload=? WHERE seq=?", (
+                json.dumps(payload, sort_keys=True, separators=(",", ":")), seq))
+            db.commit()
 
     def _requirements_ready(self, agents):
         factory = Factory(self.repo, agents, recipe())
