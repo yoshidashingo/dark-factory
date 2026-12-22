@@ -329,8 +329,8 @@ class _LeaseHeartbeat:
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def __enter__(self) -> "_LeaseHeartbeat":
-        self.reset_token = STOP_REQUESTED.set(self.lost)
         self.thread.start()
+        self.reset_token = STOP_REQUESTED.set(self.lost)
         return self
 
     def _run(self) -> None:
@@ -3588,6 +3588,9 @@ class Store:
                 ):
                     raise StageOwnershipLostError("Stage ownership lease was lost")
                 lease["expires_at_ms"] = int(time.time() * 1_000) + _STAGE_LEASE_SECONDS * 1_000
+                failures = self._renewal_failures.get(token)
+                if failures:
+                    record["history"][-1]["lease_renewal_failures"] = failures
                 self._write_state(db, state)
                 db.commit()
             except Exception:

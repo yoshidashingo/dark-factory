@@ -839,6 +839,9 @@ class StoreTests(unittest.TestCase):
         def produce(_state):
             initial = self._active_lease()["expires_at_ms"]
             self._wait_for(lambda: renewals.count("renewed") >= 3, "lease was not renewed")
+            # The failure is visible while the call still runs.
+            history = self.store.load(self.run_id)["stages"]["analyze"]["history"]
+            self.assertEqual(history[-1]["lease_renewal_failures"], 1)
             self.assertGreater(self._active_lease()["expires_at_ms"], initial)
             return artifact_for("analyze", "worker-analyze")
 
