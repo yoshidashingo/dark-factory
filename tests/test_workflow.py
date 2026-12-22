@@ -726,6 +726,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("synthetic blocked claim", status)
         self.assertNotIn("unchanged_requirement_ids", status)
 
+        # An unreadable earlier attempt is reported as unknown, not as resolved.
+        state = factory.store.load(run_id)
+        artifact = {"requirements": [{"id": "REQ-002", "text": "synthetic blocked claim"}]}
+        with patch.object(factory.store, "requirement_evidence", side_effect=sqlite3.OperationalError("busy")):
+            unknown = factory._prior_requirement_findings(run_id, state, artifact)
+        self.assertEqual([item["unchanged_requirement_ids"] for item in unknown], [None])
+
     def test_other_requirements_block_keeps_its_own_guidance(self):
         class ContextAgents(FixtureAgents):
             def respond(self, stage, role, instructions, data, schema):

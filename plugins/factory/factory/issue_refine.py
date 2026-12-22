@@ -347,9 +347,11 @@ def _clauses(request):
     return _scan(request)[:4]
 
 
-# Headings that only name a section. Any other work heading may name a change.
+# Headings that only name a section. Any other heading may name a change.
 _SECTION_NAMES = frozenset((
-    "作業", "作業内容", "変更", "変更内容", "変更点", "要望", "要件", "要求", "依頼", "依頼内容", "対応内容",
+    "目的", "背景", "背景と目的", "目的と背景", "背景・目的", "目的・背景", "範囲", "対象", "対象範囲",
+    "受け入れ条件", "受入条件", "受け入れ基準", "受入基準", "purpose", "background", "context", "scope", "in scope",
+    "acceptance", "acceptance criteria", "作業", "作業内容", "変更", "変更内容", "変更点", "要望", "要件", "要求", "依頼", "依頼内容", "対応内容",
     "やること", "タスク", "概要", "詳細", "内容", "現状", "現状の動作", "参考", "参考資料", "参考リンク", "関連", "関連リンク",
     "補足", "備考", "task", "tasks", "change", "changes", "work", "request", "requirements", "summary", "overview",
     "description", "details", "current state", "current behavior", "reference", "references", "links", "notes"))
@@ -362,11 +364,13 @@ _ACTION = re.compile(
 
 
 def _scan(request):
-    """Return clauses, exclusions, acceptance, background, listed work, open text and fallback use.
+    """Return clauses, exclusions, acceptance, background, listed work, open text and stand-in parts.
 
     Every line of the request ends in one of these results, except questions
     (asked separately) and bare section names. ``open`` text may be context or
-    a change the recognizer missed.
+    a change the recognizer missed. The last result is None when an action was
+    found. Otherwise the only clause is the title (an empty list) or the joined
+    text (its parts).
     """
     lines, exclusions, acceptance, background, listed, unclear = [], [], [], [], [], []
     fences = []
@@ -374,7 +378,11 @@ def _scan(request):
     def fence(match):
         # Fenced code is excluded from task inference and never executed, but a
         # reader must know that its content was not compared.
-        content = [x.strip() for x in match.group().strip().splitlines()[1:-1] if x.strip()]
+        content = [x.strip().strip("`").strip() for x in match.group().strip().splitlines()]
+        for edge in (0, -1):  # text on a fence line counts, a language tag does not
+            if re.fullmatch(r"[A-Za-z0-9_+.#-]*", content[edge]):
+                content[edge] = ""
+        content = [x for x in content if x]
         if content:
             fences.append(len(content))
             unclear.append(f"コードブロック{len(fences)}（{len(content)}行、未照合）: {content[0][:200]}")
@@ -388,6 +396,8 @@ def _scan(request):
             title = heading.group(1).strip()
             name = title.casefold().rstrip(":：")
             context_only = mixed_exclusion = False
+            if name not in _SECTION_NAMES and not _ONLY_EXCLUSIONS.fullmatch(name):
+                unclear.append(title)
             if any(x in name for x in ("対象外", "out of scope", "exclusion")):
                 section = "exclude"
                 mixed_exclusion = not _ONLY_EXCLUSIONS.fullmatch(name)
@@ -398,8 +408,6 @@ def _scan(request):
             else:
                 section = "work"
                 context_only = name in _SECTION_NAMES and any(x in name for x in _CONTEXT_NAMES)
-                if name not in _SECTION_NAMES:
-                    unclear.append(title)
             continue
         raw_line = line
         line = re.sub(r"^\s*(?:[-*+]\s+|[0-9]+[.)、]\s*)", "", line).strip()
@@ -435,18 +443,19 @@ def _scan(request):
     if len(lines) > 16:
         raise ValueError("Too many candidate tasks; narrow the request")
     title = request["title"]
-    fallback = not lines
-    if fallback:
+    stand_in = None
+    if not lines:
         if not listed and not title:
             # The joined text is itself the one requested change.
             unclear = [x for x in unclear if x not in background]
         # The title or joined text stands in for a missing action sentence.
+        stand_in = [] if title else list(background)
         text = title or " ".join(background)
         lines = [text] if text else []
         background = []
     if title:
         unclear.append(title)
-    return list(dict.fromkeys(lines)), exclusions, acceptance, background, listed, unclear, fallback
+    return list(dict.fromkeys(lines)), exclusions, acceptance, background, listed, unclear, stand_in
 
 
 def _requirements(request):
@@ -458,7 +467,7 @@ def _requirements(request):
     assumed to be either. IDs depend only on kind and text, so they survive
     reordering. One sentence naming several changes is one item.
     """
-    clauses, _, acceptance, _, listed, unclear, fallback = _scan(request)
+    clauses, _, acceptance, _, listed, unclear, stand_in = _scan(request)
     found = {}
 
     def add(kind, text):
@@ -466,7 +475,7 @@ def _requirements(request):
         found.setdefault(ident, {"id": ident, "kind": kind, "text": text})
 
     # List items replace a title or joined text that stood in for them.
-    if not (fallback and listed):
+    if stand_in is None or not listed:
         for clause in clauses:
             add("change", _DEPENDS_RE.sub("", clause).strip())
     for text in listed:
@@ -542,6 +551,8 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
         clauses, exclusions, acceptance, background = _clauses(request)
         if not clauses:
             raise ValueError("No actionable change in request")
+        # List items joined into the only draft are part of that draft.
+        joined = _scan(request)[-1] or []
         changes = []
         for i, clause in enumerate(clauses, 1):
             match = re.search(r"\s*\[depends:\s*([0-9, ]+)\][。.!！]?\s*$", clause, re.I)
@@ -579,7 +590,8 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
                             # it does not count as covering a requested item.
                             "covers": [r["id"] for r in requirements
                                        if (r["text"] in checks if r["kind"] == "acceptance"
-                                           else r["text"] == clause)]})
+                                           else r["text"] == clause
+                                           or (r["kind"] == "change" and r["text"] in joined))]})
     refs = ([request["url"]] if request["url"] else []) + evidence
     texts = {r["id"]: r["text"] for r in requirements}
     tasks = []

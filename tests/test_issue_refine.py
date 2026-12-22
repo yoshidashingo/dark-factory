@@ -260,9 +260,22 @@ class RefineTests(unittest.TestCase):
             "work headings": ("## 作業\n注文を登録する\n### 注文を削除する\n### CSV出力を追加",
                               ["注文を登録する", "注文を削除する", "CSV出力を追加"]),
             "mixed background heading": ("## 背景と要望\n- 注文を削除する\n## 作業\n注文を登録する",
-                                         ["注文を削除する", "注文を登録する"]),
+                                         ["背景と要望", "注文を削除する", "注文を登録する"]),
             "mixed exclusion heading": ("## 対象と対象外\n- 注文を削除する\n## 作業\n注文を登録する",
-                                        ["注文を削除する", "注文を登録する"]),
+                                        ["対象と対象外", "注文を削除する", "注文を登録する"]),
+            "purpose heading": ("## 目的: CSV出力を追加\n## 作業\n注文を登録する",
+                                ["目的: CSV出力を追加", "注文を登録する"]),
+            "exclusion heading": ("## 対象外だった削除機能を追加\n## 作業\n注文を登録する",
+                                  ["対象外だった削除機能を追加", "注文を登録する"]),
+            "exclusion heading with a note": (
+                "## 対象外（今回はCSV出力のみ追加）\n- 取消\n## 作業\n注文を登録する",
+                ["対象外（今回はCSV出力のみ追加）", "取消", "注文を登録する"]),
+            "acceptance heading": ("## 削除機能の追加と受け入れ条件\n- 一覧に出る\n## 作業\n注文を登録する",
+                                   ["削除機能の追加と受け入れ条件", "一覧に出る", "注文を登録する"]),
+            "bare section names": ("## 目的\n## 受け入れ条件:\n## 対象外\n- 取消\n## 作業\n注文を登録する",
+                                   ["注文を登録する"]),
+            "text on fence lines": ("注文を登録する\n```注文を削除する```\n```python\nCSV\n```",
+                                    ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する", "CSV"]),
             "short prose inside another clause": ("CSV出力を追加\nCSV", ["CSV出力を追加", "CSV"]),
             "code block": ("注文を登録する\n\n```\nCSV出力\n```", ["注文を登録する", "コードブロック1（1行、未照合）: CSV出力"]),
         }
@@ -279,6 +292,20 @@ class RefineTests(unittest.TestCase):
                 everything = self.call("split", {
                     "request": request, "plan": self.plan(all=[r["id"] for r in requirements])})
                 self.assertEqual(everything["coverage"]["status"], "mapped")
+
+    def test_joined_list_items_are_covered_by_their_only_draft(self):
+        body = "## 目的\n確認\n## 対象外\n取消\n## 作業\n- CSV出力\n- PDF出力\n## 受け入れ条件\n一覧に出る"
+        result = self.call("split", {"request": body})
+        self.assertEqual((result["status"], result["coverage"]["status"]), ("proposed", "unconfirmed"))
+        self.assertEqual(len(result["issues"]), 1)
+        for text in ("CSV出力", "PDF出力"):
+            self.assertIn(text, result["issues"][0]["title"])
+        # A title that stands in for the list does not contain its items.
+        titled = self.call("split", {"request": {"title": "出力を改善", "body": body}})
+        self.assertEqual(titled["status"], "blocked")
+        # Joined prose is one change, not an extra open item.
+        only = self.call("grill", {"request": "手作業。CSVが必要。"})["requirements"]
+        self.assertEqual([(r["kind"], r["text"]) for r in only], [("change", "手作業。 CSVが必要。")])
 
     def test_context_does_not_block_a_split(self):
         for body in ("- 注文を登録する。現状は手作業。", "## 現状\n- 手作業\n## 作業\n- 注文を登録する",

@@ -179,6 +179,9 @@ class ModelProcessStopTests(unittest.TestCase):
         real = {"start": threading.Thread.start, "join": threading.Thread.join}
         cases = [("start", signal.SIGTERM), ("start", signal.SIGHUP), ("join", signal.SIGTERM)]
         for method, number in cases:
+            # The test run itself may ignore a signal, for example under nohup.
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+            signal.signal(number, signal.SIG_DFL)
             with self.subTest(method=method, signal=number):
                 self.pids_path.unlink(missing_ok=True)
                 sent = []
