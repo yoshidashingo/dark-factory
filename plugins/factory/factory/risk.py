@@ -178,7 +178,7 @@ _CI_DIR_NAMES = frozenset(
 )
 _CI_FILE_RE = re.compile(
     r"(?:\.gitlab-ci(?:[.-][^/]*)?\.ya?ml|\.(?:travis|appveyor|drone|woodpecker|cirrus)\.ya?ml|"
-    r"(?:appveyor|buildkite)\.ya?ml|\.cirrus\.star|"
+    r"appveyor\.ya?ml|buildkite\.(?:ya?ml|json)|\.cirrus\.star|"
     r"(?:azure|bitbucket)-pipelines(?:[.-][^/]*)?\.ya?ml|cloudbuild(?:[.-][^/]*)?\.(?:ya?ml|json)|"
     r"buildspec(?:[.-][^/]*)?\.ya?ml|jenkinsfile(?:[.-][^/]*)?)\Z"
 )
@@ -347,6 +347,7 @@ def control_file_signals(path: str) -> set[str]:
     if (
         _CI_FILE_RE.fullmatch(name)
         or not _CI_DIR_NAMES.isdisjoint(directories)
+        or directories[-1:] == ["buildkite"] and re.fullmatch(r"pipeline\.(?:ya?ml|json)", name)
         or any(pair in {(".github", "workflows"), (".github", "actions")} for pair in zip(directories, directories[1:]))
     ):
         signals.add("ci_configuration_signal")

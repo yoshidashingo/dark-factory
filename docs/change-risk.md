@@ -38,8 +38,14 @@ verifyまで完了したrunも対象です。版`1`の`medium`を持つrunから
 
 CI設定の変更は`ci_configuration_signal`、エージェント向け指示書の変更は`agent_instruction_signal`として、どちらも`high`に分類します。
 Factoryの外で動く検査や、後で動くエージェントの行動を変えるためです。
-CI設定の対象は、GitLab CI、CircleCI、Travis CI、AppVeyor、Azure Pipelines、Bitbucket Pipelines、Jenkins、Buildkite、Drone、Woodpecker、TeamCity、Tekton、Gitea、Forgejo、Semaphore、Cirrus CI、Cloud Build、CodeBuildの既定の設定ファイルまたはディレクトリ、および`.github/workflows/`と`.github/actions/`です。
-指示書の対象は、`SKILL.md`、`AGENT.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、`QWEN.md`、`WARP.md`（`.local`、`.override`付きを含む）、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.goosehints`と、`.agents/`、`.amazonq/`、`.augment/`、`.claude/`、`.clinerules/`、`.codex/`、`.continue/`、`.cursor/`、`.gemini/`、`.junie/`、`.kiro/`、`.opencode/`、`.roo/`、`.trae/`、`.windsurf/`の配下です。
+CI設定の対象は次のとおりです。大文字と小文字は区別せず、どの階層にあっても対象です。
+
+- ディレクトリ配下のすべて: `.azure-pipelines/`、`.buildkite/`、`.circleci/`、`.forgejo/`、`.gitea/`、`.gitlab/`、`.semaphore/`、`.teamcity/`、`.tekton/`、`.woodpecker/`、`.github/workflows/`、`.github/actions/`
+- `.yml`と`.yaml`: `.gitlab-ci`、`.travis`、`.appveyor`、`appveyor`、`.drone`、`.woodpecker`、`.cirrus`、`buildkite`、`buildkite/pipeline`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`
+- そのほか: `Jenkinsfile`、`.cirrus.star`、`cloudbuild.json`、`buildkite.json`、`buildkite/pipeline.json`
+- `.gitlab-ci`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`、`Jenkinsfile`は、`azure-pipelines-pr.yml`や`Jenkinsfile.release`のように`-`または`.`で続く名前も含みます。
+
+指示書の対象は、`AGENT.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、`QWEN.md`、`WARP.md`（`AGENTS.override.md`のような`.local`、`.override`付きを含む）と、`SKILL.md`、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.goosehints`、および`.agents/`、`.amazonq/`、`.augment/`、`.claude/`、`.clinerules/`、`.codex/`、`.continue/`、`.cursor/`、`.gemini/`、`.junie/`、`.kiro/`、`.opencode/`、`.roo/`、`.trae/`、`.windsurf/`の配下です。
 どちらもここに挙げた名前だけを検出します。ほかのCIサービスやツール、既定以外の場所に置いた設定は検出しないため、`low`や`medium`は安全を意味しません。
 `AGENTS.md`、`CLAUDE.md`、`.github/`、`.claude/`などは、この判定より前の編集検査が変更を拒否します。承認しても変更できません。
 指示書は文書ですが、回帰checkの対象パスに含めます。`regression_paths`に対応付けたcheckがないとpreviewへ進めません。

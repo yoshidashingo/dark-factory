@@ -435,7 +435,7 @@ class ChangeRiskTests(unittest.TestCase):
         ".buildkite/pipeline.yml", ".drone.yml", ".woodpecker/a.yml", ".teamcity/settings.kts", ".tekton/a.yaml",
         ".forgejo/workflows/a.yml", ".gitlab-ci.yml", "cloudbuild.yaml", "buildspec.yml", ".github/workflows/ci.yml",
         ".github/actions/x/action.yml", ".gitlab/ci/a.yml", ".azure-pipelines/a.yml", ".semaphore/deploy.yml",
-        ".cirrus.yml", ".cirrus.star", ".woodpecker.yml", "buildkite.yml", ".gitea/workflows/a.yml",
+        ".cirrus.yml", ".cirrus.star", ".woodpecker.yml", "buildkite.yml", "buildkite.json", "buildkite/pipeline.yml", ".gitea/workflows/a.yml",
     )
     INSTRUCTION_PATHS = (
         "skills/x/SKILL.md", "plugins/p/skills/x/skill.MD", "AGENTS.md", "AGENTS.override.md", "sub/CLAUDE.md",
@@ -472,7 +472,7 @@ class ChangeRiskTests(unittest.TestCase):
                         self.assertIsNone(
                             risk.required_regression_check_ids({"checks": [check]}, dict(report, band=band)))
         for path in ("src/drone.yml", "data/travis.yml", "app/semaphore.yml", "docs/skills.md", "docs/agents-overview.md", "src/jenkins.py", "src/travis.py", "docs/ci.md",
-                     "github/workflows/a.yml", "agents/list.py", "src/drone.yml.py", "docs/myskill.md"):
+                     "github/workflows/a.yml", "agents/list.py", "src/drone.yml.py", "docs/myskill.md", "buildkite/readme.md", "src/pipeline.yml"):
             with self.subTest(path=path):
                 self.assertEqual(risk.control_file_signals(path), set())
         report = self.assess([{"path": "docs/skills.md", "content": "Text.\n"}], repo=self.repo)

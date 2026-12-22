@@ -470,6 +470,8 @@ class DeliveryTests(unittest.TestCase):
         for band in ([], {}, None):
             with self.subTest(band=band), self.assertRaisesRegex(delivery.DeliveryError, "binding or approval"):
                 verify(rebind=False, band=band)
+        with self.assertRaisesRegex(delivery.DeliveryError, "binding or approval"):
+            verify(approval=["approved"])
 
     def test_draft_pr_plan_is_idempotent_and_checks_target_identity(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
