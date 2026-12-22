@@ -2860,11 +2860,18 @@ def _safe_status(value: Any) -> dict[str, Any]:
             raw_history = raw_stage.get("history") if isinstance(raw_stage, dict) else None
             raw_latest = raw_history[-1] if isinstance(raw_history, list) and raw_history else None
             # Candidate-text guidance fits only a requirement mismatch. A BLOCK
-            # with another recorded reason keeps its own feedback and check IDs.
-            other_requirement_block = isinstance(raw_review, dict) and (
-                isinstance(raw_review.get("reason_code"), str)
-                and raw_review["reason_code"] != "requirement_mismatch"
-                or bool(raw_review.get("failed_check_ids"))
+            # with another recorded reason keeps its own feedback and check IDs,
+            # but only when the review and its latest history entry agree.
+            other_requirement_block = (
+                isinstance(raw_review, dict)
+                and isinstance(raw_latest, dict)
+                and isinstance(raw_review.get("reason_code"), str)
+                and raw_review["reason_code"] == raw_latest.get("reason_code")
+                and (raw_review.get("failed_check_ids") or []) == (raw_latest.get("failed_check_ids") or [])
+                and (
+                    raw_review["reason_code"] != "requirement_mismatch"
+                    or bool(raw_review.get("failed_check_ids"))
+                )
             )
             if (
                 isinstance(raw_stage, dict)

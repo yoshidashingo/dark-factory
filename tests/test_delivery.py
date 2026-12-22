@@ -9,7 +9,7 @@ import io
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, delivery, preview, workflow
+from factory import cli, delivery, preview, risk, workflow
 from factory.sources import Repository
 
 
@@ -103,7 +103,7 @@ class DeliveryTests(unittest.TestCase):
         normalized_recipe = preview.normalize_recipe(RECIPE)
         recipe_digest = delivery.canonical_sha256(normalized_recipe)
         change_risk = {
-            "schema_version": 1,
+            "schema_version": risk.REPORT_SCHEMA_VERSION,
             "band": "medium",
             "reasons": ["business_logic_change"],
             "base_revision": self.base_sha,
@@ -411,6 +411,25 @@ class DeliveryTests(unittest.TestCase):
         )
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(json.loads(output)["trust"], "local_integrity_only")
+
+    def test_medium_run_judged_by_older_risk_rules_cannot_create_a_receipt(self):
+        implement = self.artifacts["implement"]
+        verify = self.artifacts["verify"]
+        for version in (risk.REPORT_SCHEMA_VERSION, 1):
+            with self.subTest(version=version):
+                # Rebind every digest so that only the rule version differs.
+                implement["change_risk"]["schema_version"] = version
+                digest = delivery.canonical_sha256(implement["change_risk"])
+                self.artifacts["preview"]["change_risk_digest"] = digest
+                verify["change_risk"] = implement["change_risk"]
+                verify["change_risk_digest"] = digest
+                verify["regression_evidence"]["change_risk_digest"] = digest
+                self.state["stages"]["implement"]["artifact_sha256"] = delivery.canonical_sha256(implement)
+                if version == 1:
+                    with self.assertRaisesRegex(delivery.DeliveryError, "no valid reviewed verification chain"):
+                        delivery.create_receipt(self.repo, self.store, RUN_ID)
+                else:
+                    delivery.create_receipt(self.repo, self.store, RUN_ID)
 
     def test_draft_pr_plan_is_idempotent_and_checks_target_identity(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)

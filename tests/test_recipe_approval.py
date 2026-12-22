@@ -240,7 +240,7 @@ class RecipeApprovalTests(unittest.TestCase):
         graph_digest = workflow._canonical_digest(graph)
         edit_digest = workflow._canonical_digest(edits)
         change_risk = {
-            "schema_version": 1,
+            "schema_version": risk.REPORT_SCHEMA_VERSION,
             "band": "medium",
             "reasons": ["business_logic_change"],
             "base_revision": self.repo.revision,

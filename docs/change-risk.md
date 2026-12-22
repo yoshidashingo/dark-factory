@@ -25,6 +25,7 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 
 risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。
 現在は`2`です。`1`の`medium`は旧規則で判定されているため無効とし、previewへ進めません。新しいrunで判定し直してください。
+verifyまで完了したrunも対象です。版`1`の`medium`を持つrunからは、receiptとdraft PR計画を新しく作れません。
 
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
 
