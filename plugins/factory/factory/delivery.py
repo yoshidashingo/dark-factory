@@ -781,10 +781,7 @@ def _verify_receipt_change_risk(
     report_digest = value.get("report_sha256")
     band = report.get("band") if isinstance(report, dict) else None
     # Not evidence of tampering: the rules that judged this report are obsolete.
-    changed = report.get("changed_paths") if isinstance(report, dict) else None
-    if (band == "medium" and report.get("schema_version") == 1) or (
-        band in {"low", "medium"} and isinstance(changed, list) and any(map(risk.control_file_signals, changed))
-    ):
+    if risk.judged_by_older_rules(report):
         raise DeliveryError("Receipt was judged by older change-risk rules; reassess the change in a new run")
     approval = value.get("approval")
     rollback_digest = value.get("rollback_plan_sha256")
@@ -796,7 +793,9 @@ def _verify_receipt_change_risk(
         or report.get("base_revision") != identity.get("base_revision")
         or report.get("recipe_digest") != identity.get("recipe_sha256")
         or report.get("graph_digest") != provenance.get("graph_artifact_sha256")
+        or not isinstance(band, str)
         or band not in {"low", "medium", "high", "unknown"}
+        or not isinstance(approval, str)
         or approval not in {"approved", "not_required"}
         or ((band in {"high", "unknown"}) != (approval == "approved"))
         or (

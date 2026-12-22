@@ -442,14 +442,34 @@ class DeliveryTests(unittest.TestCase):
                     delivery.create_receipt(self.repo, self.store, RUN_ID)
 
     def test_receipt_that_predates_a_control_file_rule_names_the_old_rules(self):
-        issued = delivery.create_receipt(self.repo, self.store, RUN_ID)
-        evidence = issued["verification"]["change_risk"]
-        evidence["report"]["changed_paths"] = ["skills/x/SKILL.md"]
-        evidence["report_sha256"] = delivery.canonical_sha256(evidence["report"])
-        issued.pop("receipt_sha256")
-        issued["receipt_sha256"] = delivery.canonical_sha256(issued)
-        with self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
-            delivery.verify_receipt(issued)
+        created = json.dumps(delivery.create_receipt(self.repo, self.store, RUN_ID))
+
+        def verify(rebind=True, **changes):
+            issued = json.loads(created)
+            evidence = issued["verification"]["change_risk"]
+            approval = changes.pop("approval", None)
+            if approval:
+                evidence.update(approval=approval, rollback_plan_sha256="a" * 64)
+            evidence["report"].update(changes)
+            if rebind:
+                evidence["report_sha256"] = delivery.canonical_sha256(evidence["report"])
+                evidence["regression_evidence"]["change_risk_digest"] = evidence["report_sha256"]
+            issued.pop("receipt_sha256")
+            issued["receipt_sha256"] = delivery.canonical_sha256(issued)
+            return delivery.verify_receipt(issued)
+
+        skill = ["skills/x/SKILL.md"]
+        for band, reasons in (("low", ["inert_document_only"]), ("medium", ["business_logic_change"])):
+            with self.subTest(band=band), self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
+                verify(band=band, reasons=reasons, changed_paths=skill)
+        # An approved high receipt for the same file stays valid.
+        verify(band="high", reasons=["agent_instruction_signal"], changed_paths=skill, approval="approved")
+        for changed in (None, 7, "skills/x/SKILL.md", {}, [None], [[1]], [*skill, [1]], ["../SKILL.md"]):
+            with self.subTest(changed=changed), self.assertRaisesRegex(delivery.DeliveryError, "binding or approval"):
+                verify(changed_paths=changed)
+        for band in ([], {}, None):
+            with self.subTest(band=band), self.assertRaisesRegex(delivery.DeliveryError, "binding or approval"):
+                verify(rebind=False, band=band)
 
     def test_draft_pr_plan_is_idempotent_and_checks_target_identity(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)

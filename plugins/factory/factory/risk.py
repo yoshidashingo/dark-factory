@@ -173,18 +173,25 @@ _VERIFICATION_CLASS_FILE_RE = re.compile(r"[^/]*(?:Test|Tests)\.(?:java|kt|scala
 _CI_DIR_NAMES = frozenset(
     {
         ".azure-pipelines", ".buildkite", ".circleci", ".forgejo", ".gitea", ".gitlab",
-        ".teamcity", ".tekton", ".woodpecker",
+        ".semaphore", ".teamcity", ".tekton", ".woodpecker",
     }
 )
 _CI_FILE_RE = re.compile(
-    r"(?:\.gitlab-ci(?:[.-][^/]*)?\.ya?ml|\.?(?:travis|appveyor|drone|woodpecker|buildkite|semaphore|cirrus)\.ya?ml|"
+    r"(?:\.gitlab-ci(?:[.-][^/]*)?\.ya?ml|\.(?:travis|appveyor|drone|woodpecker|cirrus)\.ya?ml|"
+    r"(?:appveyor|buildkite)\.ya?ml|\.cirrus\.star|"
     r"(?:azure|bitbucket)-pipelines(?:[.-][^/]*)?\.ya?ml|cloudbuild(?:[.-][^/]*)?\.(?:ya?ml|json)|"
     r"buildspec(?:[.-][^/]*)?\.ya?ml|jenkinsfile(?:[.-][^/]*)?)\Z"
 )
-_AGENT_INSTRUCTION_DIR_NAMES = frozenset({".agents", ".claude", ".clinerules", ".codex", ".cursor", ".windsurf"})
+# A closed list of tools: an unlisted one is not detected, as the docs say.
+_AGENT_INSTRUCTION_DIR_NAMES = frozenset(
+    {
+        ".agents", ".amazonq", ".augment", ".claude", ".clinerules", ".codex", ".continue", ".cursor", ".gemini",
+        ".junie", ".kiro", ".opencode", ".roo", ".trae", ".windsurf",
+    }
+)
 _AGENT_INSTRUCTION_FILE_RE = re.compile(
-    r"(?:(?:agents?|claude|codex|gemini)(?:\.(?:local|override))?\.md|skill\.md|copilot-instructions\.md|"
-    r"\.(?:cursor|windsurf|cline)rules)\Z"
+    r"(?:(?:agents?|claude|codex|gemini|qwen|warp)(?:\.(?:local|override))?\.md|skill\.md|copilot-instructions\.md|"
+    r"\.(?:cursor|windsurf|cline|roo)rules|\.goosehints)\Z"
 )
 _RECIPE_WORKSPACE_PREFIX = "/workspace/"
 
@@ -348,6 +355,16 @@ def control_file_signals(path: str) -> set[str]:
     return signals
 
 
+def judged_by_older_rules(report: Any) -> bool:
+    """Recognize a well-formed report whose band the current rules no longer accept."""
+    if not isinstance(report, dict) or report.get("band") not in ("low", "medium"):
+        return False
+    if report.get("schema_version") == 1 and report["band"] == "medium":
+        return True
+    changed = report.get("changed_paths")
+    return _ordered_paths(changed, MAX_CHANGED_PATHS) and any(control_file_signals(path) for path in changed)
+
+
 def _always_high_path(path: str, recipe_paths: Any = ()) -> bool:
     return is_verification_control_path(path, recipe_paths) or bool(control_file_signals(path))
 
@@ -460,6 +477,7 @@ def validate_change_risk(
     if (
         type(report.get("schema_version")) is not int
         or report["schema_version"] not in {1, REPORT_SCHEMA_VERSION}
+        or not isinstance(report.get("band"), str)
         or report.get("band") not in _BANDS
         or report.get("base_revision") != base_revision
         or not isinstance(base_revision, str)

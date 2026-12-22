@@ -38,11 +38,13 @@ verifyまで完了したrunも対象です。版`1`の`medium`を持つrunから
 
 CI設定の変更は`ci_configuration_signal`、エージェント向け指示書の変更は`agent_instruction_signal`として、どちらも`high`に分類します。
 Factoryの外で動く検査や、後で動くエージェントの行動を変えるためです。
-CI設定の対象は、GitLab CI、CircleCI、Travis CI、AppVeyor、Azure Pipelines、Bitbucket Pipelines、Jenkins、Buildkite、Drone、Woodpecker、TeamCity、Tekton、Gitea、Forgejo、Semaphore、Cirrus CI、Cloud Build、CodeBuildの既定の設定ファイルとディレクトリ、および`.github/workflows/`と`.github/actions/`です。
-指示書の対象は、`SKILL.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`（`.local`、`.override`付きを含む）、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`と、`.claude/`や`.cursor/`などのツール用ディレクトリです。
+CI設定の対象は、GitLab CI、CircleCI、Travis CI、AppVeyor、Azure Pipelines、Bitbucket Pipelines、Jenkins、Buildkite、Drone、Woodpecker、TeamCity、Tekton、Gitea、Forgejo、Semaphore、Cirrus CI、Cloud Build、CodeBuildの既定の設定ファイルまたはディレクトリ、および`.github/workflows/`と`.github/actions/`です。
+指示書の対象は、`SKILL.md`、`AGENT.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、`QWEN.md`、`WARP.md`（`.local`、`.override`付きを含む）、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.goosehints`と、`.agents/`、`.amazonq/`、`.augment/`、`.claude/`、`.clinerules/`、`.codex/`、`.continue/`、`.cursor/`、`.gemini/`、`.junie/`、`.kiro/`、`.opencode/`、`.roo/`、`.trae/`、`.windsurf/`の配下です。
+どちらもここに挙げた名前だけを検出します。ほかのCIサービスやツール、既定以外の場所に置いた設定は検出しないため、`low`や`medium`は安全を意味しません。
 `AGENTS.md`、`CLAUDE.md`、`.github/`、`.claude/`などは、この判定より前の編集検査が変更を拒否します。承認しても変更できません。
 指示書は文書ですが、回帰checkの対象パスに含めます。`regression_paths`に対応付けたcheckがないとpreviewへ進めません。
 この分類より前に保存された`low`・`medium`のrisk reportとreceiptが該当ファイルを含む場合は無効です。
+別の理由で`high`と判定済みのrunも、指示書を含む場合はその指示書に対応付けたcheckが新たに必要です。ない場合は新しいrunで判定し直してください。
 CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照される別の文書、`prompts/`や`agents/`、`commands/`配下の文書は名前だけでは判別できないため、対象外です。
 `unknown`は欠落を隠さずに停止する状態です。
 `status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。

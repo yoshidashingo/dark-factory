@@ -434,10 +434,16 @@ class ChangeRiskTests(unittest.TestCase):
         "azure-pipelines-pr.yml", "sub/bitbucket-pipelines.yml", "Jenkinsfile", "ci/Jenkinsfile.release",
         ".buildkite/pipeline.yml", ".drone.yml", ".woodpecker/a.yml", ".teamcity/settings.kts", ".tekton/a.yaml",
         ".forgejo/workflows/a.yml", ".gitlab-ci.yml", "cloudbuild.yaml", "buildspec.yml", ".github/workflows/ci.yml",
+        ".github/actions/x/action.yml", ".gitlab/ci/a.yml", ".azure-pipelines/a.yml", ".semaphore/deploy.yml",
+        ".cirrus.yml", ".cirrus.star", ".woodpecker.yml", "buildkite.yml", ".gitea/workflows/a.yml",
     )
     INSTRUCTION_PATHS = (
         "skills/x/SKILL.md", "plugins/p/skills/x/skill.MD", "AGENTS.md", "AGENTS.override.md", "sub/CLAUDE.md",
         ".windsurfrules", ".clinerules/a.md", ".claude/commands/run.md",
+        ".windsurf/rules/a.md", "CODEX.md", "GEMINI.md", "QWEN.md", "WARP.md", ".github/copilot-instructions.md",
+        ".cursorrules", ".roorules", ".goosehints", ".agents/a.md", ".amazonq/rules/a.md", ".augment/rules/a.md",
+        ".codex/a.md", ".continue/rules/a.md", ".cursor/rules/a.mdc", ".gemini/styleguide.md", ".junie/guidelines.md",
+        ".kiro/steering/a.md", ".opencode/agent/a.md", ".roo/rules/a.md", ".trae/rules/a.md",
     )
 
     def test_ci_configuration_and_agent_instructions_require_the_high_risk_path(self) -> None:
@@ -462,12 +468,27 @@ class ChangeRiskTests(unittest.TestCase):
                             graph_digest=_digest(self.graph), edit_digest=_digest(edits),
                             recipe_digest=self.recipe_digest,
                         ))
-        for path in ("docs/skills.md", "docs/agents-overview.md", "src/jenkins.py", "src/travis.py", "docs/ci.md",
+                    for band in ("low", "medium"):
+                        self.assertIsNone(
+                            risk.required_regression_check_ids({"checks": [check]}, dict(report, band=band)))
+        for path in ("src/drone.yml", "data/travis.yml", "app/semaphore.yml", "docs/skills.md", "docs/agents-overview.md", "src/jenkins.py", "src/travis.py", "docs/ci.md",
                      "github/workflows/a.yml", "agents/list.py", "src/drone.yml.py", "docs/myskill.md"):
             with self.subTest(path=path):
                 self.assertEqual(risk.control_file_signals(path), set())
         report = self.assess([{"path": "docs/skills.md", "content": "Text.\n"}], repo=self.repo)
         self.assertEqual(report["band"], "low")
+        # One such file is enough, wherever it sorts, and so is its deletion.
+        report = self.assess(
+            [{"path": "README.md", "content": "Text.\n"}, {"path": "skills/x/SKILL.md", "content": "Text.\n"}],
+            repo=self.repo,
+        )
+        self.assertEqual(report["band"], "high")
+        self.write("skills/x/SKILL.md", "Text.\n")
+        self.git("add", "--", "skills/x/SKILL.md")
+        self.git("commit", "-m", "add skill")
+        self.refresh()
+        report = self.assess([{"path": "skills/x/SKILL.md", "content": None}], repo=self.repo)
+        self.assertEqual((report["band"], "agent_instruction_signal" in report["reasons"]), ("high", True))
 
     # Each entry was "medium" (no second review, no operator approval) before
     # the rule was added. The expected signal is the reason it must be "high".
