@@ -1291,12 +1291,9 @@ class PreviewDeployment:
             self._wait_healthy()
             return self
         except BaseException as exc:
-            try:
-                self.close(raise_on_failure=False)
-            finally:
-                number = self._restore_termination()
-            if number is not None:
-                raise self._termination_exit(number) from exc
+            failure = self._close_and_restore(raise_on_failure=False)
+            if failure is not None:
+                raise failure from exc
             if self.cleanup_status.get("status") not in {"removed", "not_started"}:
                 if not isinstance(exc, Exception):
                     self._note_leftover(exc)
@@ -1307,35 +1304,32 @@ class PreviewDeployment:
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
-        failure: PreviewError | None = None
-        try:
-            self.close(raise_on_failure=exc_type is None)
-        except PreviewError as error:
-            failure = error
-        finally:
-            number = self._restore_termination()
-        if number is not None:
-            raise self._termination_exit(number) from (exc or failure)
+        failure = self._close_and_restore(raise_on_failure=exc_type is None)
         if failure is not None:
-            raise failure
+            raise failure from exc
         if exc is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
             self._note_leftover(exc)
         return False
 
-    def _restore_termination(self) -> int | None:
-        """Give the signals back, then return the one that arrived meanwhile."""
-        termination, self._termination = self._termination, None
-        if termination is None:
-            return None
-        termination.restore()
-        _TERMINATION.set(None)
-        return termination.number
+    def _close_and_restore(self, *, raise_on_failure: bool) -> BaseException | None:
+        """Clean up, give the signals back, and return what must be raised now.
 
-    def _termination_exit(self, number: int) -> SystemExit:
-        error = SystemExit(128 + number)
-        if self.cleanup_status.get("status") not in {"removed", "not_started"}:
-            self._note_leftover(error)
-        return error
+        A termination signal that arrived meanwhile comes before any other error.
+        """
+        failure: BaseException | None = None
+        try:
+            self.close(raise_on_failure=raise_on_failure)
+        except BaseException as error:  # Ctrl-C can interrupt the cleanup itself.
+            failure = error
+        termination, self._termination = self._termination, None
+        if termination is not None:
+            termination.restore()
+            _TERMINATION.set(None)
+            if termination.number is not None:
+                failure = SystemExit(128 + termination.number)
+        if failure is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
+            self._note_leftover(failure)
+        return failure
 
     def _new_container_name(self) -> str:
         owner_suffix = f"-{self.run_id}" if self.run_id is not None else ""
@@ -1343,6 +1337,8 @@ class PreviewDeployment:
 
     def _note_leftover(self, error: BaseException) -> None:
         """Let the CLI name a container that may still exist, whatever error it reports."""
+        if hasattr(error, "preview_leftover"):
+            return
         error.add_note("Preview container cleanup could not be confirmed.")
         error.preview_leftover = {  # type: ignore[attr-defined]
             "container": self.container_name,
@@ -1386,7 +1382,7 @@ class PreviewDeployment:
 
     def _start_container(self) -> None:
         assert self.image_id is not None
-        exit_if_terminated()
+        exit_if_terminated()  # Nothing to look for when the start never began.
         if "," in str(self.snapshot):
             raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
         mount = f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate"
@@ -1856,6 +1852,8 @@ class PreviewDeployment:
                 raise PreviewError("preview container cleanup could not be confirmed")
             return
         self._closed = True
+        if self._start_attempted:
+            self.cleanup_status = {"status": "unknown", "reason": "the cleanup did not finish"}
         self.stop_proxy()
         if not self._start_attempted:
             self.cleanup_status = {"status": "not_started"}

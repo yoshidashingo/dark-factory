@@ -522,16 +522,103 @@ elif kind == 'ps' and name:
                 while not (root / "hanging").exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 process.send_signal(number)
+                begin = time.monotonic()
                 time.sleep(0.4)
                 process.send_signal(number)  # A second signal must not cut the cleanup short.
                 stdout, stderr = process.communicate(timeout=50)
                 self.assertEqual(process.returncode, 128 + number, stderr)
+                # The fake command hangs for 20 seconds, so it was stopped.
+                self.assertLess(time.monotonic() - begin, 17)
                 self.assertNotIn("continued", stdout)
                 self.assertFalse((root / "container").exists())
                 if confirmed:
                     self.assertNotIn("preview_leftover", stderr)
                 else:
                     self.assertEqual(json.loads(stderr)["preview_leftover"]["status"], "unknown")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_or_interrupt_during_start_and_cleanup_is_reported(self):
+        self._fake_docker(hang="none")
+        recipe = _recipe(checks=_CHECK)
+
+        def signalled(error=None):
+            def act(*_args, **_options):
+                os.kill(os.getpid(), signal.SIGTERM)
+                if error is not None:
+                    raise error
+            return act
+
+        # The start fails by itself when the signal arrives.
+        preview = PreviewDeployment(self._snapshot(), recipe)
+        with patch.object(preview, "_wait_healthy", signalled(PreviewError("unhealthy"))):
+            with self.assertRaises(SystemExit) as caught, preview:
+                self.fail("the preview must not start")
+        self.assertEqual(caught.exception.code, 143)
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+
+        # The signal arrives before the container is requested.
+        preview = PreviewDeployment(self._snapshot(), recipe)
+        with patch("factory.preview._validate_image_config", signalled()):
+            with self.assertRaises(SystemExit) as caught, preview:
+                self.fail("the preview must not start")
+        self.assertEqual(preview.cleanup_status["status"], "not_started")
+        self.assertFalse(hasattr(caught.exception, "preview_leftover"))
+
+        # Ctrl-C cuts the cleanup short, alone or after a termination signal.
+        for first, expected in ((None, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            for starting in (True, False):
+                with self.subTest(expected=expected, starting=starting):
+                    preview = PreviewDeployment(self._snapshot(), recipe)
+                    health = KeyboardInterrupt() if starting else None
+
+                    def remove():
+                        if first is not None:
+                            os.kill(os.getpid(), first)
+                        raise KeyboardInterrupt
+
+                    with patch.object(preview, "_wait_healthy", side_effect=health), patch.object(
+                        preview, "_remove_container", remove
+                    ), self.assertRaises(expected) as caught, preview:
+                        pass
+                    self.assertEqual(
+                        caught.exception.preview_leftover,
+                        {"container": preview.container_name, "status": "unknown"},
+                    )
+                    self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+        # Ctrl-C during the start, and Docker cannot confirm the removal.
+        preview = PreviewDeployment(self._snapshot(), recipe)
+        with patch.object(preview, "_wait_healthy", side_effect=KeyboardInterrupt), patch.object(
+            preview, "_try_remove_container", lambda: preview.cleanup_status.update(status="failed")
+        ), self.assertRaises(KeyboardInterrupt) as caught, preview:
+            pass
+        self.assertEqual(caught.exception.preview_leftover["status"], "failed")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_ends_a_served_preview(self):
+        self._fake_docker(hang="none")
+
+        class Thread:
+            polls = 0
+
+            def is_alive(self):
+                self.polls += 1
+                return self.polls < 5
+
+            def join(self, timeout=None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        thread = Thread()
+        with self.assertRaises(SystemExit) as caught, PreviewDeployment(self._snapshot(), _recipe()) as preview:
+            def start(_port):
+                preview._proxy_thread = thread
+                return "http://127.0.0.1:1/"
+
+            with patch.object(preview, "start_proxy", start), patch("builtins.print"):
+                preview.serve(ttl_seconds=60)
+        self.assertEqual(caught.exception.code, 143)
+        self.assertEqual(thread.polls, 2)
+        self.assertEqual(preview.cleanup_status["status"], "removed")
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_termination_handlers_are_restored_and_a_host_handler_is_kept(self):

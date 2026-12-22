@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -1483,6 +1484,28 @@ class CliTests(unittest.TestCase):
         value = json.loads(stdout)["result"]
         self.assertEqual(value["status"], "cleanup_failed")
         self.assertEqual(value["preview_leftover"], {"container": "dark-factory-preview-left", "status": "unknown"})
+
+    def test_interrupt_keeps_its_exit_code_when_standard_error_is_gone(self):
+        code = (
+            "from unittest.mock import patch\n"
+            "from factory import cli\n"
+            "error = SystemExit(129)\n"
+            "error.preview_leftover = {'container': 'dark-factory-preview-left', 'status': 'unknown'}\n"
+            "with patch('factory.cli._dispatch', side_effect=error):\n"
+            "    cli.main(['status', '--repo', '.', '--run', 'a' * 32])\n"
+        )
+        environment = dict(os.environ, PYTHONPATH=str(Path(cli.__file__).parents[1]))
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                reader, writer = os.pipe()
+                if closed:
+                    os.close(reader)
+                result = subprocess.run([sys.executable, "-c", code], stderr=writer, env=environment, check=False)
+                os.close(writer)
+                self.assertEqual(result.returncode, 129)
+                if not closed:
+                    self.assertIn(b"dark-factory-preview-left", os.read(reader, 4096))
+                    os.close(reader)
 
     def test_self_host_identity_reports_runner_and_safe_python_context(self):
         fingerprint = "a" * 64
