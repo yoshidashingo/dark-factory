@@ -1468,6 +1468,22 @@ class CliTests(unittest.TestCase):
         self.assertEqual(value["result"]["status"], "stopped")
         self.assertEqual(value["result"]["url"], "http://127.0.0.1:45678")
 
+    def test_serve_fails_and_names_the_container_when_cleanup_failed(self):
+        result = {
+            "status": "cleanup_failed", "url": None, "active_while_command_ran": True, "cleanup_status": "unknown",
+            "preview_leftover": {"container": "dark-factory-preview-left", "status": "unknown", "extra": "x"},
+        }
+        with patch("factory.cli.load_recipe", return_value={"version": 1}), patch.object(
+            self.factory, "serve", return_value=result
+        ):
+            code, stdout, _stderr = self.run_cli(
+                ["serve", "--repo", ".", "--run", RUN_ID, "--recipe", "/tmp/recipe.json"]
+            )
+        self.assertEqual(code, 1)
+        value = json.loads(stdout)["result"]
+        self.assertEqual(value["status"], "cleanup_failed")
+        self.assertEqual(value["preview_leftover"], {"container": "dark-factory-preview-left", "status": "unknown"})
+
     def test_self_host_identity_reports_runner_and_safe_python_context(self):
         fingerprint = "a" * 64
         python_context = {

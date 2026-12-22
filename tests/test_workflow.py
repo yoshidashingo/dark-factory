@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, issue_intake, workflow
+from factory import cli, issue_intake, preview, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
@@ -2139,6 +2139,18 @@ class WorkflowTests(unittest.TestCase):
 
             served = factory.serve(run_id)
             self.assertTrue(served["active_while_command_ran"])
+
+            leftover = {"container": "dark-factory-preview-left", "status": "failed"}
+
+            def fail_cleanup(deployment, *_args):
+                deployment.cleanup_status = {"status": "failed"}
+                error = preview.PreviewError("preview container cleanup could not be confirmed")
+                error.preview_leftover = leftover
+                raise error
+
+            with patch.object(FakeDeployment, "__exit__", fail_cleanup):
+                served = factory.serve(run_id)
+            self.assertEqual((served["status"], served["preview_leftover"]), ("cleanup_failed", leftover))
 
     def test_scoped_issue_and_stale_grant_fail_before_binding_or_cached_pass(self):
         factory, grant = self.scoped_factory()

@@ -5229,7 +5229,7 @@ class Factory:
                         pass
                     finally:
                         environment.stop_proxy()
-        except preview.PreviewError:
+        except preview.PreviewError as exc:
             if deployment.cleanup_status.get("status") not in {"failed", "unknown"}:
                 raise
             return {
@@ -5237,6 +5237,7 @@ class Factory:
                 "url": url if "url" in locals() else None,
                 "active_while_command_ran": True,
                 "cleanup_status": deployment.cleanup_status.get("status"),
+                "preview_leftover": getattr(exc, "preview_leftover", None),
             }
         return {
             "status": "expired" if expired else "stopped",

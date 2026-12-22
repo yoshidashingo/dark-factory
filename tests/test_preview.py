@@ -1,5 +1,6 @@
 import http.client
 import json
+import math
 import os
 import shutil
 import signal
@@ -19,7 +20,9 @@ from factory.preview import (
     PreviewDeployment,
     PreviewError,
     PreviewStoppedError,
+    _HEALTH_PROBE,
     _IMAGE_ID_RE,
+    _PROXY_REQUEST,
     _bounded_process,
     _docker_environment,
     _image_reference,
@@ -282,7 +285,7 @@ class PreviewRecipeTests(unittest.TestCase):
         os.kill(pid, signal.SIGKILL)
         self.fail("child process is still running")
 
-    def _fake_docker(self, *, hang, engine="created"):
+    def _fake_docker(self, *, hang, engine="created", crash=False):
         """Put a recording ``docker`` first in PATH; ``hang`` names the slow command.
 
         ``engine`` says what the Docker Engine does with a hanging ``run``: the
@@ -294,7 +297,7 @@ class PreviewRecipeTests(unittest.TestCase):
         script.write_text(
             f"#!{sys.executable}\n"
             f"import pathlib, subprocess, sys, time\nroot = pathlib.Path({str(root)!r})\n"
-            f"hang, engine = {hang!r}, {engine!r}\n"
+            f"hang, engine, crash = {hang!r}, {engine!r}, {crash!r}\n"
             + """
 args = sys.argv[3:]
 kind = args[0] if args[0] != 'exec' else 'check' if '--workdir' in args else 'health'
@@ -313,6 +316,9 @@ if kind == 'run':
         subprocess.Popen([sys.executable, '-c', code, str(container), new], start_new_session=True, **quiet)
 if kind == hang and not (root / 'hanging').exists():
     (root / 'hanging').touch()
+    if crash:
+        import os
+        os.kill(os.getpid(), 9)
     time.sleep(20)
 if kind == 'image':
     print('{}' if 'json' in args[-1] else 'sha256:' + 'a' * 64)
@@ -429,17 +435,74 @@ elif kind == 'ps' and name:
         )
 
         # A start that Docker refused, or that never began, leaves nothing to wait for.
-        refused = {"returncode": 125, "stdout": "", "timed_out": False}
+        refused = {"returncode": 125, "stdout": "", "timed_out": False,
+                   "stderr": "docker: Error response from daemon: invalid mount config"}
         for outcome in ([refused], PreviewError("no docker"), PreviewStoppedError("lost", started=False)):
             preview = PreviewDeployment(self._snapshot(), _recipe())
             preview.image_id = "sha256:" + "a" * 64
             with patch.object(preview, "_docker", side_effect=outcome), self.assertRaises(PreviewError):
                 preview._start_container()
             self.assertFalse(preview._start_unconfirmed)
-        # One that passed its time limit may still produce the container.
-        with patch.object(preview, "_docker", return_value=dict(refused, timed_out=True)), self.assertRaises(PreviewError):
-            preview._start_container()
-        self.assertTrue(preview._start_unconfirmed)
+        # Without an answer from the Engine the container may still appear.
+        for change in ({"timed_out": True}, {"returncode": -9}, {"returncode": 125, "stderr": "error during connect: EOF"},
+                       {"returncode": 0, "stdout": "not an ID", "stderr": ""}):
+            with self.subTest(change=change):
+                with patch.object(preview, "_docker", return_value=dict(refused, **change)), self.assertRaises(PreviewError):
+                    preview._start_container()
+                self.assertTrue(preview._start_unconfirmed)
+
+    def test_start_whose_client_crashed_still_removes_a_late_container(self):
+        root = self._fake_docker(hang="run", engine="late", crash=True)
+        preview = PreviewDeployment(self._snapshot(), _recipe())
+        with self.assertRaisesRegex(PreviewError, "could not be started"), preview:
+            self.fail("the preview must not start")
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+        time.sleep(2.5)
+        self.assertFalse((root / "container").exists())
+
+    def test_command_started_while_ownership_is_lost_is_stopped_at_once(self):
+        stop = threading.Event()
+        token = STOP_REQUESTED.set(stop)
+        self.addCleanup(STOP_REQUESTED.reset, token)
+        real = subprocess.Popen
+        started = []
+
+        def popen(*args, **options):
+            stop.set()  # The loss is noticed after the check and before the start.
+            started.append(real(*args, **options))
+            return started[-1]
+
+        begin = time.monotonic()
+        with patch("factory.preview.subprocess.Popen", side_effect=popen), self.assertRaises(
+            PreviewStoppedError
+        ) as caught:
+            _bounded_process(["sleep", "20"], timeout=20)
+        self.assertLess(time.monotonic() - begin, 8)
+        self.assertTrue(caught.exception.started)
+        self.assertIsNotNone(started[0].poll())
+
+    def test_probes_end_by_themselves_inside_the_container(self):
+        slow = (
+            "import http.client, time\n"
+            "class Slow:\n"
+            "    def __init__(self, *_args, **_options): pass\n"
+            "    def request(self, *_args, **_options): time.sleep(20)\n"
+            "    def close(self): pass\n"
+            "http.client.HTTPConnection = Slow\n"
+        )
+        for probe, args in ((_HEALTH_PROBE, ["1", "/", "1"]), (_PROXY_REQUEST, ["1", "GET", "/", "1"])):
+            result = subprocess.run([sys.executable, "-I", "-c", slow + probe, *args], timeout=15, check=False)
+            self.assertEqual(result.returncode, -signal.SIGALRM)
+        # Factory passes the limit that it applies to the Docker CLI.
+        preview = PreviewDeployment(self._snapshot(), _recipe())
+        preview.container_id = "a" * 64
+        answer = {"returncode": 0, "stdout": "200", "timed_out": False}
+        with patch.object(preview, "_docker", return_value=answer) as docker:
+            preview._wait_healthy()
+            self.assertEqual(docker.call_args.args[-1], str(math.ceil(docker.call_args.kwargs["timeout"])))
+            with self.assertRaises(PreviewError):
+                preview._request_preview("GET", "/")
+            self.assertEqual(float(docker.call_args.args[-1]), docker.call_args.kwargs["timeout"])
 
     def test_input_that_nobody_reads_does_not_delay_the_result(self):
         child = "import os,sys,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)"

@@ -1014,8 +1014,11 @@ def _check_local_docker(environment: dict[str, str]) -> tuple[str, str, dict[str
     return context, endpoint, environment
 
 
+# Each probe ends itself at its limit: stopping the Docker CLI would leave it
+# running in the container next to the checks.
 _HEALTH_PROBE = r"""
-import http.client, sys
+import http.client, signal, sys
+signal.alarm(int(sys.argv[3]))
 port = int(sys.argv[1])
 path = sys.argv[2]
 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
@@ -1028,7 +1031,8 @@ finally:
 """
 
 _PROXY_REQUEST = r"""
-import base64, http.client, json, sys
+import base64, http.client, json, signal, sys
+signal.alarm(int(sys.argv[4]))
 port = int(sys.argv[1])
 method = sys.argv[2]
 path = sys.argv[3]
@@ -1349,9 +1353,21 @@ class PreviewDeployment:
         except PreviewError as exc:
             self._start_unconfirmed = isinstance(exc, PreviewStoppedError) and exc.started
             raise
-        self._start_unconfirmed = bool(result["timed_out"])
         container_id = result["stdout"].strip()
-        if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
+        started = (
+            not result["timed_out"]
+            and result["returncode"] == 0
+            and re.fullmatch(r"[0-9a-f]{12,64}", container_id) is not None
+        )
+        # Only an answer from the Engine settles a failed start. A client that
+        # was killed or lost its connection says nothing about the container.
+        refused = (
+            not result["timed_out"]
+            and result["returncode"] in {125, 126, 127}
+            and "Error response from daemon" in result.get("stderr", "")
+        )
+        self._start_unconfirmed = not started and not refused
+        if not started:
             raise PreviewError("Docker preview container could not be started")
         self.container_id = container_id
 
@@ -1371,6 +1387,7 @@ class PreviewDeployment:
                     _HEALTH_PROBE,
                     str(self.recipe["port"]),
                     self.recipe["health_path"],
+                    str(math.ceil(remaining)),
                     timeout=remaining,
                 )
                 status_text = result["stdout"].strip()
@@ -1400,6 +1417,7 @@ class PreviewDeployment:
             str(self.recipe["port"]),
             method,
             path,
+            "8",
             timeout=8.0,
             output_limit=MAX_PROXY_OUTPUT_BYTES,
         )

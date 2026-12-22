@@ -4198,10 +4198,13 @@ def _dispatch(
                     value = result.get(key)
                     if isinstance(value, (str, bool)):
                         safe_result[key] = value
+                leftover = result.get("preview_leftover")
+                if isinstance(leftover, dict):
+                    safe_result["preview_leftover"] = {key: leftover.get(key) for key in ("container", "status")}
             elif isinstance(result, str):
                 safe_result["url"] = result
             _emit({"run_id": run_id, "result": safe_result})
-            return 0
+            return 1 if safe_result.get("status") == "cleanup_failed" else 0
 
         raise ValueError("Unsupported command")
     except sources.InitialCommitRequired:
