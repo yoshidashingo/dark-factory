@@ -4679,7 +4679,7 @@ class Factory:
             try:
                 intake_status = issue_intake.IssueIntakeStore(
                     self.repo.state_dir
-                ).read_only_status(run_id, state["issue_sha256"])
+                ).read_only_status(run_id, state["issue_sha256"], state["issue"])
                 if intake_status is not None:
                     result["issue_intake"] = intake_status
             except issue_intake.IssueIntakeError:

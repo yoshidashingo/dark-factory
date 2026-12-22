@@ -663,6 +663,17 @@ class WorkflowTests(unittest.TestCase):
             )
             db.commit()
 
+    def test_status_does_not_allow_work_on_a_damaged_saved_input(self):
+        for mutation in (None, "body_text", "comment_id", "comment_text"):
+            with self.subTest(mutation=mutation):
+                prepared = self._adopt_long_issue_with_selected_input()
+                if mutation:
+                    self._replace_saved_intake_snapshot(prepared, mutation=mutation)
+                gate = prepared["factory"].status(prepared["run_id"])["issue_intake"]["gate"]
+                self.assertEqual(gate, {
+                    "allowed": mutation is None,
+                    "reason": "issue_input_snapshot_invalid" if mutation else "independently_reviewed_adopt"})
+
     def _requirements_ready(self, agents):
         factory = Factory(self.repo, agents, recipe())
         run_id = factory.new_run()

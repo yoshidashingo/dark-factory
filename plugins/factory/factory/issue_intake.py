@@ -1355,8 +1355,14 @@ class IssueIntakeStore:
             ],
         }
 
-    def read_only_status(self, run_id: str, issue_sha256: str) -> dict[str, Any] | None:
-        """Project saved issue decision state without creating or changing files."""
+    def read_only_status(
+        self, run_id: str, issue_sha256: str, issue: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Project saved issue decision state without creating or changing files.
+
+        With ``issue``, the gate also checks the saved input itself, as the
+        next stage does, instead of only the digests recorded beside it.
+        """
 
         run_id = _run_id(run_id)
         issue_sha256 = _sha256(issue_sha256, "issue_sha256")
@@ -1431,6 +1437,17 @@ class IssueIntakeStore:
                 ):
                     allowed = False
                     gate_reason = "issue_input_snapshot_invalid"
+                elif issue is not None:
+                    try:
+                        checked, _selected = _validate_triage_snapshot_for_issue(
+                            _validated_issue(issue), snapshot
+                        )
+                        intact = _project_decision_record(decision).get("provenance") == checked
+                    except (IssueIntakeError, KeyError, TypeError, ValueError):
+                        intact = False
+                    if not intact:
+                        allowed = False
+                        gate_reason = "issue_input_snapshot_invalid"
         if allowed and decision.get("release_id") is not None:
             if decision.get("release_id") not in {item[0] for item in release_rows}:
                 allowed = False
