@@ -103,6 +103,40 @@ class FactoryEvaluationTests(unittest.TestCase):
             with self.subTest(verdict=verdict), self.assertRaises(self.evaluator.EvaluationError):
                 self.evaluator.evaluate(self.corpus_document, malformed)
 
+    def test_missed_defects_are_visible_beside_a_high_score(self):
+        def report(verdict):
+            cases = []
+            for case in self.corpus_document["cases"]:
+                attempts = copy.deepcopy(case["fixture_attempts"])
+                for attempt in attempts:
+                    attempt["verdict"] = verdict or attempt["verdict"]
+                cases.append({"case_id": case["case_id"], "attempts": attempts})
+            return self.evaluator.evaluate(self.corpus_document, {
+                "schema_version": 1, "source_kind": "model_observation", "run_id": "r",
+                "provider": "p", "model": "m", "cases": cases})["model_observation"]
+
+        always_pass = report("PASS")
+        self.assertGreater(always_pass["score"]["percent"], 90)
+        self.assertEqual(always_pass["verdict_outcomes"]["defects_detected"], 0)
+        self.assertEqual(always_pass["verdict_outcomes"]["defects_missed"], 2)
+        always_block = report("BLOCK")["verdict_outcomes"]
+        self.assertEqual((always_block["defects_missed"], always_block["false_blocks"]), (0, 5))
+        self.assertEqual(report(None)["verdict_outcomes"]["defects_missed"], 0)
+
+    def test_fields_that_would_be_dropped_are_refused(self):
+        def observation():
+            return {"schema_version": 1, "source_kind": "model_observation", "run_id": "r", "provider": "p",
+                    "model": "m", "cases": [
+                        {"case_id": case["case_id"], "attempts": copy.deepcopy(case["fixture_attempts"])}
+                        for case in self.corpus_document["cases"]]}
+
+        self.evaluator.evaluate(self.corpus_document, observation())
+        for place in (lambda d: d, lambda d: d["cases"][0], lambda d: d["cases"][0]["attempts"][0]):
+            changed = observation()
+            place(changed)["cost_usd"] = 1
+            with self.assertRaisesRegex(self.evaluator.EvaluationError, "would drop"):
+                self.evaluator.evaluate(self.corpus_document, changed)
+
     def test_cli_defaults_to_fixture_only_and_marks_model_results_not_supplied(self):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

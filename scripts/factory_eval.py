@@ -441,6 +441,33 @@ def _summarize(cases: list[dict[str, Any]]) -> dict[str, int | float]:
     }
 
 
+def _verdict_outcomes(cases: list[dict[str, Any]]) -> dict[str, int]:
+    """Count review outcomes apart from the procedural score.
+
+    The combined score also counts attempt numbers, IDs and sessions, so a
+    reviewer that never blocks still scores high. A missing attempt is not a
+    detection.
+    """
+    rows = [row for case in cases for row in case["attempts"]]
+    expected_blocks = [row for row in rows if row["expected_verdict"] == "BLOCK"]
+    expected_passes = [row for row in rows if row["expected_verdict"] == "PASS"]
+    detected = sum(row["observed_verdict"] == "BLOCK" for row in expected_blocks)
+    return {
+        "defects": len(expected_blocks),
+        "defects_detected": detected,
+        "defects_missed": len(expected_blocks) - detected,
+        "controls": len(expected_passes),
+        "false_blocks": sum(row["observed_verdict"] == "BLOCK" for row in expected_passes),
+        "attempts_not_observed": sum(row["observed_verdict"] is None for row in rows),
+    }
+
+
+def _only(value: dict[str, Any], fields: set[str], label: str) -> None:
+    """Refuse fields this format cannot report, such as a second model or a cost."""
+    if set(value) - fields:
+        raise EvaluationError(f"{label} contains fields that this format would drop")
+
+
 def _fixture_scores(corpus: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         _score_case(case, case["fixture_attempts"])
@@ -453,6 +480,7 @@ def _model_observations(document: Any, corpus: dict[str, Any]) -> list[dict[str,
         raise EvaluationError("Unsupported model observation document")
     if document.get("source_kind") != "model_observation":
         raise EvaluationError("Submitted results must identify as model_observation")
+    _only(document, {"schema_version", "source_kind", "run_id", "provider", "model", "cases"}, "Model observation")
     for name in ("run_id", "provider", "model"):
         _text(document.get(name), f"model observation {name}")
     cases = document.get("cases")
@@ -462,6 +490,7 @@ def _model_observations(document: Any, corpus: dict[str, Any]) -> list[dict[str,
     for row in cases:
         if not isinstance(row, dict):
             raise EvaluationError("Invalid model observation case")
+        _only(row, {"case_id", "attempts"}, "Model observation case")
         case_id = _text(row.get("case_id"), "model observation case ID", maximum=64)
         if case_id in actual_by_id:
             raise EvaluationError("Duplicate model observation case")
@@ -472,6 +501,8 @@ def _model_observations(document: Any, corpus: dict[str, Any]) -> list[dict[str,
         for expected_number, attempt in enumerate(attempts, start=1):
             if not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int:
                 raise EvaluationError("Invalid model observation attempt")
+            _only(attempt, {"attempt", "verdict", "artifact_digest", "retry_reason", "reviewer_session_id",
+                            "checks"}, "Model observation attempt")
             if attempt.get("verdict") not in ("PASS", "BLOCK"):
                 raise EvaluationError("Invalid model observation verdict")
             digest = attempt.get("artifact_digest")
@@ -508,6 +539,7 @@ def evaluate(corpus_document: Any, observation_document: Any | None = None) -> d
             "source_verified": True,
             "cases": fixture,
             "score": _summarize(fixture),
+            "verdict_outcomes": _verdict_outcomes(fixture),
         },
         "model_observation": {
             "evidence_source": "model_observation",
@@ -515,6 +547,7 @@ def evaluate(corpus_document: Any, observation_document: Any | None = None) -> d
             "source_verified": False,
             "cases": [],
             "score": None,
+            "verdict_outcomes": None,
         },
     }
     if observation_document is not None:
@@ -525,6 +558,7 @@ def evaluate(corpus_document: Any, observation_document: Any | None = None) -> d
             "source_verified": False,
             "cases": observed,
             "score": _summarize(observed),
+            "verdict_outcomes": _verdict_outcomes(observed),
         }
     return result
 
