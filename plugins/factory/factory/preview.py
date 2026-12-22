@@ -21,6 +21,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -786,6 +787,46 @@ def _signal_group(process: subprocess.Popen[bytes], number: int) -> None:
             pass
 
 
+class _DeferredTermination:
+    """Hold back a default-fatal SIGTERM or SIGHUP until the container is removed.
+
+    The handler only records the signal. An exception raised by it could land
+    after the container started and before the code that removes it applies.
+    A handler installed by the host process is left alone.
+    """
+
+    def __init__(self) -> None:
+        self.number: int | None = None
+        self._installed: list[int] = []
+
+    def _record(self, number: int, _frame: Any) -> None:
+        if self.number is None:
+            self.number = number
+
+    def install(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is signal.SIG_DFL:
+                self._installed.append(number)
+                signal.signal(number, self._record)
+
+    def restore(self) -> None:
+        while self._installed:
+            signal.signal(self._installed.pop(), signal.SIG_DFL)
+
+
+_TERMINATION: ContextVar[_DeferredTermination | None] = ContextVar("dark_factory_preview_termination", default=None)
+
+
+def exit_if_terminated() -> None:
+    """Leave the preview at a safe point after Factory was told to terminate."""
+    termination = _TERMINATION.get()
+    if termination is not None and termination.number is not None:
+        raise SystemExit(128 + termination.number)
+
+
 def _terminate_process(process: subprocess.Popen[bytes]) -> None:
     """Stop the command and every child that is still in its process group."""
     _signal_group(process, signal.SIGTERM)
@@ -812,6 +853,7 @@ def _bounded_process(
     """Run a vector command while continuously draining bounded captured output."""
     if input_data is not None and (not isinstance(input_data, bytes) or len(input_data) > 64 * 1024):
         raise PreviewError("local preview input exceeds its byte limit")
+    exit_if_terminated()
     stop = STOP_REQUESTED.get()
     if stop is not None and stop.is_set():
         raise PreviewStoppedError("local preview command was not started because the stage lost its ownership", started=False)
@@ -863,6 +905,7 @@ def _bounded_process(
             input_thread.start()
             input_thread_started = True
         while selector.get_map() or process.poll() is None:
+            exit_if_terminated()
             remaining = deadline - time.monotonic()
             if drain_deadline is None:
                 stopped = stop is not None and stop.is_set()
@@ -1146,6 +1189,7 @@ class PreviewDeployment:
     # A check passed its time limit. Stopping the Docker CLI does not stop the
     # process inside the container, so the container must not be used again.
     _runaway_check = False
+    _termination: _DeferredTermination | None = None
 
     def __init__(
         self,
@@ -1204,6 +1248,10 @@ class PreviewDeployment:
         self.cleanup_status: dict[str, Any] = {"status": "not_started"}
 
     def __enter__(self) -> "PreviewDeployment":
+        if _TERMINATION.get() is None:
+            self._termination = _DeferredTermination()
+            _TERMINATION.set(self._termination)
+            self._termination.install()
         try:
             environment = _docker_environment()
             self.context, self._docker_host, self._environment = _check_local_docker(environment)
@@ -1243,18 +1291,51 @@ class PreviewDeployment:
             self._wait_healthy()
             return self
         except BaseException as exc:
-            self.close(raise_on_failure=False)
+            try:
+                self.close(raise_on_failure=False)
+            finally:
+                number = self._restore_termination()
+            if number is not None:
+                raise self._termination_exit(number) from exc
             if self.cleanup_status.get("status") not in {"removed", "not_started"}:
+                if not isinstance(exc, Exception):
+                    self._note_leftover(exc)
+                    raise
                 error = PreviewError("preview startup failed and container cleanup could not be confirmed")
                 self._note_leftover(error)
                 raise error from exc
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
-        self.close(raise_on_failure=exc_type is None)
+        failure: PreviewError | None = None
+        try:
+            self.close(raise_on_failure=exc_type is None)
+        except PreviewError as error:
+            failure = error
+        finally:
+            number = self._restore_termination()
+        if number is not None:
+            raise self._termination_exit(number) from (exc or failure)
+        if failure is not None:
+            raise failure
         if exc is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
             self._note_leftover(exc)
         return False
+
+    def _restore_termination(self) -> int | None:
+        """Give the signals back, then return the one that arrived meanwhile."""
+        termination, self._termination = self._termination, None
+        if termination is None:
+            return None
+        termination.restore()
+        _TERMINATION.set(None)
+        return termination.number
+
+    def _termination_exit(self, number: int) -> SystemExit:
+        error = SystemExit(128 + number)
+        if self.cleanup_status.get("status") not in {"removed", "not_started"}:
+            self._note_leftover(error)
+        return error
 
     def _new_container_name(self) -> str:
         owner_suffix = f"-{self.run_id}" if self.run_id is not None else ""
@@ -1305,6 +1386,7 @@ class PreviewDeployment:
 
     def _start_container(self) -> None:
         assert self.image_id is not None
+        exit_if_terminated()
         if "," in str(self.snapshot):
             raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
         mount = f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate"
@@ -1756,6 +1838,7 @@ class PreviewDeployment:
         deadline = None if ttl is None else time.monotonic() + ttl
         try:
             while self._proxy_thread.is_alive():
+                exit_if_terminated()
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -1790,8 +1873,9 @@ class PreviewDeployment:
 
     def _remove_container(self) -> None:
         # The container belongs to this attempt alone, so it is removed even
-        # after the stage lost its ownership.
+        # after the stage lost its ownership or Factory was told to terminate.
         token = STOP_REQUESTED.set(None)
+        termination = _TERMINATION.set(None)
         try:
             # Docker may still be creating a container whose client was stopped.
             # Until it has been seen once, an empty listing proves nothing.
@@ -1802,6 +1886,7 @@ class PreviewDeployment:
                     return
                 time.sleep(0.5)
         finally:
+            _TERMINATION.reset(termination)
             STOP_REQUESTED.reset(token)
 
     def _try_remove_container(self) -> None:

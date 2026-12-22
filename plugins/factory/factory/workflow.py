@@ -5220,6 +5220,7 @@ class Factory:
                     try:
                         thread = environment._proxy_thread
                         while thread is not None and thread.is_alive():
+                            preview.exit_if_terminated()
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 expired = True

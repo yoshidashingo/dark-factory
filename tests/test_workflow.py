@@ -2140,6 +2140,13 @@ class WorkflowTests(unittest.TestCase):
             served = factory.serve(run_id)
             self.assertTrue(served["active_while_command_ran"])
 
+            FakeDeployment.instances = []
+            thread = SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None)
+            with patch.object(FakeDeployment, "start_proxy", lambda item, _port: setattr(item, "_proxy_thread", thread) or "http://127.0.0.1:1/"):
+                with patch("factory.preview.exit_if_terminated", side_effect=SystemExit(143)), self.assertRaises(SystemExit):
+                    factory.serve(run_id)
+            self.assertTrue(FakeDeployment.instances[0].proxy_stopped)
+
             leftover = {"container": "dark-factory-preview-left", "status": "failed"}
 
             def fail_cleanup(deployment, *_args):

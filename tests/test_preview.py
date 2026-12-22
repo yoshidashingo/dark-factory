@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from factory import cli
 from factory.agents import STOP_REQUESTED
 from factory.preview import (
     PreviewDeployment,
@@ -54,6 +55,9 @@ def _recipe(*, checks=None, argv=None, image="python:3.12-slim"):
         "health_path": "/",
         "checks": checks or [],
     }
+
+
+_CHECK = [{"id": "one", "category": "static", "description": "one", "argv": ["x"]}]
 
 
 class PreviewRecipeTests(unittest.TestCase):
@@ -480,6 +484,76 @@ elif kind == 'ps' and name:
         self.assertLess(time.monotonic() - begin, 8)
         self.assertTrue(caught.exception.started)
         self.assertIsNotNone(started[0].poll())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_signal_removes_the_container_before_factory_exits(self):
+        recipe = _recipe(checks=_CHECK)
+        code = (
+            "import json, os, sys\n"
+            "from unittest.mock import patch\n"
+            "from factory import cli, preview\n"
+            "environment = dict(os.environ, PATH=sys.argv[1] + os.pathsep + os.environ['PATH'])\n"
+            "def work(*_args):\n"
+            "    with preview.PreviewDeployment(sys.argv[2], json.loads(sys.argv[3])) as deployment:\n"
+            "        deployment.run_checks()\n"
+            "    print('continued')\n"
+            "with patch('factory.preview._check_local_docker', return_value=('local', 'unix:///unused', environment)):\n"
+            "    with patch('factory.cli._dispatch', work):\n"
+            "        cli.main(['status', '--repo', '.', '--run', 'a' * 32])\n"
+        )
+        cases = [
+            ("run", "created", signal.SIGTERM, True),
+            ("run", "late", signal.SIGTERM, True),
+            ("run", "never", signal.SIGTERM, False),
+            ("health", "created", signal.SIGTERM, True),
+            ("check", "created", signal.SIGHUP, True),
+            ("stop", "created", signal.SIGTERM, True),  # during the regular cleanup
+        ]
+        for hang, engine, number, confirmed in cases:
+            with self.subTest(hang=hang, engine=engine):
+                root = self._fake_docker(hang=hang, engine=engine)
+                process = subprocess.Popen(
+                    [sys.executable, "-c", code, str(root), str(self._snapshot()), json.dumps(recipe)],
+                    env=dict(os.environ, PYTHONPATH=str(Path(cli.__file__).parents[1])),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                self.addCleanup(process.kill)
+                deadline = time.monotonic() + 20
+                while not (root / "hanging").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                process.send_signal(number)
+                time.sleep(0.4)
+                process.send_signal(number)  # A second signal must not cut the cleanup short.
+                stdout, stderr = process.communicate(timeout=50)
+                self.assertEqual(process.returncode, 128 + number, stderr)
+                self.assertNotIn("continued", stdout)
+                self.assertFalse((root / "container").exists())
+                if confirmed:
+                    self.assertNotIn("preview_leftover", stderr)
+                else:
+                    self.assertEqual(json.loads(stderr)["preview_leftover"]["status"], "unknown")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_handlers_are_restored_and_a_host_handler_is_kept(self):
+        self._fake_docker(hang="none")
+        recipe = _recipe(checks=_CHECK)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        with PreviewDeployment(self._snapshot(), recipe):
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        # A signal between two commands ends the preview at its regular end.
+        with self.assertRaises(SystemExit) as caught, PreviewDeployment(self._snapshot(), recipe) as preview:
+            os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        seen = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, lambda *_args: seen.append(1))
+        with PreviewDeployment(self._snapshot(), recipe) as preview:
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertTrue(preview.run_checks())
+        self.assertEqual(seen, [1])
 
     def test_probes_end_by_themselves_inside_the_container(self):
         slow = (

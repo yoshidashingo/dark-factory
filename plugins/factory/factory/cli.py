@@ -4349,7 +4349,16 @@ def main(
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
-    return _dispatch(args, factory_factory)
+    try:
+        return _dispatch(args, factory_factory)
+    except (KeyboardInterrupt, SystemExit) as exc:
+        leftover = _preview_leftover(exc)
+        if leftover is not None:
+            try:
+                _emit({"error": "interrupted", "preview_leftover": leftover}, sys.stderr)
+            except OSError:
+                pass  # The terminal may be gone after SIGHUP.
+        raise
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by the module launcher
