@@ -40,6 +40,8 @@ _REASONS = frozenset(
         "authentication_signal",
         "database_signal",
         "verification_control_signal",
+        "ci_configuration_signal",
+        "agent_instruction_signal",
         "typed_business_rule",
         "graph_coverage_incomplete",
         "analysis_coverage_incomplete",
@@ -70,7 +72,8 @@ _STATIC_DATA_SUFFIXES = frozenset(
 _STATIC_METADATA_NAMES = frozenset(
     {".editorconfig", ".gitattributes", ".gitignore", ".gitmodules", ".coveragerc", "authors", "license", "makefile", "notice"}
 )
-# Bump whenever a rule change can raise the band of an already saved report.
+# Bump whenever a rule change can raise the band of an already saved report,
+# unless validation can recognize the affected reports by their changed paths.
 REPORT_SCHEMA_VERSION = 2
 _SENSITIVE_SIGNALS = {
     "payment_or_refund_signal": re.compile(
@@ -163,6 +166,26 @@ _VERIFICATION_FILE_RE = re.compile(
 )
 # Case-sensitive so that names such as ``Contest.java`` are not matched.
 _VERIFICATION_CLASS_FILE_RE = re.compile(r"[^/]*(?:Test|Tests)\.(?:java|kt|scala|cs)\Z")
+# CI configuration decides which checks run outside Factory, and agent
+# instructions decide what later agents do.  Edit validation already refuses the
+# best known of them (``AGENTS.md``, ``.github/``); these rules also cover the
+# files that it accepts, such as a plugin's own ``skills/<name>/SKILL.md``.
+_CI_DIR_NAMES = frozenset(
+    {
+        ".azure-pipelines", ".buildkite", ".circleci", ".forgejo", ".gitea", ".gitlab",
+        ".teamcity", ".tekton", ".woodpecker",
+    }
+)
+_CI_FILE_RE = re.compile(
+    r"(?:\.gitlab-ci(?:[.-][^/]*)?\.ya?ml|\.?(?:travis|appveyor|drone|woodpecker|buildkite|semaphore|cirrus)\.ya?ml|"
+    r"(?:azure|bitbucket)-pipelines(?:[.-][^/]*)?\.ya?ml|cloudbuild(?:[.-][^/]*)?\.(?:ya?ml|json)|"
+    r"buildspec(?:[.-][^/]*)?\.ya?ml|jenkinsfile(?:[.-][^/]*)?)\Z"
+)
+_AGENT_INSTRUCTION_DIR_NAMES = frozenset({".agents", ".claude", ".clinerules", ".codex", ".cursor", ".windsurf"})
+_AGENT_INSTRUCTION_FILE_RE = re.compile(
+    r"(?:(?:agents?|claude|codex|gemini)(?:\.(?:local|override))?\.md|skill\.md|copilot-instructions\.md|"
+    r"\.(?:cursor|windsurf|cline)rules)\Z"
+)
 _RECIPE_WORKSPACE_PREFIX = "/workspace/"
 
 
@@ -306,6 +329,27 @@ def is_verification_control_path(path: str, recipe_paths: Any = ()) -> bool:
         ):
             return True
     return False
+
+
+def control_file_signals(path: str) -> set[str]:
+    """Return the reasons why this path is CI configuration or an agent instruction."""
+    if not isinstance(path, str) or not path:
+        return set()
+    *directories, name = unicodedata.normalize("NFC", path).casefold().split("/")
+    signals = set()
+    if (
+        _CI_FILE_RE.fullmatch(name)
+        or not _CI_DIR_NAMES.isdisjoint(directories)
+        or any(pair in {(".github", "workflows"), (".github", "actions")} for pair in zip(directories, directories[1:]))
+    ):
+        signals.add("ci_configuration_signal")
+    if _AGENT_INSTRUCTION_FILE_RE.fullmatch(name) or not _AGENT_INSTRUCTION_DIR_NAMES.isdisjoint(directories):
+        signals.add("agent_instruction_signal")
+    return signals
+
+
+def _always_high_path(path: str, recipe_paths: Any = ()) -> bool:
+    return is_verification_control_path(path, recipe_paths) or bool(control_file_signals(path))
 
 
 _SENSITIVE_PATH_ONLY = re.compile(r"(?i)(?<![a-z0-9])checkout(?:_|-)?(?:flow|session|payment)(?![a-z0-9])")
@@ -459,10 +503,10 @@ def validate_change_risk(
     # Its other bands already carry equal or stricter gates under both versions.
     if report["schema_version"] == 1 and report["band"] == "medium":
         return False
-    # Reports saved before verification-control edits were classified high (or
+    # Reports saved before these edits were classified high by path (or
     # altered since) must not let such edits skip the high-risk approval path.
     if report["band"] in {"low", "medium"} and any(
-        is_verification_control_path(path) for path in report["changed_paths"]
+        _always_high_path(path) for path in report["changed_paths"]
     ):
         return False
     if report["band"] == "unknown" and not any(
@@ -596,8 +640,8 @@ def regression_evidence_matches(
 def runtime_paths(report: dict[str, Any], recipe_paths: Any = ()) -> list[str]:
     """Return changed paths plus every pinned non-document dependent.
 
-    Verification-control files (for example ``fixtures/expected.txt``) stay in
-    the set even when their suffix looks like a document, so the regression
+    Files that are always high risk (for example ``fixtures/expected.txt`` or
+    ``skills/x/SKILL.md``) stay in the set even when their suffix looks like a document, so the regression
     checks mapped to them are still required after the change is rated high.
     Pass the recipe's check paths so files named only by check argv stay too.
     """
@@ -608,7 +652,7 @@ def runtime_paths(report: dict[str, Any], recipe_paths: Any = ()) -> list[str]:
             path
             for path in changed
             if not _is_inert_document(path)
-            or is_verification_control_path(path, recipe_paths or ())
+            or _always_high_path(path, recipe_paths or ())
         }
         | {
             path
@@ -657,7 +701,7 @@ def required_regression_check_ids(
     changed = report.get("changed_paths")
     if report["band"] in {"low", "medium"} and (
         not isinstance(changed, list)
-        or any(is_verification_control_path(path, recipe_paths) for path in changed)
+        or any(_always_high_path(path, recipe_paths) for path in changed)
     ):
         return None
     paths = runtime_paths(report, recipe_paths)
@@ -803,6 +847,8 @@ def assess_change_risk(
     )
     if any(is_verification_control_path(path, recipe_paths or ()) for path in changed_paths):
         signals.add("verification_control_signal")
+    for path in changed_paths:
+        signals |= control_file_signals(path)
     reasons.update(signals)
     if business_rule_bundle is not None:
         reasons.add("typed_business_rule")

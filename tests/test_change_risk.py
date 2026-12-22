@@ -429,6 +429,46 @@ class ChangeRiskTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(risk.is_verification_control_path(path))
 
+    CI_PATHS = (
+        ".circleci/config.yml", ".travis.yml", "appveyor.yml", ".appveyor.yml", "azure-pipelines.yml",
+        "azure-pipelines-pr.yml", "sub/bitbucket-pipelines.yml", "Jenkinsfile", "ci/Jenkinsfile.release",
+        ".buildkite/pipeline.yml", ".drone.yml", ".woodpecker/a.yml", ".teamcity/settings.kts", ".tekton/a.yaml",
+        ".forgejo/workflows/a.yml", ".gitlab-ci.yml", "cloudbuild.yaml", "buildspec.yml", ".github/workflows/ci.yml",
+    )
+    INSTRUCTION_PATHS = (
+        "skills/x/SKILL.md", "plugins/p/skills/x/skill.MD", "AGENTS.md", "AGENTS.override.md", "sub/CLAUDE.md",
+        ".windsurfrules", ".clinerules/a.md", ".claude/commands/run.md",
+    )
+
+    def test_ci_configuration_and_agent_instructions_require_the_high_risk_path(self) -> None:
+        self._add_plain_module_with_test()
+        for paths, signal in ((self.CI_PATHS, "ci_configuration_signal"),
+                              (self.INSTRUCTION_PATHS, "agent_instruction_signal")):
+            for path in paths:
+                with self.subTest(path=path):
+                    edits = [{"path": path, "content": "changed: value\n"}]
+                    report = self.assess(edits, repo=self.repo)
+                    self.assertEqual(report["band"], "high")
+                    self.assertIn(signal, report["reasons"])
+                    # The change needs a mapped check, also when it is a document.
+                    check = {"id": "check:one", "category": "acceptance", "regression_paths": ["src/arith.py"]}
+                    self.assertIsNone(risk.required_regression_check_ids({"checks": [check]}, report))
+                    check["regression_paths"] = risk.runtime_paths(report)
+                    self.assertIn(path, check["regression_paths"])
+                    self.assertEqual(risk.required_regression_check_ids({"checks": [check]}, report), ["check:one"])
+                    for band, reasons in (("low", ["inert_document_only"]), ("medium", ["business_logic_change"])):
+                        self.assertFalse(risk.validate_change_risk(
+                            dict(report, band=band, reasons=reasons), base_revision=self.revision,
+                            graph_digest=_digest(self.graph), edit_digest=_digest(edits),
+                            recipe_digest=self.recipe_digest,
+                        ))
+        for path in ("docs/skills.md", "docs/agents-overview.md", "src/jenkins.py", "src/travis.py", "docs/ci.md",
+                     "github/workflows/a.yml", "agents/list.py", "src/drone.yml.py", "docs/myskill.md"):
+            with self.subTest(path=path):
+                self.assertEqual(risk.control_file_signals(path), set())
+        report = self.assess([{"path": "docs/skills.md", "content": "Text.\n"}], repo=self.repo)
+        self.assertEqual(report["band"], "low")
+
     # Each entry was "medium" (no second review, no operator approval) before
     # the rule was added. The expected signal is the reason it must be "high".
     MISSED_HIGH_RISK_CONTENT = (

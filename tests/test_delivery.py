@@ -441,6 +441,16 @@ class DeliveryTests(unittest.TestCase):
                 else:
                     delivery.create_receipt(self.repo, self.store, RUN_ID)
 
+    def test_receipt_that_predates_a_control_file_rule_names_the_old_rules(self):
+        issued = delivery.create_receipt(self.repo, self.store, RUN_ID)
+        evidence = issued["verification"]["change_risk"]
+        evidence["report"]["changed_paths"] = ["skills/x/SKILL.md"]
+        evidence["report_sha256"] = delivery.canonical_sha256(evidence["report"])
+        issued.pop("receipt_sha256")
+        issued["receipt_sha256"] = delivery.canonical_sha256(issued)
+        with self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
+            delivery.verify_receipt(issued)
+
     def test_draft_pr_plan_is_idempotent_and_checks_target_identity(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)
         args = {
