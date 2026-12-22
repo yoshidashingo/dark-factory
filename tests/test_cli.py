@@ -1398,10 +1398,11 @@ class CliTests(unittest.TestCase):
 
         interrupted_history = [
             {"attempt": 1, "status": "failed", "failure_class": "model_timeout"},
-            {"attempt": 2, "status": "failed", "failure_class": "model_timeout"},
+            {"attempt": 2, "status": "failed", "failure_class": "model_timeout", "lease_renewal_failures": True},
             {
                 "attempt": 3,
                 "status": "interrupted",
+                "lease_renewal_failures": 2,
                 "interruption_reason": "keyboard_interrupt",
             },
         ]
@@ -1421,6 +1422,10 @@ class CliTests(unittest.TestCase):
                     }
                 },
             }
+        )
+        self.assertEqual(
+            [item.get("lease_renewal_failures") for item in interrupted["stages"]["requirements"]["history"]],
+            [None, None, 2],
         )
         interrupted_gate = interrupted["stop_gate"]
         self.assertEqual(interrupted_gate["guidance_code"], "stage_interrupted")

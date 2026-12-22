@@ -857,6 +857,8 @@ class StoreTests(unittest.TestCase):
         record = Store(self.store.state_dir).load(self.run_id)["stages"]["analyze"]
         self.assertEqual(record["status"], "passed")
         self.assertEqual(record["history"][-1]["lease_renewal_failures"], 1)
+        with patch("factory.state._MAX_RENEWAL_FAILURES", 0), self.assertRaisesRegex(StateError, "renewal record"):
+            Store(self.store.state_dir).load(self.run_id)
 
     def test_lease_renewal_ends_after_stage_failure(self):
         renewals = []

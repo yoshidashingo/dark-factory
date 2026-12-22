@@ -265,9 +265,13 @@ def _is_below_damaged_repository(directory: Path) -> bool:
     """
     for parent in directory.parents:
         metadata = parent / ".git"
-        if metadata.is_file() or metadata.is_symlink() or any(
-            (metadata / name).exists() for name in ("HEAD", "objects", "refs")
-        ):
+        try:
+            found = metadata.is_file() or metadata.is_symlink() or (
+                metadata.is_dir() and not {"HEAD", "objects", "refs"}.isdisjoint(os.listdir(metadata))
+            )
+        except OSError:
+            found = True  # Git cannot read it either
+        if found:
             return git_run(parent, "rev-parse", "--show-toplevel", check=False).returncode != 0
     return False
 

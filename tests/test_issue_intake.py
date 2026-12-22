@@ -711,6 +711,16 @@ class IssueIntakeTests(unittest.TestCase):
         snapshot = factory._issue_intake_context(run_id, bound_issue)
 
         self.assertEqual(decision_record["status"], "reviewed")
+        # A damaged decision is an error, not a decision without a saved input.
+        store = IssueIntakeStore(repo.state_dir)
+        latest = store.latest_decision(run_id, decision_record["issue_sha256"])
+        for damaged, saved_input in (({**latest, "rationale": 7}, None), ({**latest, "provenance": {}}, None)):
+            with patch.object(IssueIntakeStore, "latest_decision", return_value=damaged), patch.object(
+                IssueIntakeStore, "get_input_snapshot", return_value=saved_input
+            ), self.assertRaises(IssueIntakeError):
+                store.decision_input_snapshot(run_id, bound_issue)
+        with patch.object(IssueIntakeStore, "get_input_snapshot", return_value=None):
+            self.assertIsNone(store.decision_input_snapshot(run_id, bound_issue))
         self.assertEqual(snapshot["body_included_ranges"], [{"start": 0, "end": len(body)}])
         self.assertFalse(snapshot["body_truncated"])
         self.assertEqual(snapshot["body_segments"][0]["text"], body)

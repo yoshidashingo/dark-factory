@@ -206,7 +206,8 @@ elif args[1] == "list":
         row["enabled"] = "true"
     if not codex:
         row["readFromFolder"] = data["root"] + ("/other" if bug == "other folder" else "/plugins/factory")
-    print(json.dumps([row]))
+    rows = [row, {**row, "version": "0.14.11"}] if bug == "old version still listed" else [row]
+    print(json.dumps(rows))
 elif args[1] == "details":
     print(" ".join(p.parent.name for p in Path(data["path"]).glob("skills/*/SKILL.md")))
 state.write_text(json.dumps(data))
@@ -266,7 +267,8 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
     def test_failed_updates_are_detected(self):
         for target in package_factory.TARGETS:
             bugs = [("not updated", "version"), ("old files stay", "inventory differs"), ("disabled", "is not enabled"),
-                    ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state")]
+                    ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state"),
+                    ("old version still listed", "still lists the previous")]
             if target == "claude-code":
                 bugs.append(("other folder", "cannot be verified"))
             for bug, message in bugs:

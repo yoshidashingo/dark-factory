@@ -141,6 +141,17 @@ class SourcesTests(unittest.TestCase):
         with self.assertRaises(CorruptGitHead):
             Repository(nested)
 
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable = Path(self.temporary.name) / "unreadable"
+            (unreadable / "src").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(unreadable)], check=True)
+            (unreadable / ".git").chmod(0)
+            try:
+                with self.assertRaises(CorruptGitHead):
+                    Repository(unreadable / "src")
+            finally:
+                (unreadable / ".git").chmod(0o700)
+
         # Places without a worktree of their own beside or inside a healthy repository.
         bare = self.root / "nested.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)

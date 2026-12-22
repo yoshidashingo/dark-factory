@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from factory import cli, domain_knowledge as dk, sources
 
@@ -106,6 +107,15 @@ class DomainKnowledgeTests(unittest.TestCase):
             self.assertIn(expected, text)
         # Saved text cannot forge a separate line of the prompt.
         self.assertNotIn("\nType AAAAAA", text)
+
+    def test_unsupported_platform_is_refused_before_a_person_is_asked(self):
+        payload = {"entries": [self.entry()], "edges": []}
+        digest = dk.run(self.repo, "propose", payload)["approval_digest"]
+        asked = []
+        with patch.object(dk.knowledge, "require_publication_support", side_effect=RuntimeError("unsupported")):
+            with self.assertRaisesRegex(RuntimeError, "unsupported"):
+                dk.run(self.repo, "apply", payload, digest, confirm=lambda *args: asked.append(args))
+        self.assertEqual(asked, [])
 
     def confirmed_text(self, payload):
         shown = []

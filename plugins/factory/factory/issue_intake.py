@@ -1060,6 +1060,8 @@ def _saved_decision_input_sha256(decision: dict[str, Any], issue_sha256: str) ->
         or decision.get("issue_sha256") != issue_sha256
     ):
         raise IssueIntakeError("saved issue decision identity is invalid")
+    # Before the snapshot lookup, so that damage is not reported as a missing snapshot.
+    _project_decision_record(decision)
     return _sha256(decision.get("input_sha256"), "input_sha256")
 
 

@@ -1982,6 +1982,36 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in worker_context], ["README.md"])
         self.assertEqual(worker_context[0]["content"], "A checkout page fixture for the workflow.\n")
 
+    def test_path_mismatch_note_keeps_the_feedback_of_an_earlier_block(self):
+        self.agent.block_once.add("requirements")
+        run_id = self.factory.new_run()
+        self.factory.run_stage(run_id, "analyze")
+        self.factory.run_stage(run_id, "graph")
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        with self.assertRaises((StateError, WorkflowError)):
+            self.factory.run_stage(run_id, "requirements")
+        respond, feedback = self.agent.respond, []
+
+        def cite_another_path(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "requirements" and role == "worker":
+                feedback.append(data["prior_attempt_feedback"])
+                if len(feedback) == 1:
+                    response["requirements"][0]["evidence_paths"] = ["docs/not-supplied.md"]
+                response["requirements"][0]["text"] = "Change the visible checkout page heading."
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=cite_another_path):
+            with self.assertRaisesRegex((StateError, WorkflowError), "evidence"):
+                self.factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+            self.factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+        after_block, after_mismatch = feedback
+        self.assertTrue(after_block)
+        self.assertNotIn("failure_class", after_block)
+        self.assertEqual(after_mismatch["failure_class"], "requirement_evidence_path_mismatch")
+        self.assertGreater(len(after_mismatch), 1, after_mismatch)
+
     def test_scoped_requirements_support_approved_new_file_evidence(self):
         factory, _grant = self.scoped_factory(
             paths=("README.md", "docs/self-hosting.md")

@@ -5756,7 +5756,7 @@ class Factory:
                 "failure_class": RequirementEvidencePathMismatchError.factory_failure_class,
             }
             requirements_instructions += (
-                " prior_attempt_feedback.failure_class requirement_evidence_path_mismatch means that the previous "
+                " prior_attempt_feedback.failure_class requirement_evidence_path_mismatch means that an earlier "
                 "attempt was refused because evidence_paths named a file outside the supplied context. Copy every "
                 "evidence_paths value exactly from a path in source_files; do not cite a path that only the issue or "
                 "file contents mention."
