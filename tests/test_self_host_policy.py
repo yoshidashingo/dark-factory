@@ -154,6 +154,15 @@ class SelfHostPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(self_host.SelfHostError, "versioned self-host path policy"):
             self_host._validate_path("docs/日本語.md")
 
+    def test_training_material_is_listed_but_cannot_be_granted(self):
+        for path in ("docs/prototype-to-production/guide.html",
+                     "docs/prototype-to-production/field-master-lab/candidate/logic.py"):
+            with self.subTest(path=path):
+                self.assertEqual(self_host.classify_self_host_path(path), "ungrantable")
+                self.assertFalse(self_host.self_host_scope_allowed([path]))
+                with self.assertRaisesRegex(self_host.SelfHostError, "versioned self-host path policy"):
+                    self_host._validate_path(path)
+
     def test_new_files_in_the_policy_surface_must_be_explicitly_classified(self):
         unknown = []
         for current, directories, files in os.walk(REPOSITORY_ROOT):

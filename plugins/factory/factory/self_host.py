@@ -218,10 +218,35 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_workflow_definition.py",
     }
 )
+# Reviewed training material. It is listed so that the inventory stays complete,
+# but a self-host grant cannot include it.
+_UNGRANTABLE_PATHS = frozenset(
+    {
+        "docs/prototype-to-production/README.md",
+        "docs/prototype-to-production/field-master-lab.zip",
+        "docs/prototype-to-production/field-master-lab/README.md",
+        "docs/prototype-to-production/field-master-lab/candidate/logic.py",
+        "docs/prototype-to-production/field-master-lab/candidate/test_logic.py",
+        "docs/prototype-to-production/field-master-lab/check_sample.py",
+        "docs/prototype-to-production/field-master-lab/draft.md",
+        "docs/prototype-to-production/field-master-lab/field-master/logic.py",
+        "docs/prototype-to-production/field-master-lab/field-master/test_logic.py",
+        "docs/prototype-to-production/field-master-lab/issue.json",
+        "docs/prototype-to-production/field-master-lab/knowledge.md",
+        "docs/prototype-to-production/field-master-lab/prototype/demo.py",
+        "docs/prototype-to-production/field-master-lab/prototype/logic.py",
+        "docs/prototype-to-production/field-master-lab/recipe.json",
+        "docs/prototype-to-production/field-master-lab/test_check_sample.py",
+        "docs/prototype-to-production/guide.html",
+        "docs/prototype-to-production/guide.pdf",
+        "docs/prototype-to-production/verification.md",
+    }
+)
 _SELF_HOST_PATH_CLASSES = {
     **{path: "execution" for path in _EXECUTION_MODULE_PATHS},
     **{path: "ordinary" for path in _ORDINARY_PATHS},
     **{path: "verification" for path in _VERIFICATION_PATHS},
+    **{path: "ungrantable" for path in _UNGRANTABLE_PATHS},
 }
 _IGNORABLE_CONTROL_CHARACTERS = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"}
 _DENIED_COMPONENT_NAMES = {
@@ -527,7 +552,7 @@ def _validate_path(path: Any) -> str:
     classification = classify_self_host_path(path)
     if classification == "hard_deny" or hard_denied_path(path):
         raise SelfHostError("Grant path targets a hard-denied control path")
-    if classification == "unknown":
+    if classification in {"unknown", "ungrantable"}:
         raise SelfHostError("Grant path is not in the versioned self-host path policy")
     return path
 
