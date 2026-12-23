@@ -5,12 +5,17 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from factory.agents import AgentTimeoutError
 from factory import cli
 from factory.state import MAX_STAGE_ATTEMPTS, STAGES
+from factory.workflow import Factory
+from test_analysis_full_source import _make_repo
+from test_workflow import FixtureAgents
 
 
 OLD_RUN_ID = "0123456789abcdef0123456789abcdef"
@@ -102,6 +107,33 @@ class _Factory:
     def run_stage(self, run_id, stage):
         self.calls.append(("run_stage", run_id, stage))
         self.stages[stage] = {"status": "passed", "attempts": 1}
+
+
+class _RequirementRetryAgents(FixtureAgents):
+    """Synthetic responses for one deterministic refusal, timeout, and interrupt."""
+
+    def __init__(self):
+        super().__init__()
+        self.requirements_workers = 0
+        self.requirements_requests = []
+        self.requirements_reviewers = 0
+
+    def respond(self, stage, role, instructions, data, schema):
+        if stage == "requirements" and role == "worker":
+            self.requirements_workers += 1
+            self.requirements_requests.append((instructions, data["prior_attempt_feedback"]))
+            if self.requirements_workers == 2:
+                raise AgentTimeoutError("SYNTHETIC_TIMEOUT_PROSE_SENTINEL")
+            if self.requirements_workers == 3:
+                raise KeyboardInterrupt
+            response, metadata = super().respond(stage, role, instructions, data, schema)
+            response["requirements"][0]["evidence_paths"] = [
+                "private-fixture/customer/PRIVATE_SYNTHETIC_PATH_SENTINEL.md"
+            ]
+            return response, metadata
+        if stage == "requirements" and role == "reviewer":
+            self.requirements_reviewers += 1
+        return super().respond(stage, role, instructions, data, schema)
 
 
 class RecoveryCliTests(unittest.TestCase):
@@ -653,6 +685,162 @@ class RecoveryCliTests(unittest.TestCase):
         self.assertEqual(gate["reason"], "operator_approval_required")
         self.assertIn("user's explicit approval", gate["next_action"])
         self.assertIn("before continuing", gate["next_action"])
+
+    def test_factory_path_refusal_timeout_and_auto_retry_interrupt_are_publicly_bounded(self):
+        with tempfile.TemporaryDirectory(prefix="factory-retry-cause-history-") as temporary:
+            root = Path(temporary)
+            repo = _make_repo(
+                root / "repo",
+                {
+                    "README.md": "Synthetic workflow fixture.\n",
+                    "index.html": "<h1>Checkout</h1>\n",
+                },
+            )
+            issue_fixture = root / "issue.json"
+            issue_fixture.write_text(
+                json.dumps(
+                    {
+                        "number": 72,
+                        "title": "Synthetic checkout requirement",
+                        "body": "Change the visible synthetic checkout heading.",
+                        "state": "OPEN",
+                        "url": "https://github.com/example/project/issues/72",
+                        "repository": "example/project",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            agents = _RequirementRetryAgents()
+            factory = Factory(repo, agents)
+            run_id = factory.new_run()
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#72", issue_fixture)
+            intake = factory.triage_issue_intake(run_id)
+            self.assertTrue(cli._issue_triage_allows_work(intake))
+            self.assertNotEqual(
+                intake["worker_session_id"], intake["reviewer_session_id"]
+            )
+
+            def invoke_factory_cli(arguments):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+
+                def builder(_repo, _agents, _recipe):
+                    return factory
+
+                with (
+                    patch("factory.cli.Repository", return_value=repo),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = cli.main(arguments, factory_factory=builder)
+                return code, stdout.getvalue(), stderr.getvalue()
+
+            stage_args = [
+                "stage",
+                "requirements",
+                "--repo",
+                str(repo.root),
+                "--run",
+                run_id,
+                "--allow-model-data",
+            ]
+            status_args = ["status", "--repo", str(repo.root), "--run", run_id]
+
+            # A deterministic evidence-path refusal stays at attempt one; it
+            # does not enter the timeout-only automatic retry path.
+            code, _stdout, first_stderr = invoke_factory_cli(stage_args)
+            self.assertEqual(code, 1)
+            self.assertEqual(agents.requirements_workers, 1)
+            self.assertEqual(agents.requirements_reviewers, 0)
+            first_state = factory.store.load(run_id)
+            first_stage = first_state["stages"]["requirements"]
+            self.assertEqual(first_stage["attempts"], 1)
+            self.assertEqual(first_stage["status"], "failed")
+            self.assertEqual(
+                first_stage["history"][0]["failure_class"],
+                "requirement_evidence_path_mismatch",
+            )
+            code, first_status_stdout, first_status_stderr = invoke_factory_cli(status_args)
+            self.assertEqual((code, first_status_stderr), (0, ""))
+            first_public = json.loads(first_status_stdout)["status"]
+            first_gate = first_public["stop_gate"]
+            self.assertEqual(
+                first_gate["failure_class"], "requirement_evidence_path_mismatch"
+            )
+            self.assertEqual(first_gate["attempts_used"], 1)
+            self.assertEqual(first_gate["attempts_remaining"], MAX_STAGE_ATTEMPTS - 1)
+            self.assertIn("requirements evidence", first_gate["next_action"].lower())
+            self.assertNotIn("review", first_public["stages"]["requirements"])
+
+            # The explicit second call persists one model timeout. Factory's
+            # bounded automatic retry starts attempt three, where interruption
+            # is durably recorded instead of producing a fourth request.
+            with self.assertRaises(KeyboardInterrupt):
+                invoke_factory_cli(stage_args)
+            self.assertEqual(agents.requirements_workers, 3)
+            self.assertEqual(agents.requirements_reviewers, 0)
+            # Each retry says what was wrong, also after the timeout, without the path.
+            first, *retries = agents.requirements_requests
+            self.assertIsNone(first[1])
+            self.assertNotIn("requirement_evidence_path_mismatch", first[0])
+            for instructions, feedback in retries:
+                self.assertEqual(feedback, {"failure_class": "requirement_evidence_path_mismatch"})
+                self.assertIn("exactly from a path in source_files", instructions)
+                self.assertNotIn("PRIVATE_SYNTHETIC_PATH_SENTINEL", instructions)
+            final_state = factory.store.load(run_id)
+            final_stage = final_state["stages"]["requirements"]
+            self.assertEqual(final_stage["attempts"], MAX_STAGE_ATTEMPTS)
+            self.assertEqual(
+                [entry["status"] for entry in final_stage["history"]],
+                ["failed", "failed", "interrupted"],
+            )
+            self.assertEqual(
+                [entry.get("failure_class") for entry in final_stage["history"][:2]],
+                ["requirement_evidence_path_mismatch", "model_timeout"],
+            )
+            self.assertEqual(
+                final_stage["history"][2].get("cause_code"), "keyboard_interrupt"
+            )
+
+            code, final_status_stdout, final_status_stderr = invoke_factory_cli(status_args)
+            self.assertEqual((code, final_status_stderr), (0, ""))
+            final_public = json.loads(final_status_stdout)["status"]
+            public_history = final_public["stages"]["requirements"]["history"]
+            self.assertEqual(
+                [entry["failure_class"] for entry in public_history[:2]],
+                ["requirement_evidence_path_mismatch", "model_timeout"],
+            )
+            self.assertEqual(public_history[2]["status"], "interrupted")
+            self.assertEqual(public_history[2]["interruption_reason"], "keyboard_interrupt")
+            final_gate = final_public["stop_gate"]
+            self.assertEqual(final_gate["attempts_used"], MAX_STAGE_ATTEMPTS)
+            self.assertEqual(final_gate["attempts_remaining"], 0)
+            self.assertIn("attempt limit", final_gate["next_action"].lower())
+            self.assertIn("fresh run", final_gate["next_action"].lower())
+            self.assertIn("do not retry", final_gate["next_action"].lower())
+
+            # A further explicit stage request is rejected at the persisted
+            # cap before calling the worker or changing the approved intake.
+            code, _stdout, exhausted_stderr = invoke_factory_cli(stage_args)
+            self.assertEqual(code, 1)
+            self.assertEqual(agents.requirements_workers, 3)
+            self.assertIn("operation_failed", exhausted_stderr)
+            self.assertTrue(cli._issue_triage_allows_work(factory.triage_issue_intake(run_id)))
+            diagnostic_material = json.dumps(
+                [
+                    first_status_stdout,
+                    first_stderr,
+                    first_status_stderr,
+                    final_status_stdout,
+                    final_status_stderr,
+                    exhausted_stderr,
+                ],
+                ensure_ascii=False,
+            )
+            self.assertNotIn("PRIVATE_SYNTHETIC_PATH_SENTINEL", diagnostic_material)
+            self.assertNotIn("SYNTHETIC_TIMEOUT_PROSE_SENTINEL", diagnostic_material)
 
 
 if __name__ == "__main__":

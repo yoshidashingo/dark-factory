@@ -55,6 +55,12 @@ rm -rf "$FORMAL_TMP"
 | `recovered_graph_pass_requires_evidence` | `does not depend on any axioms` |
 | `recovered_graph_pass_requires_deterministic_checks` | `does not depend on any axioms` |
 | `graph_block_retains_confirmed_and_unresolved` | `does not depend on any axioms` |
+| `retry_pass_requires_resolved_prior_block` | `does not depend on any axioms` |
+| `retry_pass_requires_every_prior_feedback_cleared` | `depends on axioms: [propext]` |
+| `retry_pass_requires_matching_dispositions` | `does not depend on any axioms` |
+| `retry_pass_still_requires_deterministic_checks` | `does not depend on any axioms` |
+| `retry_without_prior_block_keeps_ordinary_acceptance` | `does not depend on any axioms` |
+| `retry_pass_with_resolved_and_cleared_prior_block_is_accepted` | `does not depend on any axioms` |
 | `Factory.BusinessRules.accepted_amount_within_approved_bounds` | `does not depend on any axioms` |
 | `Factory.BusinessRules.equality_at_limit_is_accepted` | `does not depend on any axioms` |
 | `Factory.BusinessRules.cap_exceeded_is_rejected_and_unchanged` | `does not depend on any axioms` |

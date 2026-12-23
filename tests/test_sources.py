@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -7,9 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory.sources import (
+    CorruptGitHead,
     GRAPH_SCHEMA_VERSION,
+    InitialCommitRequired,
+    NotGitRepository,
     Repository,
     SourceError,
+    UnbornBranchNeedsReview,
     analyze,
     build_graph,
     graph_provenance,
@@ -58,6 +63,130 @@ class SourcesTests(unittest.TestCase):
         path = Path(self.temporary.name) / "issue.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
+
+    def test_repository_distinguishes_empty_init_corrupt_git_and_non_git(self):
+        empty = Path(self.temporary.name) / "empty-init"
+        empty.mkdir()
+        subprocess.run(
+            ["git", "init", "--initial-branch=topic/開始", str(empty)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        with self.assertRaises(InitialCommitRequired) as initial:
+            Repository(empty)
+        self.assertEqual(initial.exception.factory_failure_class, "initial_commit_required")
+
+        corrupt_head = Path(self.temporary.name) / "corrupt-head"
+        corrupt_head.mkdir()
+        subprocess.run(
+            ["git", "init", "--initial-branch=main", str(corrupt_head)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        (corrupt_head / ".git" / "HEAD").write_text("not-a-valid-head\n", encoding="utf-8")
+        with self.assertRaises(CorruptGitHead) as head_error:
+            Repository(corrupt_head)
+        self.assertEqual(head_error.exception.factory_failure_class, "corrupt_git_head")
+
+        broken_ref = Path(self.temporary.name) / "broken-ref"
+        broken_ref.mkdir()
+        subprocess.run(
+            ["git", "init", "--initial-branch=main", str(broken_ref)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        (broken_ref / ".git" / "refs" / "heads" / "main").write_text(
+            "0" * 40 + "\n", encoding="ascii"
+        )
+        with self.assertRaises(CorruptGitHead):
+            Repository(broken_ref)
+
+        non_git = Path(self.temporary.name) / "not-a-repository"
+        non_git.mkdir()
+        with self.assertRaises(NotGitRepository) as non_git_error:
+            Repository(non_git)
+        self.assertEqual(non_git_error.exception.factory_failure_class, "not_a_git_repository")
+
+        other_ref = Path(self.temporary.name) / "other-ref"
+        other_ref.mkdir()
+        subprocess.run(
+            ["git", "init", "--initial-branch=main", str(other_ref)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        (other_ref / "README.md").write_text("synthetic commit\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(other_ref), "add", "README.md"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(other_ref), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        (other_ref / ".git" / "HEAD").write_text("ref: refs/heads/unborn\n", encoding="ascii")
+        with self.assertRaises(UnbornBranchNeedsReview) as branch_error:
+            Repository(other_ref)
+        self.assertEqual(branch_error.exception.factory_failure_class, "unborn_branch")
+
+        nested = corrupt_head / "src" / "deep"
+        nested.mkdir(parents=True)
+        with self.assertRaises(CorruptGitHead):
+            Repository(nested)
+
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable = Path(self.temporary.name) / "unreadable"
+            (unreadable / "src").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(unreadable)], check=True)
+            (unreadable / ".git").chmod(0)
+            try:
+                with self.assertRaises(CorruptGitHead):
+                    Repository(unreadable / "src")
+            finally:
+                (unreadable / ".git").chmod(0o700)
+
+        # Places without a worktree of their own beside or inside a healthy repository.
+        bare = self.root / "nested.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        empty_metadata = Path(self.temporary.name) / "empty-metadata"
+        (empty_metadata / ".git").mkdir(parents=True)
+        (empty_metadata / "below").mkdir()
+        for place in (self.root / ".git", self.root / ".git" / "refs", bare, empty_metadata / "below"):
+            with self.subTest(place.name), self.assertRaises(NotGitRepository):
+                Repository(place)
+        shutil.rmtree(bare)
+
+        lost_ref = Path(self.temporary.name) / "lost-ref"
+        subprocess.run(["git", "-c", "core.logAllRefUpdates=true", "clone", "-q", str(self.root), str(lost_ref)], check=True, capture_output=True)
+        git = lost_ref / ".git"
+        self.assertTrue((git / "logs" / "HEAD").stat().st_size)
+        shutil.rmtree(git / "refs")
+        (git / "refs" / "heads").mkdir(parents=True)
+        (git / "packed-refs").unlink(missing_ok=True)
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
+        # Without a usable log, the commit objects still show that there was a history.
+        (git / "logs" / "HEAD").write_bytes(b"")
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
+        shutil.rmtree(git / "logs")
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
+        # Staged files alone are not a history.
+        (empty / "draft.txt").write_text("draft", encoding="utf-8")
+        subprocess.run(["git", "-C", str(empty), "add", "draft.txt"], check=True)
+        with self.assertRaises(InitialCommitRequired):
+            Repository(empty)
+
+        committed = Repository(self.root)
+        self.assertEqual(committed.revision, self.repo.revision)
 
     def add_raw_tree(self, entries):
         """Install an arbitrary tree so case-colliding names work on any FS."""

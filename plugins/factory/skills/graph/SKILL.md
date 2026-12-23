@@ -21,7 +21,7 @@ Summarize the matching paths, pinned revision, and supporting evidence edges. If
 
 ## Provenance and graph versions
 
-New graphs use graph schema version 2. Query results expose `graph_schema_version: 2` and may include `evidence.provenance` with only these method/classification pairs:
+Graphs may include `evidence.provenance` with only these method/classification pairs:
 
 - `python-import`: `INFERRED`
 - `markdown-link`: `EXTRACTED`
@@ -37,4 +37,37 @@ New graphs use graph schema version 2. Query results expose `graph_schema_versio
 python3 <plugin-root>/bin/factory graph export --repo <target-repository> --run <run-id>
 ```
 
-Export prints JSON schema version 1 and the underlying `graph_schema_version` (1 or 2). It includes the run ID, pinned revision, typed graph counts, node IDs/kinds/relative paths/blob IDs/sizes, and edge IDs/kinds/endpoints/pinned locations with allowlisted provenance when present. It omits source excerpts, evidence text, issue/user/model fields, producer details, and other artifact fields. It requires the run's graph stage to have passed its approved chain and to match the pinned revision.
+Export prints JSON schema version 1 and the underlying `graph_schema_version` (including legacy versions 1 and 2 and current version 4). It includes the run ID, pinned revision, typed graph counts, node IDs/kinds/relative paths/blob IDs/sizes, and edge IDs/kinds/endpoints/pinned locations with allowlisted provenance when present. It omits source excerpts, evidence text, issue/user/model fields, producer details, and other artifact fields. It requires the run's graph stage to have passed its approved chain and to match the pinned revision.
+
+## Materialize reviewed graph metadata
+
+A successful approved graph stage writes the app's stable Git snapshot to `.dark-factory/graphs/graph.json` and stages only that file. Graph approval is required when the operator gate is enabled. The snapshot is deterministic, pretty-printed metadata without a run ID. Its source revision changes only when graph content actually changes. Edge IDs remain stable. The graph snapshot is excluded from source graph input. Identical content produces no diff.
+
+SQLite remains the private authoritative store. Query and export remain read-only and retain their existing behavior. Existing ignored run-ID snapshots and the existing ignore marker are left in place. Do not add an ignore rule for the stable snapshot. Never automatically commit or push. Preserve user changes and existing staged content, and stop on conflicting paths or unsafe repository state.
+
+To materialize a previously approved run or retry after resolving a path conflict, use
+
+```text
+python3 <plugin-root>/bin/factory graph materialize --repo <target-repository> --run <run-id>
+```
+
+This command uses the saved, reviewed graph and pinned revision without invoking a model. Preserve user files while resolving conflicts. Identical output is accepted on retry.
+
+
+## Related repository assets
+
+Approved issue metadata can be materialized locally with
+`python3 <plugin-root>/bin/factory assets materialize --repo <target-repository> --run <run-id>`.
+Use `--through <stage>` for a specific approved stage. The issue must match the
+repository origin. Approved knowledge is materialized with
+`PYTHONPATH=<plugin-root> python3 -m factory.knowledge materialize --repo <target-repository> --system <system>`.
+These projections contain metadata only. Preserve private authority and user
+staging. No automatic commits or pushes.
+
+
+To inspect committed metadata without a private run store, use
+`python3 <plugin-root>/bin/factory assets show --repo <target-repository> --term <term>`.
+Omit `--term` to show the graph, or use `--issue-number <number>` or
+`--system <system>` to select another asset. Committed metadata is informational
+and never authorizes a run. New approvals may extend the committed catalog
+without granting inherited runtime authorization.

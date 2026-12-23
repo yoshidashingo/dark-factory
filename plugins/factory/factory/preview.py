@@ -21,11 +21,13 @@ import threading
 import time
 import unicodedata
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from . import sources
+from .agents import STOP_REQUESTED
 
 
 MAX_RECIPE_BYTES = 64 * 1024
@@ -56,6 +58,10 @@ MAX_CHECK_TIMEOUT = 120.0
 HEALTH_TIMEOUT = 30.0
 HEALTH_REQUEST_TIMEOUT = 2.0
 _DOCKER_TIMEOUT = 15.0
+# How long to read leftover output once a command had to be stopped.
+_STOPPED_DRAIN_SECONDS = 1.0
+# How long to look for a container whose ``docker run`` was cut short.
+_START_SETTLE_SECONDS = 10.0
 _IMAGE_INSPECT_FORMAT = "{{.Id}}"
 _CONTEXT_ENDPOINT_FORMAT = "{{.Endpoints.docker.Host}}"
 
@@ -147,6 +153,14 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/@\s]*@")
 
 class PreviewError(ValueError):
     """Raised when a recipe, snapshot, or local preview cannot be handled safely."""
+
+
+class PreviewStoppedError(PreviewError):
+    """Raised when a command ends early because its stage lost the run."""
+
+    def __init__(self, message: str, *, started: bool):
+        super().__init__(message)
+        self.started = started
 
 
 def safe_diagnostic_fields(value: Any) -> dict[str, str]:
@@ -763,28 +777,65 @@ def _docker_environment() -> dict[str, str]:
     return environment
 
 
-def _terminate_process(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is not None:
-        return
+def _signal_group(process: subprocess.Popen[bytes], number: int) -> None:
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process.pid, number)
     except OSError:
         try:
-            process.terminate()
+            process.send_signal(number)
         except OSError:
             pass
+
+
+class _DeferredTermination:
+    """Hold back a default-fatal SIGTERM or SIGHUP until the container is removed.
+
+    The handler only records the signal. An exception raised by it could land
+    after the container started and before the code that removes it applies.
+    A handler installed by the host process is left alone.
+    """
+
+    def __init__(self) -> None:
+        self.number: int | None = None
+        self._installed: list[int] = []
+
+    def _record(self, number: int, _frame: Any) -> None:
+        if self.number is None:
+            self.number = number
+
+    def install(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None and signal.getsignal(number) is signal.SIG_DFL:
+                self._installed.append(number)
+                signal.signal(number, self._record)
+
+    def restore(self) -> None:
+        while self._installed:
+            signal.signal(self._installed.pop(), signal.SIG_DFL)
+
+
+_TERMINATION: ContextVar[_DeferredTermination | None] = ContextVar("dark_factory_preview_termination", default=None)
+
+
+def exit_if_terminated() -> None:
+    """Leave the preview at a safe point after Factory was told to terminate."""
+    termination = _TERMINATION.get()
+    if termination is not None and termination.number is not None:
+        raise SystemExit(128 + termination.number)
+
+
+def _terminate_process(process: subprocess.Popen[bytes]) -> None:
+    """Stop the command and every child that is still in its process group."""
+    _signal_group(process, signal.SIGTERM)
     try:
         process.wait(timeout=0.5)
-        return
     except subprocess.TimeoutExpired:
         pass
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except OSError:
-        try:
-            process.kill()
-        except OSError:
-            pass
+    # The command may have exited before a child that ignores SIGTERM.
+    _signal_group(process, signal.SIGKILL)
     try:
         process.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
@@ -802,6 +853,10 @@ def _bounded_process(
     """Run a vector command while continuously draining bounded captured output."""
     if input_data is not None and (not isinstance(input_data, bytes) or len(input_data) > 64 * 1024):
         raise PreviewError("local preview input exceeds its byte limit")
+    exit_if_terminated()
+    stop = STOP_REQUESTED.get()
+    if stop is not None and stop.is_set():
+        raise PreviewStoppedError("local preview command was not started because the stage lost its ownership", started=False)
     started = time.monotonic()
     try:
         process = subprocess.Popen(
@@ -842,24 +897,31 @@ def _bounded_process(
         input_thread = threading.Thread(target=send_input, name="dark-factory-preview-input", daemon=True)
     deadline = started + timeout
     timed_out = False
+    stopped = False
+    drain_deadline: float | None = None
     input_thread_started = False
     try:
         if input_thread is not None:
             input_thread.start()
             input_thread_started = True
         while selector.get_map() or process.poll() is None:
+            exit_if_terminated()
             remaining = deadline - time.monotonic()
-            if remaining <= 0 and not timed_out:
-                timed_out = True
-                _terminate_process(process)
+            if drain_deadline is None:
+                stopped = stop is not None and stop.is_set()
+                timed_out = not stopped and remaining <= 0
+                if stopped or timed_out:
+                    _terminate_process(process)
+                    drain_deadline = time.monotonic() + _STOPPED_DRAIN_SECONDS
+            elif time.monotonic() >= drain_deadline:
+                # A child outside the process group can still hold the pipes.
+                break
+            ending = drain_deadline is not None
             if selector.get_map():
-                events = selector.select(0.1 if timed_out else max(0.001, min(0.1, remaining)))
+                events = selector.select(0.1 if ending else max(0.001, min(0.1, remaining)))
             else:
-                time.sleep(0.05 if timed_out else max(0.001, min(0.05, remaining)))
+                time.sleep(0.05 if ending else max(0.001, min(0.05, remaining)))
                 events = []
-            if not events and process.poll() is not None and timed_out:
-                # Continue until both pipe ends close so inherited descriptors cannot hang us.
-                continue
             for key, _mask in events:
                 name = key.data
                 try:
@@ -876,7 +938,7 @@ def _bounded_process(
                     captured[name].extend(chunk[:room])
                 if len(chunk) > room:
                     truncated[name] = True
-        if not timed_out:
+        if drain_deadline is None:
             process.wait(timeout=max(0.1, deadline - time.monotonic()))
     except BaseException:
         _terminate_process(process)
@@ -888,14 +950,17 @@ def _bounded_process(
                 stream.close()
             except OSError:
                 pass
-        if process.stdin is not None:
+        if input_thread_started:
+            assert input_thread is not None
+            input_thread.join(timeout=0.2)
+        # Closing would wait for a writer that a leftover child still blocks.
+        if process.stdin is not None and not (input_thread_started and input_thread.is_alive()):
             try:
                 process.stdin.close()
             except OSError:
                 pass
-        if input_thread_started:
-            assert input_thread is not None
-            input_thread.join(timeout=0.2)
+    if stopped:
+        raise PreviewStoppedError("local preview command was stopped because the stage lost its ownership", started=True)
 
     def decode(name: str) -> str:
         return bytes(captured[name]).decode("utf-8", "replace")
@@ -992,8 +1057,11 @@ def _check_local_docker(environment: dict[str, str]) -> tuple[str, str, dict[str
     return context, endpoint, environment
 
 
+# Each probe ends itself at its limit: stopping the Docker CLI would leave it
+# running in the container next to the checks.
 _HEALTH_PROBE = r"""
-import http.client, sys
+import http.client, signal, sys
+signal.alarm(int(sys.argv[3]))
 port = int(sys.argv[1])
 path = sys.argv[2]
 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
@@ -1006,7 +1074,8 @@ finally:
 """
 
 _PROXY_REQUEST = r"""
-import base64, http.client, json, sys
+import base64, http.client, json, signal, sys
+signal.alarm(int(sys.argv[4]))
 port = int(sys.argv[1])
 method = sys.argv[2]
 path = sys.argv[3]
@@ -1115,6 +1184,13 @@ _CSP = (
 class PreviewDeployment:
     """A scoped Docker preview with unconditional stop/remove cleanup."""
 
+    # ``docker run`` was cut short, so its container may still appear.
+    _start_unconfirmed = False
+    # A check passed its time limit. Stopping the Docker CLI does not stop the
+    # process inside the container, so the container must not be used again.
+    _runaway_check = False
+    _termination: _DeferredTermination | None = None
+
     def __init__(
         self,
         snapshot: Path | str,
@@ -1150,8 +1226,7 @@ class PreviewDeployment:
         )
         self.context: str | None = None
         self._docker_host: str | None = None
-        owner_suffix = f"-{run_id}" if run_id is not None else ""
-        self.container_name = f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
+        self.container_name = self._new_container_name()
         self.container_id: str | None = None
         self.image_id: str | None = None
         self.health: dict[str, Any] = {
@@ -1173,6 +1248,10 @@ class PreviewDeployment:
         self.cleanup_status: dict[str, Any] = {"status": "not_started"}
 
     def __enter__(self) -> "PreviewDeployment":
+        if _TERMINATION.get() is None:
+            self._termination = _DeferredTermination()
+            _TERMINATION.set(self._termination)
+            self._termination.install()
         try:
             environment = _docker_environment()
             self.context, self._docker_host, self._environment = _check_local_docker(environment)
@@ -1212,19 +1291,77 @@ class PreviewDeployment:
             self._wait_healthy()
             return self
         except BaseException as exc:
-            self.close(raise_on_failure=False)
+            failure = self._close_and_restore(raise_on_failure=False)
+            if failure is not None:
+                raise failure from exc
             if self.cleanup_status.get("status") not in {"removed", "not_started"}:
-                raise PreviewError("preview startup failed and container cleanup could not be confirmed") from exc
+                if not isinstance(exc, Exception):
+                    self._note_leftover(exc)
+                    raise
+                error = PreviewError("preview startup failed and container cleanup could not be confirmed")
+                self._note_leftover(error)
+                raise error from exc
             raise
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
-        self.close(raise_on_failure=exc_type is None)
+        failure = self._close_and_restore(raise_on_failure=exc_type is None)
+        if failure is not None:
+            raise failure from exc
         if exc is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
-            try:
-                exc.add_note("Preview container cleanup could not be confirmed.")
-            except AttributeError:
-                pass
+            self._note_leftover(exc)
         return False
+
+    def _close_and_restore(self, *, raise_on_failure: bool) -> BaseException | None:
+        """Clean up, give the signals back, and return what must be raised now.
+
+        A termination signal that arrived meanwhile comes before any other error.
+        """
+        failure: BaseException | None = None
+        try:
+            self.close(raise_on_failure=raise_on_failure)
+        except BaseException as error:  # Ctrl-C can interrupt the cleanup itself.
+            failure = error
+        termination, self._termination = self._termination, None
+        if termination is not None:
+            termination.restore()
+            _TERMINATION.set(None)
+            if termination.number is not None:
+                failure = SystemExit(128 + termination.number)
+        if failure is not None and self.cleanup_status.get("status") not in {"removed", "not_started"}:
+            self._note_leftover(failure)
+        return failure
+
+    def _new_container_name(self) -> str:
+        owner_suffix = f"-{self.run_id}" if self.run_id is not None else ""
+        return f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
+
+    def _note_leftover(self, error: BaseException) -> None:
+        """Let the CLI name a container that may still exist, whatever error it reports."""
+        if hasattr(error, "preview_leftover"):
+            return
+        error.add_note("Preview container cleanup could not be confirmed.")
+        error.preview_leftover = {  # type: ignore[attr-defined]
+            "container": self.container_name,
+            "status": self.cleanup_status.get("status"),
+        }
+
+    def _exec_check(self, *args: str, **options: Any) -> dict[str, Any]:
+        result = self._docker("exec", *args, **options)
+        if result.get("timed_out"):
+            self._runaway_check = True
+        return result
+
+    def _ensure_clean_container(self) -> None:
+        """Replace the container when an earlier check may still run inside it."""
+        if not self._runaway_check:
+            return
+        self._remove_container()
+        if self.cleanup_status.get("status") != "removed":
+            raise PreviewError("preview container with a timed-out check could not be removed")
+        self.container_name = self._new_container_name()
+        self._start_container()
+        self._wait_healthy()
+        self._runaway_check = False
 
     def _docker(
         self,
@@ -1245,6 +1382,7 @@ class PreviewDeployment:
 
     def _start_container(self) -> None:
         assert self.image_id is not None
+        exit_if_terminated()  # Nothing to look for when the start never began.
         if "," in str(self.snapshot):
             raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
         mount = f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate"
@@ -1287,9 +1425,27 @@ class PreviewDeployment:
                     ["--label", f"dark-factory.expires_at={self.expires_at}"]
                 )
         command.extend([self.image_id, *self.recipe["argv"][1:]])
-        result = self._docker(*command, timeout=60.0)
+        self._start_unconfirmed = True
+        try:
+            result = self._docker(*command, timeout=60.0)
+        except PreviewError as exc:
+            self._start_unconfirmed = isinstance(exc, PreviewStoppedError) and exc.started
+            raise
         container_id = result["stdout"].strip()
-        if result["timed_out"] or result["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
+        started = (
+            not result["timed_out"]
+            and result["returncode"] == 0
+            and re.fullmatch(r"[0-9a-f]{12,64}", container_id) is not None
+        )
+        # Only an answer from the Engine settles a failed start. A client that
+        # was killed or lost its connection says nothing about the container.
+        refused = (
+            not result["timed_out"]
+            and result["returncode"] in {125, 126, 127}
+            and "Error response from daemon" in result.get("stderr", "")
+        )
+        self._start_unconfirmed = not started and not refused
+        if not started:
             raise PreviewError("Docker preview container could not be started")
         self.container_id = container_id
 
@@ -1309,6 +1465,7 @@ class PreviewDeployment:
                     _HEALTH_PROBE,
                     str(self.recipe["port"]),
                     self.recipe["health_path"],
+                    str(math.ceil(remaining)),
                     timeout=remaining,
                 )
                 status_text = result["stdout"].strip()
@@ -1317,6 +1474,8 @@ class PreviewDeployment:
                     if 200 <= last_status < 300:
                         self.health.update({"status": "healthy", "http_status": last_status})
                         return
+            except PreviewStoppedError:
+                raise
             except PreviewError:
                 pass
             time.sleep(0.25)
@@ -1336,6 +1495,7 @@ class PreviewDeployment:
             str(self.recipe["port"]),
             method,
             path,
+            "8",
             timeout=8.0,
             output_limit=MAX_PROXY_OUTPUT_BYTES,
         )
@@ -1397,8 +1557,8 @@ class PreviewDeployment:
             raise PreviewError("preview deployment is not running")
         evidence: list[dict[str, Any]] = []
         for check in checks:
+            self._ensure_clean_container()
             command = [
-                "exec",
                 "--workdir",
                 "/workspace",
                 self.container_id,
@@ -1406,11 +1566,13 @@ class PreviewDeployment:
             ]
             started = time.monotonic()
             try:
-                result = self._docker(
+                result = self._exec_check(
                     *command,
                     timeout=check["timeout_seconds"],
                     output_limit=MAX_EVIDENCE_BYTES,
                 )
+            except PreviewStoppedError:
+                raise
             except PreviewError:
                 result = {
                     "returncode": None,
@@ -1518,11 +1680,12 @@ class PreviewDeployment:
         ).encode("ascii", "strict")
         if len(payload) > 4_096:
             raise PreviewError("business rule observer input exceeds its byte limit")
+        self._ensure_clean_container()
         command = [
-            "exec", "-i", "--workdir", "/workspace", self.container_id,
+            "-i", "--workdir", "/workspace", self.container_id,
             *configured[0]["argv"],
         ]
-        result = self._docker(
+        result = self._exec_check(
             *command,
             timeout=configured[0]["timeout_seconds"],
             output_limit=MAX_OBSERVER_OUTPUT_BYTES,
@@ -1576,8 +1739,8 @@ class PreviewDeployment:
             ):
                 raise PreviewError("operator scenario script is not present in its separate mount")
             seen.add(identifier)
+            self._ensure_clean_container()
             command = [
-                "exec",
                 "--workdir",
                 "/workspace",
                 self.container_id,
@@ -1585,11 +1748,13 @@ class PreviewDeployment:
             ]
             started = time.monotonic()
             try:
-                result = self._docker(
+                result = self._exec_check(
                     *command,
                     timeout=normalized["timeout_seconds"],
                     output_limit=MAX_EVIDENCE_BYTES,
                 )
+            except PreviewStoppedError:
+                raise
             except PreviewError:
                 result = {
                     "returncode": None,
@@ -1669,6 +1834,7 @@ class PreviewDeployment:
         deadline = None if ttl is None else time.monotonic() + ttl
         try:
             while self._proxy_thread.is_alive():
+                exit_if_terminated()
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -1686,6 +1852,8 @@ class PreviewDeployment:
                 raise PreviewError("preview container cleanup could not be confirmed")
             return
         self._closed = True
+        if self._start_attempted:
+            self.cleanup_status = {"status": "unknown", "reason": "the cleanup did not finish"}
         self.stop_proxy()
         if not self._start_attempted:
             self.cleanup_status = {"status": "not_started"}
@@ -1695,6 +1863,31 @@ class PreviewDeployment:
             if raise_on_failure:
                 raise PreviewError("preview container cleanup could not be confirmed")
             return
+        self._remove_container()
+        if raise_on_failure and self.cleanup_status.get("status") != "removed":
+            error = PreviewError("preview container cleanup could not be confirmed")
+            self._note_leftover(error)
+            raise error
+
+    def _remove_container(self) -> None:
+        # The container belongs to this attempt alone, so it is removed even
+        # after the stage lost its ownership or Factory was told to terminate.
+        token = STOP_REQUESTED.set(None)
+        termination = _TERMINATION.set(None)
+        try:
+            # Docker may still be creating a container whose client was stopped.
+            # Until it has been seen once, an empty listing proves nothing.
+            deadline = time.monotonic() + (_START_SETTLE_SECONDS if self._start_unconfirmed else 0.0)
+            while True:
+                self._try_remove_container()
+                if self.cleanup_status["status"] == "removed" or time.monotonic() >= deadline:
+                    return
+                time.sleep(0.5)
+        finally:
+            _TERMINATION.reset(termination)
+            STOP_REQUESTED.reset(token)
+
+    def _try_remove_container(self) -> None:
         target = self.container_id or self.container_name
         stop_result: dict[str, Any] | None = None
         remove_result: dict[str, Any] | None = None
@@ -1723,7 +1916,18 @@ class PreviewDeployment:
             for line in state["stdout"].splitlines()
             if line.strip()
         }
-        if state["returncode"] == 0 and self.container_name not in returned_names:
+        listed = state["returncode"] == 0 and not state.get("timed_out") and not state.get("stdout_truncated")
+        present = self.container_name in returned_names
+        # Docker prints the name of a container that it stopped or removed.
+        # Its exit code is not enough: a forced removal of nothing succeeds.
+        if present or any(
+            result is not None and result["returncode"] == 0 and target in result["stdout"].split()
+            for result in (stop_result, remove_result)
+        ):
+            self._start_unconfirmed = False
+        if listed and not present and self._start_unconfirmed:
+            self.cleanup_status = {"status": "unknown", "reason": "an interrupted start may still create the container"}
+        elif listed and not present:
             self.cleanup_status = {
                 "status": "removed",
                 "stop_exit_code": None if stop_result is None else stop_result["returncode"],
@@ -1732,11 +1936,9 @@ class PreviewDeployment:
             self.container_id = None
         else:
             self.cleanup_status = {
-                "status": "failed" if state["returncode"] == 0 else "unknown",
-                "reason": "container still exists" if state["returncode"] == 0 else "Docker removal state unavailable",
+                "status": "failed" if present else "unknown",
+                "reason": "container still exists" if present else "Docker removal state unavailable",
             }
-            if raise_on_failure:
-                raise PreviewError("preview container cleanup could not be confirmed")
 
 
 def deployment(

@@ -1,18 +1,29 @@
 import http.client
 import json
+import math
 import os
+import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from factory import cli
+from factory.agents import STOP_REQUESTED
 from factory.preview import (
     PreviewDeployment,
     PreviewError,
+    PreviewStoppedError,
+    _HEALTH_PROBE,
     _IMAGE_ID_RE,
+    _PROXY_REQUEST,
     _bounded_process,
     _docker_environment,
     _image_reference,
@@ -44,6 +55,9 @@ def _recipe(*, checks=None, argv=None, image="python:3.12-slim"):
         "health_path": "/",
         "checks": checks or [],
     }
+
+
+_CHECK = [{"id": "one", "category": "static", "description": "one", "argv": ["x"]}]
 
 
 class PreviewRecipeTests(unittest.TestCase):
@@ -235,6 +249,503 @@ class PreviewRecipeTests(unittest.TestCase):
         )
         self.assertTrue(timed["timed_out"])
         self.assertNotEqual(timed["returncode"], 0)
+
+    def test_time_limit_ends_even_when_a_child_holds_the_output(self):
+        cases = {
+            "command already exited": "sleep 20 & echo $! > \"$1\"; exit 0",
+            "child ignores SIGTERM": "(trap '' TERM; sleep 20; sleep 20) & echo $! > \"$1\"; wait",
+        }
+        for name, script in cases.items():
+            with self.subTest(name=name):
+                pid_path = Path(self.temporary.name) / "pid"
+                started = time.monotonic()
+                result = _bounded_process(["sh", "-c", script, "sh", str(pid_path)], timeout=0.5)
+                self.assertLess(time.monotonic() - started, 8)
+                self.assertTrue(result["timed_out"])
+                self._assert_gone(int(pid_path.read_text()))
+
+        # A child in its own session is not stopped, but cannot delay the result.
+        child = "import os,sys,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)"
+        parent = "import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]])"
+        started = time.monotonic()
+        result = _bounded_process([sys.executable, "-c", parent, child], timeout=2)
+        os.kill(int(result["stdout"]), signal.SIGKILL)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(result["timed_out"])
+
+    def _assert_gone(self, pid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+                # Linux keeps an ended child listed until its new parent collects it.
+                if ") Z " in Path(f"/proc/{pid}/stat").read_text(encoding="utf-8"):
+                    return
+            except ProcessLookupError:
+                return
+            except OSError:
+                pass
+            time.sleep(0.02)
+        os.kill(pid, signal.SIGKILL)
+        self.fail("child process is still running")
+
+    def _fake_docker(self, *, hang, engine="created", crash=False):
+        """Put a recording ``docker`` first in PATH; ``hang`` names the slow command.
+
+        ``engine`` says what the Docker Engine does with a hanging ``run``: the
+        container exists already (created), appears later (late) or never (never).
+        """
+        root = Path(self.temporary.name) / f"docker-{hang}-{engine}"
+        root.mkdir()
+        script = root / "docker"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            f"import pathlib, subprocess, sys, time\nroot = pathlib.Path({str(root)!r})\n"
+            f"hang, engine, crash = {hang!r}, {engine!r}, {crash!r}\n"
+            + """
+args = sys.argv[3:]
+kind = args[0] if args[0] != 'exec' else 'check' if '--workdir' in args else 'health'
+container = root / 'container'
+name = container.read_text() if container.exists() else ''
+with (root / 'log').open('a') as log:
+    log.write(' '.join([kind, args[-1], name]) + '\\n')
+if kind == 'run':
+    new = next(a for a in args if a.startswith('--name='))[7:]
+    if engine == 'created':
+        container.write_text(new)
+    elif engine == 'late':
+        # The Engine finishes the request although its client is gone.
+        code = 'import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).write_text(sys.argv[2])'
+        quiet = dict.fromkeys(('stdin', 'stdout', 'stderr'), subprocess.DEVNULL)
+        subprocess.Popen([sys.executable, '-c', code, str(container), new], start_new_session=True, **quiet)
+if kind == hang and not (root / 'hanging').exists():
+    (root / 'hanging').touch()
+    if crash:
+        import os
+        os.kill(os.getpid(), 9)
+    time.sleep(20)
+if kind == 'image':
+    print('{}' if 'json' in args[-1] else 'sha256:' + 'a' * 64)
+elif kind == 'run':
+    print('b' * 64)
+elif kind == 'health':
+    print(200)
+elif kind == 'stop' and name:
+    print(args[-1])
+elif kind == 'stop':
+    sys.exit(1)
+elif kind == 'rm' and name:
+    container.unlink()
+    print(args[-1])
+elif kind == 'ps' and name:
+    print(name)
+""",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        environment = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}")
+        patcher = patch("factory.preview._check_local_docker", return_value=("local", "unix:///unused", environment))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return root
+
+    def _snapshot(self):
+        snapshot = Path(self.temporary.name) / "snapshot"
+        snapshot.mkdir(exist_ok=True)
+        return snapshot
+
+    def _lose_ownership_when_hanging(self, root):
+        stop = threading.Event()
+
+        def lose():
+            deadline = time.monotonic() + 10
+            while not (root / "hanging").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            stop.set()
+
+        threading.Thread(target=lose, daemon=True).start()
+        token = STOP_REQUESTED.set(stop)
+        self.addCleanup(STOP_REQUESTED.reset, token)
+        return stop
+
+    def test_a_check_after_a_timed_out_check_runs_in_a_new_container(self):
+        holdout = Path(self.temporary.name) / "holdout"
+        holdout.mkdir()
+        (holdout / "a.py").write_text("pass\n", encoding="utf-8")
+        checks = [
+            {"id": f"check-{name}", "category": "static", "description": "d", "argv": ["tool", name],
+             "timeout_seconds": 1}
+            for name in ("first", "second", "third")
+        ]
+        scenario = [dict(checks[0], argv=["python3", "-I", "/factory-holdout/a.py"])]
+        root = self._fake_docker(hang="check")
+        with PreviewDeployment(self._snapshot(), _recipe(checks=checks), holdout_snapshot=holdout) as opened:
+            results = opened.run_checks()
+            self.assertEqual([item["passed"] for item in results], [False, True, True])
+            (root / "hanging").unlink()
+            self.assertFalse(opened.run_checks()[0]["passed"])
+            (root / "hanging").unlink()
+            self.assertFalse(opened.run_holdout_checks(scenario)[0]["passed"])
+            self.assertTrue(opened._runaway_check)
+            self.assertTrue(opened.run_holdout_checks(scenario)[0]["passed"])
+        log = [line.split() for line in (root / "log").read_text(encoding="utf-8").splitlines()]
+        used = [entry[2] for entry in log if entry[0] == "check"]
+        # first | second third first | second third scenario | scenario
+        self.assertEqual([used.index(name) for name in used], [0, 1, 1, 1, 4, 4, 4, 7])
+        self.assertFalse((root / "container").exists())
+        self.assertEqual(opened.cleanup_status["status"], "removed")
+
+    def test_a_timed_out_check_ends_the_preview_when_its_container_stays(self):
+        checks = [{"id": f"check-{name}", "category": "static", "description": "d", "argv": ["tool", name]}
+                  for name in ("first", "second")]
+        preview = PreviewDeployment(self._snapshot(), _recipe(checks=checks))
+        preview.container_id, preview.context, preview._docker_host = "a" * 64, "local", "unix:///unused"
+        calls = []
+
+        def docker(kind, *_args, **_options):
+            calls.append(kind)
+            present = preview.container_name if kind == "ps" else ""
+            return {"returncode": 0, "stdout": present, "timed_out": kind == "exec"}
+
+        with patch.object(preview, "_docker", side_effect=docker), self.assertRaisesRegex(
+            PreviewError, "timed-out check could not be removed"
+        ):
+            preview.run_checks()
+        self.assertEqual(calls, ["exec", "stop", "rm", "ps"])
+
+    def test_interrupted_start_waits_for_a_container_that_appears_late(self):
+        root = self._fake_docker(hang="run", engine="late")
+        self._lose_ownership_when_hanging(root)
+        preview = PreviewDeployment(self._snapshot(), _recipe())
+        with self.assertRaisesRegex(PreviewError, "stopped because the stage lost"), preview:
+            self.fail("the preview must not start")
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+        time.sleep(2.5)
+        self.assertFalse((root / "container").exists())
+
+    def test_interrupted_start_is_not_reported_as_removed_without_evidence(self):
+        root = self._fake_docker(hang="run", engine="never")
+        self._lose_ownership_when_hanging(root)
+        preview = PreviewDeployment(self._snapshot(), _recipe())
+        started = time.monotonic()
+        with patch("factory.preview._START_SETTLE_SECONDS", 1.0), self.assertRaisesRegex(
+            PreviewError, "cleanup could not be confirmed"
+        ) as caught, preview:
+            self.fail("the preview must not start")
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(preview.cleanup_status["status"], "unknown")
+        self.assertEqual(
+            caught.exception.preview_leftover, {"container": preview.container_name, "status": "unknown"}
+        )
+
+        # A start that Docker refused, or that never began, leaves nothing to wait for.
+        refused = {"returncode": 125, "stdout": "", "timed_out": False,
+                   "stderr": "docker: Error response from daemon: invalid mount config"}
+        for outcome in ([refused], PreviewError("no docker"), PreviewStoppedError("lost", started=False)):
+            preview = PreviewDeployment(self._snapshot(), _recipe())
+            preview.image_id = "sha256:" + "a" * 64
+            with patch.object(preview, "_docker", side_effect=outcome), self.assertRaises(PreviewError):
+                preview._start_container()
+            self.assertFalse(preview._start_unconfirmed)
+        # Without an answer from the Engine the container may still appear.
+        for change in ({"timed_out": True}, {"returncode": -9}, {"returncode": 125, "stderr": "error during connect: EOF"},
+                       {"returncode": 0, "stdout": "not an ID", "stderr": ""}):
+            with self.subTest(change=change):
+                with patch.object(preview, "_docker", return_value=dict(refused, **change)), self.assertRaises(PreviewError):
+                    preview._start_container()
+                self.assertTrue(preview._start_unconfirmed)
+
+    def test_start_whose_client_crashed_still_removes_a_late_container(self):
+        root = self._fake_docker(hang="run", engine="late", crash=True)
+        preview = PreviewDeployment(self._snapshot(), _recipe())
+        with self.assertRaisesRegex(PreviewError, "could not be started"), preview:
+            self.fail("the preview must not start")
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+        time.sleep(2.5)
+        self.assertFalse((root / "container").exists())
+
+    def test_command_started_while_ownership_is_lost_is_stopped_at_once(self):
+        stop = threading.Event()
+        token = STOP_REQUESTED.set(stop)
+        self.addCleanup(STOP_REQUESTED.reset, token)
+        real = subprocess.Popen
+        started = []
+
+        def popen(*args, **options):
+            stop.set()  # The loss is noticed after the check and before the start.
+            started.append(real(*args, **options))
+            return started[-1]
+
+        begin = time.monotonic()
+        with patch("factory.preview.subprocess.Popen", side_effect=popen), self.assertRaises(
+            PreviewStoppedError
+        ) as caught:
+            _bounded_process(["sleep", "20"], timeout=20)
+        self.assertLess(time.monotonic() - begin, 8)
+        self.assertTrue(caught.exception.started)
+        self.assertIsNotNone(started[0].poll())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_signal_removes_the_container_before_factory_exits(self):
+        recipe = _recipe(checks=_CHECK)
+        code = (
+            "import json, os, sys\n"
+            "from unittest.mock import patch\n"
+            "from factory import cli, preview\n"
+            "environment = dict(os.environ, PATH=sys.argv[1] + os.pathsep + os.environ['PATH'])\n"
+            "def work(*_args):\n"
+            "    with preview.PreviewDeployment(sys.argv[2], json.loads(sys.argv[3])) as deployment:\n"
+            "        deployment.run_checks()\n"
+            "    print('continued')\n"
+            "with patch('factory.preview._check_local_docker', return_value=('local', 'unix:///unused', environment)):\n"
+            "    with patch('factory.cli._dispatch', work):\n"
+            "        cli.main(['status', '--repo', '.', '--run', 'a' * 32])\n"
+        )
+        cases = [
+            ("run", "created", signal.SIGTERM, True),
+            ("run", "late", signal.SIGTERM, True),
+            ("run", "never", signal.SIGTERM, False),
+            ("health", "created", signal.SIGTERM, True),
+            ("check", "created", signal.SIGHUP, True),
+            ("stop", "created", signal.SIGTERM, True),  # during the regular cleanup
+        ]
+        for hang, engine, number, confirmed in cases:
+            with self.subTest(hang=hang, engine=engine):
+                root = self._fake_docker(hang=hang, engine=engine)
+                process = subprocess.Popen(
+                    [sys.executable, "-c", code, str(root), str(self._snapshot()), json.dumps(recipe)],
+                    env=dict(os.environ, PYTHONPATH=str(Path(cli.__file__).parents[1])),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                self.addCleanup(process.kill)
+                deadline = time.monotonic() + 20
+                while not (root / "hanging").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                process.send_signal(number)
+                begin = time.monotonic()
+                time.sleep(0.4)
+                process.send_signal(number)  # A second signal must not cut the cleanup short.
+                stdout, stderr = process.communicate(timeout=50)
+                self.assertEqual(process.returncode, 128 + number, stderr)
+                # The fake command hangs for 20 seconds, so it was stopped.
+                self.assertLess(time.monotonic() - begin, 17)
+                self.assertNotIn("continued", stdout)
+                self.assertFalse((root / "container").exists())
+                if confirmed:
+                    self.assertNotIn("preview_leftover", stderr)
+                else:
+                    self.assertEqual(json.loads(stderr)["preview_leftover"]["status"], "unknown")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_or_interrupt_during_start_and_cleanup_is_reported(self):
+        self._fake_docker(hang="none")
+        recipe = _recipe(checks=_CHECK)
+
+        def signalled(error=None):
+            def act(*_args, **_options):
+                os.kill(os.getpid(), signal.SIGTERM)
+                if error is not None:
+                    raise error
+            return act
+
+        # The start fails by itself when the signal arrives.
+        preview = PreviewDeployment(self._snapshot(), recipe)
+        with patch.object(preview, "_wait_healthy", signalled(PreviewError("unhealthy"))):
+            with self.assertRaises(SystemExit) as caught, preview:
+                self.fail("the preview must not start")
+        self.assertEqual(caught.exception.code, 143)
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+
+        # The signal arrives before the container is requested.
+        preview = PreviewDeployment(self._snapshot(), recipe)
+        with patch("factory.preview._validate_image_config", signalled()):
+            with self.assertRaises(SystemExit) as caught, preview:
+                self.fail("the preview must not start")
+        self.assertEqual(preview.cleanup_status["status"], "not_started")
+        self.assertFalse(hasattr(caught.exception, "preview_leftover"))
+
+        # Ctrl-C cuts the cleanup short, alone or after a termination signal.
+        for first, expected in ((None, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            for starting in (True, False):
+                with self.subTest(expected=expected, starting=starting):
+                    preview = PreviewDeployment(self._snapshot(), recipe)
+                    health = KeyboardInterrupt() if starting else None
+
+                    def remove():
+                        if first is not None:
+                            os.kill(os.getpid(), first)
+                        raise KeyboardInterrupt
+
+                    with patch.object(preview, "_wait_healthy", side_effect=health), patch.object(
+                        preview, "_remove_container", remove
+                    ), self.assertRaises(expected) as caught, preview:
+                        pass
+                    self.assertEqual(
+                        caught.exception.preview_leftover,
+                        {"container": preview.container_name, "status": "unknown"},
+                    )
+                    self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+        # Ctrl-C during the start, and Docker cannot confirm the removal.
+        preview = PreviewDeployment(self._snapshot(), recipe)
+        with patch.object(preview, "_wait_healthy", side_effect=KeyboardInterrupt), patch.object(
+            preview, "_try_remove_container", lambda: preview.cleanup_status.update(status="failed")
+        ), self.assertRaises(KeyboardInterrupt) as caught, preview:
+            pass
+        self.assertEqual(caught.exception.preview_leftover["status"], "failed")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_ends_a_served_preview(self):
+        self._fake_docker(hang="none")
+
+        class Thread:
+            polls = 0
+
+            def is_alive(self):
+                self.polls += 1
+                return self.polls < 5
+
+            def join(self, timeout=None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        thread = Thread()
+        with self.assertRaises(SystemExit) as caught, PreviewDeployment(self._snapshot(), _recipe()) as preview:
+            def start(_port):
+                preview._proxy_thread = thread
+                return "http://127.0.0.1:1/"
+
+            with patch.object(preview, "start_proxy", start), patch("builtins.print"):
+                preview.serve(ttl_seconds=60)
+        self.assertEqual(caught.exception.code, 143)
+        self.assertEqual(thread.polls, 2)
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_handlers_are_restored_and_a_host_handler_is_kept(self):
+        self._fake_docker(hang="none")
+        recipe = _recipe(checks=_CHECK)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        with PreviewDeployment(self._snapshot(), recipe):
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        # A signal between two commands ends the preview at its regular end.
+        with self.assertRaises(SystemExit) as caught, PreviewDeployment(self._snapshot(), recipe) as preview:
+            os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(preview.cleanup_status["status"], "removed")
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        seen = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, lambda *_args: seen.append(1))
+        with PreviewDeployment(self._snapshot(), recipe) as preview:
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertTrue(preview.run_checks())
+        self.assertEqual(seen, [1])
+
+    def test_probes_end_by_themselves_inside_the_container(self):
+        slow = (
+            "import http.client, time\n"
+            "class Slow:\n"
+            "    def __init__(self, *_args, **_options): pass\n"
+            "    def request(self, *_args, **_options): time.sleep(20)\n"
+            "    def close(self): pass\n"
+            "http.client.HTTPConnection = Slow\n"
+        )
+        for probe, args in ((_HEALTH_PROBE, ["1", "/", "1"]), (_PROXY_REQUEST, ["1", "GET", "/", "1"])):
+            result = subprocess.run([sys.executable, "-I", "-c", slow + probe, *args], timeout=15, check=False)
+            self.assertEqual(result.returncode, -signal.SIGALRM)
+        # Factory passes the limit that it applies to the Docker CLI.
+        preview = PreviewDeployment(self._snapshot(), _recipe())
+        preview.container_id = "a" * 64
+        answer = {"returncode": 0, "stdout": "200", "timed_out": False}
+        with patch.object(preview, "_docker", return_value=answer) as docker:
+            preview._wait_healthy()
+            self.assertEqual(docker.call_args.args[-1], str(math.ceil(docker.call_args.kwargs["timeout"])))
+            with self.assertRaises(PreviewError):
+                preview._request_preview("GET", "/")
+            self.assertEqual(float(docker.call_args.args[-1]), docker.call_args.kwargs["timeout"])
+
+    def test_input_that_nobody_reads_does_not_delay_the_result(self):
+        child = "import os,sys,time; os.setsid(); print(os.getpid(), flush=True); time.sleep(20)"
+        parent = "import subprocess,sys; subprocess.Popen([sys.executable, '-c', sys.argv[1]])"
+        blocked = threading.Event()
+
+        class Stuck:
+            # Stands for a pipe that is full while a leftover child holds its reading end.
+            def write(self, _data):
+                blocked.wait(20)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                blocked.wait(20)
+
+        real = subprocess.Popen
+
+        def popen(*args, **options):
+            process = real(*args, **options)
+            process.stdin.close()
+            process.stdin = Stuck()
+            return process
+
+        started = time.monotonic()
+        with patch("factory.preview.subprocess.Popen", side_effect=popen):
+            result = _bounded_process([sys.executable, "-c", parent, child], timeout=2, input_data=b"x")
+        elapsed = time.monotonic() - started
+        blocked.set()
+        os.kill(int(result["stdout"]), signal.SIGKILL)
+        self.assertLess(elapsed, 10)
+        self.assertTrue(result["timed_out"])
+
+    def test_lost_ownership_stops_the_preview_and_still_removes_its_container(self):
+        checks = [
+            {"id": f"check-{name}", "category": "static", "description": "slow", "argv": ["tool", name]}
+            for name in ("first", "second")
+        ]
+        scenario = [dict(checks[0], argv=["python3", "-I", "/factory-holdout/a.py"], timeout_seconds=30)]
+        holdout = Path(self.temporary.name) / "holdout"
+        holdout.mkdir()
+        (holdout / "a.py").write_text("pass\n", encoding="utf-8")
+        snapshot = self._snapshot()
+        for hang, action in (("run", "run_checks"), ("health", "run_checks"),
+                             ("check", "run_checks"), ("check", "run_holdout_checks")):
+            with self.subTest(hang=hang, action=action):
+                root = self._fake_docker(hang=hang)
+                stop = self._lose_ownership_when_hanging(root)
+                try:
+                    preview = PreviewDeployment(snapshot, _recipe(checks=checks), holdout_snapshot=holdout)
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(PreviewError, "stopped because the stage lost"), preview as opened:
+                        if action == "run_checks":
+                            opened.run_checks()
+                        else:
+                            opened.run_holdout_checks(scenario)
+                    self.assertLess(time.monotonic() - started, 15)
+                    # Only the removal ignored the request; it is still in force.
+                    self.assertIs(STOP_REQUESTED.get(), stop)
+                    with self.assertRaisesRegex(PreviewError, "not started"):
+                        _bounded_process(["true"], timeout=1)
+                finally:
+                    STOP_REQUESTED.set(None)
+                log = (root / "log").read_text(encoding="utf-8").splitlines()
+                self.assertEqual([line.split()[0] for line in log[-3:]], ["stop", "rm", "ps"])
+                self.assertEqual(sum(line.startswith("check ") for line in log), hang == "check")
+                self.assertFalse((root / "container").exists())
+                self.assertEqual(preview.cleanup_status["status"], "removed")
+                shutil.rmtree(root)
+
+    def test_removal_is_not_confirmed_by_an_incomplete_listing(self):
+        done = {"returncode": 0, "stdout": "", "timed_out": False, "stdout_truncated": False}
+        for change, expected in (({}, "removed"), ({"timed_out": True}, "unknown"),
+                                 ({"stdout_truncated": True, "stdout": "other\n"}, "unknown"),
+                                 ({"returncode": 1}, "unknown")):
+            with self.subTest(change=change):
+                preview = PreviewDeployment.__new__(PreviewDeployment)
+                preview.container_id, preview.container_name = "a" * 64, "dark-factory-preview-x"
+                with patch.object(preview, "_docker", side_effect=[done, done, dict(done, **change)]):
+                    preview._remove_container()
+                self.assertEqual(preview.cleanup_status["status"], expected)
 
     def test_check_evidence_omits_untrusted_output_and_failure_is_not_passed(self):
         recipe = _recipe(

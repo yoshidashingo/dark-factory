@@ -340,12 +340,22 @@ class BusinessWorkflowTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def make_requirements_and_spec(self):
+    def synthetic_issue_binding(self, issue: dict[str, object]) -> dict[str, object]:
         intake = {"intake_input_sha256": "c" * 64}
-        with patch.object(Factory, "_issue_intake_context", return_value=intake):
+        return {
+            "decision_id": "d" * 32,
+            "issue_sha256": workflow.issue_intake.canonical_sha256(issue),
+            "input_sha256": intake["intake_input_sha256"],
+            "intake_context": intake,
+            "issue_context": workflow._issue_context(issue),
+        }
+
+    def make_requirements_and_spec(self):
+        binding = self.synthetic_issue_binding(self.state["issue"])
+        with patch.object(Factory, "_approved_issue_binding", return_value=binding):
             requirements = self.factory._requirements(self.state, self.state["run_id"])
         self.state["stages"]["requirements"]["artifact"] = requirements
-        with patch.object(Factory, "_issue_intake_context", return_value=None):
+        with patch.object(Factory, "_approved_issue_binding", return_value=binding):
             spec = self.factory._spec(self.state, run_id=self.state["run_id"])
         self.state["stages"]["spec"]["artifact"] = spec
         return requirements, spec
@@ -436,7 +446,11 @@ class BusinessWorkflowTests(unittest.TestCase):
         changed_policy = "Refunds up to four minor units may be accepted.\n"
         with (
             patch.object(Factory, "_require_issue_adopted"),
-            patch.object(Factory, "_issue_intake_context", return_value=None),
+            patch.object(
+                Factory,
+                "_approved_issue_binding",
+                return_value=self.synthetic_issue_binding(implementation_state["issue"]),
+            ),
             patch.object(
                 self.factory,
                 "_worker",
@@ -708,8 +722,9 @@ class BusinessWorkflowTests(unittest.TestCase):
         state["issue_sha256"] = workflow.issue_intake.canonical_sha256(issue)
         state["stages"]["requirements"]["artifact"] = {}
         with patch.object(
-            Factory, "_issue_intake_context",
-            return_value={"intake_input_sha256": "c" * 64},
+            Factory,
+            "_approved_issue_binding",
+            return_value=self.synthetic_issue_binding(issue),
         ):
             legacy_requirements = self.factory._requirements(state, state["run_id"])
         self.assertNotIn("business_rule_bundle", legacy_requirements)

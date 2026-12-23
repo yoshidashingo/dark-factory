@@ -2,6 +2,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from factory import runtime_auth
 
@@ -46,6 +47,12 @@ class RuntimeAuthorizationTests(unittest.TestCase):
         self.assertEqual(self.load_key(), key)
         self.assertEqual(stat.S_IMODE(self.key_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), 0o600)
+
+    def test_key_is_refused_where_its_access_cannot_be_checked(self):
+        with mock.patch.object(runtime_auth, "supported", return_value=False):
+            with self.assertRaisesRegex(runtime_auth.RuntimeAuthError, "cannot be checked"):
+                self.load_key(create=True)
+        self.assertFalse(self.key_dir.exists())
 
     def test_key_path_inside_repository_or_git_state_is_rejected(self):
         for path in (

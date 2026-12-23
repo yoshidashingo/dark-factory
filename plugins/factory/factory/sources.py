@@ -130,6 +130,46 @@ class SourceError(ValueError):
     """Raised when a source reference is invalid or cannot be read safely."""
 
 
+class UnsupportedPlatformError(RuntimeError):
+    """This operation has no safe implementation on the current platform."""
+
+
+class InitialCommitRequired(SourceError):
+    """Raised only for a valid, empty Git repository with an unborn branch."""
+
+    factory_failure_class = "initial_commit_required"
+
+    def __init__(self) -> None:
+        super().__init__("Git repository requires an initial commit")
+
+
+class NotGitRepository(SourceError):
+    """Raised when a requested working directory is not a Git worktree."""
+
+    factory_failure_class = "not_a_git_repository"
+
+    def __init__(self) -> None:
+        super().__init__("Repository path is not a Git working tree")
+
+
+class CorruptGitHead(SourceError):
+    """Raised when Git has a HEAD/ref but cannot resolve it to a commit."""
+
+    factory_failure_class = "corrupt_git_head"
+
+    def __init__(self) -> None:
+        super().__init__("Git HEAD or its branch reference is invalid")
+
+
+class UnbornBranchNeedsReview(SourceError):
+    """Raised when HEAD is a valid unborn branch but the repository has other refs/history."""
+
+    factory_failure_class = "unborn_branch"
+
+    def __init__(self) -> None:
+        super().__init__("Git HEAD names an unborn branch in a repository with other refs or history")
+
+
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -170,6 +210,8 @@ def git_run(
     *args: str,
     timeout: float = DEFAULT_COMMAND_TIMEOUT,
     check: bool = True,
+    input_data: bytes | None = None,
+    index_file: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run Git with an argv vector in ``root`` and a bounded timeout.
 
@@ -196,8 +238,11 @@ def git_run(
         ):
             environment.pop(key, None)
         environment["GIT_NO_LAZY_FETCH"] = "1"
+        if index_file is not None:
+            environment["GIT_INDEX_FILE"] = str(index_file)
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(cwd), *args],
+            input=input_data,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
@@ -210,6 +255,92 @@ def git_run(
         command = args[0] if args else "command"
         raise SourceError(f"Git {command} failed")
     return result
+
+
+def _is_below_damaged_repository(directory: Path) -> bool:
+    """Tell whether the nearest repository above fails at its own root too.
+
+    A healthy one means that the directory is outside its worktree for another
+    reason, for example because it is Git metadata or a bare repository.
+    """
+    for parent in directory.parents:
+        metadata = parent / ".git"
+        try:
+            found = metadata.is_file() or metadata.is_symlink() or (
+                metadata.is_dir() and not {"HEAD", "objects", "refs"}.isdisjoint(os.listdir(metadata))
+            )
+        except OSError:
+            found = True  # Git cannot read it either
+        if found:
+            return git_run(parent, "rev-parse", "--show-toplevel", check=False).returncode != 0
+    return False
+
+
+def _is_empty_unborn_repository(root: Path) -> bool:
+    """Recognize only an initialized, empty repository whose HEAD names a branch.
+
+    Raises :class:`CorruptGitHead` when Git metadata is present but malformed,
+    and :class:`UnbornBranchNeedsReview` when other refs/history exist.
+    """
+
+    head_result = git_run(root, "symbolic-ref", "--quiet", "HEAD", check=False)
+    if head_result.returncode != 0:
+        raise CorruptGitHead()
+    try:
+        head_ref = head_result.stdout.decode("utf-8", "strict").strip()
+    except UnicodeDecodeError:
+        raise CorruptGitHead() from None
+    if not head_ref.startswith("refs/heads/"):
+        raise CorruptGitHead()
+    if git_run(root, "check-ref-format", head_ref, check=False).returncode != 0:
+        raise CorruptGitHead()
+
+    # A present but broken branch target is damaged, not a request for a first commit.
+    target_result = git_run(root, "show-ref", "--verify", "--quiet", head_ref, check=False)
+    if target_result.returncode != 1:
+        raise CorruptGitHead()
+    refs_result = git_run(
+        root,
+        "for-each-ref",
+        "--count=1",
+        "--format=%(refname)",
+        check=False,
+    )
+    if refs_result.returncode != 0:
+        raise CorruptGitHead()
+    if refs_result.stdout.strip():
+        raise UnbornBranchNeedsReview()
+    revision_list = git_run(
+        root,
+        "rev-list",
+        "--all",
+        "--max-count=1",
+        check=False,
+    )
+    if revision_list.returncode != 0:
+        raise CorruptGitHead()
+    if revision_list.stdout.strip():
+        raise UnbornBranchNeedsReview()
+    # A branch that had commits leaves its log behind when its reference is lost.
+    log = git_run(root, "rev-parse", "--git-path", "logs/HEAD", check=False)
+    try:
+        # The path is relative to root, where Git ran, unless it is absolute.
+        if log.returncode != 0 or (root / os.fsdecode(log.stdout.rstrip(b"\r\n"))).stat().st_size:
+            raise UnbornBranchNeedsReview()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise CorruptGitHead() from None
+    # Reflogs may be off or emptied, so look for a commit that lost its reference.
+    objects = git_run(
+        root, "cat-file", "--batch-all-objects", "--unordered",
+        "--batch-check=%(objecttype)", check=False,
+    )
+    if objects.returncode != 0:
+        raise CorruptGitHead()
+    if b"commit" in objects.stdout.split():
+        raise UnbornBranchNeedsReview()
+    return True
 
 
 class Repository:
@@ -234,7 +365,12 @@ class Repository:
         if not candidate.is_dir():
             raise SourceError("Repository path must be a directory")
 
-        root_result = git_run(candidate, "rev-parse", "--show-toplevel")
+        root_result = git_run(candidate, "rev-parse", "--show-toplevel", check=False)
+        if root_result.returncode != 0:
+            git_metadata = candidate / ".git"
+            if git_metadata.exists() or git_metadata.is_symlink() or _is_below_damaged_repository(candidate):
+                raise CorruptGitHead()
+            raise NotGitRepository()
         try:
             root = Path(root_result.stdout.decode("utf-8", "strict").strip()).resolve(strict=True)
         except (UnicodeDecodeError, OSError, RuntimeError) as exc:
@@ -258,7 +394,12 @@ class Repository:
             "--verify",
             "--end-of-options",
             "HEAD^{commit}",
+            check=False,
         )
+        if revision_result.returncode != 0:
+            if _is_empty_unborn_repository(root):
+                raise InitialCommitRequired()
+            raise SourceError("Git rev-parse failed")
         try:
             revision = revision_result.stdout.decode("ascii", "strict").strip()
         except UnicodeDecodeError as exc:
@@ -276,6 +417,15 @@ class Repository:
         """The immutable HEAD commit hash captured at construction time."""
 
         return self._revision
+
+
+def is_generated_asset_path(path: str) -> bool:
+    """Recognize factory publication paths excluded from source evidence."""
+    return bool(
+        path in {".dark-factory/graphs/graph.json", ".dark-factory/domain/knowledge.json"}
+        or re.fullmatch(r"\.dark-factory/issues/issue-[1-9][0-9]*\.json", path)
+        or re.fullmatch(r"\.dark-factory/knowledge/system-[0-9a-f]{64}\.json", path)
+    )
 
 
 def analyze(repo: Repository, revision: str) -> dict[str, Any]:
@@ -332,8 +482,10 @@ def analyze(repo: Repository, revision: str) -> dict[str, Any]:
     for record in tree_result.stdout.split(b"\0"):
         if not record:
             continue
-        tracked_entries += 1
         metadata, separator, raw_path = record.partition(b"\t")
+        if is_generated_asset_path(raw_path.decode("utf-8", "replace")):
+            continue
+        tracked_entries += 1
         if not separator:
             raise SourceError("Git returned an invalid tree entry")
         try:
@@ -467,7 +619,10 @@ def validate_committed_paths(repo: Repository, revision: str) -> dict[str, Any]:
         _, separator, raw_path = record.partition(b"\t")
         if not separator:
             raise SourceError("Git returned an invalid tree entry")
-        path_count += 1
+        # Count the source entries used by analyze, while checking every path
+        # (including generated assets) for naming violations and collisions.
+        if not is_generated_asset_path(raw_path.decode("utf-8", "replace")):
+            path_count += 1
         try:
             path = raw_path.decode("utf-8", "strict")
         except UnicodeDecodeError:

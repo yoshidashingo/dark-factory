@@ -9,9 +9,13 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="README-ja.md">日本語</a>
 </p>
 
+## Domain knowledge and issue refinement
+
+Use [the domain workflow](docs/domain-workflow.md) to propose evidence-backed knowledge, approve its digest, and refine requests into dependent issues. The commands work locally and do not create remote issues.
+
 ## Install and try it
 
-Install Git and Python 3.11 or later. Clone the public repository.
+Install Git and Python 3.11 or later on macOS or Linux (on Windows, use WSL; see [platforms](docs/runtime-controls.md#platforms)). Clone the public repository.
 
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
@@ -25,6 +29,21 @@ Start with the read-only workflow overview. It prints the stages and gates witho
 ```sh
 python3 plugins/factory/bin/factory workflow
 ```
+
+### Repository knowledge
+
+Approved graph, issue and knowledge metadata is staged in the application
+repository for reuse. Factory never commits or pushes it automatically.
+Read committed metadata without a local run or private store.
+
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --issue-number 123
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --system example-service
+```
+
+These views are informational and cannot authorize a run. New approvals can
+extend the committed catalog in a fresh clone without inheriting authorization.
 
 To use `factory:start` from Claude Code, Codex, or both, register this local checkout with each client you use.
 
@@ -161,7 +180,7 @@ flowchart TB
 | Verification | Test results using the same recipe |
 | Report | Run state, review decisions, and check results |
 
-An independent reviewer evaluates each stage output, and the required checks run before the next stage. Human approval stays explicit where a gate requires it. High or unknown risk requires two independent reviews and rollback approval. Medium, high, and unknown-risk changes require a mapping from affected files to acceptance tests.
+An independent reviewer evaluates each stage output, and the required checks run before the next stage. Human approval stays explicit where a gate requires it: stage approvals (`approval approve`), issue HOLD releases, clarification answers and saving domain knowledge ask for a one-time code on the person's own interactive terminal, so a model-driven client running them cannot complete them. This is a procedural control, not authentication: a process that deliberately drives a pseudo-terminal could still answer it (see [runtime controls](docs/runtime-controls.md)). High or unknown risk requires two independent reviews and rollback approval; changes to tests, test and check configuration, recognized CI configuration and agent instruction files such as `SKILL.md` are treated as high risk ([list](docs/change-risk.md)). After a review BLOCK, the next reviewer must clear each earlier finding by ID before a retry can pass. Medium, high, and unknown-risk changes require a mapping from affected files to acceptance tests.
 
 Reviews and checks can miss problems. Have a person confirm expected behavior against real-world examples.
 
@@ -177,6 +196,10 @@ Reviews and checks can miss problems. Have a person confirm expected behavior ag
 | `unavailable` | Read `status.acceptance_mapping.reason`. Follow `stop_gate.next_action` only when present. |
 
 If `stop_gate` appears, `reason` explains why the run stopped. Follow `next_action` only when present. A status check never resumes a run or grants approval.
+
+## Local issue queue
+
+Add pinned issues with `factory queue add`, inspect them with `factory queue list`, and run a bounded batch with `factory queue run --allow-model-data`. Model data consent and normal human approvals remain required. Stopped runs are held for inspection and independent entries can continue. See the [queue guide](docs/issue-intake.md#automatic-dispatch).
 
 ## Runtime requirements
 

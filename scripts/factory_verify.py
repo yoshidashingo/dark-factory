@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUPPORTED_PYTHON = ("3.11", "3.12", "3.13", "3.14")
 _PYTHON_VERSION_RE = re.compile(r"Python (3\.\d+)\b")
 _TEST_COUNT_RE = re.compile(r"Ran (\d+) tests? in ([0-9.]+)s")
+_SKIPPED_COUNT_RE = re.compile(r"\bskipped=(\d+)")
 _SKIP_RE = re.compile(r"skipped ['\"]([^'\"]+)['\"]")
 _MAX_OUTPUT_BYTES = 12_000
 
@@ -99,6 +100,16 @@ def _check_command(
         details: dict[str, Any] = {"exit_code": result.returncode, "test_count": test_count}
         if skip_reasons:
             details["skipped_test_reasons"] = skip_reasons
+        skipped_count = sum(int(n) for n in _SKIPPED_COUNT_RE.findall(output))
+        if skipped_count:
+            details["skipped_test_count"] = skipped_count
+        if name.startswith(("lean:", "docker:")) and status == "PASS":
+            if skipped_count or skip_reasons or not test_count:
+                status = "FAIL"
+                details["reason"] = "Required integration or proof tests were skipped or no tests ran"
+            elif name.startswith("docker:") and test_count != 6:
+                status = "FAIL"
+                details["reason"] = "Docker contract must run all six integration tests"
         if status == "FAIL":
             details["diagnostic"] = output[-_MAX_OUTPUT_BYTES:]
         return _status(name, status, **details)
@@ -222,6 +233,7 @@ def run_contract(
                 "error::ResourceWarning",
                 "-m",
                 "unittest",
+                "tests.test_lean.LeanOrderInvariantTests",
                 "tests.test_lean.LeanFormalProjectTests",
                 "tests.test_recipe_approval.RecipeApprovalLeanTests",
             ],
@@ -266,7 +278,10 @@ def run_contract(
                 "-m",
                 "unittest",
                 "tests.test_preview.DockerPreviewIntegrationTests",
+                "tests.test_preview.DockerPreviewOwnerLabelIntegrationTests",
                 "tests.test_end_to_end.DockerFactoryEndToEndTests",
+                "tests.test_business_rules.BusinessRuleTests.test_docker_e2e_accepts_correct_comparator_and_rejects_changed_comparator",
+                "tests.test_business_workflow.BusinessWorkflowTests.test_docker_pipeline_verifies_live_binding_and_includes_it_in_report_and_receipt",
             ],
             environment=docker_environment,
             runner=runner,

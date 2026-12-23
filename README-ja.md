@@ -9,9 +9,13 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="README-ja.md">日本語</a>
 </p>
 
+## ドメイン知識と Issue の具体化
+
+[ドメインワークフロー](docs/domain-workflow.md)で根拠付き知識の提案と承認、依頼の質問・依存関係付き分割を行います。リモートの Issue は作成しません。
+
 ## インストールして試す
 
-GitとPython 3.11以降を用意し、公開リポジトリをcloneします。
+macOSまたはLinuxにGitとPython 3.11以降を用意し（Windowsでは WSL を使います。[対応環境](docs/runtime-controls.md#platforms)）、公開リポジトリをcloneします。
 
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
@@ -25,6 +29,18 @@ git --version
 ```sh
 python3 plugins/factory/bin/factory workflow
 ```
+
+### リポジトリに残る知識
+
+承認済みの graph、issue、知識のメタデータはアプリのリポジトリにステージします。自動 commit・push は行いません。ローカル run や非公開ストアなしで、コミット済みの情報を確認できます。
+
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --issue-number 123
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --system example-service
+```
+
+表示は情報参照専用で、実行の承認には使えません。新しい clone でも過去のメタデータを保持して新たな承認を追加でき、実行権限は引き継ぎません。
 
 Claude Code、Codex、またはその両方から `factory:start` を使う場合は、利用するクライアントにこのローカルcheckoutを登録します。
 
@@ -171,7 +187,9 @@ flowchart TB
 
 各工程の成果物は独立レビュアーが確認し、必要な検査を行います。
 人の承認が必要な操作は、明示的な承認を得てから進めます。
-高リスクまたは不明な変更には、独立レビュー2件の合格とロールバック承認が必要です。
+工程の承認（`approval approve`）、Issue HOLDの解除、確認質問への回答、ドメイン知識の保存は、本人の対話端末に表示される一度限りのコードの入力を求めるため、モデルが操作するクライアントからは完了できません。これは手続き上の統制であり認証ではありません。擬似端末を意図的に操作するプロセスは回答できる可能性があります（[実行時の統制](docs/runtime-controls.md)を参照）。
+高リスクまたは不明な変更には、独立レビュー2件の合格とロールバック承認が必要です。テスト、検査設定、[対象一覧](docs/change-risk.md)にあるCI設定と、`SKILL.md`などのエージェント向け指示書を変える変更も高リスクとして扱います。
+レビューでBLOCKされた工程を再試行するときは、次のレビュアーが前回の指摘を1件ずつ解消済みか判定しないとPASSになりません。
 中リスク、高リスク、またはリスク不明の変更では、影響するファイルと受け入れテストの対応付けが必要です。
 レビューや検査にも見落としはあり得ます。
 想定動作は現場の具体例を使って人が確認してください。
@@ -188,6 +206,10 @@ flowchart TB
 | `unavailable` | 保存済みの理由を確認し、`stop_gate.next_action` がある場合だけその操作を行います |
 
 状態に `stop_gate` が含まれる場合、`reason` に停止理由が表示されます。`next_action` は記録されている場合だけ実行してください。状態表示だけで実行を再開したり、承認したりすることはありません。
+
+## ローカルの Issue キュー
+
+`factory queue add` で Issue を登録し、`factory queue list` で確認できます。 `factory queue run --allow-model-data` で有限件を実行します。モデル送信への明示同意と通常の人の承認が必要です。停止した案件は保留し、独立した案件を続行できます。詳しくは[キューの手引き](docs/issue-intake.md#automatic-dispatch)を参照してください。
 
 ## 実行環境
 

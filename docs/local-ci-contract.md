@@ -17,11 +17,11 @@ script は `python3.11`、`python3.12`、`python3.13`、`python3.14` を PATH �
 
 ## Lean
 
-`FACTORY_LEAN` があればそこに記録された実行ファイルを使い、なければ PATH の `lean` を探します。両方のケースで Lean 4.31.0 と同じ `bin` にある Lake の対を必須にします。Lean/Lake の未導入は既定では `SKIPPED`、`--require-lean` では `FAIL` です。明示された不正な `FACTORY_LEAN`、版不一致、対応 Lake 不在は常に `FAIL` です。install や network fetch は行いません。検証対象は `test_lean` の proof build/vector/mutant と `RecipeApprovalLeanTests` です。
+`FACTORY_LEAN` があればそこに記録された実行ファイルを使い、なければ PATH の `lean` を探します。両方のケースで Lean 4.31.0 と同じ `bin` にある Lake の対を必須にします。Lean/Lake の未導入は既定では `SKIPPED`、`--require-lean` では `FAIL` です。明示された不正な `FACTORY_LEAN`、版不一致、対応 Lake 不在は常に `FAIL` です。install や network fetch は行いません。検証対象は `LeanOrderInvariantTests`、`LeanFormalProjectTests` の proof build/vector/mutant と `RecipeApprovalLeanTests` です。実行対象の skip は FAIL です。
 
 ## Docker
 
-Docker 統合テストは既定で `SKIPPED` です。`--docker` を明示した場合に限り、Python 3.14 で `DockerPreviewIntegrationTests` と `DockerFactoryEndToEndTests` を実行します。local Docker Engine、local Unix socket、すでに存在する `python:3.12-slim` image が必要です。preview 実装は `--pull=never` を使い、image 不在や daemon 不在はその場で `FAIL` になります。image pull、Docker context の自動切替、remote preview、hosted runner への接続は行いません。
+Docker 統合テストは既定で `SKIPPED` です。`--docker` を明示した場合に限り、Python 3.14 で preview、owner-label、factory end-to-end、business-rule comparator、business workflow の全6件を実行します。skip や6件未満の実行は FAIL です。local Docker Engine、local Unix socket、すでに存在する `python:3.12-slim` image が必要です。preview 実装は `--pull=never` を使い、image 不在や daemon 不在はその場で `FAIL` になります。image pull、Docker context の自動切替、remote preview、hosted runner への接続は行いません。
 
 ```sh
 python3.14 scripts/factory_verify.py --docker

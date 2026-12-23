@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "factory",
-  "version": "0.14.11",
+  "version": "0.14.13",
   "description": "Run a local, gated software factory workflow from a target Git repository."
 }

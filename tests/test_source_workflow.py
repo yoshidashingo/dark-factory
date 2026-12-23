@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -194,6 +195,220 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertNotIn("WORKTREE_GRAPH_EXPORT_CANARY", second_json)
         self.assertNotIn("NEW_HEAD_GRAPH_EXPORT_CANARY", second_json)
 
+    def graph_at_head(self):
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        analysis.update(path_validation=sources.validate_committed_paths(repo, repo.revision),
+                        producer={"kind": "deterministic_source", "operation": "analyze"})
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+        return graph
+
+    def test_graph_publication_replay_approval_and_conflict(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("publication fixture")
+        repo = Repository(self.root)
+
+        class Reviewer:
+            def respond(self, stage, role, *_args):
+                if role != "reviewer":
+                    raise AssertionError(role)
+                return ({"verdict": "PASS", "evidence": ["Reviewed fixture."],
+                         "reason_code": "none", "feedback_ids": []},
+                        {"session_id": f"publish-{stage}"})
+
+        factory = workflow.Factory(repo, Reviewer())
+        run_id = factory.new_run()
+        factory.store.require_operator_approval(run_id, "graph")
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        path = self.root / ".dark-factory" / "graphs" / "graph.json"
+        self.assertFalse(path.exists())
+        with self.assertRaises(knowledge.GraphPublicationError):
+            factory.materialize_graph(run_id)
+        factory.approve_stage(run_id, "graph")
+        payload = path.read_bytes()
+        document = json.loads(payload)
+        self.assertNotIn("run_id", document)
+        self.assertEqual(document["revision"], repo.revision)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), ".dark-factory/graphs/graph.json")
+        self.assertEqual(self.git("diff", "--name-only"), "")
+        self.assertEqual(self.git("ls-files", "--others", "--exclude-standard"), "")
+        factory.run_stage(run_id, "graph")
+        self.assertEqual(path.read_bytes(), payload)
+        path.write_bytes(b"existing user data")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            factory.run_stage(run_id, "graph")
+        self.assertEqual(path.read_bytes(), b"existing user data")
+        self.assertEqual(self.git("show", ":.dark-factory/graphs/graph.json"), payload.decode().strip())
+
+    def test_graph_history_replay_change_and_stale_attempt(self):
+        self.write("app.py", "from lib import value\nRESULT = value()\n")
+        self.write("lib.py", "def value():\n    return 1\n")
+        self.commit("initial source")
+        original = self.graph_at_head()
+        path = self.root / ".dark-factory/graphs/graph.json"
+        relative = knowledge.materialize_graph(self.root, "a" * 32, original)
+        self.assertEqual(relative, ".dark-factory/graphs/graph.json")
+        first = json.loads(path.read_bytes())
+        self.assertNotIn("run_id", first)
+        self.assertEqual(first["revision"], original["revision"])
+        nested = dict(first)
+        nested.pop("revision")
+        self.assertNotIn('"revision"', json.dumps(nested))
+        self.assertFalse((path.parent / ".gitignore").exists())
+        self.assertEqual(path.read_text(), json.dumps(first, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        self.git("commit", "-m", "record graph")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        self.assertNotIn(".dark-factory/graphs/graph.json", [item["path"] for item in analysis["files"]])
+        self.assertNotIn(".dark-factory/graphs/graph.json",
+                         json.dumps(analysis["summary"]))
+        replay = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "b" * 32, replay)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(json.loads(path.read_bytes()), first)
+
+        self.write("extra.py", "OTHER = 42\n")
+        self.git("add", "extra.py")
+        self.git("commit", "-m", "add source")
+        changed = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "c" * 32, changed)
+        second = json.loads(path.read_bytes())
+        self.assertEqual(second["revision"], changed["revision"])
+        for group in ("edges",):
+            old_ids = {edge["id"] for edge in first[group]}
+            new_ids = {edge["id"] for edge in second[group]}
+            self.assertTrue(old_ids)
+            self.assertTrue(old_ids <= new_ids)
+        for old_nodes, new_nodes in (
+            (first["nodes"], second["nodes"]),
+            (first["symbol_graph"]["nodes"], second["symbol_graph"]["nodes"]),
+        ):
+            self.assertTrue({node["id"] for node in old_nodes} <= {node["id"] for node in new_nodes})
+        old_symbol_ids = {edge["id"] for edge in first["symbol_graph"]["edges"]}
+        new_symbol_ids = {edge["id"] for edge in second["symbol_graph"]["edges"]}
+        self.assertTrue(old_symbol_ids)
+        self.assertTrue(old_symbol_ids <= new_symbol_ids)
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "d" * 32, original)
+        self.assertEqual(json.loads(path.read_bytes()), second)
+        self.assertEqual(json.loads(self.git("show", ":.dark-factory/graphs/graph.json")), second)
+
+    def test_graph_staging_preserves_user_index_and_worktree(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.write("partial.txt", "original\n")
+        self.write("deleted.txt", "original\n")
+        self.commit("index fixture")
+        graph = self.graph_at_head()
+        self.write("partial.txt", "staged\n")
+        self.git("add", "partial.txt")
+        self.write("partial.txt", "unstaged\n")
+        (self.root / "deleted.txt").unlink()
+        before = self.git("ls-files", "--stage", "--", "partial.txt", "deleted.txt")
+        knowledge.materialize_graph(self.root, "a" * 32, graph)
+        self.assertEqual(self.git("ls-files", "--stage", "--", "partial.txt", "deleted.txt"), before)
+        self.assertEqual((self.root / "partial.txt").read_text(), "unstaged\n")
+        self.assertFalse((self.root / "deleted.txt").exists())
+        self.assertEqual(set(self.git("diff", "--cached", "--name-only").splitlines()),
+                         {"partial.txt", ".dark-factory/graphs/graph.json"})
+        self.assertEqual(set(self.git("diff", "--name-only").splitlines()), {"partial.txt", "deleted.txt"})
+
+    def test_graph_publication_preserves_user_graph_edits_and_staged_deletion(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("graph conflict fixture")
+        graph = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "a" * 32, graph)
+        self.git("commit", "-m", "record graph")
+        path = self.root / ".dark-factory/graphs/graph.json"
+        path.write_text("user working edit", encoding="utf-8")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "b" * 32, graph)
+        self.assertEqual(path.read_text(), "user working edit")
+        self.git("add", ".dark-factory/graphs/graph.json")
+        staged = self.git("ls-files", "--stage")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "c" * 32, graph)
+        self.assertEqual(self.git("ls-files", "--stage"), staged)
+        self.assertEqual(path.read_text(), "user working edit")
+        self.git("rm", "-f", ".dark-factory/graphs/graph.json")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "d" * 32, graph)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.git("diff", "--cached", "--name-status"),
+                         "D\t.dark-factory/graphs/graph.json")
+
+    def test_graph_publication_rolls_back_when_index_replacement_fails(self):
+        import os
+
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("rollback fixture")
+        path = self.root / ".dark-factory/graphs/graph.json"
+        original_replace = os.replace
+
+        def fail_index_replace(src, dst, **kwargs):
+            if Path(dst).name == "index":
+                raise OSError("injected index replacement failure")
+            return original_replace(src, dst, **kwargs)
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    knowledge.materialize_graph(self.root, "a" * 32, self.graph_at_head())
+                    self.git("commit", "-m", "record graph")
+                    self.write("app.py", "VALUE = 2\n")
+                    self.git("add", "app.py")
+                    self.git("commit", "-m", "change source")
+                graph = self.graph_at_head()
+                old_graph = path.read_bytes() if path.exists() else None
+                old_index = self.git("ls-files", "--stage")
+                with patch.object(knowledge.os, "replace", side_effect=fail_index_replace):
+                    with self.assertRaises(knowledge.KnowledgeError):
+                        knowledge.materialize_graph(self.root, "b" * 32, graph)
+                self.assertEqual(path.read_bytes() if path.exists() else None, old_graph)
+                self.assertEqual(self.git("ls-files", "--stage"), old_index)
+                self.assertFalse((self.root / ".git/index.lock").exists())
+
+    def test_graph_publication_legacy_parallel_and_unsafe_paths(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.write("app.py", "VALUE = 1\n")
+        self.commit("legacy publication fixture")
+        graph = self.graph_at_head()
+        graph.pop("symbol_graph")
+        graph["schema_version"] = 2
+        graph["summary"] = {key: graph["summary"][key]
+                            for key in ("node_count", "edge_count", "omitted_edges")}
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            paths = list(executor.map(lambda _: knowledge.materialize_graph(self.root, "a" * 32, graph), range(16)))
+        self.assertEqual(set(paths), {".dark-factory/graphs/graph.json"})
+        path = self.root / paths[0]
+        self.assertEqual(json.loads(path.read_bytes())["graph_schema_version"], 2)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), paths[0])
+        path.unlink()
+        path.symlink_to(self.root / "app.py")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "b" * 32, graph)
+        self.assertEqual((self.root / "app.py").read_text(), "VALUE = 1\n")
+
+    def test_graph_publication_refuses_noncanonical_and_user_deleted_paths(self):
+        self.write("app.py", "VALUE = 1\n")
+        self.write(".dark-factory/graphs/.gitignore",
+                   "/.gitignore\n/" + "[0-9a-f]" * 32 + ".json\n")
+        self.commit("legacy marker")
+        graph = self.graph_at_head()
+        knowledge.materialize_graph(self.root, "a" * 32, graph)
+        self.git("commit", "-m", "record graph")
+        path = self.root / ".dark-factory/graphs/graph.json"
+        path.unlink()
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "b" * 32, graph)
+        self.assertFalse(path.exists())
+        (self.root / ".dark-factory").rename(self.root / ".DARK-FACTORY")
+        with self.assertRaises(knowledge.KnowledgeError):
+            knowledge.materialize_graph(self.root, "c" * 32, graph)
+
     def test_analysis_review_validator_reconciles_counts_and_omitted_body_evidence(self):
         self.write("README.md", "safe included content\n")
         self.write(".env", "API_KEY=SECRET_OMITTED_BODY_SENTINEL\n")
@@ -322,37 +537,76 @@ class SourceWorkflowTests(unittest.TestCase):
         digest = workflow._canonical_digest(normalized_recipe)
 
         class TypedAgent:
+            sequence = 0
+
             def respond(self, stage, role, _instructions, _data, _schema):
-                if stage != "implement" or role != "worker":
-                    raise AssertionError((stage, role))
-                return ({"summary": "Update one anchored line.", "edits": [typed]}, {
-                    "session_id": "typed-range-worker", "requested_model": "fixture",
-                    "requested_effort": "max",
-                })
+                self.sequence += 1
+                metadata = {"session_id": f"typed-range-{stage}-{role}-{self.sequence}"}
+                if stage == "issue_triage" and role == "worker":
+                    return ({
+                        "decision": "adopt",
+                        "rationale": "The local typed-edit fixture is in scope.",
+                        "reasons": ["The synthetic issue identifies one observable edit."],
+                        "dependencies": [],
+                        "estimate_minutes": 10,
+                        "reconsideration": "Revisit if the local fixture changes.",
+                    }, metadata)
+                if stage == "issue_triage" and role == "reviewer":
+                    return ({
+                        "verdict": "PASS",
+                        "decision": "adopt",
+                        "rationale": "The independent synthetic review supports adoption.",
+                    }, metadata)
+                if stage == "implement" and role == "worker":
+                    return ({"summary": "Update one anchored line.", "edits": [typed]}, {
+                        **metadata, "requested_model": "fixture", "requested_effort": "max",
+                    })
+                raise AssertionError((stage, role))
 
         factory = workflow.Factory(repo, TypedAgent(), recipe)
+        run_id = factory.new_run()
+        issue = {
+            "number": 1,
+            "title": "Update app heading",
+            "body": "Edit app.py",
+            "url": "https://github.com/example/project/issues/1",
+            "state": "OPEN",
+            "repository": "example/project",
+        }
+        factory.store.bind_issue(run_id, issue)
+        decision = factory.triage_issue_intake(run_id)
+        self.assertEqual(
+            (decision["decision"], decision["status"], decision["review_verdict"]),
+            ("adopt", "reviewed", "PASS"),
+        )
+        self.assertNotEqual(decision["worker_session_id"], decision["reviewer_session_id"])
         analysis = sources.analyze(repo, repo.revision)
         graph = sources.build_graph(analysis)
         graph["producer"] = {
             "kind": "deterministic_source",
             "operation": "build_graph",
         }
-        state = {
-            "revision": repo.revision,
-            "issue": {"number": 1, "title": "Update app heading", "body": "Edit app.py",
-                      "url": "https://github.com/example/project/issues/1", "state": "open"},
-            "stages": {
-                "analyze": {"artifact": analysis},
-                "graph": {"artifact": graph},
-                "requirements": {"artifact": {"summary": "Update heading.", "requirements": [
-                    {"id": "REQ-001", "text": "Update heading.", "source": "issue", "evidence_paths": ["app.py"]}
-                ]}},
-                "spec": {"artifact": {"summary": "Change the heading.", "criteria": [],
-                                        "acceptance_mapping_status": "evaluated", "recipe_digest": digest}},
-            },
+        state = factory.store.load(run_id)
+        state["stages"]["analyze"]["artifact"] = analysis
+        state["stages"]["graph"]["artifact"] = graph
+        state["stages"]["requirements"]["artifact"] = {
+            "summary": "Update heading.",
+            "requirements": [
+                {
+                    "id": "REQ-001",
+                    "text": "Update heading.",
+                    "source": "issue",
+                    "evidence_paths": ["app.py"],
+                }
+            ],
         }
-        with patch.object(factory, "_require_issue_adopted", return_value={}):
-            artifact = factory._implement(state, "c" * 32)
+        state["stages"]["spec"]["artifact"] = {
+            "summary": "Change the heading.",
+            "criteria": [],
+            "acceptance_mapping_status": "evaluated",
+            "recipe_digest": digest,
+        }
+        artifact = factory._implement(state, run_id)
         self.assertEqual(artifact["edits"], [{
             "path": "app.py", "content": "first line\r\nheading = 'new'\nlast line"
         }])
@@ -360,6 +614,304 @@ class SourceWorkflowTests(unittest.TestCase):
             workflow.branch.validate_edits(repo, repo.revision, artifact["edits"])[0]["content"],
             "first line\r\nheading = 'new'\nlast line",
         )
+
+
+class PublicationGuardTests(unittest.TestCase):
+    setUp = SourceWorkflowTests.setUp
+    git = SourceWorkflowTests.git
+    write = SourceWorkflowTests.write
+
+    def setUp(self):
+        SourceWorkflowTests.setUp(self)
+        self.write("app.py", "value = 1\n")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "initial")
+        self.revision = self.git("rev-parse", "HEAD")
+        self.relative = ".dark-factory/issues/issue-1.json"
+
+    def publish(self, revision=None, value=1):
+        def validate(doc):
+            if set(doc) != {"revision", "value"}:
+                raise knowledge.GraphPublicationError("invalid fixture")
+            return doc["revision"]
+        return knowledge.publish_asset(self.root, self.relative,
+                                       {"revision": revision or self.revision, "value": value},
+                                       validate_existing=validate)
+
+    def test_future_revision_and_merge_state_rejected(self):
+        self.write("app.py", "value = 2\n")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "next")
+        future = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", self.revision)
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish(future)
+        self.write(".git/MERGE_HEAD", self.revision + "\n")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish()
+        self.assertFalse((self.root / self.relative).exists())
+
+    def test_special_index_flag_rejected(self):
+        self.git("update-index", "--assume-unchanged", "app.py")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish()
+
+    def test_unrecognized_staged_and_working_edits_rejected(self):
+        self.publish()
+        self.git("commit", "-qm", "publish")
+        self.write(self.relative, "user edit\n")
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish(value=2)
+        self.git("add", self.relative)
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.publish(value=2)
+        self.assertEqual((self.root / self.relative).read_text(), "user edit\n")
+
+    def test_staged_factory_update_and_unchanged_index(self):
+        self.publish()
+        self.publish(value=2)
+        before = (self.root / ".git/index").read_bytes()
+        self.publish(value=2)
+        self.assertEqual(before, (self.root / ".git/index").read_bytes())
+        self.assertEqual(json.loads((self.root / self.relative).read_text())["value"], 2)
+
+
+    def test_retry_repairs_a_receipt_that_could_not_be_saved(self):
+        real_replace = os.replace
+
+        def fail_metadata(source, target, *args, **kwargs):
+            if str(source).startswith(".metadata-"):
+                raise OSError("synthetic receipt failure")
+            return real_replace(source, target, *args, **kwargs)
+
+        with patch.object(knowledge.os, "replace", fail_metadata), self.assertRaises(knowledge.GraphPublicationError):
+            self.publish()
+        self.assertIn(self.relative, self.git("diff", "--cached", "--name-only"))
+        self.publish()
+        self.publish(value=2)
+        self.assertEqual(json.loads((self.root / self.relative).read_text())["value"], 2)
+
+
+class GraphPublicationPathTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = SourceWorkflowTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.write("app.py", "VALUE = 1\n")
+        self.fixture.commit("publication paths")
+        self.graph = self.fixture.graph_at_head()
+
+    def assert_root_unlocked(self):
+        import fcntl
+        import os
+
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(knowledge._publication_queues)
+        finally:
+            os.close(fd)
+
+    def test_cleanup_unlink_failure_preserves_primary_and_releases_root(self):
+        original_git = sources.git_run
+        original_unlink = Path.unlink
+
+        def fail_git(root, *args, **kwargs):
+            if "ls-files" in args:
+                raise sources.SourceError("synthetic failure")
+            return original_git(root, *args, **kwargs)
+
+        def fail_unlink(path, *args, **kwargs):
+            if path.name == "index.lock":
+                raise OSError("synthetic cleanup failure")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(sources, "git_run", side_effect=fail_git), patch.object(Path, "unlink", fail_unlink):
+            with self.assertRaisesRegex(knowledge.GraphPublicationError, "Publication failed") as error:
+                knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+        self.assertIn("Publication cleanup failed: OSError", error.exception.__notes__)
+        self.assert_root_unlocked()
+        # The deliberately failed unlink leaves a lock for the operator to remove.
+        (self.fixture.root / ".git/index.lock").unlink()
+        knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+
+    def test_cleanup_close_failure_is_reported_and_releases_turn(self):
+        import os
+
+        original_close = os.close
+        root_stat = self.fixture.root.stat()
+        failed = []
+
+        def fail_root_close(fd):
+            info = os.fstat(fd)
+            is_root = (info.st_dev, info.st_ino) == (root_stat.st_dev, root_stat.st_ino)
+            original_close(fd)
+            if is_root and not failed:
+                failed.append(True)
+                raise OSError("synthetic close failure")
+
+        with patch.object(knowledge.os, "close", side_effect=fail_root_close):
+            try:
+                raise ValueError("synthetic outer exception")
+            except ValueError:
+                with self.assertRaisesRegex(OSError, "synthetic close failure"):
+                    knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+        self.assertTrue(failed)
+        self.assert_root_unlocked()
+        knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+
+    def test_forked_queue_does_not_release_parent_ticket(self):
+        import os
+        import time
+
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        turn = knowledge._publication_turn(fd, time.monotonic() + 5)
+        try:
+            with patch.object(knowledge, "_publication_queues", {}):
+                knowledge._release_publication_turn(turn)
+                self.assertFalse(knowledge._publication_queues)
+        finally:
+            knowledge._release_publication_turn(turn)
+
+    def test_publication_waits_for_the_queue_and_for_another_process(self):
+        import fcntl
+        import os
+        import time
+
+        real_turn, real_clock = knowledge._publication_turn, time.monotonic
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def publish():
+            return knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+
+        held = real_turn(fd, real_clock() + 5)
+        try:
+            with patch.object(
+                knowledge, "_publication_turn", side_effect=lambda root, _deadline: real_turn(root, real_clock() + 0.1)
+            ), self.assertRaisesRegex(knowledge.GraphPublicationError, "Another publisher"):
+                publish()
+        finally:
+            knowledge._release_publication_turn(held)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with patch.object(knowledge.time, "monotonic", side_effect=lambda: real_clock() * 50), self.assertRaisesRegex(
+                knowledge.GraphPublicationError, "Another publisher"
+            ):
+                publish()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertFalse((self.fixture.root / ".git/index.lock").exists())
+        publish()
+
+    def test_publication_turn_fifo_timeout_cleanup_and_distinct_roots(self):
+        import os
+        import threading
+        import time
+
+        fd = os.open(self.fixture.root, os.O_RDONLY)
+        other_fd = os.open(self.fixture.root.parent, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.addCleanup(os.close, other_fd)
+        first = knowledge._publication_turn(fd, time.monotonic() + 15)
+        acquired = []
+        errors = []
+
+        def wait_for_turn(number, timeout):
+            try:
+                turn = knowledge._publication_turn(fd, time.monotonic() + timeout)
+                try:
+                    acquired.append(number)
+                finally:
+                    knowledge._release_publication_turn(turn)
+            except knowledge.GraphPublicationError:
+                errors.append(number)
+
+        threads = []
+        try:
+            for number in range(3):
+                thread = threading.Thread(target=wait_for_turn, args=(number, 2 if number == 1 else 15))
+                thread.start()
+                threads.append(thread)
+                deadline = time.monotonic() + 5
+                while True:
+                    with knowledge._publication_condition:
+                        size = len(knowledge._publication_queues.get(first[0], []))
+                    if size == number + 2:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("publication waiter did not enqueue")
+                    time.sleep(0.001)
+            other = knowledge._publication_turn(other_fd, time.monotonic() + 1)
+            knowledge._release_publication_turn(other)
+            threads[1].join(5)
+            self.assertEqual(errors, [1])
+        finally:
+            knowledge._release_publication_turn(first)
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(acquired, [0, 2])
+        self.assertNotIn(first[0], knowledge._publication_queues)
+
+    def test_administrative_paths_batched_and_identical_commits_skip_ancestry(self):
+        calls = []
+        original = sources.git_run
+
+        def record(root, *args, **kwargs):
+            calls.append(args)
+            return original(root, *args, **kwargs)
+
+        with patch.object(sources, "git_run", side_effect=record):
+            knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+            knowledge.materialize_graph(self.fixture.root, "b" * 32, self.graph)
+        queries = [args for args in calls if "--git-path" in args]
+        self.assertEqual(len(queries), 2)
+        self.assertTrue(all(args.count("--git-path") == 7 for args in queries))
+        self.assertFalse(any("merge-base" in args for args in calls))
+
+    def test_malformed_administrative_paths_fail_closed(self):
+        original = sources.git_run
+        for corruption in ("extra_line", "relative", "control", "invalid_utf8", "wrong_name"):
+            with self.subTest(corruption=corruption):
+                def corrupt(root, *args, **kwargs):
+                    result = original(root, *args, **kwargs)
+                    if "--git-path" not in args:
+                        return result
+                    lines = result.stdout.split(b"\n")
+                    if corruption == "extra_line":
+                        lines.insert(0, b"/tmp/extra")
+                    elif corruption == "relative":
+                        lines[0] = b"index"
+                    elif corruption == "control":
+                        lines[0] = b"/tmp/\t/index"
+                    elif corruption == "invalid_utf8":
+                        lines[0] = b"/tmp/\xff/index"
+                    else:
+                        lines[0] = b"/tmp/other"
+                    return subprocess.CompletedProcess(result.args, result.returncode, b"\n".join(lines))
+
+                with patch.object(sources, "git_run", side_effect=corrupt):
+                    with self.assertRaisesRegex(knowledge.GraphPublicationError, "unsafe administrative paths"):
+                        knowledge.materialize_graph(self.fixture.root, "a" * 32, self.graph)
+                self.assertFalse((self.fixture.root / ".git/index.lock").exists())
+
+    def test_linked_worktree_uses_its_own_index_and_preserves_partial_stage(self):
+        root = self.fixture.root
+        linked = root.parent / "linked worktree"
+        self.fixture.git("worktree", "add", "--detach", str(linked), "HEAD")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(linked), *args], check=True, capture_output=True).stdout
+
+        (linked / "other.txt").write_text("staged\n")
+        git("add", "other.txt")
+        (linked / "other.txt").write_text("unstaged\n")
+        knowledge.materialize_graph(linked, "a" * 32, self.graph)
+        self.assertEqual(git("show", ":other.txt"), b"staged\n")
+        self.assertEqual((linked / "other.txt").read_text(), "unstaged\n")
+        self.assertEqual(self.fixture.git("diff", "--cached", "--name-only"), "")
+        self.assertIn(b".dark-factory/graphs/graph.json", git("diff", "--cached", "--name-only"))
 
 
 if __name__ == "__main__":

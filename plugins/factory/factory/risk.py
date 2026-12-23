@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import ast
+import unicodedata
 from collections import deque
 from typing import Any
 
@@ -38,6 +39,9 @@ _REASONS = frozenset(
         "payment_or_refund_signal",
         "authentication_signal",
         "database_signal",
+        "verification_control_signal",
+        "ci_configuration_signal",
+        "agent_instruction_signal",
         "typed_business_rule",
         "graph_coverage_incomplete",
         "analysis_coverage_incomplete",
@@ -68,23 +72,305 @@ _STATIC_DATA_SUFFIXES = frozenset(
 _STATIC_METADATA_NAMES = frozenset(
     {".editorconfig", ".gitattributes", ".gitignore", ".gitmodules", ".coveragerc", "authors", "license", "makefile", "notice"}
 )
+# Bump whenever a rule change can raise the band of an already saved report,
+# unless validation can recognize the affected reports by their changed paths.
+REPORT_SCHEMA_VERSION = 2
 _SENSITIVE_SIGNALS = {
     "payment_or_refund_signal": re.compile(
-        r"(?i)(?<![a-z0-9])(?:payments?|refunds?|billing|charges?|payouts?|"
-        r"settlement|ledger|invoices?|subscriptions?)(?![a-z0-9])|"
-        r"支払い|決済|返金|請求|課金|精算|台帳|振込|送金|売上|定期購入"
+        r"(?i)(?<![a-z0-9])(?:payments?|refund(?:s|ed|ing|able)?|billing|billable|"
+        r"charges?|chargebacks?|payouts?|settlement|ledger|invoices?|subscriptions?|"
+        r"credit[ _-]?cards?|paypal)(?![a-z0-9])|"
+        # ``stripe`` alone is also a visual pattern, so require an import form.
+        r"(?<![a-z0-9])(?:import|from)\s+stripe(?![a-z0-9])|['\"]stripe['\"]|"
+        r"支払|決済|返金|請求|課金|精算|台帳|振込|送金|売上|定期購入"
     ),
     "authentication_signal": re.compile(
-        r"(?i)(?<![a-z0-9])(?:auth(?:entication|orization)?|credentials?|sessions?|"
-        r"tokens?|identity|login|passwords?)(?![a-z0-9])|"
-        r"認証|認可|資格情報|セッション|トークン|本人確認|ログイン|パスワード|アクセス制御"
+        r"(?i)(?<![a-z0-9])(?:auth|authenticat(?:e|es|ed|ing|ion|or)|"
+        r"(?:un)?authori[sz](?:e|es|ed|er|ing|ation)|credentials?|sessions?|"
+        r"tokens?|identity|login|logout|sign[ _-]?in|passwords?|passwd|passphrases?|"
+        r"jwt|oauth2?|oidc|saml|csrf|rbac|acls?|is[ _]admin|"
+        # ``PermissionError`` handling is ordinary file I/O, not access control.
+        r"permissions?(?![ _-]?(?:error|denied))|"
+        r"access[ _]control|(?:api|secret|private)[ _-]?keys?|client[ _]secrets?)(?![a-z0-9])|"
+        r"認証|認可|資格情報|セッション|トークン|本人確認|ログイン|ログアウト|"
+        r"パスワード|暗証番号|アクセス制御|権限"
     ),
     "database_signal": re.compile(
-        r"(?i)(?<![a-z0-9])(?:database|db|sql|migration|schema|sqlite|postgres(?:ql)?|"
-        r"mysql|redis|orm)(?![a-z0-9])|"
+        r"(?i)(?<![a-z0-9])(?:databases?|db|sql|migrations?|migrate[ds]?|schemas?|sqlite|"
+        r"postgres(?:ql)?|mysql|mariadb|psycopg[0-9]?|mongo(?:db|ose)?|dynamodb|firestore|"
+        r"redis|orm|prisma|knex)(?![a-z0-9])|"
+        # SQL statements are data access even when no database word is nearby.
+        # Lowercase prose such as "delete from the list" must stay unmatched,
+        # so the short forms are case-sensitive and the rest need SQL syntax.
+        r"(?<![a-z0-9])(?-i:SELECT\s[^;]{0,300}?\sFROM|INSERT\s+INTO|DELETE\s+FROM)(?![a-z0-9])|"
+        r"(?<![a-z0-9])(?:select\s+\*\s+from|(?:create|alter|drop|truncate)\s+table|"
+        r"delete\s+from\s+[\w.\"`]{1,128}\s+where|"
+        r"update\s+[\w.\"`]{1,128}\s+set)(?![a-z0-9])|"
+        r"(?<![a-z0-9])insert\s+into\s+[\w.\"`]{1,128}\s*(?:\(|values(?![a-z0-9]))|"
+        r"(?<![a-z0-9])cursor\s*\.\s*execute(?:many|script)?\s*\(|"
         r"データベース|データ保存|DB移行|マイグレーション|スキーマ|永続化|SQL"
     ),
 }
+# Changed paths that can alter how tests or configured checks are collected,
+# selected, or judged. An implementer that edits these can weaken the evidence
+# that later verification relies on, so they always require the high-risk path
+# (two independent risk reviews and an explicit operator rollback approval).
+_VERIFICATION_DIR_NAMES = frozenset(
+    {"test", "tests", "__tests__", "testing", "spec", "specs", "e2e", "fixtures", "testdata"}
+)
+_VERIFICATION_FILE_NAMES = frozenset(
+    {
+        ".coveragerc",
+        ".mocharc.cjs",
+        ".mocharc.js",
+        ".mocharc.json",
+        ".mocharc.yaml",
+        ".mocharc.yml",
+        ".nycrc",
+        "build.gradle",
+        "build.gradle.kts",
+        "cargo.toml",
+        "cmakelists.txt",
+        "conftest.py",
+        "ctestcustom.cmake",
+        "gnumakefile",
+        "gradle.properties",
+        "justfile",
+        "makefile",
+        "noxfile.py",
+        "package.json",
+        "phpunit.xml",
+        "phpunit.xml.dist",
+        "pom.xml",
+        "pyproject.toml",
+        "pytest.ini",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "setup.cfg",
+        "sitecustomize.py",
+        "tox.ini",
+        "usercustomize.py",
+    }
+)
+_VERIFICATION_FILE_RE = re.compile(
+    r"(?i)(?:"
+    # ``test*.py`` is unittest discovery's default pattern (no underscore needed),
+    # so it also covers pytest's ``test_*.py``.
+    r"test[^/]*\.py|[^/]*_test\.(?:py|go|rb|rs|exs?)|[^/]*_spec\.rb|"
+    r"[^/]*\.(?:test|spec)\.(?:[cm]?[jt]sx?)|"
+    # Vitest falls back to vite.config.* (its ``test`` property) when no
+    # vitest.config.* exists, and vitest.workspace.* selects test projects.
+    r"(?:jest|vitest|vite|karma|playwright|cypress|ava|babel)\.conf(?:ig)?(?:\.[a-z]+)*|"
+    r"vitest\.(?:workspace|projects)(?:\.[a-z]+)*"
+    r")\Z"
+)
+# Case-sensitive so that names such as ``Contest.java`` are not matched.
+_VERIFICATION_CLASS_FILE_RE = re.compile(r"[^/]*(?:Test|Tests)\.(?:java|kt|scala|cs)\Z")
+# CI configuration decides which checks run outside Factory, and agent
+# instructions decide what later agents do.  Edit validation already refuses the
+# best known of them (``AGENTS.md``, ``.github/``); these rules also cover the
+# files that it accepts, such as a plugin's own ``skills/<name>/SKILL.md``.
+_CI_DIR_NAMES = frozenset(
+    {
+        ".azure-pipelines", ".buildkite", ".circleci", ".forgejo", ".gitea", ".gitlab",
+        ".semaphore", ".teamcity", ".tekton", ".woodpecker",
+    }
+)
+_CI_FILE_RE = re.compile(
+    r"(?:\.gitlab-ci(?:[.-][^/]*)?\.ya?ml|\.(?:travis|appveyor|drone|woodpecker|cirrus)\.ya?ml|"
+    r"appveyor\.ya?ml|buildkite\.(?:ya?ml|json)|\.cirrus\.star|"
+    r"(?:azure|bitbucket)-pipelines(?:[.-][^/]*)?\.ya?ml|cloudbuild(?:[.-][^/]*)?\.(?:ya?ml|json)|"
+    r"buildspec(?:[.-][^/]*)?\.ya?ml|jenkinsfile(?:[.-][^/]*)?)\Z"
+)
+# A closed list of tools: an unlisted one is not detected, as the docs say.
+_AGENT_INSTRUCTION_DIR_NAMES = frozenset(
+    {
+        ".agents", ".amazonq", ".augment", ".claude", ".clinerules", ".codex", ".continue", ".cursor", ".gemini",
+        ".junie", ".kiro", ".opencode", ".roo", ".trae", ".windsurf",
+    }
+)
+_AGENT_INSTRUCTION_FILE_RE = re.compile(
+    r"(?:(?:agents?|claude|codex|gemini|qwen|warp)(?:\.(?:local|override))?\.md|skill\.md|copilot-instructions\.md|"
+    r"\.(?:cursor|windsurf|cline|roo)rules|\.goosehints)\Z"
+)
+_RECIPE_WORKSPACE_PREFIX = "/workspace/"
+
+
+def _recipe_token_path(token: str) -> str | None:
+    """Return the repository-relative path a recipe argv token names, if any."""
+    candidate = token
+    if candidate.startswith("-"):
+        # Option-embedded paths such as --config=pytest.ini or -c=setup.cfg.
+        _option, separator, value = candidate.partition("=")
+        if not separator:
+            return None
+        candidate = value
+    # Checks run their argv with /workspace as the working directory, so a
+    # relative token is resolved against it.  Execution resolves redundant
+    # separators, ``.`` and ``..`` components (``custom//verify.py``,
+    # ``custom/../verify.py``, ``/./workspace/verify.py`` and the out-and-back
+    # ``../workspace/verify.py``), so normalize the absolute path the same way
+    # and keep it only when the result lies inside /workspace.
+    if not candidate.startswith("/"):
+        candidate = _RECIPE_WORKSPACE_PREFIX + candidate
+    components: list[str] = []
+    for part in candidate.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            # ``/..`` is ``/`` on POSIX.
+            if components:
+                components.pop()
+            continue
+        components.append(part)
+    if components[:1] != [_RECIPE_WORKSPACE_PREFIX.strip("/")]:
+        return None
+    components = components[1:]
+    candidate = "/".join(components)
+    # A name such as ``./-check.py`` is a file here: options returned above.
+    if not candidate or not sources._safe_relative_path(candidate):
+        return None
+    # Checks run their argv from /workspace, so any token may name a repository
+    # file: extensionless scripts (``acceptance``), paths with spaces and long
+    # paths included.  Command words such as ``python3`` are kept too; they only
+    # matter if the change edits a repository path of that name.
+    return unicodedata.normalize("NFC", candidate).casefold()
+
+
+# ``python -m mod`` (also clustered after no-argument flags, as in ``-Im mod``
+# or ``-mmod``) runs a module that the interpreter resolves from /workspace.
+_PYTHON_MODULE_OPTION_RE = re.compile(r"-[bBdEiIOPqsSuvx]*m(.*)", re.DOTALL)
+
+
+def _python_module_paths(module: str) -> list[str]:
+    """Return repository files that ``python -m module`` may execute."""
+    # The path finder resolves any component to a file name, so hyphenated and
+    # non-ASCII names (``custom-ci``) run too.  Components that are empty,
+    # ``.``-relative or contain a path separator are not module names; each
+    # resulting path is still checked by _recipe_token_path.
+    parts = module.split(".")
+    if any(not part or "/" in part or "\\" in part or "\0" in part for part in parts):
+        return []
+    candidates = [
+        "/".join(parts) + ".py",
+        "/".join(parts) + "/__main__.py",
+    ]
+    # Importing a dotted module runs every enclosing package's __init__.py.
+    candidates.extend("/".join(parts[:index]) + "/__init__.py" for index in range(1, len(parts) + 1))
+    return [path for item in candidates if (path := _recipe_token_path("./" + item)) is not None]
+
+
+def _attached_short_option_paths(token: str) -> list[str]:
+    """Return paths a short option may carry attached, as in ``-cpytest.ini``.
+
+    Short options may be clustered (``-qcpytest.ini``), so every suffix that
+    follows a run of option letters is a candidate value.  Over-inclusion only
+    fails closed: a listed path matters only when a change edits it.
+    """
+    # An attached value may itself contain ``=`` (``-csettings=ci.ini`` names
+    # ``settings=ci.ini``); the ``-c=VALUE`` form is handled by _recipe_token_path.
+    if not token.startswith("-") or token.startswith("--"):
+        return []
+    paths: list[str] = []
+    for index in range(2, len(token)):
+        if not token[index - 1].isascii() or not token[index - 1].isalpha():
+            break
+        path = _recipe_token_path(token[index:])
+        if path is not None:
+            paths.append(path)
+    return paths
+
+
+def recipe_check_paths(recipe: Any) -> list[str]:
+    """Return repository-relative paths named in recipe check argv.
+
+    Literal path tokens are kept, and so are the repository files a Python
+    ``-m`` module invocation executes.  Over-inclusion only fails closed: a
+    listed path matters only when a change edits it.
+    """
+    found: set[str] = set()
+    checks = recipe.get("checks") if isinstance(recipe, dict) else None
+    for check in checks if isinstance(checks, list) else []:
+        argv = check.get("argv") if isinstance(check, dict) else None
+        expect_module = operands = False
+        for token in argv if isinstance(argv, list) else []:
+            if not isinstance(token, str) or not token:
+                expect_module = False
+                continue
+            if expect_module:
+                found.update(_python_module_paths(token))
+                expect_module = False
+            option = _PYTHON_MODULE_OPTION_RE.fullmatch(token)
+            if option is not None:
+                if option.group(1):
+                    found.update(_python_module_paths(option.group(1)))
+                else:
+                    expect_module = True
+            # After ``--`` a leading dash may belong to a file name or to an
+            # option of a forwarded command, so keep both readings.
+            for value in {token, "./" + token} if operands and token.startswith("-") else (token,):
+                path = _recipe_token_path(value)
+                if path is not None:
+                    found.add(path)
+            operands = operands or token == "--"
+            found.update(_attached_short_option_paths(token))
+    return sorted(found)
+
+
+def is_verification_control_path(path: str, recipe_paths: Any = ()) -> bool:
+    """Return whether an edited path can change test or check behavior."""
+    if not isinstance(path, str) or not path:
+        return False
+    normalized = unicodedata.normalize("NFC", path)
+    folded = normalized.casefold()
+    components = folded.split("/")
+    if any(component in _VERIFICATION_DIR_NAMES for component in components[:-1]):
+        return True
+    if components[-1] in _VERIFICATION_FILE_NAMES:
+        return True
+    basename = normalized.rsplit("/", 1)[-1]
+    if _VERIFICATION_FILE_RE.fullmatch(basename) or _VERIFICATION_CLASS_FILE_RE.fullmatch(basename):
+        return True
+    for recipe_path in recipe_paths or ():
+        if isinstance(recipe_path, str) and (
+            folded == recipe_path or folded.startswith(recipe_path + "/")
+        ):
+            return True
+    return False
+
+
+def control_file_signals(path: str) -> set[str]:
+    """Return the reasons why this path is CI configuration or an agent instruction."""
+    if not isinstance(path, str) or not path:
+        return set()
+    *directories, name = unicodedata.normalize("NFC", path).casefold().split("/")
+    signals = set()
+    if (
+        _CI_FILE_RE.fullmatch(name)
+        or not _CI_DIR_NAMES.isdisjoint(directories)
+        or directories[-1:] == ["buildkite"] and re.fullmatch(r"pipeline\.(?:ya?ml|json)", name)
+        or any(pair in {(".github", "workflows"), (".github", "actions")} for pair in zip(directories, directories[1:]))
+    ):
+        signals.add("ci_configuration_signal")
+    if _AGENT_INSTRUCTION_FILE_RE.fullmatch(name) or not _AGENT_INSTRUCTION_DIR_NAMES.isdisjoint(directories):
+        signals.add("agent_instruction_signal")
+    return signals
+
+
+def judged_by_older_rules(report: Any) -> bool:
+    """Recognize a well-formed report whose band the current rules no longer accept."""
+    if not isinstance(report, dict) or report.get("band") not in ("low", "medium"):
+        return False
+    if report.get("schema_version") == 1 and report["band"] == "medium":
+        return True
+    changed = report.get("changed_paths")
+    return _ordered_paths(changed, MAX_CHANGED_PATHS) and any(control_file_signals(path) for path in changed)
+
+
+def _always_high_path(path: str, recipe_paths: Any = ()) -> bool:
+    return is_verification_control_path(path, recipe_paths) or bool(control_file_signals(path))
+
+
 _SENSITIVE_PATH_ONLY = re.compile(r"(?i)(?<![a-z0-9])checkout(?:_|-)?(?:flow|session|payment)(?![a-z0-9])")
 
 
@@ -192,7 +478,8 @@ def validate_change_risk(
         return False
     if (
         type(report.get("schema_version")) is not int
-        or report["schema_version"] != 1
+        or report["schema_version"] not in {1, REPORT_SCHEMA_VERSION}
+        or not isinstance(report.get("band"), str)
         or report.get("band") not in _BANDS
         or report.get("base_revision") != base_revision
         or not isinstance(base_revision, str)
@@ -229,6 +516,18 @@ def validate_change_risk(
     if bool(report["omissions"]) != (report["band"] == "unknown"):
         return False
     if report["band"] == "low" and reasons != ["inert_document_only"]:
+        return False
+    # Version 1 reports predate the current sensitive-signal rules, so their
+    # "medium" may hide a change that is now high.  The saved report cannot be
+    # reclassified without its sources; require a fresh assessment instead.
+    # Its other bands already carry equal or stricter gates under both versions.
+    if report["schema_version"] == 1 and report["band"] == "medium":
+        return False
+    # Reports saved before these edits were classified high by path (or
+    # altered since) must not let such edits skip the high-risk approval path.
+    if report["band"] in {"low", "medium"} and any(
+        _always_high_path(path) for path in report["changed_paths"]
+    ):
         return False
     if report["band"] == "unknown" and not any(
         reason in _OMISSION_REASONS for reason in reasons
@@ -358,8 +657,14 @@ def regression_evidence_matches(
     return True
 
 
-def runtime_paths(report: dict[str, Any]) -> list[str]:
-    """Return changed paths plus every pinned non-document dependent."""
+def runtime_paths(report: dict[str, Any], recipe_paths: Any = ()) -> list[str]:
+    """Return changed paths plus every pinned non-document dependent.
+
+    Files that are always high risk (for example ``fixtures/expected.txt`` or
+    ``skills/x/SKILL.md``) stay in the set even when their suffix looks like a document, so the regression
+    checks mapped to them are still required after the change is rated high.
+    Pass the recipe's check paths so files named only by check argv stay too.
+    """
     changed = report.get("changed_paths", [])
     affected = report.get("affected_paths", [])
     return sorted(
@@ -367,6 +672,7 @@ def runtime_paths(report: dict[str, Any]) -> list[str]:
             path
             for path in changed
             if not _is_inert_document(path)
+            or _always_high_path(path, recipe_paths or ())
         }
         | {
             path
@@ -408,7 +714,17 @@ def required_regression_check_ids(
         return None
     if report["band"] == "unknown":
         return None
-    paths = runtime_paths(report)
+    recipe_paths = recipe_check_paths(recipe)
+    # A low or medium report that edits a file the pinned recipe's checks name
+    # was produced without that recipe context (for example, before such edits
+    # were rated high).  Fail closed so it cannot skip the high-risk approvals.
+    changed = report.get("changed_paths")
+    if report["band"] in {"low", "medium"} and (
+        not isinstance(changed, list)
+        or any(_always_high_path(path, recipe_paths) for path in changed)
+    ):
+        return None
+    paths = runtime_paths(report, recipe_paths)
     if report["band"] == "low":
         return [] if not paths else None
     if not paths:
@@ -427,6 +743,7 @@ def assess_change_risk(
     edit_digest: str,
     recipe_digest: str,
     business_rule_bundle: dict[str, Any] | None = None,
+    recipe_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Classify bounded validated edits against the reviewed graph and overlay."""
     normalized_edits = _normalize_edits(edits)
@@ -548,6 +865,10 @@ def assess_change_risk(
     signals = _sensitive_signals(
         changed_paths, affected, overlay, graph, analysis, pinned_contents
     )
+    if any(is_verification_control_path(path, recipe_paths or ()) for path in changed_paths):
+        signals.add("verification_control_signal")
+    for path in changed_paths:
+        signals |= control_file_signals(path)
     reasons.update(signals)
     if business_rule_bundle is not None:
         reasons.add("typed_business_rule")
@@ -565,7 +886,7 @@ def assess_change_risk(
         band = "medium"
 
     report = {
-        "schema_version": 1,
+        "schema_version": REPORT_SCHEMA_VERSION,
         "band": band,
         "reasons": sorted(reasons),
         "base_revision": base_revision,

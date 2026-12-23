@@ -29,13 +29,34 @@ from factory.state import (
 _ISSUE = {
     "number": 7,
     "url": "https://github.com/example/project/issues/7",
-    "state": "open",
+    "state": "OPEN",
     "repository": "example/project",
     "title": "Fixture issue",
     "body": "",
 }
 _IMAGE = "sha256:defc416e30ac8d460653bf04736f88ec608448d463a9bd1f75a1ecc1ee091b8c"
 
+
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
 
 class FixedReviewAgent:
     def __init__(self, verdict: str, reason_code: str, feedback_ids: list[str] | None = None):
@@ -62,9 +83,44 @@ class FixedReviewAgent:
         }
         if "repair_findings" in schema.get("properties", {}):
             response["repair_findings"] = []
+        if "prior_block_resolution" in schema.get("properties", {}):
+            response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
         return (
             response,
             {"session_id": f"review-{stage}-{self.sequence}"},
+        )
+
+
+class IssueAdoptionFixtureAgent:
+    """Synthetic worker and independent reviewer for stage-entry tests."""
+
+    def __init__(self) -> None:
+        self.sequence = 0
+
+    def respond(self, stage, role, instructions, data, schema):
+        if stage != "issue_triage":
+            raise AssertionError(f"unexpected stage: {stage}")
+        self.sequence += 1
+        metadata = {"session_id": f"issue-intake-fixture-{self.sequence}"}
+        if role == "worker":
+            return (
+                {
+                    "decision": "adopt",
+                    "rationale": "The synthetic issue scope is bounded and testable.",
+                    "reasons": ["The selected fixture request has observable acceptance."],
+                    "dependencies": [],
+                    "estimate_minutes": 30,
+                    "reconsideration": "Revisit if the synthetic issue input changes.",
+                },
+                metadata,
+            )
+        return (
+            {
+                "verdict": "PASS",
+                "decision": "adopt",
+                "rationale": "The independent synthetic reviewer checked the selected input.",
+            },
+            metadata,
         )
 
 
@@ -154,6 +210,8 @@ class SpecRepairAgent:
             }
             if "repair_findings" in schema.get("properties", {}):
                 response["repair_findings"] = []
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
             return (
                 response,
                 {"session_id": f"spec-reviewer-{len(self.calls)}"},
@@ -270,6 +328,8 @@ class StructuredSpecRepairFlowAgent:
                     if verdict == "BLOCK"
                     else []
                 )
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
             return response, {"session_id": session_id}
 
         raise AssertionError(f"unexpected role: {role}")
@@ -845,6 +905,23 @@ class ReviewReasonContractTests(unittest.TestCase):
             else:
                 artifact = _seeded_artifact(prior, factory, run_id, revision)
             self._seed_passed(factory, run_id, prior, artifact)
+        if STAGES.index(stage) >= STAGES.index("requirements"):
+            self._record_synthetic_issue_adopt(factory, run_id)
+
+    def _record_synthetic_issue_adopt(
+        self, factory: workflow.Factory, run_id: str
+    ) -> None:
+        original_agents = factory.agents
+        factory.agents = IssueAdoptionFixtureAgent()
+        try:
+            result = factory.triage_issue_intake(run_id)
+        finally:
+            factory.agents = original_agents
+        self.assertEqual(result["decision"], "adopt")
+        self.assertEqual(result["status"], "reviewed")
+        self.assertEqual(result["review_verdict"], "PASS")
+        self.assertTrue(result["review_match"])
+        self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
 
     def _run_blocked(
         self,
@@ -1829,6 +1906,8 @@ class ReviewReasonContractTests(unittest.TestCase):
                     }
                     if "repair_findings" in schema.get("properties", {}):
                         response["repair_findings"] = []
+                    if "prior_block_resolution" in schema.get("properties", {}):
+                        response["prior_block_resolution"] = _prior_block_resolution(data, response["verdict"])
                     return response, {"session_id": "legacy-format-reviewer"}
                 return super().respond(stage, role, instructions, data, schema)
 
@@ -1950,9 +2029,16 @@ class ReviewReasonContractTests(unittest.TestCase):
                         candidate_factory._self_host_grant = SimpleNamespace(
                             paths=("README.md",)
                         )
+                        pinned_blob = workflow.sources.git_run(
+                            repo.root, "rev-parse", "HEAD:README.md"
+                        ).stdout.decode("ascii").strip()
                         candidate_factory._scoped_source_context = (
                             lambda _run_id, _revision: [
-                                {"path": "README.md", "content": "# Fixture\n"}
+                                {
+                                    "path": "README.md",
+                                    "blob": pinned_blob,
+                                    "content": "# Fixture\n",
+                                }
                             ]
                         )
                     candidate_state, _status, _public = self._run_blocked(

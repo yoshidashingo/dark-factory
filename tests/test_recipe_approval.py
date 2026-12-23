@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, risk, workflow
+from factory import cli, issue_intake, risk, workflow
 from factory.preview import normalize_recipe
 from factory.sources import Repository
 from factory.state import STAGES
@@ -131,6 +131,34 @@ class _Agents:
         )
 
 
+class _ApprovedIssueIntakeAgents:
+    def respond(self, stage, role, _instructions, _data, _schema):
+        if stage != "issue_triage":
+            raise AssertionError(f"Unexpected intake call: {stage} {role}")
+        if role == "worker":
+            return (
+                {
+                    "decision": "adopt",
+                    "rationale": "The synthetic recipe fixture is in scope.",
+                    "reasons": ["synthetic fixture evidence"],
+                    "dependencies": [],
+                    "estimate_minutes": 10,
+                    "reconsideration": "Revisit if the fixture changes.",
+                },
+                {"session_id": "recipe-approval-intake-worker"},
+            )
+        if role == "reviewer":
+            return (
+                {
+                    "verdict": "PASS",
+                    "decision": "adopt",
+                    "rationale": "The independent synthetic review supports adoption.",
+                },
+                {"session_id": "recipe-approval-intake-reviewer"},
+            )
+        raise AssertionError(f"Unexpected intake role: {role}")
+
+
 class RecipeApprovalTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -180,6 +208,7 @@ class RecipeApprovalTests(unittest.TestCase):
             "run_id": "a" * 32,
             "revision": self.repo.revision,
             "issue": copy.deepcopy(self.issue),
+            "issue_sha256": issue_intake.canonical_sha256(self.issue),
             "stages": stages,
             "reviews": {},
             "checks": {},
@@ -187,12 +216,14 @@ class RecipeApprovalTests(unittest.TestCase):
         }
 
     def approved_spec(self, factory):
-        # Recipe binding is the subject of these unit tests; issue adoption is
-        # covered by the issue-intake workflow tests.
-        factory._require_issue_adopted = lambda _run_id, _state: {}
-        factory._issue_intake_context = lambda _run_id, _issue: None
         state = self.factory_state()
-        artifact = factory._spec(state)
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(factory.repo.state_dir),
+            state["run_id"],
+            state["issue"],
+            _ApprovedIssueIntakeAgents(),
+        )
+        artifact = factory._spec(state, run_id=state["run_id"])
         review = factory._review("spec", artifact, state, state["run_id"])
         self.assertEqual(review["verdict"], "PASS")
         return artifact, review
@@ -209,7 +240,7 @@ class RecipeApprovalTests(unittest.TestCase):
         graph_digest = workflow._canonical_digest(graph)
         edit_digest = workflow._canonical_digest(edits)
         change_risk = {
-            "schema_version": 1,
+            "schema_version": risk.REPORT_SCHEMA_VERSION,
             "band": "medium",
             "reasons": ["business_logic_change"],
             "base_revision": self.repo.revision,
@@ -239,6 +270,7 @@ class RecipeApprovalTests(unittest.TestCase):
             "run_id": "b" * 32,
             "revision": self.repo.revision,
             "issue": copy.deepcopy(self.issue),
+            "issue_sha256": issue_intake.canonical_sha256(self.issue),
             "self_host_scope": None,
             "stages": {
                 "graph": {
@@ -363,8 +395,12 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(original.recipe_digest, resumed.recipe_digest)
         state = self.preview_state(approved)
         omitted_recipe_caller = Factory(self.repo, _Agents(), None)
-        omitted_recipe_caller._require_issue_adopted = lambda _run_id, _state: {}
-        omitted_recipe_caller._issue_intake_context = lambda _run_id, _issue: None
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(omitted_recipe_caller.repo.state_dir),
+            state["run_id"],
+            state["issue"],
+            _ApprovedIssueIntakeAgents(),
+        )
         with self.assertRaisesRegex(WorkflowError, "recipe bound to the approved specification"):
             omitted_recipe_caller._implement(state, state["run_id"])
         self.assertEqual(omitted_recipe_caller.agents.calls, [])
@@ -395,6 +431,12 @@ class RecipeApprovalTests(unittest.TestCase):
         factory = Factory(self.repo, _Agents(), recipe())
         approved, _ = self.approved_spec(factory)
         state = self.preview_state(approved)
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(factory.repo.state_dir),
+            state["run_id"],
+            state["issue"],
+            _ApprovedIssueIntakeAgents(),
+        )
         factory.recipe["health_path"] = "/changed-after-approval"
         calls_before = len(factory.agents.calls)
         with self.assertRaisesRegex(WorkflowError, "Passed stages are immutable.*Start a new run"):
@@ -432,9 +474,13 @@ class RecipeApprovalTests(unittest.TestCase):
         self.assertEqual(unevaluated["criteria"][0]["check_ids"], [])
 
         configured = Factory(self.repo, _Agents(), recipe())
-        configured._require_issue_adopted = lambda _run_id, _state: {}
-        configured._issue_intake_context = lambda _run_id, _issue: None
         state = self.preview_state(unevaluated)
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(configured.repo.state_dir),
+            state["run_id"],
+            state["issue"],
+            _ApprovedIssueIntakeAgents(),
+        )
         self.assert_preview_effects_not_reached(configured, state)
         with self.assertRaisesRegex(WorkflowError, "acceptance mapping is unevaluated"):
             configured._implement(state, state["run_id"])

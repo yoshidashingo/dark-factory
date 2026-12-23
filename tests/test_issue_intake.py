@@ -711,6 +711,16 @@ class IssueIntakeTests(unittest.TestCase):
         snapshot = factory._issue_intake_context(run_id, bound_issue)
 
         self.assertEqual(decision_record["status"], "reviewed")
+        # A damaged decision is an error, not a decision without a saved input.
+        store = IssueIntakeStore(repo.state_dir)
+        latest = store.latest_decision(run_id, decision_record["issue_sha256"])
+        for damaged, saved_input in (({**latest, "rationale": 7}, None), ({**latest, "provenance": {}}, None)):
+            with patch.object(IssueIntakeStore, "latest_decision", return_value=damaged), patch.object(
+                IssueIntakeStore, "get_input_snapshot", return_value=saved_input
+            ), self.assertRaises(IssueIntakeError):
+                store.decision_input_snapshot(run_id, bound_issue)
+        with patch.object(IssueIntakeStore, "get_input_snapshot", return_value=None):
+            self.assertIsNone(store.decision_input_snapshot(run_id, bound_issue))
         self.assertEqual(snapshot["body_included_ranges"], [{"start": 0, "end": len(body)}])
         self.assertFalse(snapshot["body_truncated"])
         self.assertEqual(snapshot["body_segments"][0]["text"], body)
@@ -791,19 +801,18 @@ class IssueIntakeTests(unittest.TestCase):
         with self.assertRaisesRegex(IssueIntakeError, "stale"):
             store.finish_queue_item(claim1["queue_id"], claim1["lease_token"], succeeded=True, now_ms=11_000)
 
-        expired_retry = store.claim_next(parallel_width=2, lease_seconds=1, now_ms=11_001)
-        self.assertIsNotNone(expired_retry)
+        # Untouched work is selected before expired or failed attempts.
+        next_work = store.claim_next(parallel_width=2, lease_seconds=1, now_ms=11_001)
+        self.assertEqual(next_work["queue_id"], new_base["queue_id"])
+        self.assertEqual(next_work["attempts"], 1)
+        store.finish_queue_item(next_work["queue_id"], next_work["lease_token"],
+                                succeeded=True, now_ms=11_500)
+        expired_retry = store.claim_next(parallel_width=2, lease_seconds=1, now_ms=11_501)
         self.assertEqual(expired_retry["attempts"], 2)
-        store.finish_queue_item(
-            expired_retry["queue_id"], expired_retry["lease_token"], succeeded=False, now_ms=11_500
-        )
-        # A second expiry after the configured attempt limit fails closed.
-        claim_next = store.claim_next(parallel_width=2, lease_seconds=1, now_ms=11_501)
-        if claim_next is not None:
-            store.finish_queue_item(
-                claim_next["queue_id"], claim_next["lease_token"], succeeded=False, now_ms=12_000
-            )
+        store.finish_queue_item(expired_retry["queue_id"], expired_retry["lease_token"],
+                                succeeded=False, now_ms=12_000)
         self.assertIn("failed", {item["status"] for item in store.queue_items()})
+        self.assertEqual(len(store.queue_items()), 3)
 
     def test_revision_revalidation_is_read_only_and_new_run_has_no_old_approvals(self):
         root = self.base / "repo"

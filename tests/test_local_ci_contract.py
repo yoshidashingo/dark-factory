@@ -32,6 +32,8 @@ class LocalVerificationContractTests(unittest.TestCase):
             calls.append((list(command), dict(environment)))
             if command[-1:] == ["--version"]:
                 output = "Python 3.14.1\n"
+            elif "tests.test_preview.DockerPreviewIntegrationTests" in command:
+                output = "Ran 6 tests in 0.12s\nOK\n"
             elif "-c" in command:
                 output = "static_sources=12\n"
             else:
@@ -109,7 +111,25 @@ class LocalVerificationContractTests(unittest.TestCase):
         command, environment = calls[-1]
         self.assertTrue(any("DockerPreviewIntegrationTests" in item for item in command))
         self.assertTrue(any("DockerFactoryEndToEndTests" in item for item in command))
+        self.assertIn("tests.test_preview.DockerPreviewOwnerLabelIntegrationTests", command)
+        self.assertIn("tests.test_business_rules.BusinessRuleTests.test_docker_e2e_accepts_correct_comparator_and_rejects_changed_comparator", command)
+        self.assertIn("tests.test_business_workflow.BusinessWorkflowTests.test_docker_pipeline_verifies_live_binding_and_includes_it_in_report_and_receipt", command)
         self.assertEqual(environment["FACTORY_TEST_DOCKER"], "1")
+
+    def test_required_checks_cannot_pass_with_skips_or_missing_tests(self):
+        for name in ("lean:formal", "docker:local-integration"):
+            for output in ("Ran 6 tests in 1.0s\nOK (skipped=1)", "Ran 0 tests in 1.0s\nOK"):
+                with self.subTest(name=name, output=output):
+                    result = self.contract._check_command(
+                        name, ["test"], environment={},
+                        runner=lambda command, **kwargs: subprocess.CompletedProcess(command, 0, output, ""),
+                    )
+                    self.assertEqual(result["status"], "FAIL")
+        result = self.contract._check_command(
+            "docker:local-integration", ["test"], environment={},
+            runner=lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "Ran 3 tests in 1.0s\nOK", ""),
+        )
+        self.assertEqual(result["status"], "FAIL")
 
     def test_python_version_mismatch_fails_instead_of_being_skipped(self):
         calls = []

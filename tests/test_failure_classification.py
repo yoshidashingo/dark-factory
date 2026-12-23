@@ -9,9 +9,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, branch, cli, preview, workflow
+from factory import agents, branch, cli, issue_intake, preview, retry_policy, workflow
 from factory.state import (
     FAILURE_CLASS_CODES,
+    MAX_STAGE_ATTEMPTS,
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
     StateError,
@@ -22,6 +23,34 @@ from factory.sources import Repository
 
 REVISION = "a" * 40
 RAW = "RAW_EXCEPTION_SENTINEL_59"
+
+
+class _ApprovedIssueIntakeAgents:
+    def respond(self, stage, role, _instructions, _data, _schema):
+        if stage != "issue_triage":
+            raise AssertionError(f"Unexpected intake call: {stage} {role}")
+        if role == "worker":
+            return (
+                {
+                    "decision": "adopt",
+                    "rationale": "The synthetic fixture issue is in scope.",
+                    "reasons": ["synthetic fixture evidence"],
+                    "dependencies": [],
+                    "estimate_minutes": 10,
+                    "reconsideration": "Revisit if the fixture changes.",
+                },
+                {"session_id": "failure-classification-intake-worker"},
+            )
+        if role == "reviewer":
+            return (
+                {
+                    "verdict": "PASS",
+                    "decision": "adopt",
+                    "rationale": "The independent synthetic review supports adoption.",
+                },
+                {"session_id": "failure-classification-intake-reviewer"},
+            )
+        raise AssertionError(f"Unexpected intake role: {role}")
 
 
 class FailureClassificationTests(unittest.TestCase):
@@ -61,6 +90,10 @@ class FailureClassificationTests(unittest.TestCase):
             (workflow.EditRejectedError, "git_index_rejected"),
             (workflow.EditRejectedError, "git_tree_mismatch"),
             (workflow.SensitiveSourcePreflightError, "sensitive_path"),
+            (
+                workflow.RequirementEvidencePathMismatchError,
+                "requirement_evidence_path_mismatch",
+            ),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
             (BlockedArtifactReplayError, "blocked_artifact_replay"),
@@ -86,6 +119,8 @@ class FailureClassificationTests(unittest.TestCase):
                     )
                 elif error_type in {BlockedArtifactReplayError, RetryReasonRequiredError}:
                     error = error_type("a" * 64, "b" * 64)
+                elif error_type is workflow.RequirementEvidencePathMismatchError:
+                    error = error_type()
                 else:
                     error = error_type(RAW)
                 self.fail_attempt(run_id, error)
@@ -98,6 +133,83 @@ class FailureClassificationTests(unittest.TestCase):
                 safe = cli._safe_status(status)
                 self.assertEqual(safe["stages"]["analyze"]["failure_class"], expected)
                 self.assertNotIn(RAW, json.dumps([status, safe]))
+
+    def test_invalid_requirement_evidence_path_is_typed_private_and_not_retryable(self):
+        factory = object.__new__(workflow.Factory)
+        factory.repo = object()
+        factory.store = self.store
+        factory._self_host_grant = None
+        private_path = "private-fixture/customer/secret.md"
+        state = {
+            "revision": REVISION,
+            "issue": {"number": 1, "title": "Synthetic issue", "body": "Synthetic body"},
+            "stages": {
+                "analyze": {"artifact": {"files": [{"path": "README.md"}]}},
+                "graph": {"artifact": {"summary": "Synthetic graph"}},
+            },
+        }
+        issue_binding = {
+            "intake_context": {},
+            "issue_context": {"number": 1, "title": "Synthetic issue", "body": "Synthetic body"},
+            "input_sha256": "b" * 64,
+        }
+        response = {
+            "requirements": [
+                {
+                    "id": "REQ-001",
+                    "text": "The synthetic requirement has a testable outcome.",
+                    "source": "repository",
+                    "evidence_paths": [private_path],
+                }
+            ]
+        }
+
+        with patch.object(workflow, "build_clarification_binding", return_value={}), patch.object(
+            workflow, "_business_rule_bundle", return_value=(None, None)
+        ), patch.object(workflow, "_source_context", return_value=[{"path": "README.md"}]), patch.object(
+            workflow.clarification, "issue_evidence", return_value=[]
+        ), patch.object(factory, "_business_rule_allowed_paths", return_value=set()), patch.object(
+            factory, "_business_rule_source_paths", return_value=[]
+        ), patch.object(factory, "_require_business_rule_source_context"), patch.object(
+            factory, "_retry_feedback", return_value={}
+        ), patch.object(factory, "_assert_issue_binding_current"), patch.object(
+            factory, "_worker", return_value=(response, {"session_id": "synthetic-worker"})
+        ):
+            with self.assertRaises(workflow.RequirementEvidencePathMismatchError) as caught:
+                factory._requirements(state, "d" * 32, issue_binding=issue_binding)
+
+        self.assertEqual(
+            str(caught.exception),
+            "Requirement evidence must cite files in the approved source context",
+        )
+        self.assertNotIn(private_path, str(caught.exception))
+        self.assertEqual(
+            getattr(type(caught.exception), "factory_failure_class"),
+            "requirement_evidence_path_mismatch",
+        )
+
+        run_id = self.store.create(REVISION)
+        self.fail_attempt(run_id, caught.exception)
+        persisted = self.store.load(run_id)
+        status = self.factory().status(run_id)
+        safe = cli._safe_status(status)
+        self.assertEqual(
+            persisted["stages"]["analyze"]["history"][-1]["failure_class"],
+            "requirement_evidence_path_mismatch",
+        )
+        self.assertEqual(
+            safe["stages"]["analyze"]["failure_class"],
+            "requirement_evidence_path_mismatch",
+        )
+        self.assertNotIn(private_path, json.dumps([persisted, status, safe]))
+        self.assertFalse(
+            retry_policy.should_retry_transient(
+                persisted,
+                "analyze",
+                max_stage_attempts=MAX_STAGE_ATTEMPTS,
+                expected_attempt=1,
+            )
+        )
 
     def test_actual_adapter_timeout_uses_typed_timeout_error(self):
         with patch.object(agents, "DEFAULT_TIMEOUT", 0.1):
@@ -239,22 +351,29 @@ class FailureClassificationTests(unittest.TestCase):
         factory.recipe = None
         factory._self_host_grant = None
         factory._scoped_context_cache = {}
-        factory._require_issue_adopted = lambda _run_id, _state: {}
-        factory._issue_intake_context = lambda _run_id, _issue: None
         factory._worker = lambda *_args: (
             {"summary": "fixture", "edits": [{"path": "README.md", "content": RAW}]},
             {"session_id": "worker-fixture"},
         )
+        issue = {
+            "number": 1,
+            "title": "fixture",
+            "body": "fixture",
+            "url": "https://github.com/example/repo/issues/1",
+            "state": "OPEN",
+            "repository": "example/repo",
+        }
+        run_id = "c" * 32
+        issue_intake.triage_and_record(
+            issue_intake.IssueIntakeStore(factory.repo.state_dir),
+            run_id,
+            issue,
+            _ApprovedIssueIntakeAgents(),
+        )
         state = {
             "revision": factory.repo.revision,
-            "issue": {
-                "number": 1,
-                "title": "fixture",
-                "body": "fixture",
-                "url": "https://github.com/example/repo/issues/1",
-                "state": "OPEN",
-                "repository": "example/repo",
-            },
+            "issue": issue,
+            "issue_sha256": issue_intake.canonical_sha256(issue),
             "stages": {
                 "analyze": {"artifact": {"files": []}},
                 "requirements": {"artifact": {"summary": "fixture", "requirements": []}},
@@ -268,7 +387,7 @@ class FailureClassificationTests(unittest.TestCase):
             side_effect=branch.EditValidationError(RAW),
         ):
             with self.assertRaises(workflow.EditRejectedError) as caught:
-                factory._implement(state, "fixture-run")
+                factory._implement(state, run_id)
         self.assertNotIn(RAW, str(caught.exception))
 
         class BadDeployment:

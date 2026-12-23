@@ -22,11 +22,14 @@ _RUNTIME_MODULE_NAMES = (
     "clarification",
     "cli",
     "delivery",
+    "domain_knowledge",
+    "issue_refine",
     "evidence_learning",
     "events",
     "issue_intake",
     "knowledge",
     "preview",
+    "queue_dispatch",
     "risk",
     "retry_policy",
     "runtime_auth",
@@ -63,6 +66,8 @@ def _within(path: Path, parent: Path) -> bool:
 
 def _trusted_interpreter_candidates(plugin_root: Path) -> list[Path]:
     """Find supported interpreters only in safe, absolute PATH directories."""
+    if not hasattr(os, "getuid"):
+        raise _RunnerRefused("start Factory with Python 3.11 or later; this platform has no file ownership check")
     try:
         blocked_roots = {
             Path.cwd().resolve(strict=True),

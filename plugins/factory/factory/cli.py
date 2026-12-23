@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
+import secrets
 import shlex
 import sys
 from pathlib import Path
 from typing import Any, Callable
 
 from .agents import CodexAgents
-from . import clarification, delivery, issue_intake, knowledge, sources
+from . import clarification, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .runtime_profile import project_call_records
 from .sources import Repository
 from .state import (
     FAILURE_CLASS_CODES,
+    MAX_REQUIREMENT_EVIDENCE_IDS,
+    MAX_REQUIREMENT_REPAIR_FINDINGS,
     MAX_REVIEW_CHECK_IDS,
     MAX_RISK_ROLLBACK_PLAN_BYTES,
     MAX_STAGE_ATTEMPTS,
+    REQUIREMENT_REPAIR_GAP_KINDS,
     RETRY_REASON_CODES,
     STAGES,
     Store,
+    normalize_requirement_repair,
     safe_spec_repair_context,
 )
 
@@ -35,6 +43,7 @@ _OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 _EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
 _STATUS_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _STATUS_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
+_REQUIREMENT_EVIDENCE_ID_RE = re.compile(r"evc-[0-9a-f]{32}\Z")
 _STATUS_RISK_REASON_RE = re.compile(r"[a-z][a-z0-9_:-]{0,79}\Z")
 _AGENT_TIMEOUT_RE = re.compile(
     r"(?P<stage>[a-z][a-z0-9_-]{0,63}):(?P<role>worker|reviewer)=(?P<seconds>[0-9]+)\Z"
@@ -56,6 +65,7 @@ _STOP_REASONS = {
     "stage_interrupted": "stage_interrupted",
     "stage is currently running under an active lease": "stage_running",
     "stage_running": "stage_running",
+    "stage_lease_expired": "stage_lease_expired",
     "requirements are waiting for operator clarification": "clarification_required",
     "clarification_required": "clarification_required",
     "operator_approval_required": "operator_approval_required",
@@ -131,6 +141,11 @@ _STATUS_STOP_ACTIONS = {
         "then explicitly rerun this stage for a new review."
     ),
     "stage_running": "An active stage lease is recorded; check status again after its owner finishes.",
+    "stage_lease_expired": (
+        "The recorded stage owner stopped renewing its lease, so its process has probably ended. Confirm that "
+        "process has stopped, then explicitly rerun this stage with its approved inputs. The interrupted attempt "
+        "counts toward the stage attempt limit; if that limit is reached, start a new run instead."
+    ),
     "stage_pending": "Review the prerequisite gate and proceed only when its required inputs and approvals are ready.",
     "verification_unknown": (
         "Review the bounded verification diagnostics and saved attempt metadata before choosing "
@@ -230,6 +245,197 @@ def _serve_ttl(value: str) -> int:
     return seconds
 
 
+
+# --- Human gate -------------------------------------------------------------
+# Operator approvals, issue HOLD releases and clarification answers are the
+# human gates of the workflow. A model-driven client normally runs commands
+# without a controlling terminal, so it cannot satisfy this check by itself. A
+# person running the command in their own terminal sees a one-time code there
+# and types it back. This is a local procedural control, not authentication:
+# a process that deliberately allocates and drives a pseudo-terminal can still
+# answer the challenge, which is outside the supported workflow.
+
+# Unambiguous uppercase characters (no 0/O, 1/I/L).
+_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+_CODE_LENGTH = 6
+_MAX_REPLY_BYTES = 64
+_TTY_PATH = "/dev/tty"
+
+_WINDOWS_CONSOLE_INPUT = "CONIN$"
+_WINDOWS_CONSOLE_OUTPUT = "CONOUT$"
+_MAX_DETAIL_CHARS = 60_000
+
+HumanConfirmer = Callable[[str, "str | None"], None]
+
+
+class HumanConfirmationError(RuntimeError):
+    """Raised when an operation that needs a person could not be confirmed."""
+
+
+class ConfirmationTooLongError(HumanConfirmationError):
+    """The content cannot be shown in full, so nobody is asked to confirm it."""
+
+
+def _new_code() -> str:
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(_CODE_LENGTH))
+
+
+def _read_line(descriptor: int) -> bytes:
+    received = bytearray()
+    while len(received) <= _MAX_REPLY_BYTES:
+        chunk = os.read(descriptor, 1)
+        if not chunk or chunk in {b"\n", b"\r"}:
+            break
+        received.extend(chunk)
+    return bytes(received)
+
+
+def _terminal_safe(text: str) -> str:
+    """Neutralize control characters so shown content cannot rewrite the prompt."""
+    return "".join(
+        character if character in "\n\t" or (character.isprintable()) else "?"
+        for character in text
+    )
+
+
+def _open_terminal() -> tuple[int, int]:
+    """Open the person's interactive terminal, never stdin/stdout."""
+    if os.name == "nt":
+        reader = os.open(_WINDOWS_CONSOLE_INPUT, os.O_RDONLY)
+        try:
+            writer = os.open(_WINDOWS_CONSOLE_OUTPUT, os.O_WRONLY)
+        except OSError:
+            os.close(reader)
+            raise
+        return reader, writer
+    descriptor = os.open(_TTY_PATH, os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    return descriptor, descriptor
+
+
+_CONSOLE_CHUNK_UNITS = 4096
+
+
+def _write_utf16_units(write_units: Callable[[bytes, int], int], text: str) -> bool:
+    """Write ``text`` as UTF-16 code units, advancing by the units actually written.
+
+    ``write_units(buffer, count)`` writes up to ``count`` UTF-16-LE units from
+    ``buffer`` and returns how many it wrote (0 on failure).  Characters outside
+    the BMP take two units, so counting Python code points would truncate them.
+    """
+    data = text.encode("utf-16-le")
+    total = len(data) // 2
+    offset = 0
+    while offset < total:
+        count = min(_CONSOLE_CHUNK_UNITS, total - offset)
+        if count > 1 and offset + count < total:
+            last = int.from_bytes(data[2 * (offset + count - 1):2 * (offset + count)], "little")
+            if 0xD800 <= last <= 0xDBFF:
+                count -= 1  # never split a surrogate pair across calls
+        written = write_units(data[2 * offset:2 * (offset + count)], count)
+        if not isinstance(written, int) or written <= 0 or written > count:
+            return False
+        offset += written
+    return True
+
+
+def _windows_console_writer(descriptor: int) -> Callable[[str], bool] | None:
+    """Return a WriteConsoleW-based writer for a Windows console descriptor."""
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = msvcrt.get_osfhandle(descriptor)
+        write_console = ctypes.windll.kernel32.WriteConsoleW
+    except (ImportError, AttributeError, OSError):
+        return None
+
+    def write_units(buffer: bytes, count: int) -> int:
+        written = wintypes.DWORD()
+        raw = ctypes.create_string_buffer(buffer, len(buffer))
+        if not write_console(handle, raw, count, ctypes.byref(written), None):
+            return 0
+        return int(written.value)
+
+    return lambda text: _write_utf16_units(write_units, text)
+
+
+def _write_terminal(descriptor: int, text: str) -> None:
+    """Write prompt text so the person sees exactly what is being confirmed.
+
+    On Windows a byte write uses the console output code page, which can garble
+    non-ASCII answers or rollback plans.  Use the console's Unicode API there,
+    and if it is unavailable show non-ASCII characters as escapes instead.
+    """
+    if os.name == "nt":
+        writer = _windows_console_writer(descriptor)
+        if writer is not None and writer(text):
+            return
+        _write_all(descriptor, text.encode("ascii", "backslashreplace"))
+        return
+    _write_all(descriptor, text.encode("utf-8", "replace"))
+
+
+def _write_all(descriptor: int, data: bytes) -> None:
+    """A terminal may accept only part of a long write; show all of it or fail."""
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("terminal did not accept the prompt")
+        view = view[written:]
+
+
+def confirm_on_terminal(action: str, details: str | None = None) -> None:
+    """Show the action and its exact content on the terminal and require a one-time code.
+
+    Standard input and output are not used, so piped answers or rollback plans
+    remain separate from the confirmation and the code never reaches the
+    command's JSON output. ``details`` is the exact content that will be saved
+    or approved, so the person confirms what they have seen.
+    """
+
+    if not isinstance(action, str) or not action or len(action) > 200:
+        raise HumanConfirmationError("Human confirmation action is invalid")
+    if details is not None and len(details) > _MAX_DETAIL_CHARS:
+        # Never ask a person to confirm content that the prompt would cut off.
+        raise ConfirmationTooLongError("Content is too long to confirm at once; split it and retry")
+    try:
+        reader, writer = _open_terminal()
+    except OSError as exc:
+        raise HumanConfirmationError(
+            "This operation must be run by a person in an interactive terminal"
+        ) from exc
+    try:
+        if not os.isatty(reader) or not os.isatty(writer):
+            raise HumanConfirmationError(
+                "This operation must be run by a person in an interactive terminal"
+            )
+        code = _new_code()
+        prompt = f"\nFactory human confirmation: {_terminal_safe(action)}\n"
+        if details is not None:
+            prompt += "----- content to confirm -----\n" + _terminal_safe(details)
+            prompt += "\n----- end of content -----\n"
+        prompt += f"Type {code} to confirm, or press Enter to cancel: "
+        _write_terminal(writer, prompt)
+        reply = _read_line(reader)
+        os.write(writer, b"\n")
+    except HumanConfirmationError:
+        raise
+    except OSError as exc:
+        raise HumanConfirmationError("Human confirmation could not be read") from exc
+    finally:
+        os.close(reader)
+        if writer != reader:
+            os.close(writer)
+    try:
+        typed = reply.decode("utf-8", "strict").strip()
+    except UnicodeDecodeError as exc:
+        raise HumanConfirmationError("Human confirmation was not confirmed") from exc
+    if not secrets.compare_digest(typed.upper().encode("utf-8"), code.encode("ascii")):
+        raise HumanConfirmationError("Human confirmation was not confirmed")
+
+
 def _rollback_plan_input(value: str) -> str:
     """Read bounded rollback-plan text without echoing it into command output."""
     if value == "-":
@@ -282,6 +488,20 @@ def _issue_comment_id(value: str) -> int:
     if not 1 <= comment_id <= 9_223_372_036_854_775_807:
         raise argparse.ArgumentTypeError("comment ID must be a positive integer")
     return comment_id
+
+
+def _stage_attempt(value: str) -> int:
+    try:
+        attempt = int(value, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"attempt must be from 1 through {MAX_STAGE_ATTEMPTS}"
+        ) from exc
+    if not 1 <= attempt <= MAX_STAGE_ATTEMPTS:
+        raise argparse.ArgumentTypeError(
+            f"attempt must be from 1 through {MAX_STAGE_ATTEMPTS}"
+        )
+    return attempt
 
 
 def _add_issue_intake_options(parser: argparse.ArgumentParser) -> None:
@@ -359,7 +579,7 @@ def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
         type=_agent_timeout,
         default=[],
         metavar="STAGE:ROLE=SECONDS",
-        help="operator timeout override from 30 to 1800 seconds (default 180); repeat per stage/role",
+        help="operator timeout override from 30 to 1800 seconds (default 1800); repeat per stage/role",
     )
     parser.add_argument(
         "--events",
@@ -439,6 +659,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("workflow", help="show the read-only built-in stage and gate definition")
 
+    queue = commands.add_parser("queue", help="manage bounded local Factory dispatch")
+    queue_actions = queue.add_subparsers(dest="queue_action", required=True)
+    queue_add = queue_actions.add_parser("add", help="pin a local queue entry")
+    _add_repo(queue_add)
+    queue_add.add_argument("--issue", required=True)
+    queue_add.add_argument("--through", choices=STAGES[STAGES.index("requirements"):], default="requirements")
+    _add_recipe(queue_add)
+    queue_add.add_argument("--issue-fixture", type=Path)
+    queue_add.add_argument("--depends-on", action="append", default=[], metavar="OWNER/REPO#NUMBER")
+    queue_add.add_argument("--rerun", action="store_true")
+    queue_add.add_argument("--max-attempts", type=int, default=3)
+    queue_list = queue_actions.add_parser("list", help="show local dispatch status")
+    _add_repo(queue_list)
+    queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
+    _add_repo(queue_run)
+    _add_consent(queue_run)
+    queue_run.add_argument("--batch", type=int, default=1)
+    queue_run.add_argument("--parallel-width", type=int, default=1)
+    queue_reconcile = queue_actions.add_parser("reconcile", help="check a manually resumed saved run")
+    _add_repo(queue_reconcile)
+    queue_reconcile.add_argument("--queue-id", required=True)
+    queue_abandon = queue_actions.add_parser(
+        "abandon", help="give up a stopped run so that --rerun can replace it"
+    )
+    _add_repo(queue_abandon)
+    queue_abandon.add_argument("--queue-id", required=True)
+
+
     start = commands.add_parser("start", help="create or resume a run")
     _add_repo(start)
     _add_start_run(start)
@@ -501,6 +749,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_recipe(status)
     _add_self_host_grant(status)
 
+    requirement_evidence = commands.add_parser(
+        "requirement-evidence",
+        help="read validated local candidate requirements for one blocked attempt",
+    )
+    _add_repo(requirement_evidence)
+    _add_run(requirement_evidence)
+    _add_recipe(requirement_evidence)
+    _add_self_host_grant(requirement_evidence)
+    requirement_evidence.add_argument(
+        "--attempt", required=True, type=_stage_attempt, help="blocked requirements attempt number"
+    )
+
     clarify = commands.add_parser(
         "clarify", help="show or answer one saved requirements clarification"
     )
@@ -521,6 +781,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--question", required=True, type=_clarification_id, help="exact current question ID"
     )
 
+    domain = commands.add_parser("domain", help="manage reviewed domain knowledge and issue refinement")
+    domain_actions = domain.add_subparsers(dest="domain_action", required=True)
+    for action in ("propose", "apply", "show", "grill", "split"):
+        operation = domain_actions.add_parser(action)
+        _add_repo(operation)
+        if action == "apply":
+            operation.add_argument("--approve", required=True, help="exact proposal digest")
+
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
     query = graph_commands.add_parser("query", help="find files and evidence edges")
@@ -530,6 +798,23 @@ def build_parser() -> argparse.ArgumentParser:
     export = graph_commands.add_parser("export", help="export reviewed graph metadata as JSON")
     _add_repo(export)
     _add_run(export)
+    materialize = graph_commands.add_parser("materialize", help="publish and stage reviewed graph metadata in the repository")
+    _add_repo(materialize)
+    _add_run(materialize)
+
+    assets = commands.add_parser("assets", help="inspect or materialize repository metadata")
+    asset_commands = assets.add_subparsers(dest="assets_command", required=True)
+    show = asset_commands.add_parser("show", help="read informational assets from the committed Git tree")
+    _add_repo(show)
+    selection = show.add_mutually_exclusive_group()
+    selection.add_argument("--issue-number", type=int, help="show one issue projection")
+    selection.add_argument("--system", help="show one system knowledge catalog")
+    show.add_argument("--term", help="find graph nodes and adjacent edges")
+    asset = asset_commands.add_parser("materialize", help="publish and stage approved issue metadata")
+    _add_repo(asset)
+    _add_run(asset)
+    asset.add_argument("--through", choices=STAGES[STAGES.index("requirements"):],
+                       help="last approved stage to include (default: latest approved)")
 
     serve = commands.add_parser("serve", help="serve a verified local review preview")
     _add_repo(serve)
@@ -1427,6 +1712,161 @@ def _safe_history_spec_repair(entry: Any) -> dict[str, Any] | None:
     return safe_spec_repair_context(entry.get("spec_repair"), entry.get("attempt"))
 
 
+def _safe_history_requirement_repair(entry: Any) -> dict[str, Any] | None:
+    """Whitelist only attempt-bound requirement finding metadata for status."""
+    if (
+        not isinstance(entry, dict)
+        or entry.get("status") != "blocked"
+        or type(entry.get("attempt")) is not int
+        or not 1 <= entry["attempt"] <= MAX_STAGE_ATTEMPTS
+    ):
+        return None
+    value = entry.get("requirement_repair")
+    fields = {
+        "attempt",
+        "input_sha256",
+        "artifact_sha256",
+        "review_sha256",
+        "evidence_catalog_sha256",
+        "evidence_ids",
+        "findings",
+        "candidate_rows_sha256",
+        "binding_sha256",
+        "available",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        return None
+    if (
+        value.get("attempt") != entry["attempt"]
+        or type(value.get("available")) is not bool
+        or not isinstance(value.get("artifact_sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", value["artifact_sha256"])
+        or not isinstance(value.get("review_sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", value["review_sha256"])
+        or entry.get("artifact_sha256", value["artifact_sha256"])
+        != value["artifact_sha256"]
+        or entry.get("review_sha256", value["review_sha256"])
+        != value["review_sha256"]
+    ):
+        return None
+    input_sha256 = value.get("input_sha256")
+    catalog_sha256 = value.get("evidence_catalog_sha256")
+    rows_sha256 = value.get("candidate_rows_sha256")
+    binding_sha256 = value.get("binding_sha256")
+    if input_sha256 is None and catalog_sha256 is None:
+        if (
+            value.get("available") is not False
+            or value.get("evidence_ids") != []
+            or value.get("findings") != []
+            or rows_sha256 is not None
+            or binding_sha256 is not None
+        ):
+            return None
+        normalized: dict[str, Any] = {
+            "input_sha256": None,
+            "evidence_catalog_sha256": None,
+            "evidence_ids": [],
+            "findings": [],
+        }
+    else:
+        try:
+            normalized = normalize_requirement_repair(
+                {
+                    "input_sha256": input_sha256,
+                    "evidence_catalog_sha256": catalog_sha256,
+                    "evidence_ids": value.get("evidence_ids"),
+                    "findings": value.get("findings"),
+                }
+            )
+        except (TypeError, ValueError):
+            return None
+        if normalized["findings"] != value.get("findings"):
+            return None
+        for digest in (rows_sha256, binding_sha256):
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                return None
+    if value.get("available") and (rows_sha256 is None or binding_sha256 is None):
+        return None
+    return {
+        "attempt": entry["attempt"],
+        **normalized,
+        "artifact_sha256": value["artifact_sha256"],
+        "review_sha256": value["review_sha256"],
+        "candidate_rows_sha256": rows_sha256,
+        "binding_sha256": binding_sha256,
+        "available": value["available"],
+    }
+
+
+def _requirements_repair_next_action(
+    repair: dict[str, Any] | None,
+    *,
+    run_id: str | None,
+    exhausted: bool,
+) -> str:
+    attempt = repair.get("attempt") if isinstance(repair, dict) else None
+    findings = repair.get("findings") if isinstance(repair, dict) else None
+    available = repair.get("available") is True if isinstance(repair, dict) else False
+    command = None
+    if isinstance(run_id, str) and type(attempt) is int:
+        command = (
+            f'factory requirement-evidence --repo "<REPO>" --run "{run_id}" '
+            f"--attempt {attempt}"
+        )
+    if not available:
+        action = (
+            "The blocked candidate requirements are not verified as available in private local storage. "
+            "Do not assume their text can be viewed or resend an unchanged candidate. Compare only the pinned "
+            "issue and saved review evidence; if the candidate evidence is missing or inconsistent, preserve "
+            "the BLOCK and obtain new verified evidence before deciding the next step."
+        )
+    else:
+        guidance = {
+            "missing_behavior": "check whether the requirement omits behavior present in its pinned source evidence",
+            "incorrect_behavior": "check whether the requirement contradicts its cited source evidence",
+            "missing_constraint": "check whether a constraint supported by its cited source evidence is absent",
+            "unsupported_claim": "check whether the requirement claim has support in the pinned source evidence",
+            "ambiguous_requirement": "check whether the requirement has more than one materially different interpretation",
+        }
+        parts: list[str] = []
+        if isinstance(findings, list):
+            for finding in findings:
+                if not isinstance(finding, dict):
+                    continue
+                requirement_id = finding.get("requirement_id")
+                evidence_id = finding.get("evidence_id")
+                gap_kind = finding.get("gap_kind")
+                if gap_kind not in guidance:
+                    continue
+                pointer = requirement_id if isinstance(requirement_id, str) else "unidentified requirement"
+                if isinstance(evidence_id, str) and _REQUIREMENT_EVIDENCE_ID_RE.fullmatch(evidence_id):
+                    pointer = f"{pointer}/{evidence_id}"
+                parts.append(f"{pointer} ({gap_kind}): {guidance[gap_kind]}.")
+        if not parts:
+            parts.append(
+                "No structured finding identified an exact requirement and evidence pair; do not invent one. "
+                "Compare the pinned issue, candidate, and independent review directly."
+            )
+        if command is not None:
+            parts.append(f"View this attempt's locally stored candidate rows only with `{command}`.")
+            parts.append(
+                'For a scoped self-host run, append `--recipe "<RECIPE>" '
+                '--self-host-grant "<ABSOLUTE_GRANT>"` using the original matching files.'
+            )
+        parts.append(
+            "Change only confirmed mismatches, keep this independent review BLOCK in force, and obtain a fresh "
+            "independent review; this guidance does not approve requirements."
+        )
+        action = " ".join(parts)
+    if exhausted:
+        action = (
+            f"The {MAX_STAGE_ATTEMPTS}-attempt requirements limit is exhausted; do not retry this run. "
+            + action
+            + " Start a new run only after an operator decides the next step."
+        )
+    return action[:8_192]
+
+
 def _spec_repair_matches_acceptance_mapping(
     repair: Any, mapping: Any
 ) -> bool:
@@ -2104,8 +2544,15 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "attempt": attempt,
                         "status": attempt_status,
                     }
+                    failures = entry.get("lease_renewal_failures")
+                    if type(failures) is int and 0 < failures <= 10_000:
+                        safe_attempt["lease_renewal_failures"] = failures
                     if attempt_status == "interrupted":
-                        interruption_reason = entry.get("cause_code")
+                        interruption_reason = entry.get("interruption_reason")
+                        if interruption_reason not in {
+                            "orphaned_process", "keyboard_interrupt", "system_exit"
+                        }:
+                            interruption_reason = entry.get("cause_code")
                         safe_attempt["interruption_reason"] = (
                             interruption_reason
                             if interruption_reason in {"orphaned_process", "keyboard_interrupt", "system_exit"}
@@ -2295,6 +2742,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         spec_repair = _safe_history_spec_repair(entry)
                         if spec_repair is not None:
                             safe_attempt["spec_repair"] = spec_repair
+                    if name == "requirements":
+                        requirement_repair = _safe_history_requirement_repair(entry)
+                        if requirement_repair is not None:
+                            safe_attempt["requirement_repair"] = requirement_repair
                     safe_history.append(safe_attempt)
                 safe_stage["history"] = safe_history
             if safe_stage:
@@ -2325,7 +2776,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
         if isinstance(stop_gate, dict):
             stage = stop_gate.get("stage")
             status = stop_gate.get("status")
-            safe_gate: dict[str, str] = {}
+            safe_gate: dict[str, Any] = {}
             if isinstance(stage, str) and stage in STAGES:
                 safe_gate["stage"] = stage
             if isinstance(status, str) and status in {"pending", "running", "passed", "failed", "blocked", "interrupted"}:
@@ -2404,6 +2855,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
     if isinstance(safe_gate, dict):
         unidentified_action = None
         spec_diagnostic_action_applied = False
+        latest_requirement_repair: dict[str, Any] | None = None
+        other_requirement_block = False
         if _has_analysis_review_reason(value, safe_gate, "analysis_evidence_mismatch"):
             unidentified_action = _ANALYSIS_EVIDENCE_MISMATCH_NEXT_ACTION
         elif _has_analysis_review_reason(value, safe_gate, "insufficient_context"):
@@ -2421,6 +2874,54 @@ def _safe_status(value: Any) -> dict[str, Any]:
             spec_diagnostics,
             summary.get("stages"),
         )
+        if (
+            safe_gate.get("stage") == "requirements"
+            and safe_gate.get("status") == "blocked"
+            and safe_gate.get("reason") == "review_blocked"
+        ):
+            raw_stages = value.get("stages")
+            raw_stage = raw_stages.get("requirements") if isinstance(raw_stages, dict) else None
+            raw_review = raw_stage.get("review") if isinstance(raw_stage, dict) else None
+            raw_history = raw_stage.get("history") if isinstance(raw_stage, dict) else None
+            raw_latest = raw_history[-1] if isinstance(raw_history, list) and raw_history else None
+            # Candidate-text guidance fits only a requirement mismatch. A BLOCK
+            # with another recorded reason keeps its own feedback and check IDs,
+            # but only when the review and its latest history entry agree.
+            other_requirement_block = (
+                isinstance(raw_review, dict)
+                and isinstance(raw_latest, dict)
+                and isinstance(raw_review.get("reason_code"), str)
+                and raw_review["reason_code"] == raw_latest.get("reason_code")
+                and (raw_review.get("failed_check_ids") or []) == (raw_latest.get("failed_check_ids") or [])
+                and (
+                    raw_review["reason_code"] != "requirement_mismatch"
+                    or bool(raw_review.get("failed_check_ids"))
+                )
+            )
+            if (
+                isinstance(raw_stage, dict)
+                and raw_stage.get("status") == "blocked"
+                and isinstance(raw_review, dict)
+                and raw_review.get("reviewer_verdict") == "BLOCK"
+                and raw_review.get("checks_verdict") == "PASS"
+                and raw_review.get("stop_source") == "reviewer_only"
+                and raw_review.get("reason_code") == "requirement_mismatch"
+                and raw_review.get("failed_check_ids", []) == []
+                and isinstance(raw_latest, dict)
+                and raw_latest.get("status") == "blocked"
+                and raw_latest.get("reviewer_verdict") == "BLOCK"
+                and raw_latest.get("checks_verdict") == "PASS"
+                and raw_latest.get("stop_source") == "reviewer_only"
+                and raw_latest.get("reason_code") == "requirement_mismatch"
+            ):
+                safe_requirement_stage = summary.get("stages", {}).get("requirements")
+                safe_history = (
+                    safe_requirement_stage.get("history")
+                    if isinstance(safe_requirement_stage, dict)
+                    else None
+                )
+                safe_latest = safe_history[-1] if isinstance(safe_history, list) and safe_history else None
+                latest_requirement_repair = _safe_history_requirement_repair(safe_latest)
         if spec_diagnostics is not None:
             summary["spec_diagnostics"] = spec_diagnostics
             diagnostic_action = _spec_diagnostics_next_action(spec_diagnostics)
@@ -2504,6 +3005,88 @@ def _safe_status(value: Any) -> dict[str, Any]:
             )
             if repair_action is not None:
                 safe_gate["next_action"] = repair_action
+        if (
+            safe_gate.get("stage") == "requirements"
+            and safe_gate.get("status") == "blocked"
+            and safe_gate.get("reason") == "review_blocked"
+            and attempt_disposition in {"retryable", "limit"}
+            and latest_requirement_repair is not None
+        ):
+            safe_gate["next_action"] = _requirements_repair_next_action(
+                latest_requirement_repair,
+                run_id=summary.get("run_id"),
+                exhausted=attempt_disposition == "limit",
+            )
+        elif (
+            safe_gate.get("stage") == "requirements"
+            and safe_gate.get("status") == "blocked"
+            and safe_gate.get("reason") == "review_blocked"
+            and attempt_disposition in {"retryable", "limit"}
+            and latest_requirement_repair is None
+            and not other_requirement_block
+        ):
+            safe_gate["next_action"] = _requirements_repair_next_action(
+                None,
+                run_id=summary.get("run_id"),
+                exhausted=attempt_disposition == "limit",
+            )
+
+        # Expose attempt disposition and fixed failure causes only when the
+        # complete, contiguous attempt history passed _attempt_history_disposition.
+        if attempt_disposition in {"retryable", "limit"} and stage in STAGES:
+            safe_stages = summary.get("stages")
+            safe_stage = safe_stages.get(stage) if isinstance(safe_stages, dict) else None
+            safe_history = safe_stage.get("history") if isinstance(safe_stage, dict) else None
+            attempts = safe_stage.get("attempts") if isinstance(safe_stage, dict) else None
+            if (
+                type(attempts) is int
+                and isinstance(safe_history, list)
+                and len(safe_history) == attempts
+                and safe_history
+            ):
+                safe_gate["attempt_disposition"] = attempt_disposition
+                safe_gate["attempts_used"] = attempts
+                safe_gate["attempts_remaining"] = max(0, MAX_STAGE_ATTEMPTS - attempts)
+                latest_attempt = safe_history[-1]
+                cause_action = None
+                if safe_gate.get("status") == "failed":
+                    failure_class = latest_attempt.get("failure_class")
+                    if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES:
+                        safe_gate["failure_class"] = failure_class
+                        if failure_class == "requirement_evidence_path_mismatch":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "Requirements evidence did not match the pinned source evidence. Correct the "
+                                "reference using saved bounded diagnostics before an explicit retry; do not resend "
+                                "the unchanged requirements request."
+                            )
+                        elif failure_class == "model_timeout":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "A model call timed out. Review provider availability and the saved attempt record "
+                                "before explicitly retrying this stage."
+                            )
+                elif safe_gate.get("status") == "interrupted":
+                    safe_gate["guidance_code"] = "stage_interrupted"
+                    interruption_reason = latest_attempt.get("interruption_reason")
+                    if interruption_reason in {
+                        "orphaned_process", "keyboard_interrupt", "system_exit"
+                    }:
+                        safe_gate["interruption_reason"] = interruption_reason
+                    cause_action = (
+                        "Stage execution was interrupted; confirm the prior process has stopped and review the "
+                        "recorded interruption reason before explicitly retrying."
+                    )
+                if cause_action is not None:
+                    if attempt_disposition == "limit":
+                        cause_action = (
+                            f"{cause_action} {_ATTEMPT_LIMIT_NEXT_ACTION.format(stage=stage, limit=MAX_STAGE_ATTEMPTS)}"
+                        )
+                    else:
+                        cause_action = (
+                            f"{cause_action} {safe_gate['attempts_remaining']} attempts remain in this run."
+                        )
+                    safe_gate["next_action"] = cause_action
     return summary
 
 
@@ -2577,239 +3160,19 @@ def _safe_query(value: Any) -> dict[str, Any]:
     return result
 
 
-def _valid_graph_export_path(value: Any) -> bool:
-    if (
-        not isinstance(value, str)
-        or len(value) > 4_096
-        or not sources._safe_relative_path(value)
-        or any(ord(char) < 32 for char in value)
-    ):
-        return False
-    return all(not sources._windows_component_violations(part) for part in value.split("/"))
 
 
-def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
-    """Validate and project a reviewed graph to stable metadata-only JSON."""
-    if not isinstance(value, dict) or not _RUN_ID_RE.fullmatch(run_id):
-        raise ValueError("Factory returned invalid graph export data")
-
-    graph_schema_version = value.get("schema_version")
-    if graph_schema_version is None and "schema_version" not in value:
-        graph_schema_version = 1
-        expected_keys = {"revision", "nodes", "edges", "summary", "producer"}
-    elif type(graph_schema_version) is int and graph_schema_version == 1:
-        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
-    elif type(graph_schema_version) is int and graph_schema_version in {
-        2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
-    }:
-        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
-        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
-            expected_keys.add("symbol_graph")
-    else:
-        raise ValueError("Factory returned an unsupported graph schema")
-    if (
-        set(value) != expected_keys
-        or value.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
-    ):
-        raise ValueError("Factory returned an invalid reviewed graph artifact")
-
-    revision = value.get("revision")
-    summary = value.get("summary")
-    nodes = value.get("nodes")
-    edges = value.get("edges")
-    if not isinstance(revision, str) or not _OBJECT_ID_RE.fullmatch(revision):
-        raise ValueError("Factory returned an invalid graph revision")
-    expected_summary_keys = {"node_count", "edge_count", "omitted_edges"}
-    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-        expected_summary_keys.add("python_omissions")
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
-        expected_summary_keys.add("python_symbols")
-    if (
-        not isinstance(summary, dict)
-        or set(summary) != expected_summary_keys
-        or not isinstance(nodes, list)
-        or not isinstance(edges, list)
-        or len(nodes) > sources.MAX_SOURCE_FILES
-        or len(edges) > sources.MAX_GRAPH_EDGES
-    ):
-        raise ValueError("Factory returned invalid graph counts or collections")
-    safe_summary: dict[str, Any] = {}
-    for key in ("node_count", "edge_count", "omitted_edges"):
-        count = summary.get(key)
-        if type(count) is not int or not 0 <= count <= 2_147_483_647:
-            raise ValueError("Factory returned invalid graph counts")
-        safe_summary[key] = count
-    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-        omissions = summary.get("python_omissions")
-        if (
-            not isinstance(omissions, dict)
-            or set(omissions) != {"total", "counts", "details", "details_truncated"}
-            or type(omissions.get("total")) is not int
-            or not 0 <= omissions["total"] <= 2_147_483_647
-            or not isinstance(omissions.get("counts"), dict)
-            or not isinstance(omissions.get("details"), list)
-            or len(omissions["details"]) > sources.MAX_PYTHON_OMISSION_DETAILS
-            or type(omissions.get("details_truncated")) is not int
-            or omissions["details_truncated"] != max(0, omissions["total"] - len(omissions["details"]))
-        ):
-            raise ValueError("Factory returned invalid Python graph omissions")
-        omission_counts: dict[str, int] = {}
-        for reason, count in omissions["counts"].items():
-            if (
-                not isinstance(reason, str)
-                or not re.fullmatch(r"python_[a-z_]{1,63}", reason)
-                or type(count) is not int
-                or not 0 <= count <= 2_147_483_647
-            ):
-                raise ValueError("Factory returned invalid Python graph omission counts")
-            omission_counts[reason] = count
-        if sum(omission_counts.values()) != omissions["total"]:
-            raise ValueError("Factory Python graph omission counts do not reconcile")
-        omission_details = []
-        for item in omissions["details"]:
-            if (
-                not isinstance(item, dict)
-                or set(item) != {"path", "reason"}
-                or not _valid_graph_export_path(item.get("path"))
-                or item.get("reason") not in omission_counts
-            ):
-                raise ValueError("Factory returned invalid Python graph omission detail")
-            omission_details.append({"path": item["path"], "reason": item["reason"]})
-        safe_summary["python_omissions"] = {
-            "total": omissions["total"],
-            "counts": dict(sorted(omission_counts.items())),
-            "details": omission_details,
-            "details_truncated": omissions["details_truncated"],
-        }
-    safe_symbol_graph = None
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
-        try:
-            safe_symbol_graph = knowledge.validate_symbol_graph(value.get("symbol_graph"), revision)
-        except knowledge.KnowledgeError as exc:
-            raise ValueError("Factory returned an invalid Python symbol graph") from exc
-        raw_symbol_summary = summary.get("python_symbols")
-        symbol_summary = safe_symbol_graph["summary"]
-        expected_symbol_summary = {
-            key: symbol_summary[key]
-            for key in ("node_count", "edge_count", "definition_count", "reference_count")
-        }
-        if (
-            not isinstance(raw_symbol_summary, dict)
-            or set(raw_symbol_summary) != set(expected_symbol_summary) | {"omissions"}
-            or any(raw_symbol_summary.get(key) != item for key, item in expected_symbol_summary.items())
-            or raw_symbol_summary.get("omissions") != safe_symbol_graph["omissions"]
-        ):
-            raise ValueError("Factory Python symbol graph summary does not reconcile")
-        safe_summary["python_symbols"] = {
-            **expected_symbol_summary,
-            "omissions": safe_symbol_graph["omissions"],
-        }
-    if safe_summary["node_count"] != len(nodes) or safe_summary["edge_count"] != len(edges):
-        raise ValueError("Factory graph counts do not match the graph collections")
-
-    node_ids: set[str] = set()
-    node_paths: set[str] = set()
-    safe_nodes: list[dict[str, Any]] = []
-    required_node_keys = {"id", "kind", "path", "revision", "blob", "size", "excerpt"}
-    for node in nodes:
-        if not isinstance(node, dict) or set(node) != required_node_keys:
-            raise ValueError("Factory returned an invalid graph node")
-        path = node.get("path")
-        node_id = node.get("id")
-        blob = node.get("blob")
-        size = node.get("size")
-        excerpt = node.get("excerpt")
-        if (
-            not _valid_graph_export_path(path)
-            or not isinstance(node_id, str)
-            or node_id != "file:" + path
-            or node.get("kind") != "file"
-            or node.get("revision") != revision
-            or not isinstance(blob, str)
-            or not _OBJECT_ID_RE.fullmatch(blob)
-            or type(size) is not int
-            or not 0 <= size <= sources.MAX_BLOB_BYTES
-            or not isinstance(excerpt, str)
-            or len(excerpt) > sources.MAX_EXCERPT_CHARS
-            or node_id in node_ids
-            or path in node_paths
-        ):
-            raise ValueError("Factory returned an invalid graph node")
-        node_ids.add(node_id)
-        node_paths.add(path)
-        safe_nodes.append(
-            {"id": node_id, "kind": "file", "path": path, "blob": blob, "size": size}
-        )
-
-    safe_edges: list[dict[str, Any]] = []
-    edge_ids: set[str] = set()
-    expected_edge_keys = {"id", "kind", "source", "target", "revision", "evidence"}
-    expected_evidence_keys = {"revision", "path", "line", "text"}
-    if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-        expected_evidence_keys.add("provenance")
-    for edge in edges:
-        if not isinstance(edge, dict) or set(edge) != expected_edge_keys:
-            raise ValueError("Factory returned an invalid graph edge")
-        evidence = edge.get("evidence")
-        if not isinstance(evidence, dict) or set(evidence) != expected_evidence_keys:
-            raise ValueError("Factory returned invalid graph evidence")
-        source_id = edge.get("source")
-        target_id = edge.get("target")
-        kind = edge.get("kind")
-        evidence_path = evidence.get("path")
-        line = evidence.get("line")
-        text_value = evidence.get("text")
-        if (
-            not isinstance(edge.get("id"), str)
-            or not _EDGE_ID_RE.fullmatch(edge["id"])
-            or edge["id"] in edge_ids
-            or not isinstance(kind, str)
-            or kind not in {"imports", "tests", "documents"}
-            or not isinstance(source_id, str)
-            or not isinstance(target_id, str)
-            or source_id not in node_ids
-            or target_id not in node_ids
-            or edge.get("revision") != revision
-            or evidence.get("revision") != revision
-            or not _valid_graph_export_path(evidence_path)
-            or evidence_path != source_id.removeprefix("file:")
-            or type(line) is not int
-            or line < 1
-            or not isinstance(text_value, str)
-            or len(text_value) > 500
-        ):
-            raise ValueError("Factory returned an invalid graph edge")
-        safe_evidence: dict[str, Any] = {"revision": revision, "path": evidence_path, "line": line}
-        if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
-            raw_provenance = evidence.get("provenance")
-            provenance = sources.graph_provenance(raw_provenance)
-            if provenance is None or set(raw_provenance) != {"classification", "method"}:
-                raise ValueError("Factory returned invalid graph provenance")
-            safe_evidence["provenance"] = provenance
-        edge_ids.add(edge["id"])
-        safe_edges.append(
-            {
-                "id": edge["id"],
-                "kind": kind,
-                "source": source_id,
-                "target": target_id,
-                "revision": revision,
-                "evidence": safe_evidence,
-            }
-        )
-
-    result = {
-        "schema_version": 1,
-        "graph_schema_version": graph_schema_version,
-        "run_id": run_id,
-        "revision": revision,
-        "summary": safe_summary,
-        "nodes": safe_nodes,
-        "edges": safe_edges,
-    }
-    if safe_symbol_graph is not None:
-        result["symbol_graph"] = safe_symbol_graph
-    return result
+def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
+    """Find the preview container that a failed operation may have left behind."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        value = getattr(current, "preview_leftover", None)
+        if isinstance(value, dict):
+            return {"container": value.get("container"), "status": value.get("status")}
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _emit(value: Any, stream: Any = None) -> None:
@@ -2862,7 +3225,8 @@ def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
     if reason == "change_risk_approval_required":
         safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
         return (
-            "Only after the user explicitly authorizes rollback approval, pass a concrete rollback plan on stdin: "
+            "Rollback approval is a human gate: the user runs this in their own interactive terminal and types "
+            "the confirmation code shown there; an agent cannot approve it. Pass a concrete rollback plan on stdin: "
             "cat <rollback-plan-file> | factory approval approve --repo <PATH> --run "
             f"{safe_run_id} --stage implement --rollback-plan -"
         )
@@ -3245,10 +3609,133 @@ def _safe_self_host_receipt(value: Any) -> dict[str, Any]:
     return result
 
 
-def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | None) -> int:
+def _show_committed_asset(args: argparse.Namespace) -> dict[str, Any]:
+    """Read a fixed asset from a pinned commit without consulting local approvals."""
+    from .workflow import _validate_issue_asset
+
+    if args.term is not None and (args.issue_number is not None or args.system is not None):
+        raise ValueError("--term is available only for the graph")
+    if args.issue_number is not None:
+        if not 1 <= args.issue_number <= 2147483647:
+            raise ValueError("Invalid issue number")
+        kind, path = "issue", f".dark-factory/issues/issue-{args.issue_number}.json"
+    elif args.system is not None:
+        kind, path = "knowledge", knowledge._catalog_path(args.system)
+    else:
+        kind, path = "graph", knowledge._GRAPH_PATH
+    repo = Repository(args.repo)
+    tree = sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z",
+                           repo.revision, "--", path).stdout
+    records = tree.split(b"\0")
+    if len(records) != 2 or records[1] or not records[0]:
+        raise ValueError("Committed asset is missing or ambiguous")
+    metadata, separator, name = records[0].partition(b"\t")
+    fields = metadata.decode("ascii", "strict").split()
+    if (not separator or name != path.encode("ascii") or len(fields) != 3
+        or fields[:2] != ["100644", "blob"] or not _OBJECT_ID_RE.fullmatch(fields[2])):
+        raise ValueError("Committed asset is not a regular file")
+    oid = fields[2]
+    size = int(sources.git_run(repo.root, "cat-file", "-s", oid).stdout)
+    if not 0 < size <= knowledge._MAX_GRAPH_BYTES:
+        raise ValueError("Committed asset exceeds the size limit")
+    data = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
+    if len(data) != size:
+        raise ValueError("Committed asset size changed")
+    value = json.loads(data)
+    if not isinstance(value, dict) or knowledge._history_bytes(value) != data:
+        raise ValueError("Committed asset is not canonical JSON")
+    if kind == "graph":
+        knowledge._read_history(data)
+    elif kind == "issue":
+        _validate_issue_asset(value)
+        if value["issue_number"] != args.issue_number:
+            raise ValueError("Committed issue number does not match")
+    else:
+        knowledge._validate_catalog(value)
+        if value["system_sha256"] != hashlib.sha256(args.system.encode("ascii")).hexdigest():
+            raise ValueError("Committed system does not match")
+    result = {"trust": "untrusted_informational", "commit": repo.revision,
+              "path": path, "kind": kind}
+    if args.term is not None:
+        result["query"] = _safe_query(sources.query_graph(
+            dict(value, schema_version=value["graph_schema_version"]), args.term))
+    else:
+        result["asset"] = value
+    return result
+
+
+_MAX_DOMAIN_INPUT_BYTES = 65_536
+
+
+def _domain_payload() -> dict[str, Any]:
+    raw = sys.stdin.buffer.read(_MAX_DOMAIN_INPUT_BYTES + 1)
+    if len(raw) > _MAX_DOMAIN_INPUT_BYTES:
+        raise ValueError("domain input exceeds limit")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("invalid JSON number")
+
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant, parse_float=reject_constant)
+    if not isinstance(value, dict):
+        raise ValueError("domain input must be a JSON object")
+    return value
+
+
+def _dispatch(
+    args: argparse.Namespace,
+    factory_factory: Callable[..., Any] | None,
+    human_confirmer: HumanConfirmer | None = None,
+) -> int:
+    confirm_human = human_confirmer or confirm_on_terminal
     run_id: str | None = getattr(args, "run", None)
     current_stage: str | None = args.phase if args.command == "stage" else None
+    run_initialized = False
     try:
+        if args.command == "domain":
+            payload = {} if args.domain_action == "show" else _domain_payload()
+            repo = Repository(args.repo)
+            if args.domain_action in ("grill", "split"):
+                result = issue_refine.run(repo, args.domain_action, payload)
+            else:
+                result = domain_knowledge.run(
+                    repo, args.domain_action, payload, getattr(args, "approve", None),
+                    confirm=confirm_human if args.domain_action == "apply" else None,
+                )
+            _emit(result)
+            return 0
+        if args.command == "assets" and args.assets_command == "show":
+            _emit(_show_committed_asset(args))
+            return 0
+        if args.command == "queue":
+            from . import queue_dispatch
+
+            repo = Repository(args.repo)
+            if args.queue_action == "add":
+                result = queue_dispatch.add(
+                    repo, args.issue, through=args.through, recipe=args.recipe,
+                    fixture=args.issue_fixture, depends_on=args.depends_on,
+                    rerun=args.rerun, max_attempts=args.max_attempts,
+                )
+            elif args.queue_action == "list":
+                result = queue_dispatch.list_items(repo)
+            elif args.queue_action == "reconcile":
+                result = queue_dispatch.reconcile(repo, args.queue_id)
+            elif args.queue_action == "abandon":
+                result = queue_dispatch.abandon(repo, args.queue_id, confirm_human)
+            else:
+                result = queue_dispatch.run(repo, allow_model_data=args.allow_model_data,
+                                            batch=args.batch, parallel_width=args.parallel_width)
+            _emit({"queue": result})
+            return 0
+
         if args.command == "workflow":
             _emit(_workflow_definition())
             return 0
@@ -3294,6 +3781,9 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                 ):
                     raise ValueError("Question ID is stale, already answered, or belongs to another run")
                 answer = _read_clarification_answer(sys.stdin)
+                confirm_human(
+                    f"answer clarification {args.question} for run {run_id}", answer
+                )
                 result = store.record_clarification_answer(
                     run_id,
                     args.question,
@@ -3399,6 +3889,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             state = Store(repo.state_dir).load(run_id)
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
+            confirm_human(
+                f"release issue HOLD {args.decision_id} for run {run_id}",
+                f"actor: {args.actor}\nbasis: {args.basis}",
+            )
             release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
                 run_id,
                 state["issue_sha256"],
@@ -3469,11 +3963,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     run_id = factory.new_run()
                 else:
                     run_id = factory.new_run(recovery_from=recovery_from)
+                run_initialized = True
                 bound_before = False
             else:
                 existing_status = factory.status(run_id)
                 if not isinstance(existing_status, dict):
                     raise ValueError("Unknown run ID")
+                run_initialized = True
                 bound_before = existing_status.get("issue") is not None
             through = args.through or ("report" if (args.issue or bound_before) else "graph")
             if (args.issue or bound_before) and _STAGE_INDEX[through] >= _STAGE_INDEX["preview"] and recipe is None:
@@ -3525,7 +4021,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     if not isinstance(saved_clarification, dict):
                         intake_result = _triage_bound_issue(factory, repo, run_id, args)
                         if not _issue_triage_allows_work(intake_result):
-                            _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                            _pause_for_issue_triage(
+                                intake_result,
+                                repo,
+                                run_id,
+                                factory,
+                                event_sink,
+                            )
                             return 0
                 stage_result = _run_stage(factory, run_id, current_stage, event_sink)
                 if _is_clarification_wait(stage_result):
@@ -3555,7 +4057,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             ):
                 intake_result = _triage_bound_issue(factory, repo, run_id, args)
                 if not _issue_triage_allows_work(intake_result):
-                    _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                    _pause_for_issue_triage(
+                        intake_result,
+                        repo,
+                        run_id,
+                        factory,
+                        event_sink,
+                    )
                     return 0
             stage_result = _run_stage(
                 factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None)
@@ -3564,7 +4072,12 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                 _emit_clarification_wait(factory, run_id, stage_result)
                 return 0
             _emit_waiting_event(factory.status(run_id), event_sink)
-            _emit({"run_id": run_id, "result": _stage_summary(factory, run_id, args.phase)})
+            _emit(
+                {
+                    "run_id": run_id,
+                    "result": _stage_summary(factory, run_id, args.phase),
+                }
+            )
             return 0
 
         if args.command == "issue":
@@ -3588,7 +4101,13 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     if not isinstance(saved_clarification, dict):
                         intake_result = _triage_bound_issue(factory, repo, run_id, args)
                         if not _issue_triage_allows_work(intake_result):
-                            _pause_for_issue_triage(intake_result, repo, run_id, factory, event_sink)
+                            _pause_for_issue_triage(
+                                intake_result,
+                                repo,
+                                run_id,
+                                factory,
+                                event_sink,
+                            )
                             return 0
                 stage_result = _run_stage(factory, run_id, current_stage, event_sink)
                 if _is_clarification_wait(stage_result):
@@ -3610,6 +4129,30 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             _emit({"run_id": run_id, "status": _safe_status(factory.status(run_id))})
             return 0
 
+        if args.command == "requirement-evidence":
+            if args.self_host_grant is not None:
+                repo, _recipe, scoped_grant = _load_scoped_inputs(args)
+                scope_record = scoped_grant.record()
+            else:
+                if args.recipe is not None:
+                    raise ValueError("--recipe is accepted only with --self-host-grant")
+                repo = Repository(args.repo)
+                scope_record = None
+            rows = Store(repo.state_dir).requirement_evidence(
+                run_id,
+                args.attempt,
+                self_host=scope_record,
+            )
+            _emit(
+                {
+                    "run_id": run_id,
+                    "attempt": args.attempt,
+                    "available": True,
+                    "requirements": rows,
+                }
+            )
+            return 0
+
         if args.command == "approval":
             if args.approval_action == "require":
                 result = factory.require_operator_approval(run_id, args.stage)
@@ -3618,6 +4161,10 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     _rollback_plan_input(args.rollback_plan)
                     if args.rollback_plan is not None
                     else None
+                )
+                confirm_human(
+                    f"approve stage {args.stage} for run {run_id}",
+                    None if rollback_plan is None else f"rollback plan:\n{rollback_plan}",
                 )
                 if rollback_plan is None:
                     result = factory.approve_stage(run_id, args.stage)
@@ -3638,6 +4185,14 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
             _emit(_safe_graph_export(factory.export_graph(run_id), run_id))
             return 0
 
+        if args.command == "graph" and args.graph_command == "materialize":
+            _emit({"run_id": run_id, "graph_path": factory.materialize_graph(run_id)})
+            return 0
+
+        if args.command == "assets" and args.assets_command == "materialize":
+            _emit({"run_id": run_id, "issue_path": factory.materialize_issue(run_id, args.through)})
+            return 0
+
         if args.command == "serve":
             result = factory.serve(
                 run_id,
@@ -3650,22 +4205,142 @@ def _dispatch(args: argparse.Namespace, factory_factory: Callable[..., Any] | No
                     value = result.get(key)
                     if isinstance(value, (str, bool)):
                         safe_result[key] = value
+                leftover = result.get("preview_leftover")
+                if isinstance(leftover, dict):
+                    safe_result["preview_leftover"] = {key: leftover.get(key) for key in ("container", "status")}
             elif isinstance(result, str):
                 safe_result["url"] = result
             _emit({"run_id": run_id, "result": safe_result})
-            return 0
+            return 1 if safe_result.get("status") == "cleanup_failed" else 0
 
         raise ValueError("Unsupported command")
+    except sources.InitialCommitRequired:
+        _emit(
+            {
+                "error": "initial_commit_required",
+                "failure_class": "initial_commit_required",
+                "reason_code": "initial_commit_required",
+                "message": "This Git repository has no initial commit.",
+                "next_action": "Create an initial commit, then rerun factory start.",
+            },
+            sys.stderr,
+        )
+        return 1
+    except sources.NotGitRepository:
+        _emit(
+            {
+                "error": "not_a_git_repository",
+                "failure_class": "not_a_git_repository",
+                "reason_code": "not_a_git_repository",
+                "message": "The selected directory is not a Git working tree.",
+                "next_action": (
+                    "Point --repo at an existing Git working tree; if this directory is intended to be new, "
+                    "initialize it and create its first commit before starting Factory."
+                ),
+            },
+            sys.stderr,
+        )
+        return 1
+    except sources.CorruptGitHead:
+        _emit(
+            {
+                "error": "corrupt_git_head",
+                "failure_class": "corrupt_git_head",
+                "reason_code": "corrupt_git_head",
+                "message": "Git could not resolve the repository HEAD or its branch reference.",
+                "next_action": (
+                    "Repair the Git HEAD or branch reference, verify the target commit, then retry; "
+                    "Factory did not create a run."
+                ),
+            },
+            sys.stderr,
+        )
+        return 1
+    except sources.UnbornBranchNeedsReview:
+        _emit(
+            {
+                "error": "unborn_branch",
+                "failure_class": "unborn_branch",
+                "reason_code": "unborn_branch",
+                "message": "Git HEAD names an unborn branch, but other refs or commit history exist.",
+                "next_action": (
+                    "Review HEAD and the available refs. Select a branch with a commit or create the intended "
+                    "initial commit on this branch, then retry; Factory did not create a run."
+                ),
+            },
+            sys.stderr,
+        )
+        return 1
     except Exception as exc:
+        if isinstance(exc, sources.UnsupportedPlatformError):
+            _emit({
+                "error": "unsupported_platform",
+                "message": f"{exc}. Run this step there, for example in WSL.",
+                "error_type": type(exc).__name__,
+                **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
+            }, sys.stderr)
+            return 1
+        if args.command == "domain" and isinstance(exc, ConfirmationTooLongError):
+            _emit({
+                "error": "confirmation_too_long",
+                "message": (
+                    "The proposal is too long to show in full. Nothing was saved. "
+                    "Propose fewer entries at a time and apply each proposal. "
+                    "For one large document, give its entries explicitly instead of its path."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
+        if args.command == "domain" and isinstance(exc, HumanConfirmationError):
+            _emit({
+                "error": "human_confirmation_required",
+                "message": (
+                    f"{exc}. Nothing was saved. The person who reviewed the proposal must run the same domain "
+                    "apply command in their own interactive terminal and type the code shown there."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
+        if args.command == "domain":
+            _emit({
+                "error": "domain_operation_failed",
+                "message": (
+                    "Check the JSON object, field values and evidence against the domain workflow guide. "
+                    "For apply, obtain a fresh proposal and use its exact approval digest."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
         diagnostic: dict[str, Any] = {
             "error": "operation_failed",
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
-        if run_id is not None:
+        if isinstance(exc, knowledge.GraphPublicationError):
+            diagnostic["error"] = "graph_publication_failed"
+            if args.command == "graph":
+                diagnostic["message"] = "Check graph approval and directory conflicts, then run graph materialize for this run."
+            else:
+                diagnostic["error"] = "asset_publication_failed"
+                diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
+        if args.command == "start" and not run_initialized:
+            diagnostic.update(
+                {
+                    "reason_code": "run_not_created",
+                    "message": (
+                        "Run creation stopped before a run ID was available. Correct the repository or input, "
+                        "then retry factory start; no run status exists."
+                    ),
+                    "next_action": "correct_repository_or_input_then_retry_start",
+                }
+            )
+        if run_id is not None and not (args.command == "start" and not run_initialized):
             diagnostic["run_id"] = run_id
-        if current_stage is not None:
+        if current_stage is not None and not (args.command == "start" and not run_initialized):
             diagnostic["stage"] = current_stage
+        leftover = _preview_leftover(exc)
+        if leftover is not None:
+            diagnostic["preview_leftover"] = leftover
         _emit(diagnostic, sys.stderr)
         return 1
 
@@ -3675,8 +4350,26 @@ def main(
     *,
     factory_factory: Callable[..., Any] | None = None,
 ) -> int:
+    # Redirected output otherwise uses the Windows code page, which cannot hold
+    # every character and is not valid JSON for the program that reads it.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
-    return _dispatch(args, factory_factory)
+    try:
+        return _dispatch(args, factory_factory)
+    except (KeyboardInterrupt, SystemExit) as exc:
+        leftover = _preview_leftover(exc)
+        if leftover is not None:
+            try:
+                _emit({"error": "interrupted", "preview_leftover": leftover}, sys.stderr)
+                if sys.stderr is not None:
+                    sys.stderr.flush()
+            except OSError:
+                # The terminal may be gone after SIGHUP. Python would fail again
+                # at its last flush and replace the exit code.
+                sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        raise
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by the module launcher

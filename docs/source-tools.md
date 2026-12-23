@@ -121,3 +121,62 @@ python3 -m factory.knowledge impact \
 The normal Factory workflow rebuilds graph evidence from the pinned analysis
 without a writable cache. Graph export and query continue to read legacy graph
 schemas 1, 2, and 3 as well as the current schema.
+
+
+## Materialize approved knowledge and issue metadata
+
+Factory keeps authoritative state and approval records locally. The app
+repository receives only reviewed metadata. Approved knowledge changes and
+invalidations update the system catalog under
+`.dark-factory/knowledge/system-<sha256>.json`. This catalog contains structured
+facts, rules, machine predicates and invalidation metadata. It is informational
+and cannot grant approval. To regenerate it from the local store:
+
+```sh
+PYTHONPATH="<plugin-root>" python3 -m factory.knowledge materialize --repo <app-repo> --system <system>
+```
+
+A real GitHub issue matching the target repository origin is projected into
+`.dark-factory/issues/issue-<number>.json` after each approved stage from requirements onward. The
+projection records approved requirement IDs and evidence paths, criteria and
+check IDs, implementation paths and risk, and verification outcomes with commit, snapshot_digest and recipe_digest when available. Raw issue
+text, URLs, reviewer and model details, and logs stay out of Git metadata.
+For a historical run or a partially approved run, use:
+
+```sh
+python3 <plugin-root>/bin/factory assets materialize --repo <app-repo> --run <run-id> --through <stage>
+```
+
+Omit `--through` for the latest contiguous approved stage. The requested stage
+must be approved. These commands use the local store without invoking a model.
+Generated files are excluded from source graph input. Only the relevant asset
+is staged, with unrelated and partial staging preserved. Resolve conflicts
+without overwriting user changes. Factory never commits or pushes these assets
+automatically.
+
+
+## Read committed assets
+
+`assets show` reads informational metadata from committed HEAD without opening
+the private store. Select the graph by default, or an issue or system.
+
+```sh
+python3 <plugin-root>/bin/factory assets show --repo <app-repo> --term <path-or-term>
+python3 <plugin-root>/bin/factory assets show --repo <app-repo> --issue-number 123
+python3 <plugin-root>/bin/factory assets show --repo <app-repo> --system <system>
+```
+
+Committed assets never authorize execution. A fresh clone can extend the
+committed catalog through new approvals while preserving prior metadata.
+Runtime authorization is not inherited from Git.
+
+
+Issue materialization retains the earlier complete checkpoint until a newer
+approved run reaches the same stage. A partial run cannot downgrade it. At one
+revision, the run whose requirements were started later is the newer one. An
+older run that is resumed keeps the newer checkpoint, and a checkpoint from an
+unknown run is not replaced. Once
+the newer revision reaches that stage with approval, it can replace the
+previous snapshot. A graph-only commit followed by a fresh full workflow
+must not count generated graph content as source changes. The path audit
+continues to check every filename, including generated assets.

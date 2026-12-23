@@ -38,6 +38,7 @@ MAX_TRIAGE_CONTEXT_BYTES = 64_000
 MAX_REASON_CHARS = 1_200
 MAX_REASONS = 8
 MAX_DEPENDENCIES = 32
+_GIT_QUEUE_OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 MAX_QUEUE_WIDTH = 64
 MAX_QUEUE_ATTEMPTS = 10
 MAX_QUEUE_LEASE_SECONDS = 86_400
@@ -513,6 +514,40 @@ def build_triage_input(
     if len(_json_bytes(result)) > MAX_TRIAGE_CONTEXT_BYTES:
         raise IssueIntakeError("triage input exceeds the configured size limit")
     return result
+
+
+def _validate_triage_snapshot_for_issue(
+    issue: dict[str, Any], snapshot: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Rebuild and compare the exact bounded prompt input from its pinned source."""
+
+    stable_issue = _validated_issue(issue)
+    if not isinstance(snapshot, dict):
+        raise IssueIntakeError("saved issue intake snapshot is invalid")
+    selected_issue = snapshot.get("issue")
+    if not isinstance(selected_issue, dict):
+        raise IssueIntakeError("saved issue intake snapshot is incomplete")
+    ranges = selected_issue.get("body_included_ranges")
+    comments = selected_issue.get("comments")
+    if not isinstance(ranges, list) or (comments is not None and not isinstance(comments, dict)):
+        raise IssueIntakeError("saved issue body ranges are invalid")
+    body_ranges = None
+    if len(stable_issue["body"]) > MAX_ISSUE_CHARS:
+        body_ranges = list(ranges)
+        default_range = {"start": 0, "end": MAX_ISSUE_CHARS}
+        if body_ranges and body_ranges[0] == default_range:
+            body_ranges = body_ranges[1:]
+    try:
+        expected = build_triage_input(
+            stable_issue,
+            body_ranges=body_ranges,
+            comments=comments,
+        )
+    except IssueIntakeError as exc:
+        raise IssueIntakeError("saved issue intake snapshot is invalid") from exc
+    if _json_bytes(expected) != _json_bytes(snapshot):
+        raise IssueIntakeError("saved issue intake snapshot does not match the pinned input")
+    return expected["provenance"], expected["issue"]
 
 
 _DECISION_SCHEMA = {
@@ -992,6 +1027,8 @@ def _project_decision_record(record: dict[str, Any]) -> dict[str, Any]:
             {"issue_sha256": issue_sha, "operator_hold": True}
         )
     else:
+        if canonical_sha256(projected["provenance"]) != projected["input_sha256"]:
+            raise IssueIntakeError("decision input digest does not match its provenance")
         expected_decision_sha = canonical_sha256(
             {
                 "input_sha256": projected["input_sha256"],
@@ -1013,6 +1050,33 @@ def _project_decision_record(record: dict[str, Any]) -> dict[str, Any]:
     if expected_decision_sha != projected["decision_sha256"]:
         raise IssueIntakeError("decision digest does not match its reviewed contents")
     return projected
+
+
+def _saved_decision_input_sha256(decision: dict[str, Any], issue_sha256: str) -> str:
+    decision_id = decision.get("decision_id")
+    if (
+        not isinstance(decision_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", decision_id)
+        or decision.get("issue_sha256") != issue_sha256
+    ):
+        raise IssueIntakeError("saved issue decision identity is invalid")
+    # Before the snapshot lookup, so that damage is not reported as a missing snapshot.
+    _project_decision_record(decision)
+    return _sha256(decision.get("input_sha256"), "input_sha256")
+
+
+def _selected_issue_for_decision(
+    decision: dict[str, Any], issue: dict[str, Any], snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the selected input only if the saved decision was made on exactly that input."""
+    provenance, selected_issue = _validate_triage_snapshot_for_issue(issue, snapshot)
+    projected = _project_decision_record(decision)
+    if (
+        projected.get("provenance") != provenance
+        or projected.get("input_sha256") != decision.get("input_sha256")
+    ):
+        raise IssueIntakeError("saved issue decision does not match its selected input")
+    return selected_issue
 
 
 class IssueIntakeStore:
@@ -1119,6 +1183,14 @@ class IssueIntakeStore:
                 UNIQUE(repo_key, issue_id, base_revision, generation)
             )""",
             "CREATE INDEX IF NOT EXISTS intake_queue_ready ON intake_queue(status, seq)",
+            """CREATE TABLE IF NOT EXISTS intake_dispatch (
+                queue_id TEXT PRIMARY KEY REFERENCES intake_queue(queue_id),
+                config TEXT NOT NULL,
+                run_id TEXT,
+                owner TEXT,
+                dependencies TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL
+            )""",
         )
         for statement in statements:
             db.execute(statement)
@@ -1148,7 +1220,12 @@ class IssueIntakeStore:
         run_id = _run_id(run_id)
         stable_issue = _validated_issue(issue)
         issue_sha = canonical_sha256(stable_issue)
-        if not isinstance(triage_input, dict) or triage_input.get("provenance", {}).get("issue_sha256") != issue_sha:
+        if not isinstance(triage_input, dict):
+            raise IssueIntakeError("triage input does not match the pinned issue snapshot")
+        provenance, _selected_issue = _validate_triage_snapshot_for_issue(
+            stable_issue, triage_input
+        )
+        if provenance.get("issue_sha256") != issue_sha:
             raise IssueIntakeError("triage input does not match the pinned issue snapshot")
         input_sha = _sha256(triage_input.get("input_sha256"), "input_sha256")
         payload = _json_bytes(triage_input).decode("utf-8")
@@ -1201,33 +1278,13 @@ class IssueIntakeStore:
         decision = self.latest_decision(run_id, issue_sha)
         if decision is None:
             return None
-        input_sha = _sha256(decision.get("input_sha256"), "input_sha256")
+        input_sha = _saved_decision_input_sha256(decision, issue_sha)
         snapshot = self.get_input_snapshot(run_id, issue_sha, input_sha)
         if snapshot is None:
             return None
-        provenance = snapshot.get("provenance")
-        selected_issue = snapshot.get("issue")
-        if (
-            not isinstance(provenance, dict)
-            or provenance.get("issue_sha256") != issue_sha
-            or canonical_sha256(provenance) != input_sha
-            or not isinstance(selected_issue, dict)
-        ):
-            raise IssueIntakeError("saved issue intake snapshot does not match its digest")
-        segments = selected_issue.get("body_segments")
-        if not isinstance(segments, list) or len(segments) > MAX_BODY_RANGES + 1:
-            raise IssueIntakeError("saved issue body ranges are invalid")
-        excerpt_parts = []
-        for item in segments:
-            if (
-                not isinstance(item, dict)
-                or type(item.get("start")) is not int
-                or type(item.get("end")) is not int
-                or not isinstance(item.get("text"), str)
-                or hashlib.sha256(item["text"].encode("utf-8")).hexdigest() != item.get("sha256")
-            ):
-                raise IssueIntakeError("saved issue body segment failed digest validation")
-            excerpt_parts.append(item["text"])
+        selected_issue = _selected_issue_for_decision(decision, stable_issue, snapshot)
+        segments = selected_issue["body_segments"]
+        excerpt_parts = [item["text"] for item in segments]
         comment_snapshot = selected_issue.get("comments")
         return {
             "body_excerpt": "\n[omitted body range]\n".join(excerpt_parts),
@@ -1310,8 +1367,14 @@ class IssueIntakeStore:
             ],
         }
 
-    def read_only_status(self, run_id: str, issue_sha256: str) -> dict[str, Any] | None:
-        """Project saved issue decision state without creating or changing files."""
+    def read_only_status(
+        self, run_id: str, issue_sha256: str, issue: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Project saved issue decision state without creating or changing files.
+
+        With ``issue``, the gate also checks the saved input itself, as the
+        next stage does, instead of only the digests recorded beside it.
+        """
 
         run_id = _run_id(run_id)
         issue_sha256 = _sha256(issue_sha256, "issue_sha256")
@@ -1386,6 +1449,13 @@ class IssueIntakeStore:
                 ):
                     allowed = False
                     gate_reason = "issue_input_snapshot_invalid"
+                elif issue is not None:
+                    try:
+                        _saved_decision_input_sha256(decision, issue_sha256)
+                        _selected_issue_for_decision(decision, _validated_issue(issue), snapshot)
+                    except (IssueIntakeError, KeyError, TypeError, ValueError):
+                        allowed = False
+                        gate_reason = "issue_input_snapshot_invalid"
         if allowed and decision.get("release_id") is not None:
             if decision.get("release_id") not in {item[0] for item in release_rows}:
                 allowed = False
@@ -1773,6 +1843,7 @@ class IssueIntakeStore:
         *,
         rerun: bool = False,
         max_attempts: int = 3,
+        _dispatch_config: str | None = None,
     ) -> dict[str, Any]:
         """Atomically deduplicate a local issue/base request."""
 
@@ -1791,6 +1862,15 @@ class IssueIntakeStore:
                     (repo_key, issue_id, base_revision),
                 ).fetchone()
                 current_generation = generation_row[0]
+                if rerun and db.execute(
+                    "SELECT 1 FROM intake_queue q JOIN intake_dispatch d ON d.queue_id=q.queue_id "
+                    "WHERE q.repo_key=? AND q.issue_id=? AND q.base_revision=? "
+                    "AND (q.status IN ('queued','claimed') OR "
+                    "(q.status!='done' AND d.run_id IS NOT NULL "
+                    "AND d.reason NOT IN ('dependency_cycle','abandoned'))) LIMIT 1",
+                    (repo_key, issue_id, base_revision),
+                ).fetchone():
+                    raise IssueIntakeError("previous automatic dispatch requires inspection before rerun")
                 generation = (current_generation + 1) if rerun and current_generation is not None else (1 if rerun else 0)
                 row = db.execute(
                     "SELECT queue_id, repo_key, issue_id, base_revision, generation, status, attempts, max_attempts, created_at_ms, updated_at_ms "
@@ -1798,6 +1878,12 @@ class IssueIntakeStore:
                     (repo_key, issue_id, base_revision, generation),
                 ).fetchone()
                 if row is not None:
+                    if _dispatch_config is not None:
+                        binding = db.execute(
+                            "SELECT config FROM intake_dispatch WHERE queue_id=?", (row[0],)
+                        ).fetchone()
+                        if binding is None or binding[0] != _dispatch_config or row[7] != max_attempts:
+                            raise IssueIntakeError("queue entry has a different or manual binding")
                     db.commit()
                     return _queue_row(row, created=False)
                 record = {
@@ -1821,6 +1907,11 @@ class IssueIntakeStore:
                         max_attempts, now, now,
                     ),
                 )
+                if _dispatch_config is not None:
+                    db.execute(
+                        "INSERT INTO intake_dispatch(queue_id, config, reason) VALUES (?, ?, 'queued')",
+                        (record["queue_id"], _dispatch_config),
+                    )
                 db.commit()
                 record["created"] = True
                 return record
@@ -1851,7 +1942,8 @@ class IssueIntakeStore:
             try:
                 db.execute("BEGIN IMMEDIATE")
                 self._schema(db)
-                expired_where = "status='claimed' AND lease_until_ms<=?"
+                expired_where = ("status='claimed' AND lease_until_ms<=? AND NOT EXISTS "
+                                 "(SELECT 1 FROM intake_dispatch d WHERE d.queue_id=intake_queue.queue_id)")
                 expired_args: list[Any] = [now]
                 if repo_key is not None:
                     expired_where += " AND repo_key=?"
@@ -1870,12 +1962,14 @@ class IssueIntakeStore:
                 if active >= parallel_width:
                     db.commit()
                     return None
-                ready_sql = "SELECT queue_id, repo_key, issue_id, base_revision, generation, attempts, max_attempts FROM intake_queue WHERE status='queued'"
+                ready_sql = ("SELECT queue_id, repo_key, issue_id, base_revision, generation, attempts, max_attempts "
+                             "FROM intake_queue WHERE status='queued' AND NOT EXISTS "
+                             "(SELECT 1 FROM intake_dispatch d WHERE d.queue_id=intake_queue.queue_id)")
                 ready_args: list[Any] = []
                 if repo_key is not None:
                     ready_sql += " AND repo_key=?"
                     ready_args.append(repo_key)
-                ready_sql += " ORDER BY seq LIMIT 1"
+                ready_sql += " ORDER BY attempts, seq LIMIT 1"
                 row = db.execute(ready_sql, ready_args).fetchone()
                 if row is None:
                     db.commit()
@@ -1933,6 +2027,8 @@ class IssueIntakeStore:
                     "SELECT status, lease_token, attempts, max_attempts, lease_until_ms FROM intake_queue WHERE queue_id=?",
                     (queue_id,),
                 ).fetchone()
+                if db.execute("SELECT 1 FROM intake_dispatch WHERE queue_id=?", (queue_id,)).fetchone():
+                    raise IssueIntakeError("queue entry is managed by automatic dispatch")
                 if row is None or row[0] != "claimed" or row[1] != lease_token or row[4] is None or row[4] <= now:
                     raise IssueIntakeError("queue lease is stale")
                 status = "done" if succeeded else ("queued" if row[2] < row[3] else "failed")

@@ -26,7 +26,50 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory \
   python3 scripts/factory_eval.py --observations /local/path/results.json
 ```
 
+`score` は試行番号、check ID、sessionの記録も採点に含みます。レビュー品質の指標としては使わないでください。常にPASSと答えるレビュアーでも90%を超えます。欠陥の検出、見落とし、誤検出は `verdict_outcomes` の件数で確認します。この形式で記録できない項目（作業者とレビュアー別のモデル、費用、時間など）を含む入力は拒否します。構成の比較には次節の手順を使います。
+
 report は fixture score と model observation score を別々の項目に保持します。外部入力は `model_observation` / `scored_self_reported_input` として表示し、`source_verified` は `false` です。provider や run ID は tool が照合せず、raw observation や機密データを report に複製しません。GitHub、モデル、コンテナは既定実行で呼びません。
+
+## レビュアーの構成を比較する
+
+`scripts/factory_review_eval.py` は、既知の欠陥を見つけられるかをレビュアーの構成別に集計します。モデルは呼びません。corpus（`tests/fixtures/factory_review_quality_cases.json`）は、同じ要件に対する欠陥版と正常版の8組で、期待判定と重大度を固定しています。
+
+1. **計画を固定する。** corpusのSHA-256、試行数、判断基準、比較する構成を記した計画を作り、レビューを実行する前に保存します。
+
+   ```json
+   {"schema_version": 1, "corpus_sha256": "<inputsが返す値>", "trials": 5,
+    "criteria": {"max_critical_misses": 0, "min_detection_rate": 0.8, "max_false_block_rate": 0.2},
+    "configurations": [{"id": "same", "reviewer_model": "<model>", "reviewer_effort": "<effort>"}]}
+   ```
+
+2. **レビュアーへの入力を取り出す。** `inputs` は期待判定、欠陥の説明、ケース名、組の情報を含まない入力だけを返します。corpusのファイル自体はレビュアーに見せないでください。
+
+   ```sh
+   python3 scripts/factory_review_eval.py inputs
+   ```
+
+3. **結果を記録する。** 許可を得た範囲で別途実行し、入力と試行ごとに新しいレビュアーsessionを使います。記録は `schema_version: 2`、`source_kind: "model_observation"`、計画ファイルのSHA-256を示す `plan_sha256`、`configurations` を持ちます。
+   - 実行した構成は `{"id", "status": "evaluated", "results"}` とし、各結果に `input_id`、`trial`、`verdict`、`reviewer_session_id`、`observed_model`、`observed_effort`、`duration_ms`、`cost_usd` を記録します。
+   - 回答を得られなかった試行は省かず、`verdict` を `null` にします。欠陥版では見落としとして数え、正常版では誤検出と合わせて `max_false_block_rate` の上限と比べます。取得できない観測値、時間、費用も `null` にします。
+   - 許可されないなどの理由で実行しない構成は `{"id", "status": "not_evaluated", "reason"}` とします。
+
+4. **集計する。**
+
+   ```sh
+   python3 scripts/factory_review_eval.py score --plan plan.json --observations results.json
+   ```
+
+出力は構成ごとに、検出率、重大度別の見落とし、誤検出率（いずれも件数と95%区間）、時間、費用、要求した設定と観測した設定の一致数を示します。要求と異なるモデルや推論設定で実行された結果が混ざる構成は `not_comparable` です。モデルや推論設定を観測できなかった件数は `unobserved` に示しますが、それだけでは結果を変えません。計画外の構成、欠けた試行、共有されたsession、計画やcorpusとハッシュが一致しない記録は拒否します。計画をレビューの前に作ったかどうかは確認できないため、計画を先にコミットするなどの記録を残してください。
+
+`criteria_met` は事前に決めた基準を満たしたことだけを示します。既定モデルの変更を承認するものではなく、判断は人が行います（`decision: human_review_required`）。入力は自己申告で、記録の真正性は確認しません。
+
+### 仮説と測定できる範囲
+
+現行のFactoryは、作業者とレビュアーのsessionを分けます。同じモデルが同じ見落としをする可能性までは防ぎません。確かめたい仮説は「作業者と同じモデルのレビュアーは、別のモデルより、その作業者の欠陥を見落としやすい」です。
+
+付属のcorpusは人が用意した合成コードなので、レビュアー単体の検出力しか測れません（`author_effect: not_measured`）。仮説を確かめるには、各モデルが書いた候補を人が判定し、`author_model` に作成モデルを記したcorpusを `--cases` で渡します。結果は `quality_by_author` に、同じモデルと別のモデルに分けて示します。8組は少なく、小さな差は判別できません。区間を見て、必要なら試行とケースを増やしてください。
+
+Factoryの実行で使うモデルは固定されており、この手順では変わりません。実モデルによる比較は未実施です。
 
 ## 境界
 

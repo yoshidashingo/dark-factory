@@ -395,6 +395,7 @@ def add(
             if prior_payload == immutable:
                 same.append(prior)
         if len(active) == 1 and len(same) == 1:
+            knowledge.materialize_knowledge(repo, system=system)
             return {"id": same[0]["id"], "status": "already_approved", "scope": scope,
                     "system": system, "rule_id": rule_id, "revision": pinned}
         raise BusinessRuleError("an active machine rule already exists for this ticket and knowledge ID")
@@ -414,6 +415,7 @@ def add(
         knowledge._write_records(knowledge._private_knowledge_dir(repo) / "machine_rules.json", "machine_rules", records)
     except knowledge.KnowledgeError as exc:
         raise BusinessRuleError("private machine rule store could not be saved") from exc
+    knowledge.materialize_knowledge(repo, system=system)
     return {"id": candidate_id, "status": "approved", "scope": scope, "system": system,
             "rule_id": rule_id, "revision": pinned}
 
@@ -432,11 +434,15 @@ def invalidate(
     for item in records:
         if item["id"] == binding_id:
             if item["invalidated_at"] is not None:
-                raise BusinessRuleError("machine rule is already invalidated")
+                # Publish again: an earlier attempt may have saved the
+                # invalidation and then failed to update the catalog.
+                knowledge.materialize_knowledge(repo, system=item["system"])
+                return {"id": binding_id, "status": "invalidated", "revision": item["invalidated_at"]}
             item["invalidated_at"] = pinned
             item["invalidation_reason"] = reason.strip()
             item["invalidated_by"] = reviewer
             knowledge._write_records(knowledge._private_knowledge_dir(repo) / "machine_rules.json", "machine_rules", records)
+            knowledge.materialize_knowledge(repo, system=item["system"])
             return {"id": binding_id, "status": "invalidated", "revision": pinned}
     raise BusinessRuleError("machine rule binding was not found")
 

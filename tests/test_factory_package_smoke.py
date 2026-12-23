@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 import tempfile
 import unittest
 import warnings
@@ -97,6 +99,9 @@ def write_test_zip(
         "plugins/factory/factory/__main__.py": (b"\n", "100644"),
         "plugins/factory/factory/clarification.py": (b"VALUE = 'clarification'\n", "100644"),
         "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
+        "plugins/factory/factory/domain_knowledge.py": (b"VALUE = 'domain'\n", "100644"),
+        "plugins/factory/factory/issue_refine.py": (b"VALUE = 'refine'\n", "100644"),
+        "plugins/factory/factory/queue_dispatch.py": (b"VALUE = 'queue'\n", "100644"),
     }
     if japanese_navigation and include_japanese_readme:
         japanese_readme = b"# Japanese\n"
@@ -161,7 +166,197 @@ def write_test_zip(
     return path
 
 
+# Stands in for both CLIs. FAKE_CLI_BUG makes an update go wrong in one way.
+_FAKE_CLI = """#!%s -B
+import json, os, shutil, sys
+from pathlib import Path
+codex = "CODEX_HOME" in os.environ
+home = Path(os.environ["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"])
+state, args, bug = home / "state.json", sys.argv[1:], %r
+data = json.loads(state.read_text()) if state.exists() else {}
+def install():
+    source = Path(data["root"]) / "plugins/factory"
+    manifest = "plugin.json" if codex else ".claude-plugin/plugin.json"
+    version = json.loads((source / manifest).read_text())["version"]
+    if data.get("path") and (bug == "not updated" or (not codex and version == data["version"])):
+        return
+    target = home / "cache" / ("same" if bug == "old files stay" else version)
+    if bug != "old files stay":
+        shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(source, target, dirs_exist_ok=True)
+    data.update(version=version, path=str(target))
+if args == ["--version"]:
+    print("fake 1.0")
+elif args[1:3] == ["marketplace", "add"]:
+    data["root"] = args[3]
+elif args[1:3] == ["marketplace", "update"]:
+    pass
+elif args[1] in ("add", "install", "update"):
+    install()
+    print(json.dumps({"installedPath": data["path"]}))
+elif args[1] == "uninstall":
+    shutil.rmtree(data["path"])
+    data.pop("path")
+elif args[1] == "list":
+    row = {"id": "factory@dark-factory", "version": data["version"],
+           "enabled": bug != "disabled", "installPath": data["path"]}
+    if bug == "no enabled state":
+        row.pop("enabled")
+    if bug == "enabled is text":
+        row.update(enabled="true", isEnabled=True)
+    if bug == "enabled is null":
+        row.update(enabled=None, active=True)
+    if bug == "no enabled state":
+        row["active"] = True
+    if not codex:
+        row["readFromFolder"] = {"other folder": data["root"] + "/other", "outside folder": "/usr/lib"}.get(
+            bug, data["root"] + "/plugins/factory")
+    rows = [{"id": "other@dark-factory", "version": "1.0", "enabled": True}, row]
+    if bug == "two records":
+        rows.append({**row, "scope": "project", "enabled": False})
+    print(json.dumps(rows))
+elif args[1] == "details":
+    print(" ".join(p.parent.name for p in Path(data["path"]).glob("skills/*/SKILL.md")))
+state.write_text(json.dumps(data))
+"""
+_FAKE_LAUNCHER = b"""#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"runner_sha256": "a" * 64, "python": {"python_version": "3.14.0", "isolated": True,
+      "no_site": True, "dont_write_bytecode": True}}) if "identity" in sys.argv else "usage: factory")
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the fake CLI starts by its shebang line")
+class FactoryPackageUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        patcher = mock.patch.object(smoke_module, "_fallback_launcher_env", return_value="not part of this test")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def upgrade(self, target, bug="", *, old_version="0.14.11", install_only=False):
+        cli = self.root / "cli"
+        cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
+        cli.chmod(0o755)
+        launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+        new = write_test_zip(self.root / "new.zip", target=target, member_overrides=launcher)
+        manifests = {package_factory.CODEX_PLUGIN}
+        if target == "claude-code":
+            manifests.add(package_factory.CLAUDE_PLUGIN)
+        manifest = json.dumps({"name": "factory", "version": old_version}).encode()
+        old = write_test_zip(
+            self.root / "old.zip", target=target,
+            member_overrides={**launcher, **dict.fromkeys(manifests, manifest)},
+            metadata_overrides={"version": old_version},
+            extra_members=[("plugins/factory/factory/removed_later.py", b"OLD = True\n")],
+            omit={f"plugins/factory/skills/{name}/SKILL.md" for name in ("issue-refine", "knowledge-update")}
+            | {"plugins/factory/factory/domain_knowledge.py"},
+        )
+        return smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli),
+                                  upgrade_from=None if install_only else old)
+
+    def test_update_replaces_the_old_release_for_both_targets(self):
+        for target in package_factory.TARGETS:
+            with self.subTest(target):
+                report = self.upgrade(target)
+                self.assertEqual(report["result"], "isolated-upgrade-passed")
+                install = report["install"]
+                before = install["upgrade"]["from"]
+                self.assertEqual((before["version"], before["enabled"]), ("0.14.11", True))
+                self.assertNotEqual(before["loaded_path"], install["loaded_path"])
+                self.assertTrue(install["upgrade"]["previous_copy_remains"])
+                if target == "claude-code":
+                    self.assertTrue(before["update_command_replaced_files"])
+                    self.assertIn("installedPath", before["update_command_output"])
+                self.assertEqual(install["skills"], sorted(package_factory.SKILLS))
+                self.assertEqual(install["fallback"], "not_exercised")
+                self.assertTrue(report["environment"]["system"])
+
+    def test_failed_updates_are_detected(self):
+        for target in package_factory.TARGETS:
+            bugs = [("not updated", "version"), ("old files stay", "inventory differs"), ("disabled", "is not enabled"),
+                    ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state"),
+                    ("enabled is null", "no enabled state"), ("two records", "2 Factory plugin records")]
+            if target == "claude-code":
+                bugs += [("other folder", "cannot be verified"), ("outside folder", "outside the temporary profile")]
+            for bug, message in bugs:
+                with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
+                    self.upgrade(target, bug)
+
+    def test_new_installation_needs_an_explicit_enabled_state(self):
+        for target in package_factory.TARGETS:
+            for bug in ("no enabled state", "enabled is text", "enabled is null"):
+                with self.subTest(target=target, bug=bug), self.assertRaisesRegex(
+                    smoke_module.SmokeError, "no enabled state in the CLI response"
+                ):
+                    self.upgrade(target, bug, install_only=True)
+            self.assertEqual(self.upgrade(target, install_only=True)["result"], "isolated-install-passed")
+
+    def test_previous_package_must_be_another_intact_release(self):
+        for target in package_factory.TARGETS:
+            report = self.upgrade(target, old_version=package_factory.VERSION)["install"]
+            self.assertTrue(report["upgrade"]["same_version"])
+            self.assertFalse(report["upgrade"]["loaded_path_changed"])
+            if target == "claude-code":
+                # The update command reports success without replacing the files.
+                self.assertFalse(report["upgrade"]["from"]["update_command_replaced_files"])
+        with self.assertRaisesRegex(smoke_module.SmokeError, "found 0"):
+            self.upgrade("codex", "not updated", old_version=package_factory.VERSION)
+        # One file differs, or none does: neither may pass as an update when nothing was replaced.
+        cli = self.root / "cli"
+        for target in package_factory.TARGETS:
+            for bug, note, message in (("not updated", b"x = 1\n", "bytes|inventory"), ("", None, "same plugin files")):
+                cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
+                launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+                changed = {"plugins/factory/factory/risk.py": note} if note else {}
+                new = write_test_zip(self.root / "one-new.zip", target=target, member_overrides=launcher)
+                old = write_test_zip(self.root / "one-old.zip", target=target,
+                                     member_overrides={**launcher, **changed, "README.md": b"older\n"})
+                # Keep the stand-in from reinstalling, as a CLI with a stale cache would.
+                if target == "claude-code":
+                    cli.write_text(cli.read_text().replace('data.pop("path")', "pass").replace(
+                        'shutil.rmtree(data["path"])', "pass"), encoding="utf-8")
+                with self.subTest(target=target, message=message), self.assertRaisesRegex(
+                    smoke_module.SmokeError, message
+                ):
+                    smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli), upgrade_from=old)
+        self.upgrade("codex")  # writes new.zip and old.zip again
+        with self.assertRaisesRegex(smoke_module.SmokeError, "build other than"):
+            smoke_module.smoke(self.root / "new.zip", target="codex", upgrade_from=self.root / "new.zip")
+        with self.assertRaisesRegex(smoke_module.SmokeError, "older release"):
+            self.upgrade("codex", old_version="9.9.9")
+        with self.assertRaisesRegex(smoke_module.SmokeError, "static-only"):
+            smoke_module.smoke(self.root / "new.zip", target="codex", static_only=True, upgrade_from=self.root / "old.zip")
+        old = write_test_zip(self.root / "bad.zip", metadata_overrides={"version": "0.14.11", "zip_sha256": "0" * 64})
+        with self.assertRaisesRegex(smoke_module.SmokeError, "SHA-256"):
+            smoke_module.inspect_previous_package(old, target="codex")
+
+
 class FactoryPackageSmokeTests(unittest.TestCase):
+    def test_file_modes_are_compared_only_where_they_exist(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = smoke_module.inspect_package(write_test_zip(Path(temporary) / "factory.zip"), target="codex")
+            plugin = smoke_module.extract_validated(package, Path(temporary) / "out") / "plugins/factory"
+            changed = plugin / "factory/risk.py"
+            changed.chmod(0o600)
+            if os.name == "posix":
+                with self.assertRaisesRegex(smoke_module.SmokeError, "mode differ"):
+                    smoke_module.verify_loaded_payload(package, plugin)
+            with mock.patch.object(smoke_module, "_checks_file_modes", return_value=False):
+                smoke_module.verify_loaded_payload(package, plugin)
+                changed.write_bytes(b"changed")
+                with self.assertRaisesRegex(smoke_module.SmokeError, "bytes"):
+                    smoke_module.verify_loaded_payload(package, plugin)
+
+    def test_listed_skills_match_whole_names(self):
+        names = sorted(smoke_module.SKILLS)
+        self.assertEqual(smoke_module._listed_skills("Skills: " + ", ".join(names)), names)
+        without_issue = ", ".join(name for name in names if name != "issue")
+        self.assertIn("issue-refine", without_issue)
+        self.assertNotIn("issue", smoke_module._listed_skills(without_issue))
+
     def test_reads_native_cli_install_and_enabled_shapes(self):
         codex_listing = {
             "installed": [{
@@ -302,6 +497,15 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke_module.SmokeError, "must include the English README language link"):
                 smoke_module.inspect_package(missing_reverse_link, target="codex")
 
+            for module in ("domain_knowledge", "issue_refine", "queue_dispatch"):
+                with self.subTest(module=module):
+                    missing_module = write_test_zip(
+                        Path(temporary) / f"missing-{module}.zip",
+                        omit={f"plugins/factory/factory/{module}.py"},
+                    )
+                    with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
+                        smoke_module.inspect_package(missing_module, target="codex")
+
             missing_guide = write_test_zip(
                 Path(temporary) / "missing-japanese-guide.zip",
                 japanese_navigation=True,
@@ -410,6 +614,19 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 stream.write(b"changed")
             with self.assertRaisesRegex(smoke_module.SmokeError, "SHA-256"):
                 smoke_module.inspect_package(modified, target="codex")
+
+
+class EnvironmentProbeTests(unittest.TestCase):
+    def test_git_from_the_current_directory_is_never_run(self):
+        # On Windows shutil.which returns such a match as a relative path. An
+        # absolute PATH entry for the same directory returns an absolute one.
+        here = Path.cwd()
+        for found in (".\\git.EXE", "./git", None, str(here / "git"), str(here / "tests" / ".." / "git.EXE")):
+            with self.subTest(found), mock.patch.object(smoke_module.shutil, "which", return_value=found), \
+                 mock.patch.object(smoke_module.subprocess, "run") as run:
+                self.assertIsNone(smoke_module._environment()["git"])
+                run.assert_not_called()
+        self.assertRegex(smoke_module._environment()["git"], r"^git version ")
 
 
 if __name__ == "__main__":

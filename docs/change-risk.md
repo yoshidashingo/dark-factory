@@ -16,10 +16,42 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 | --- | --- | --- |
 | `low` | 動作に影響しない文書だけの変更 | リスク専用の承認は不要。既存のstage gateは続く |
 | `medium` | 実行対象を含み、上限内の調査で未解決の欠落や高リスクの兆候が見つからない | 影響する全ファイルに対応付けた受け入れ確認が必要 |
-| `high` | 支払い、認証、DBに関する兆候、または型付き業務ルールなどを検出 | 影響範囲のcheck、`implement`の通常reviewを1件目に含む独立review合計2件のPASS、運用者のrollback承認がpreview前に必要 |
+| `high` | 支払い、認証、DBに関する兆候、型付き業務ルール、または検証を左右するファイル・CI設定・エージェント向け指示書の変更などを検出 | 影響範囲のcheck、`implement`の通常reviewを1件目に含む独立review合計2件のPASS、運用者のrollback承認がpreview前に必要 |
 | `unknown` | 調査上限を超えた、またはgraphや解析範囲の欠落が残る | `high`と同じreview・rollback承認が必要。欠落は承認で免除できず、解消するまでpreviewできない |
 
+高リスクの兆候は、識別子（`is_authenticated`、`jwt`、`permission`、`api_key`など）、SQL文（`DELETE FROM`、`drop table`、`cursor.execute(`など）、パスの語（`migrations/`など）、日本語の語（`権限`、`支払`など）で検出します。
+小文字の`select 列 from 表`は通常の英文と区別できないため、`select * from`以外は検出しません。
+語の一致による検出なので、別の名前で書かれた認証・支払い・DB処理は見落とす可能性があり、`medium`は安全を意味しません。
+`role`、`cookie`、`price`、`transaction`のように通常の変更にも多い語と、暗号化、動的な評価は対象外です。
+
+risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。変更パスだけで該当reportを見分けられる規則は、版を上げずに該当reportだけを無効にします。
+現在は`2`です。`1`の`medium`は旧規則で判定されているため無効とし、previewへ進めません。新しいrunで判定し直してください。
+verifyまで完了したrunも対象です。版`1`の`medium`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
+
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
+
+テストやcheckの結果を左右するファイルの変更は`verification_control_signal`として`high`に分類します。
+対象は、テスト用ディレクトリ（`tests/`、`__tests__/`、`spec/`、`fixtures/`など）配下のファイル、`test_*.py`や`*.test.ts`などのテストファイル、`conftest.py`、`pytest.ini`、`tox.ini`、`pyproject.toml`、`setup.cfg`、`package.json`、`Makefile`、`CMakeLists.txt`、Gradleの設定などのテスト実行・ビルド設定、およびrecipeのcheckの`argv`が名指しするファイル（`./check`や`--config=PATH`、`-cPATH`のような短いオプションに続けて書いた値、拡張子のないスクリプト、空白を含むパスの形を含む）、および`python3 -m mod`（`-Im mod`、`-mmod`を含む）が実行するモジュールのファイル（`mod.py`、`mod/__main__.py`、各パッケージの`__init__.py`）です。checkは`/workspace`からargvを実行するため、`python3`のようなコマンド語も同名のリポジトリパスとして扱います（その名前のパスを変更した場合にだけ効きます）。
+この分類より前に保存された`low`・`medium`のrisk reportが該当ファイルを含む場合は無効として扱い、previewへ進めません。
+実装者がテストを無効化して`verify`を通す経路を、独立review 2件と運用者のrollback承認なしでは通れないようにするためです。
+正当なテスト追加・修正でも同じ承認が必要です。
+
+CI設定の変更は`ci_configuration_signal`、エージェント向け指示書の変更は`agent_instruction_signal`として、どちらも`high`に分類します。
+Factoryの外で動く検査や、後で動くエージェントの行動を変えるためです。
+CI設定の対象は次のとおりです。大文字と小文字は区別せず、どの階層にあっても対象です。
+
+- ディレクトリ配下のすべて: `.azure-pipelines/`、`.buildkite/`、`.circleci/`、`.forgejo/`、`.gitea/`、`.gitlab/`、`.semaphore/`、`.teamcity/`、`.tekton/`、`.woodpecker/`、`.github/workflows/`、`.github/actions/`
+- `.yml`と`.yaml`: `.gitlab-ci`、`.travis`、`.appveyor`、`appveyor`、`.drone`、`.woodpecker`、`.cirrus`、`buildkite`、`buildkite/pipeline`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`
+- そのほか: `Jenkinsfile`、`.cirrus.star`、`cloudbuild.json`、`buildkite.json`、`buildkite/pipeline.json`
+- `.gitlab-ci`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`、`Jenkinsfile`は、`azure-pipelines-pr.yml`や`Jenkinsfile.release`のように`-`または`.`で続く名前も含みます。
+
+指示書の対象は、`AGENT.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、`QWEN.md`、`WARP.md`（`AGENTS.override.md`のような`.local`、`.override`付きを含む）と、`SKILL.md`、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.goosehints`、および`.agents/`、`.amazonq/`、`.augment/`、`.claude/`、`.clinerules/`、`.codex/`、`.continue/`、`.cursor/`、`.gemini/`、`.junie/`、`.kiro/`、`.opencode/`、`.roo/`、`.trae/`、`.windsurf/`の配下です。
+どちらもここに挙げた名前だけを検出します。ほかのCIサービスやツール、既定以外の場所に置いた設定は検出しないため、`low`や`medium`は安全を意味しません。
+`AGENTS.md`、`CLAUDE.md`、`.github/`、`.claude/`などは、この判定より前の編集検査が変更を拒否します。承認しても変更できません。
+指示書は文書ですが、回帰checkの対象パスに含めます。`regression_paths`に対応付けたcheckがないとpreviewへ進めません。
+この分類より前に保存された`low`・`medium`のrisk reportとreceiptが該当ファイルを含む場合は無効です。
+別の理由で`high`と判定済みのrunも、指示書を含む場合はその指示書に対応付けたcheckが新たに必要です。ない場合は新しいrunで判定し直してください。
+CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照される別の文書、`prompts/`や`agents/`、`commands/`配下の文書は名前だけでは判別できないため、対象外です。
 `unknown`は欠落を隠さずに停止する状態です。
 `status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。
 `stop_gate.next_action`にも次の手順を示します。
@@ -27,6 +59,8 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 ## 受け入れ確認と影響範囲
 
 `low`以外では、recipeの`category: "acceptance"` checkに`regression_paths`を指定します。
+`fixtures/expected.txt`のような検証用のテキストファイルも、文書としては除外せず回帰checkの対象パスに含めます。
+保存済みの`low`/`medium`レポートが、固定されたrecipeのcheckが名指しするファイルを変更している場合は、回帰checkを導出せず失敗させます（recipeを考慮せずに評価された古いレポートで高リスクの承認を回避させないため）。
 変更された実行対象と、影響する実行可能な依存ファイルをすべて覆います。
 静的なPythonだけのプロジェクトではbase側と候補側からたどった依存ファイルを対象にします。
 別言語のソースや動的importがある場合は、固定済み解析に含まれる文書以外のファイルすべてを対象にします。
@@ -62,6 +96,9 @@ previewは対応check IDを固定します。
 両方がrisk reportを確認してPASSした後、運用者が具体的なrollback手順を標準入力から渡して承認します。
 承認とrollback planがそろうまでcandidate branchの作成へ進みません。
 rollback承認は、運用者が明示的に許可した後にだけ実行してください。
+`approval approve`は人による操作の確認として、運用者自身の対話端末（`/dev/tty`）に一度限りのコードを表示し、その入力を求めます。
+端末がない実行（モデル駆動のクライアントからの実行など）は拒否します。
+これはローカルな手続き上の制御で、認証ではありません。擬似端末を意図的に操作するプロセスは回避できるため、エージェントにこのcommandを実行させないでください。
 
 ```sh
 cat /private/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \

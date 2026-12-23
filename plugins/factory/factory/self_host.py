@@ -70,11 +70,14 @@ _EXECUTION_MODULE_NAMES = (
     "clarification",
     "cli",
     "delivery",
+    "domain_knowledge",
+    "issue_refine",
     "evidence_learning",
     "events",
     "issue_intake",
     "knowledge",
     "preview",
+    "queue_dispatch",
     "risk",
     "retry_policy",
     "runtime_auth",
@@ -97,11 +100,14 @@ _RUNTIME_SOURCE_FILES = frozenset(
         "factory/clarification.py",
         "factory/cli.py",
         "factory/delivery.py",
+        "factory/domain_knowledge.py",
+        "factory/issue_refine.py",
         "factory/evidence_learning.py",
         "factory/events.py",
         "factory/issue_intake.py",
         "factory/knowledge.py",
         "factory/preview.py",
+        "factory/queue_dispatch.py",
         "factory/risk.py",
         "factory/retry_policy.py",
         "factory/runtime_auth.py",
@@ -121,6 +127,7 @@ _ORDINARY_PATHS = frozenset(
         "docs/delivery.md",
         "docs/evidence-learning.md",
         "docs/issue-intake.md",
+        "docs/software-factory-definition.md",
         "docs/operator-tools.md",
         "docs/packaging.md",
         "docs/release-versioning.md",
@@ -128,6 +135,7 @@ _ORDINARY_PATHS = frozenset(
         "docs/self-host-migration.md",
         "docs/self-hosting.md",
         "docs/source-tools.md",
+        "docs/domain-workflow.md",
         "docs/verification.md",
     }
 )
@@ -138,6 +146,7 @@ _VERIFICATION_PATHS = frozenset(
         "docs/clarification.md",
         "docs/issue-coverage.md",
         "docs/lean.md",
+        "docs/lean-and-dafny.md",
         "docs/local-ci-contract.md",
         "formal/OrderInvariant.lean",
         "formal/OrderModel.lean",
@@ -151,6 +160,7 @@ _VERIFICATION_PATHS = frozenset(
         "formal/self_host_policy_vectors.json",
         "tests/fixtures/factory_evaluation_cases.json",
         "tests/fixtures/factory_issue_template_cases.json",
+        "tests/fixtures/factory_review_quality_cases.json",
         "tests/fixtures/factory_skill_cases.json",
         "tests/test_acceptance_contract.py",
         "tests/test_agents.py",
@@ -164,10 +174,14 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_branch.py",
         "tests/test_cli.py",
         "tests/test_delivery.py",
+        "tests/test_domain_cli.py",
+        "tests/test_domain_knowledge.py",
+        "tests/test_issue_refine.py",
         "tests/test_end_to_end.py",
         "tests/test_events.py",
         "tests/test_evidence_learning.py",
         "tests/test_factory_eval.py",
+        "tests/test_factory_review_eval.py",
         "tests/test_factory_issue_template.py",
         "tests/test_local_ci_contract.py",
         "tests/test_factory_package_smoke.py",
@@ -180,6 +194,7 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_parallel_review_runs.py",
         "tests/test_package_factory.py",
         "tests/test_preview.py",
+        "tests/test_queue_dispatch.py",
         "tests/test_recipe_approval.py",
         "tests/test_risk_approval.py",
         "tests/test_recovery_cli.py",
@@ -419,6 +434,8 @@ def _hard_deny_reason(path: str) -> str | None:
     components = [_control_component_key(part) for part in path.split("/")]
     if any(_SHORT_NAME_ALIAS_RE.fullmatch(part) for part in components):
         return "windows_short_name_alias"
+    if len(components) >= 2 and components[0] == ".dark-factory" and (components[1] in {"graphs", "issues", "knowledge"} or components[1:] == ["domain", "knowledge.json"]):
+        return "generated_graph_metadata"
     if any(part == "__pycache__" for part in components) or components[-1].endswith((".pyc", ".pyo")):
         return "python_bytecode"
     for index, part in enumerate(components):

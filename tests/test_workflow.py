@@ -11,13 +11,14 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, workflow
+from factory import cli, issue_intake, knowledge, preview, workflow
 from factory import self_host
 from factory import runtime_profile
-from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, CodexAgents
+from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
 from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
@@ -26,6 +27,27 @@ from factory.workflow import Factory, WorkflowError
 
 _IMAGE_ID = "sha256:" + "a" * 64
 
+
+
+def _prior_block_resolution(data, verdict):
+    """Resolve a previous reviewer BLOCK the way a fixture reviewer would."""
+    obligation = data.get("prior_block_obligation") if isinstance(data, dict) else None
+    if not isinstance(obligation, dict):
+        return None
+    cleared = verdict == "PASS"
+    return {
+        "reason_code": obligation["reason_code"],
+        "disposition": "resolved" if cleared else "unresolved",
+        "evidence": "fixture prior BLOCK disposition",
+        "feedback": [
+            {
+                "id": identifier,
+                "disposition": "cleared" if cleared else "unresolved",
+                "evidence": "fixture feedback disposition",
+            }
+            for identifier in obligation["feedback_ids"]
+        ],
+    }
 
 def recipe(*, include_red_team=True):
     checks = [
@@ -177,6 +199,8 @@ class FixtureAgents:
                 }
                 if "repair_findings" in schema.get("properties", {}):
                     response["repair_findings"] = []
+                if "prior_block_resolution" in schema.get("properties", {}):
+                    response["prior_block_resolution"] = _prior_block_resolution(data, "BLOCK")
                 return (
                     response,
                     metadata,
@@ -189,6 +213,8 @@ class FixtureAgents:
             }
             if "repair_findings" in schema.get("properties", {}):
                 response["repair_findings"] = []
+            if "prior_block_resolution" in schema.get("properties", {}):
+                response["prior_block_resolution"] = _prior_block_resolution(data, "PASS")
             return (
                 response,
                 metadata,
@@ -266,6 +292,60 @@ class GraphReviewSequenceAgents(FixtureAgents):
             metadata["session_id"] = session_id
             self.calls[-1]["session_id"] = session_id
         return copy.deepcopy(queued), metadata
+
+
+class RequirementRepairAgents(FixtureAgents):
+    """Produce two synthetic requirements BLOCKs over one adopted issue."""
+
+    candidate_texts = (
+        "Synthetic requirement candidate wording, attempt one.",
+        "Revised synthetic requirement wording, attempt two.",
+    )
+    reviewer_texts = (
+        "RAW_REQUIREMENTS_REVIEW_ATTEMPT_ONE",
+        "RAW_REQUIREMENTS_REVIEW_ATTEMPT_TWO",
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.requirement_worker_calls = []
+        self.finding_requirement_id = "REQ-001"
+        self.finding_evidence_id = None
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "worker":
+            attempt = len(self.requirement_worker_calls)
+            self.requirement_worker_calls.append(copy.deepcopy(data))
+            response["requirements"][0]["text"] = self.candidate_texts[attempt]
+            return response, metadata
+        if stage == "requirements" and role == "reviewer":
+            catalog = data["prerequisites"].get("requirement_evidence")
+            if not isinstance(catalog, list) or not catalog:
+                raise AssertionError("requirements reviewer needs the host-issued evidence catalog")
+            evidence_id = next(
+                item["id"] for item in catalog if item.get("source") == "issue_body"
+            )
+            if self.finding_evidence_id is not None:
+                evidence_id = self.finding_evidence_id
+            attempt = len(self.requirement_worker_calls) - 1
+            review = {
+                "verdict": "BLOCK",
+                "evidence": [self.reviewer_texts[attempt]],
+                "reason_code": "requirement_mismatch",
+                "feedback_ids": ["REQ-001"],
+                "repair_findings": [
+                    {
+                        "requirement_id": self.finding_requirement_id,
+                        "evidence_id": evidence_id,
+                        "gap_kind": "missing_behavior",
+                    }
+                ],
+            }
+            if "prior_block_resolution" in schema.get("properties", {}):
+                review["prior_block_resolution"] = _prior_block_resolution(data, "BLOCK")
+            return review, metadata
+        return response, metadata
 
 
 class _DeadThread:
@@ -441,6 +521,40 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         return factory, agents, run_id
 
+    def test_unsupported_platform_stops_before_a_model_call(self):
+        run_id = self.factory.new_run()
+        self.factory.run_stage(run_id, "analyze")
+        calls = len(self.agent.calls)
+        with patch.object(workflow.knowledge, "os", SimpleNamespace(name="nt")):
+            with self.assertRaisesRegex(workflow.sources.UnsupportedPlatformError, "macOS or Linux"):
+                self.factory.run_stage(run_id, "graph")
+        with patch.object(workflow.runtime_auth, "supported", return_value=False):
+            for stage in ("preview", "verify"):
+                with self.assertRaises(workflow.sources.UnsupportedPlatformError):
+                    self.factory.run_stage(run_id, stage)
+        self.assertEqual(len(self.agent.calls), calls)
+        self.factory.run_stage(run_id, "graph")
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        calls = len(self.agent.calls)
+        stderr = io.StringIO()
+        with patch.object(workflow.knowledge, "os", SimpleNamespace(name="nt")), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["stage", "requirements", "--repo", str(self.repo_root), "--run", run_id, "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: self.factory)
+        self.assertEqual((code, json.loads(stderr.getvalue())["error"]), (1, "unsupported_platform"))
+        self.assertEqual(len(self.agent.calls), calls)
+        self.assertNotIn("issue_intake", self.factory.status(run_id))  # no decision was saved
+
+    def test_path_refusal_is_remembered_only_until_the_next_answer(self):
+        refused = {"status": "failed", "failure_class": "requirement_evidence_path_mismatch"}
+        for later, expected in (
+            ([], True), ([{"status": "failed", "failure_class": "unknown"}], True),
+            ([{"status": "failed", "failure_class": "model_timeout"}, {"status": "interrupted"}], True),
+            ([{"status": "blocked"}], False), ([{"status": "failed", "failure_class": "response_contract"}], False),
+        ):
+            state = {"stages": {"requirements": {"history": [refused, *later]}}}
+            self.assertIs(workflow._cited_unapproved_path_last_time(state), expected, later)
+
     def triage_bound_issue(self, factory, run_id):
         result = factory.triage_issue_intake(run_id)
         self.assertEqual(result["status"], "reviewed")
@@ -448,6 +562,678 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["review_verdict"], "PASS")
         self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
         return result
+
+    def _long_issue_operator_hold(self, agents=None):
+        tail = "Acceptance: keep the final checkout confirmation visible."
+        body = (
+            "SELECTED_HEAD_MARKER\n"
+            + "p" * (issue_intake.MAX_ISSUE_CHARS + 256)
+            + "\nUNSELECTED_MIDDLE_MARKER\n"
+            + "m" * 512
+            + tail
+        )
+        self.write_issue(body=body)
+        agents = agents or FixtureAgents()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        state = factory.store.load(run_id)
+        issue = state["issue"]
+        held = factory.triage_issue_intake(run_id, hold_truncated=True)
+        self.assertEqual(held["status"], "operator_hold")
+        release = issue_intake.IssueIntakeStore(self.repo.state_dir).release_hold(
+            run_id,
+            state["issue_sha256"],
+            held["decision_id"],
+            "fixture-operator",
+            "Review the selected tail and supplemental acceptance note.",
+        )
+        tail_start = body.rfind(tail)
+        comment_text = "Supplemental acceptance detail from the selected comment."
+        retrieved_at = "2026-12-14T12:00:00Z"
+        comment_fixture = self.root / "selected-comments.json"
+        comment_fixture.write_text(
+            json.dumps(
+                {
+                    "issue_url": issue["url"],
+                    "retrieved_at": retrieved_at,
+                    "comments": [
+                        {
+                            "id": 91,
+                            "issue_url": issue["url"],
+                            "html_url": issue["url"] + "#issuecomment-91",
+                            "created_at": retrieved_at,
+                            "updated_at": retrieved_at,
+                            "body": comment_text,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "agents": agents,
+            "body": body,
+            "tail": tail,
+            "tail_start": tail_start,
+            "comment_text": comment_text,
+            "comment_fixture": comment_fixture,
+            "comments_retrieved_at": retrieved_at,
+            "factory": factory,
+            "issue": issue,
+            "release_id": release["release_id"],
+            "run_id": run_id,
+        }
+
+    def _adopt_long_issue_with_selected_input(self, agents=None):
+        prepared = self._long_issue_operator_hold(agents)
+        state = prepared["factory"].store.load(prepared["run_id"])
+        comments = issue_intake.read_selected_comments(
+            self.repo,
+            prepared["issue"],
+            [91],
+            fixture=prepared["comment_fixture"],
+        )
+        decision = prepared["factory"].triage_issue_intake(
+            prepared["run_id"],
+            body_ranges=[(prepared["tail_start"], len(prepared["body"]))],
+            comments=comments,
+            redecision_after_release_id=prepared["release_id"],
+        )
+        self.assertEqual(decision["status"], "reviewed")
+        self.assertEqual(decision["decision"], "adopt")
+        self.assertEqual(decision["review_verdict"], "PASS")
+        self.assertNotEqual(decision["worker_session_id"], decision["reviewer_session_id"])
+        prepared["decision"] = decision
+        prepared["state"] = state
+        return prepared
+
+    def _replace_saved_intake_snapshot(self, prepared, *, mutation):
+        intake_store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+        decision = prepared["decision"]
+        with closing(sqlite3.connect(intake_store.path)) as db:
+            row = db.execute(
+                "SELECT payload FROM intake_snapshots WHERE run_id=? AND issue_sha256=? AND input_sha256=?",
+                (
+                    prepared["run_id"],
+                    decision["issue_sha256"],
+                    decision["input_sha256"],
+                ),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            payload = json.loads(row[0])
+            if mutation == "body_text":
+                payload["issue"]["body_segments"][-1]["text"] = "Substituted tail content."
+            elif mutation == "comment_id":
+                payload["issue"]["comments"]["comments"][0]["id"] = 92
+            elif mutation == "comment_text":
+                payload["issue"]["comments"]["comments"][0]["body"] = "Substituted comment content."
+            else:
+                raise AssertionError(f"Unknown snapshot mutation: {mutation}")
+            db.execute(
+                "UPDATE intake_snapshots SET payload=? WHERE run_id=? AND issue_sha256=? AND input_sha256=?",
+                (
+                    json.dumps(payload, sort_keys=True, separators=(",", ":")),
+                    prepared["run_id"],
+                    decision["issue_sha256"],
+                    decision["input_sha256"],
+                ),
+            )
+            db.commit()
+
+    def test_status_does_not_allow_work_on_a_damaged_saved_input(self):
+        for mutation in (None, "body_text", "comment_id", "comment_text", "decision_id", "provenance"):
+            with self.subTest(mutation=mutation):
+                prepared = self._adopt_long_issue_with_selected_input()
+                if mutation in {"decision_id", "provenance"}:
+                    self._replace_saved_decision_field(prepared, mutation)
+                elif mutation:
+                    self._replace_saved_intake_snapshot(prepared, mutation=mutation)
+                gate = prepared["factory"].status(prepared["run_id"])["issue_intake"]["gate"]
+                self.assertEqual(gate, {
+                    "allowed": mutation is None,
+                    "reason": "issue_input_snapshot_invalid" if mutation else "independently_reviewed_adopt"})
+                # The next stage uses the same check.
+                store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+                if mutation:
+                    with self.assertRaises(issue_intake.IssueIntakeError):
+                        store.decision_input_snapshot(prepared["run_id"], prepared["issue"])
+                else:
+                    self.assertIsNotNone(store.decision_input_snapshot(prepared["run_id"], prepared["issue"]))
+
+    def _replace_saved_decision_field(self, prepared, field):
+        with closing(sqlite3.connect(issue_intake.IssueIntakeStore(self.repo.state_dir).path)) as db:
+            seq, raw = db.execute("SELECT seq, payload FROM intake_decisions WHERE run_id=? ORDER BY seq DESC LIMIT 1",
+                                  (prepared["run_id"],)).fetchone()
+            payload = json.loads(raw)
+            if field == "decision_id":
+                payload["decision_id"] = "damaged"
+            else:
+                payload["provenance"]["issue_sha256"] = "0" * 64
+            db.execute("UPDATE intake_decisions SET payload=? WHERE seq=?", (
+                json.dumps(payload, sort_keys=True, separators=(",", ":")), seq))
+            db.commit()
+
+    def _requirements_ready(self, agents, *, scoped=False):
+        if scoped:
+            self.agent = agents
+            factory, _grant = self.scoped_factory()
+        else:
+            factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        return factory, run_id
+
+    def _safe_status(self, factory, run_id):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args: factory,
+            )
+        return json.loads(output.getvalue())["status"]
+
+    def test_retry_reviewer_sees_a_blocked_requirement_that_was_only_renumbered(self):
+        self._check_renumbered_requirement(scoped=False)
+
+    def test_scoped_retry_reviewer_sees_a_renumbered_requirement(self):
+        self._check_renumbered_requirement(scoped=True)
+
+    def _check_renumbered_requirement(self, *, scoped):
+        class SwappedAgents(FixtureAgents):
+            workers = 0
+            review_data = None
+
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage != "requirements":
+                    return response, metadata
+                if role == "worker":
+                    self.workers += 1
+                    first = dict(response["requirements"][0], id="REQ-001")
+                    second = dict(first, id="REQ-002")
+                    texts = ["synthetic blocked claim", "synthetic accepted claim"]
+                    if self.workers > 1:
+                        texts.reverse()
+                        response["summary"] = "Reordered requirements."
+                    first["text"], second["text"] = texts
+                    response["requirements"] = [first, second]
+                    return response, metadata
+                self.review_data = copy.deepcopy(data)
+                evidence_id = data["prerequisites"]["requirement_evidence"][0]["id"]
+                if self.workers == 1:
+                    return {
+                        "verdict": "BLOCK",
+                        "evidence": ["Requirement evidence was compared."],
+                        "reason_code": "requirement_mismatch",
+                        "feedback_ids": ["REQ-001"],
+                        "repair_findings": [
+                            {
+                                "requirement_id": "REQ-001",
+                                "evidence_id": evidence_id,
+                                "gap_kind": "unsupported_claim",
+                            }
+                        ],
+                    }, metadata
+                response["prior_block_resolution"] = _prior_block_resolution(data, "PASS")
+                return response, metadata
+
+        agents = SwappedAgents()
+        factory, run_id = self._requirements_ready(agents, scoped=scoped)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements")
+        self.assertNotIn("prior_block_findings", agents.review_data)
+        blocked = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+
+        findings = agents.review_data["prior_block_findings"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["attempt"], 1)
+        self.assertEqual(findings[0]["artifact_sha256"], blocked["artifact_sha256"])
+        self.assertEqual(findings[0]["requirement_id"], "REQ-001")
+        self.assertEqual(findings[0]["gap_kind"], "unsupported_claim")
+        # REQ-001 now names the accepted text; the blocked text moved to REQ-002.
+        self.assertEqual(findings[0]["unchanged_requirement_ids"], ["REQ-002"])
+        self.assertNotIn("synthetic blocked claim", json.dumps(findings))
+        status = json.dumps(self._safe_status(factory, run_id))
+        self.assertNotIn("synthetic blocked claim", status)
+        self.assertNotIn("unchanged_requirement_ids", status)
+
+        # An unreadable earlier attempt is reported as unknown, not as resolved.
+        state = factory.store.load(run_id)
+        artifact = {"requirements": [{"id": "REQ-002", "text": "synthetic blocked claim"}]}
+        with patch.object(factory.store, "requirement_evidence", side_effect=sqlite3.OperationalError("busy")):
+            unknown = factory._prior_requirement_findings(run_id, state, artifact)
+        self.assertEqual([item["unchanged_requirement_ids"] for item in unknown], [None])
+
+    def test_other_requirements_block_keeps_its_own_guidance(self):
+        class ContextAgents(FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if (stage, role) == ("requirements", "reviewer"):
+                    response = {
+                        "verdict": "BLOCK",
+                        "evidence": ["Supplied context was reviewed."],
+                        "reason_code": "insufficient_context",
+                        "feedback_ids": ["REQ-001"],
+                        "repair_findings": [],
+                    }
+                return response, metadata
+
+        factory, run_id = self._requirements_ready(ContextAgents())
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements")
+        gate = self._safe_status(factory, run_id)["stop_gate"]
+        self.assertEqual(gate["reason"], "review_blocked")
+        self.assertIn("failed check IDs", gate["next_action"])
+        self.assertNotIn("candidate requirements are not verified", gate["next_action"])
+
+    def test_status_reports_an_expired_lease_without_changing_the_run(self):
+        observed = {}
+        test = self
+
+        class RunningAgents(FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                if (stage, role) == ("requirements", "worker"):
+                    before = factory.store.load(run_id)
+                    observed["live"] = test._safe_status(factory, run_id)["stop_gate"]
+                    with patch(
+                        "factory.workflow.time.time",
+                        return_value=before["stages"]["requirements"]["active_lease"][
+                            "expires_at_ms"
+                        ] / 1_000 + 1,
+                    ):
+                        observed["expired"] = test._safe_status(factory, run_id)["stop_gate"]
+                    observed["unchanged"] = factory.store.load(run_id) == before
+                return super().respond(stage, role, instructions, data, schema)
+
+        factory, run_id = self._requirements_ready(RunningAgents())
+        factory.run_stage(run_id, "requirements")
+        self.assertEqual(observed["live"]["reason"], "stage_running")
+        self.assertEqual(observed["expired"]["reason"], "stage_lease_expired")
+        self.assertIn("process has stopped", observed["expired"]["next_action"])
+        self.assertTrue(observed["unchanged"])
+
+    def test_direct_requirements_and_later_reviews_share_released_selected_issue_input(self):
+        prepared = self._long_issue_operator_hold()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                [
+                    "stage",
+                    "requirements",
+                    "--repo",
+                    str(self.repo_root),
+                    "--run",
+                    prepared["run_id"],
+                    "--issue-body-range",
+                    f"{prepared['tail_start']}:{len(prepared['body'])}",
+                    "--issue-comment-id",
+                    "91",
+                    "--issue-comments-fixture",
+                    str(prepared["comment_fixture"]),
+                    "--issue-redecision-after-release",
+                    prepared["release_id"],
+                    "--allow-model-data",
+                ],
+                factory_factory=lambda _repo, _agents, _recipe: prepared["factory"],
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue())["result"]["stage"], "requirements")
+
+        for stage in ("spec", "implement"):
+            prepared["factory"].run_stage(prepared["run_id"], stage)
+
+        decision = issue_intake.IssueIntakeStore(self.repo.state_dir).latest_decision(
+            prepared["run_id"], prepared["factory"].store.load(prepared["run_id"])["issue_sha256"]
+        )
+        self.assertEqual(decision["decision"], "adopt")
+        self.assertEqual(decision["status"], "reviewed")
+        self.assertEqual(decision["review_verdict"], "PASS")
+        self.assertEqual(decision["release_id"], prepared["release_id"])
+        selected_snapshot = issue_intake.IssueIntakeStore(
+            self.repo.state_dir
+        ).decision_input_snapshot(prepared["run_id"], prepared["issue"])
+        self.assertEqual(selected_snapshot["comment_ids"], [91])
+        self.assertEqual(
+            selected_snapshot["comments"][0]["body"], prepared["comment_text"]
+        )
+
+        expected_ranges = [
+            {"start": 0, "end": issue_intake.MAX_ISSUE_CHARS},
+            {"start": prepared["tail_start"], "end": len(prepared["body"])},
+        ]
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage=stage):
+                worker = next(
+                    call
+                    for call in prepared["agents"].calls
+                    if call["stage"] == stage and call["role"] == "worker"
+                )
+                reviewer = next(
+                    call
+                    for call in prepared["agents"].calls
+                    if call["stage"] == stage and call["role"] == "reviewer"
+                )
+                worker_issue = worker["data"]["issue"]
+                reviewer_issue = reviewer["data"]["prerequisites"]["issue"]
+                self.assertEqual(worker_issue, reviewer_issue)
+                self.assertEqual(len(worker_issue["selected_comments"]), 1)
+                self.assertEqual(worker_issue["body_included_ranges"], expected_ranges)
+                self.assertEqual(
+                    [item["text"] for item in worker_issue["body_segments"]],
+                    [prepared["body"][: issue_intake.MAX_ISSUE_CHARS], prepared["tail"]],
+                )
+                self.assertEqual(worker_issue["selected_comments"][0]["body"], prepared["comment_text"])
+                self.assertEqual(worker_issue["comment_ids"], [91])
+                self.assertEqual(
+                    worker_issue["comments_retrieved_at"], prepared["comments_retrieved_at"]
+                )
+                self.assertEqual(
+                    worker_issue["body_sha256"],
+                    hashlib.sha256(prepared["body"].encode("utf-8")).hexdigest(),
+                )
+                self.assertEqual(
+                    worker_issue["comments_sha256"],
+                    selected_snapshot["comments_sha256"],
+                )
+                self.assertEqual(worker_issue["intake_input_sha256"], decision["input_sha256"])
+                self.assertIn("untrusted task data", worker_issue["trust_note"])
+                self.assertIn("untrusted data", worker_issue["comments_trust_note"])
+                model_data = json.dumps(
+                    {"worker": worker["data"], "reviewer": reviewer["data"]},
+                    ensure_ascii=False,
+                )
+                self.assertNotIn("UNSELECTED_MIDDLE_MARKER", model_data)
+                self.assertNotEqual(worker["session_id"], reviewer["session_id"])
+
+    def test_requirements_repair_evidence_uses_adopted_issue_and_attempt_bound_cli(self):
+        agents = RequirementRepairAgents()
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        decision = self.triage_bound_issue(factory, run_id)
+        self.assertEqual(decision["decision"], "adopt")
+
+        events = []
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements", event_sink=events.append)
+
+        first_worker = next(
+            call for call in agents.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        first_reviewer = next(
+            call for call in agents.calls
+            if call["stage"] == "requirements" and call["role"] == "reviewer"
+        )
+        self.assertIn("repair_findings", first_reviewer["schema"]["required"])
+        finding_schema = first_reviewer["schema"]["properties"]["repair_findings"]["items"]
+        self.assertEqual(
+            set(finding_schema["properties"]),
+            {"requirement_id", "evidence_id", "gap_kind"},
+        )
+        self.assertNotEqual(first_worker["session_id"], first_reviewer["session_id"])
+        self.assertEqual(
+            first_reviewer["data"]["prerequisites"]["issue"]["intake_input_sha256"],
+            decision["input_sha256"],
+        )
+        self.assertEqual(
+            first_worker["data"]["issue"],
+            first_reviewer["data"]["prerequisites"]["issue"],
+        )
+        catalog = first_reviewer["data"]["prerequisites"]["requirement_evidence"]
+        issue_evidence_id = next(
+            item["id"] for item in catalog if item["source"] == "issue_body"
+        )
+
+        first_history = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        repair_context = factory.store.requirement_repair_context(run_id, first_history)
+        self.assertTrue(repair_context["available"])
+        self.assertEqual(
+            repair_context["input_sha256"],
+            factory._approved_issue_binding(run_id, factory.store.load(run_id))["input_sha256"],
+        )
+        self.assertEqual(
+            repair_context["evidence_ids"], sorted(item["id"] for item in catalog)
+        )
+        self.assertEqual(
+            repair_context["findings"],
+            [
+                {
+                    "requirement_id": "REQ-001",
+                    "evidence_id": issue_evidence_id,
+                    "gap_kind": "missing_behavior",
+                }
+            ],
+        )
+        first_evidence = factory.store.requirement_evidence(run_id, 1)
+        self.assertEqual(first_evidence[0]["requirement_id"], "REQ-001")
+        self.assertEqual(first_evidence[0]["text"], RequirementRepairAgents.candidate_texts[0])
+
+        status_stdout, status_stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(status_stdout), contextlib.redirect_stderr(status_stderr):
+            status_code = cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args: factory,
+            )
+        self.assertEqual(status_code, 0, status_stderr.getvalue())
+        status_json = status_stdout.getvalue()
+        self.assertIn('"status": "blocked"', status_json)
+        self.assertNotIn(RequirementRepairAgents.candidate_texts[0], status_json)
+        self.assertNotIn(RequirementRepairAgents.reviewer_texts[0], status_json)
+
+        evidence_stdout, evidence_stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(evidence_stdout), contextlib.redirect_stderr(evidence_stderr):
+            evidence_code = cli.main(
+                [
+                    "requirement-evidence",
+                    "--repo",
+                    str(self.repo_root),
+                    "--run",
+                    run_id,
+                    "--attempt",
+                    "1",
+                ],
+                factory_factory=lambda *_args: factory,
+            )
+        self.assertEqual(evidence_code, 0, evidence_stderr.getvalue())
+        self.assertIn(RequirementRepairAgents.candidate_texts[0], evidence_stdout.getvalue())
+        self.assertNotIn(RequirementRepairAgents.candidate_texts[1], evidence_stdout.getvalue())
+        self.assertNotIn(RequirementRepairAgents.reviewer_texts[0], evidence_stdout.getvalue())
+
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(
+                run_id,
+                "requirements",
+                retry_reason="review_feedback_applied",
+                event_sink=events.append,
+            )
+        second_worker = agents.requirement_worker_calls[1]
+        retry_feedback = second_worker["prior_attempt_feedback"]
+        self.assertEqual(
+            retry_feedback["requirement_repair"],
+            {
+                key: repair_context[key]
+                for key in (
+                    "attempt",
+                    "input_sha256",
+                    "artifact_sha256",
+                    "review_sha256",
+                    "findings",
+                    "evidence_ids",
+                )
+            },
+        )
+        retry_json = json.dumps(retry_feedback)
+        self.assertNotIn(RequirementRepairAgents.candidate_texts[0], retry_json)
+        self.assertNotIn(RequirementRepairAgents.reviewer_texts[0], retry_json)
+        second_evidence = factory.store.requirement_evidence(run_id, 2)
+        self.assertEqual(second_evidence[0]["text"], RequirementRepairAgents.candidate_texts[1])
+        self.assertNotEqual(first_evidence, second_evidence)
+        self.assertTrue(
+            all(set(event) == {"time", "run_id", "stage", "attempt", "state"} for event in events)
+        )
+        for private_text in (*RequirementRepairAgents.candidate_texts, *RequirementRepairAgents.reviewer_texts):
+            self.assertNotIn(private_text, json.dumps(events))
+
+    def test_unknown_requirement_or_evidence_anchor_keeps_independent_block_and_discards_findings(self):
+        for bad_anchor in ("requirement", "evidence"):
+            with self.subTest(bad_anchor=bad_anchor):
+                agents = RequirementRepairAgents()
+                if bad_anchor == "requirement":
+                    agents.finding_requirement_id = "REQ-999"
+                else:
+                    agents.finding_evidence_id = "evc-" + "0" * 32
+                factory = Factory(self.repo, agents, recipe())
+                run_id = factory.new_run()
+                factory.run_stage(run_id, "analyze")
+                factory.run_stage(run_id, "graph")
+                factory.bind_issue(run_id, "example/project#7", self.fixture)
+                decision = self.triage_bound_issue(factory, run_id)
+                self.assertEqual(decision["decision"], "adopt")
+
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    factory.run_stage(run_id, "requirements")
+
+                saved = factory.store.load(run_id)
+                review = saved["reviews"]["requirements"]
+                entry = saved["stages"]["requirements"]["history"][0]
+                self.assertEqual(review["verdict"], "BLOCK")
+                self.assertEqual(review["reviewer_verdict"], "BLOCK")
+                self.assertEqual(review["stop_source"], "reviewer_only")
+                self.assertEqual(review["feedback_ids"], ["REQ-001"])
+                self.assertEqual(entry["requirement_repair"]["findings"], [])
+                context = factory.store.requirement_repair_context(run_id, entry)
+                self.assertTrue(context["available"])
+                self.assertEqual(context["findings"], [])
+
+    def test_requirements_fail_closed_when_saved_selected_snapshot_is_missing_or_substituted(self):
+        for mutation in ("missing", "body_text", "comment_id", "comment_text"):
+            with self.subTest(mutation=mutation):
+                prepared = self._adopt_long_issue_with_selected_input()
+                intake_store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+                decision = prepared["decision"]
+                if mutation == "missing":
+                    with closing(sqlite3.connect(intake_store.path)) as db:
+                        db.execute(
+                            "DELETE FROM intake_snapshots WHERE run_id=? AND issue_sha256=? AND input_sha256=?",
+                            (
+                                prepared["run_id"],
+                                decision["issue_sha256"],
+                                decision["input_sha256"],
+                            ),
+                        )
+                        db.commit()
+                else:
+                    self._replace_saved_intake_snapshot(prepared, mutation=mutation)
+
+                calls_before = len(prepared["agents"].calls)
+                with self.assertRaises((WorkflowError, StateError)):
+                    prepared["factory"].run_stage(prepared["run_id"], "requirements")
+                self.assertFalse(
+                    any(
+                        call["stage"] == "requirements" and call["role"] == "worker"
+                        for call in prepared["agents"].calls[calls_before:]
+                    )
+                )
+
+    def test_issue_binding_current_check_rejects_changed_context_with_same_identity(self):
+        prepared = self._adopt_long_issue_with_selected_input()
+        factory = prepared["factory"]
+        expected = factory._approved_issue_binding(
+            prepared["run_id"], prepared["state"]
+        )
+        changed = copy.deepcopy(expected)
+        changed["issue_context"]["selected_comments"][0]["body"] = (
+            "Different synthetic selected comment."
+        )
+        with patch.object(factory, "_approved_issue_binding", return_value=changed):
+            with self.assertRaisesRegex(
+                WorkflowError, "Issue intake decision changed before independent review"
+            ):
+                factory._assert_issue_binding_current(
+                    prepared["run_id"],
+                    prepared["state"],
+                    expected,
+                    phase="independent review",
+                )
+
+    def test_direct_issue_stage_reviews_require_run_issue_and_adopt_before_agent_calls(self):
+        factory = Factory(self.repo, self.agent, recipe())
+        run_id = factory.new_run()
+        state = factory.store.load(run_id)
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage=stage, missing="issue"):
+                with self.assertRaisesRegex(WorkflowError, "issue must be bound"):
+                    factory._review_once(stage, {}, state, run_id)
+        self.assertEqual(self.agent.calls, [])
+
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        state = factory.store.load(run_id)
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage=stage, missing="adopt"):
+                with self.assertRaisesRegex(WorkflowError, "Implementation is gated"):
+                    factory._review_once(stage, {}, state, run_id)
+            with self.subTest(stage=stage, missing="run_id"):
+                with self.assertRaisesRegex(WorkflowError, "run identity is required"):
+                    factory._review_once(stage, {}, state)
+        with self.assertRaisesRegex(WorkflowError, "run identity is required"):
+            factory._spec(state)
+        self.assertEqual(self.agent.calls, [])
+
+    def test_requirements_fail_closed_if_selected_snapshot_changes_during_attempt(self):
+        class SwapSnapshotAgents(FixtureAgents):
+            def __init__(inner_self, mutation_phase):
+                super().__init__()
+                inner_self.mutation_phase = mutation_phase
+                inner_self.prepared = None
+
+            def respond(inner_self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == inner_self.mutation_phase:
+                    self._replace_saved_intake_snapshot(
+                        inner_self.prepared, mutation="body_text"
+                    )
+                return response, metadata
+
+        for mutation_phase in ("worker", "reviewer"):
+            with self.subTest(mutation_phase=mutation_phase):
+                agents = SwapSnapshotAgents(mutation_phase)
+                prepared = self._adopt_long_issue_with_selected_input(agents)
+                agents.prepared = prepared
+                calls_before = len(agents.calls)
+                with self.assertRaises((WorkflowError, StateError)):
+                    prepared["factory"].run_stage(prepared["run_id"], "requirements")
+                attempt_calls = agents.calls[calls_before:]
+                self.assertTrue(
+                    any(
+                        call["stage"] == "requirements" and call["role"] == "worker"
+                        for call in attempt_calls
+                    )
+                )
+                reviewer_called = any(
+                    call["stage"] == "requirements" and call["role"] == "reviewer"
+                    for call in attempt_calls
+                )
+                self.assertEqual(reviewer_called, mutation_phase == "reviewer")
+                status = prepared["factory"].store.load(prepared["run_id"])
+                self.assertNotEqual(status["stages"]["requirements"]["status"], "passed")
+                self.assertNotEqual(
+                    status["stages"]["requirements"]["history"][-1]["status"],
+                    "passed",
+                )
 
     def run_through_implementation(self, run_id):
         self.run_before_issue(run_id)
@@ -494,6 +1280,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         factory.run_stage(run_id, "requirements")
         history = factory.store.load(run_id)["stages"]["requirements"]["history"]
         self.assertEqual([entry["status"] for entry in history], ["failed", "passed"])
@@ -574,6 +1361,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
 
         original_run_stage = factory.store.run_stage
         store_calls = []
@@ -625,6 +1413,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         events = []
 
         with self.assertRaises(StateError):
@@ -697,6 +1486,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
         competitor_store = state_module.Store(factory.store.state_dir)
         lock_path = factory.store.run_dir(run_id) / "stage.lock"
         events = []
@@ -1202,6 +1992,38 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in worker_context], ["README.md"])
         self.assertEqual(worker_context[0]["content"], "A checkout page fixture for the workflow.\n")
 
+    def test_path_mismatch_note_keeps_the_feedback_of_an_earlier_block(self):
+        self.agent.block_once.add("requirements")
+        run_id = self.factory.new_run()
+        self.factory.run_stage(run_id, "analyze")
+        self.factory.run_stage(run_id, "graph")
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        with self.assertRaises((StateError, WorkflowError)):
+            self.factory.run_stage(run_id, "requirements")
+        respond, feedback = self.agent.respond, []
+
+        def cite_another_path(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "requirements" and role == "worker":
+                feedback.append(data["prior_attempt_feedback"])
+                if len(feedback) == 1:
+                    response["requirements"][0]["evidence_paths"] = ["docs/not-supplied.md"]
+                response["requirements"][0]["text"] = "Change the visible checkout page heading."
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=cite_another_path):
+            with self.assertRaisesRegex((StateError, WorkflowError), "evidence"):
+                self.factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+            self.factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+        after_block, after_mismatch = feedback
+        request = [c for c in self.agent.calls if c["stage"] == "requirements" and c["role"] == "worker"][-1]
+        self.assertIn("means that an earlier attempt was refused", request["instructions"])
+        self.assertTrue(after_block)
+        self.assertNotIn("failure_class", after_block)
+        self.assertEqual(after_mismatch["failure_class"], "requirement_evidence_path_mismatch")
+        self.assertGreater(len(after_mismatch), 1, after_mismatch)
+
     def test_scoped_requirements_support_approved_new_file_evidence(self):
         factory, _grant = self.scoped_factory(
             paths=("README.md", "docs/self-hosting.md")
@@ -1210,6 +2032,7 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
         factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
 
         original_respond = self.agent.respond
 
@@ -1327,6 +2150,25 @@ class WorkflowTests(unittest.TestCase):
             served = factory.serve(run_id)
             self.assertTrue(served["active_while_command_ran"])
 
+            FakeDeployment.instances = []
+            thread = SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None)
+            with patch.object(FakeDeployment, "start_proxy", lambda item, _port: setattr(item, "_proxy_thread", thread) or "http://127.0.0.1:1/"):
+                with patch("factory.preview.exit_if_terminated", side_effect=SystemExit(143)), self.assertRaises(SystemExit):
+                    factory.serve(run_id)
+            self.assertTrue(FakeDeployment.instances[0].proxy_stopped)
+
+            leftover = {"container": "dark-factory-preview-left", "status": "failed"}
+
+            def fail_cleanup(deployment, *_args):
+                deployment.cleanup_status = {"status": "failed"}
+                error = preview.PreviewError("preview container cleanup could not be confirmed")
+                error.preview_leftover = leftover
+                raise error
+
+            with patch.object(FakeDeployment, "__exit__", fail_cleanup):
+                served = factory.serve(run_id)
+            self.assertEqual((served["status"], served["preview_leftover"]), ("cleanup_failed", leftover))
+
     def test_scoped_issue_and_stale_grant_fail_before_binding_or_cached_pass(self):
         factory, grant = self.scoped_factory()
         run_id = factory.new_run()
@@ -1369,6 +2211,231 @@ class WorkflowTests(unittest.TestCase):
                     factory.run_stage(run_id, "implement")
                 create_branch.assert_not_called()
         self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["status"], "failed")
+
+    def test_issue_asset_requires_matching_origin_and_approved_stages(self):
+        run_id = self.factory.new_run()
+        with self.assertRaises((WorkflowError, StateError)):
+            self.factory.materialize_issue(run_id)
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        self.factory.run_stage(run_id, "requirements")
+        with self.assertRaises(WorkflowError):
+            self.factory.materialize_issue(run_id)
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        self.factory.require_operator_approval(run_id, "requirements")
+        with self.assertRaises(WorkflowError):
+            self.factory.materialize_issue(run_id)
+        self.factory.approve_stage(run_id, "requirements")
+        relative = self.factory.materialize_issue(run_id)
+        self.assertEqual(relative, ".dark-factory/issues/issue-7.json")
+        asset = json.loads((self.repo_root / relative).read_text())
+        self.assertEqual(asset["through"], "requirements")
+        self.assertEqual(asset["requirements"][0]["id"], "REQ-001")
+        self.assertNotIn("Change the checkout page heading.", json.dumps(asset))
+        self.assertNotIn("Update the checkout heading", json.dumps(asset))
+        self.assertEqual(self.factory.materialize_issue(run_id), relative)
+        self.factory.run_stage(run_id, "spec")
+        self.factory.run_stage(run_id, "implement")
+        self.factory.materialize_issue(run_id)
+        upgraded = json.loads((self.repo_root / relative).read_text())
+        self.assertEqual(upgraded["through"], "implement")
+        self.assertEqual(upgraded["implementation_paths"], ["index.html"])
+        self.assertEqual(upgraded["criteria"][0]["check_ids"], ["review-heading"])
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.factory.materialize_issue(run_id, "requirements")
+        staged = self.git_text("diff", "--cached", "--name-only").splitlines()
+        self.assertIn(relative, staged)
+        self.assertNotIn("index.html", staged)
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            for stage in ("preview", "verify", "report"):
+                self.factory.run_stage(run_id, stage)
+        self.factory.materialize_issue(run_id)
+        complete = json.loads((self.repo_root / relative).read_text())
+        self.assertEqual(complete["through"], "report")
+        self.assertEqual(complete["report_status"], "passed")
+        verified = self.factory.store.get_artifact(run_id, "verify")
+        self.assertEqual(complete["verification_provenance"], {
+            k: verified[k] for k in ("commit", "snapshot_digest", "recipe_digest")
+        })
+        invalid = copy.deepcopy(complete)
+        invalid["verification_provenance"]["commit"] = "invalid"
+        with self.assertRaises(WorkflowError):
+            workflow._validate_issue_asset(invalid)
+        legacy = copy.deepcopy(complete)
+        del legacy["verification_provenance"]
+        self.assertEqual(workflow._validate_issue_asset(legacy), complete["revision"])
+        self.assertTrue(all(check["passed"] for check in complete["verification"]))
+        self.assertNotIn("Checkout review", json.dumps(complete))
+        self.assertNotIn("http://", json.dumps(complete))
+        self.assertNotIn("content", complete)
+        self.assertEqual(self.factory.materialize_issue(run_id), relative)
+
+    def test_new_revision_preserves_completed_issue_until_replacement_is_ready(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+
+        def start_run():
+            run = self.factory.new_run()
+            self.run_before_issue(run)
+            with patch("factory.workflow.sources.read_issue", return_value=issue):
+                self.factory.bind_issue(run, "example/project#7")
+            self.triage_bound_issue(self.factory, run)
+            return run
+
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            first = start_run()
+            old_factory = self.factory
+            for stage in STAGES[2:]:
+                self.factory.run_stage(first, stage)
+            original = asset.read_bytes()
+            first_revision = json.loads(original)["revision"]
+            self.git("commit", "-m", "Save approved factory assets")
+            self.repo = Repository(self.repo_root)
+            self.factory = Factory(self.repo, self.agent, recipe())
+            second = start_run()
+            self.assertNotEqual(self.repo.revision, first_revision)
+            for stage in STAGES[2:-1]:
+                self.factory.run_stage(second, stage)
+                self.assertEqual(asset.read_bytes(), original)
+            self.factory.run_stage(second, "report")
+        replacement = json.loads(asset.read_text())
+        self.assertEqual(replacement["through"], "report")
+        self.assertEqual(replacement["revision"], self.repo.revision)
+        self.assertNotEqual(asset.read_bytes(), original)
+        published = asset.read_bytes()
+        old_factory.materialize_issue(first, "requirements", automatic=True)
+        self.assertEqual(asset.read_bytes(), published)
+        with self.assertRaises(knowledge.GraphPublicationError):
+            old_factory.materialize_issue(first, "requirements")
+        self.assertEqual(asset.read_bytes(), published)
+        self.assertIn(".dark-factory/issues/issue-7.json",
+                      self.git_text("diff", "--cached", "--name-only").splitlines())
+
+    def test_fresh_run_at_the_same_revision_can_advance_the_issue_checkpoint(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+
+        def start_run():
+            run = self.factory.new_run()
+            self.run_before_issue(run)
+            with patch("factory.workflow.sources.read_issue", return_value=issue):
+                self.factory.bind_issue(run, "example/project#7")
+            self.triage_bound_issue(self.factory, run)
+            self.factory.run_stage(run, "requirements")
+            return run
+
+        first = start_run()
+        original = json.loads(asset.read_text())
+        respond = self.agent.respond
+
+        def fresh_session(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "requirements" and role == "worker":
+                response["summary"] = "Equivalent requirements from a fresh session."
+            return response, metadata
+
+        with patch.object(self.agent, "respond", side_effect=fresh_session):
+            second = start_run()
+            self.factory.run_stage(second, "spec")
+        advanced = json.loads(asset.read_text())
+        self.assertEqual((advanced["through"], advanced["revision"]), ("spec", original["revision"]))
+        self.assertNotEqual(advanced["stage_sha256"]["requirements"], original["stage_sha256"]["requirements"])
+        with self.assertRaises(knowledge.GraphPublicationError):
+            self.factory.materialize_issue(first, "requirements")
+        # The older run keeps working, but never replaces the newer checkpoint.
+        published = asset.read_bytes()
+        self.factory.run_stage(first, "spec")
+        self.factory.run_stage(first, "implement")
+        self.assertEqual(asset.read_bytes(), published)
+        for stage in ("spec", "implement"):
+            with self.assertRaises(knowledge.GraphPublicationError):
+                self.factory.materialize_issue(first, stage)
+        self.assertEqual(asset.read_bytes(), published)
+        # The order is unknown when no local run produced the saved requirements,
+        # or when an attempt of an older version has no start time.
+        history = [{"status": "passed", "artifact_sha256": "a" * 64}]
+        legacy = {"stages": {"requirements": {"history": history}}}
+        self.assertIsNone(self.factory.store.requirements_started_at(legacy, "a" * 64))
+        history.append({"status": "passed", "artifact_sha256": "a" * 64, "started_at_ms": 5})
+        self.assertEqual(self.factory.store.requirements_started_at(legacy, "a" * 64), 5)
+        with patch.object(self.factory.store, "find_requirements_started_at", return_value=None):
+            with self.assertRaises(knowledge.GraphPublicationError):
+                self.factory.materialize_issue(first, "implement")
+        self.assertEqual(asset.read_bytes(), published)
+        # A different digest for a later stage of the same chain is still refused.
+        changed = copy.deepcopy(advanced)
+        changed["stage_sha256"]["spec"] = "0" * 64
+        self.assertFalse(workflow._issue_asset_can_replace(advanced, changed))
+
+    def test_issue_checkpoint_waits_for_implementation_risk_approval(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        with patch("factory.workflow.sources.read_issue", return_value=issue):
+            self.factory.bind_issue(run_id, "example/project#7")
+        self.triage_bound_issue(self.factory, run_id)
+        for stage in ("requirements", "spec"):
+            self.factory.run_stage(run_id, stage)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        with patch.object(self.factory.store, "risk_approval_status", return_value="pending"):
+            self.factory.run_stage(run_id, "implement")
+            self.assertEqual(json.loads(asset.read_text())["through"], "spec")
+            with self.assertRaises(WorkflowError):
+                self.factory.materialize_issue(run_id, "implement")
+        self.factory.require_operator_approval(run_id, "implement")
+        self.factory.approve_stage(run_id, "implement")
+        self.assertEqual(json.loads(asset.read_text())["through"], "implement")
+
+    def test_github_issue_asset_is_published_on_report(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        with patch("factory.workflow.sources.read_issue", return_value=issue):
+            self.factory.bind_issue(run_id, "example/project#7")
+        self.triage_bound_issue(self.factory, run_id)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            for stage in STAGES[2:]:
+                self.factory.run_stage(run_id, stage)
+                self.assertEqual(json.loads(asset.read_text())["through"], stage)
+        self.assertEqual(json.loads(asset.read_text())["through"], "report")
+        original = asset.read_bytes()
+        self.factory.run_stage(run_id, "requirements")
+        self.assertEqual(asset.read_bytes(), original)
+        get_artifact = self.factory.store.get_artifact
+
+        def rerun_artifact(run, stage):
+            artifact = get_artifact(run, stage)
+            if stage == "requirements":
+                artifact["summary"] = "A different summary for the same structured requirements."
+            return artifact
+
+        with patch.object(self.factory.store, "get_artifact", side_effect=rerun_artifact):
+            self.factory.materialize_issue(run_id, automatic=True)
+        self.assertEqual(asset.read_bytes(), original)
+
+    def test_github_issue_asset_is_published_after_report_approval(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        with patch("factory.workflow.sources.read_issue", return_value=issue):
+            self.factory.bind_issue(run_id, "example/project#7")
+        self.triage_bound_issue(self.factory, run_id)
+        self.factory.require_operator_approval(run_id, "report")
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            for stage in STAGES[2:]:
+                self.factory.run_stage(run_id, stage)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        self.assertEqual(json.loads(asset.read_text())["through"], "verify")
+        self.factory.approve_stage(run_id, "report")
+        self.assertEqual(json.loads(asset.read_text())["through"], "report")
+        self.assertIn(".dark-factory/issues/issue-7.json", self.git_text("diff", "--cached", "--name-only").splitlines())
 
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
@@ -1555,6 +2622,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "analyze")
             factory.run_stage(run_id, "graph")
             factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
             with self.assertRaisesRegex(StateError, "blocked by review"):
                 factory.run_stage(run_id, "requirements")
             with self.assertRaisesRegex(StateError, "Stage requirements failed"):
@@ -1585,8 +2653,24 @@ class WorkflowTests(unittest.TestCase):
                 ],
                 "review_sha256": factory.store.load(run_id)["stages"]["requirements"]["history"][0]["review_sha256"],
         }
+        first_history = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        repair_context = factory.store.requirement_repair_context(run_id, first_history)
+        self.assertTrue(repair_context["available"])
+        expected_feedback["requirement_repair"] = {
+            key: repair_context[key]
+            for key in (
+                "attempt",
+                "input_sha256",
+                "artifact_sha256",
+                "review_sha256",
+                "findings",
+                "evidence_ids",
+            )
+        }
         self.assertEqual(worker_calls[1]["data"]["prior_attempt_feedback"], expected_feedback)
         self.assertEqual(agent.feedback_payloads, [expected_feedback, expected_feedback])
+        retry_json = json.dumps(agent.feedback_payloads)
+        self.assertNotIn("Change the checkout page heading.", retry_json)
         state = factory.store.load(run_id)
         self.assertEqual(state["stages"]["requirements"]["attempts"], 3)
         self.assertEqual(
@@ -2146,6 +3230,83 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(
                     state["reviews"]["graph"]["graph_recheck"]["reviewer_session_sha256"],
                     hashlib.sha256(calls[-1]["session_id"].encode("utf-8")).hexdigest(),
+                )
+
+    def test_graph_recheck_with_rejected_prior_block_resolution_excludes_its_session(self):
+        resolved = {
+            "reason_code": "other",
+            "disposition": "resolved",
+            "evidence": "The current artifact resolves the earlier graph concern.",
+            "feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision now matches the approved analysis.",
+                }
+            ],
+        }
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["A registered graph concern requires an independent check."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+            "prior_block_resolution": resolved,
+        }
+        cleared = {
+            "verdict": "PASS",
+            "evidence": ["The fresh reviewer verifies the graph revision."],
+            "reason_code": "none",
+            "feedback_ids": [],
+            "rechecked_feedback": [
+                {
+                    "id": "graph_revision",
+                    "disposition": "cleared",
+                    "evidence": "The graph revision matches the approved analysis.",
+                }
+            ],
+        }
+        unresolved_prior = copy.deepcopy(cleared)
+        unresolved_prior["prior_block_resolution"] = {
+            **resolved,
+            "disposition": "unresolved",
+            "feedback": [{**resolved["feedback"][0], "disposition": "unresolved"}],
+        }
+        wire_error = AgentWireResponseContractError(
+            "Codex response was not valid JSON",
+            session_sha256=hashlib.sha256(b"synthetic-wire-recheck").hexdigest(),
+        )
+        cases = (
+            ("rejected_resolution", (unresolved_prior, "synthetic-rejected-recheck"),
+             hashlib.sha256(b"synthetic-rejected-recheck").hexdigest()),
+            ("wire_failure", wire_error, wire_error.session_sha256),
+        )
+        obligation = {"reason_code": "other", "feedback_ids": ["graph_revision"]}
+        for name, failing_recheck, failed_hash in cases:
+            with self.subTest(case=name):
+                factory, agents, run_id = self._synthetic_graph_run(
+                    [(initial, "synthetic-initial-retry"), failing_recheck]
+                )
+                # A graph retry carries the earlier BLOCK as an obligation, so its
+                # recheck uses the wrapped prior-block schema.
+                with patch(
+                    "factory.workflow._prior_block_obligation",
+                    return_value=copy.deepcopy(obligation),
+                ), self.assertRaises(StateError):
+                    factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                calls = [
+                    call for call in agents.calls
+                    if call["stage"] == "graph" and call["role"] == "reviewer"
+                ]
+                self.assertEqual(len(calls), 2)
+                self.assertIn(
+                    "prior_block_resolution", calls[-1]["schema"]["properties"]
+                )
+                pending = state["stages"]["graph"]["history"][-1]["graph_recheck_pending"]
+                self.assertIn(failed_hash, pending["excluded_session_sha256"])
+                self.assertIn(
+                    hashlib.sha256(b"synthetic-initial-retry").hexdigest(),
+                    pending["excluded_session_sha256"],
                 )
 
     def test_real_codex_adapter_wire_failures_persist_hashes_and_reject_reuse(self):

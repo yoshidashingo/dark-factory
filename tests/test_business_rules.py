@@ -384,6 +384,21 @@ class BusinessRuleTests(unittest.TestCase):
         self.assertEqual(invalidate_status, 0)
         self.assertEqual(json.loads(output.getvalue())["status"], "invalidated")
 
+    def test_invalidation_retry_publishes_the_catalog_again(self):
+        binding = self.binding()
+        values = {"binding_id": binding["id"], "revision": self.revision,
+                  "reviewer": "machine-operator", "reason": "Superseded."}
+        with patch.object(knowledge, "materialize_knowledge", side_effect=knowledge.KnowledgeError("conflict")):
+            with self.assertRaises(knowledge.KnowledgeError):
+                business_rules.invalidate(self.repo, **values)
+        catalog = self.root / knowledge._catalog_path("payments.refunds")
+        self.assertIsNone(json.loads(catalog.read_text())["machine_rules"][0]["invalidated_at"])
+        saved = business_rules._read_bindings(self.repo)
+        result = business_rules.invalidate(self.repo, **{**values, "reason": "Another reason."})
+        self.assertEqual(result, {"id": binding["id"], "status": "invalidated", "revision": self.revision})
+        self.assertEqual(json.loads(catalog.read_text())["machine_rules"][0]["invalidated_at"], self.revision)
+        self.assertEqual(business_rules._read_bindings(self.repo), saved)
+
     @staticmethod
     def binding_values():
         return {
@@ -682,6 +697,25 @@ class BusinessRuleTests(unittest.TestCase):
             )
             self.assertTrue(seeded["accepted_match"])
             self.assertFalse(seeded["state_match"])
+
+
+    def test_machine_catalog_excludes_private_fields_and_tracks_invalidation(self):
+        result = self.binding(legacy_text="PRIVATE_LEGACY_SENTINEL")
+        path = knowledge._catalog_path("payments.refunds")
+        catalog = json.loads(self.git("show", ":" + path))
+        binding = catalog["machine_rules"][0]
+        self.assertEqual(binding["id"], result["id"])
+        self.assertEqual(binding["issue_number"], 12)
+        self.assertEqual(binding["check_id"], "refund-observer")
+        self.assertEqual(binding["dependency_paths"], ["business.py", "check.py"])
+        for secret in ("PRIVATE_LEGACY_SENTINEL", "machine-operator", "fact-reviewer", "rule-reviewer",
+                       "https://github.com", "recipe_sha256"):
+            self.assertNotIn(secret, json.dumps(catalog))
+        business_rules.invalidate(self.repo, binding_id=result["id"], revision=self.revision,
+                                  reviewer="PRIVATE_REVIEWER", reason="PRIVATE_REASON")
+        catalog = json.loads(self.git("show", ":" + path))
+        self.assertEqual(catalog["machine_rules"][0]["invalidated_at"], self.revision)
+        self.assertNotIn("PRIVATE_", json.dumps(catalog))
 
 
 if __name__ == "__main__":

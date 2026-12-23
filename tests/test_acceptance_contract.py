@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from factory import self_host, sources
+from factory import issue_intake
 from factory.agents import AgentError
 from factory.preview import PreviewError, normalize_recipe
 from factory.state import STAGES
@@ -187,6 +188,32 @@ class _CapturingAgents:
         raise AssertionError(f"Unexpected model call: {stage} {role}")
 
 
+class _ApprovedIssueIntakeAgents:
+    """Separate synthetic worker and reviewer for the stage-entry trust gate."""
+
+    def respond(self, stage, role, _instructions, _data, _schema):
+        if stage != "issue_triage":
+            raise AssertionError(f"Unexpected intake call: {stage} {role}")
+        if role == "worker":
+            response = {
+                "decision": "adopt",
+                "rationale": "The synthetic fixture issue is in scope.",
+                "reasons": ["synthetic fixture evidence"],
+                "dependencies": [],
+                "estimate_minutes": 10,
+                "reconsideration": "Revisit if the fixture changes.",
+            }
+            return response, {"session_id": "acceptance-contract-intake-worker"}
+        if role == "reviewer":
+            response = {
+                "verdict": "PASS",
+                "decision": "adopt",
+                "rationale": "The independent synthetic review supports adoption.",
+            }
+            return response, {"session_id": "acceptance-contract-intake-reviewer"}
+        raise AssertionError(f"Unexpected intake role: {role}")
+
+
 class AcceptanceContractWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -245,6 +272,7 @@ class AcceptanceContractWorkflowTests(unittest.TestCase):
         return {
             "revision": self.repo.revision,
             "issue": self.issue,
+            "issue_sha256": issue_intake.canonical_sha256(self.issue),
             "stages": stages,
             "reviews": {},
             "evidence": [],
@@ -253,17 +281,23 @@ class AcceptanceContractWorkflowTests(unittest.TestCase):
     def run_model_consumers(self, *, include_contract=True, agents=None):
         agent = agents or _CapturingAgents()
         factory = Factory(self.repo, agent, recipe(contract=include_contract))
-        # This unit test exercises the public contract projection independently
-        # of the issue-intake gate, which has dedicated end-to-end coverage.
-        factory._require_issue_adopted = lambda _run_id, _state: {}
-        factory._issue_intake_context = lambda _run_id, _issue: None
+        # Bind a real synthetic run and independently reviewed ADOPT so every
+        # private stage helper exercises the current issue-input trust gate.
+        intake_factory = Factory(self.repo, _ApprovedIssueIntakeAgents())
+        run_id = intake_factory.new_run()
+        intake_factory.store.bind_issue(run_id, self.issue)
+        decision = intake_factory.triage_issue_intake(run_id)
+        self.assertEqual(
+            (decision["decision"], decision["status"], decision["review_verdict"]),
+            ("adopt", "reviewed", "PASS"),
+        )
         state = self.make_state()
-        spec = factory._spec(state)
+        spec = factory._spec(state, run_id=run_id)
         state["stages"]["spec"]["artifact"] = spec
-        factory._review("spec", spec, state)
-        implementation = factory._implement(state, "acceptance-contract-test")
+        factory._review("spec", spec, state, run_id)
+        implementation = factory._implement(state, run_id)
         state["stages"]["implement"]["artifact"] = implementation
-        factory._review("implement", implementation, state)
+        factory._review("implement", implementation, state, run_id)
         return factory, state, agent
 
     def test_all_four_model_consumers_receive_only_fresh_public_contract_projection(self):
@@ -329,8 +363,16 @@ class AcceptanceContractWorkflowTests(unittest.TestCase):
     def test_candidate_response_cannot_replace_operator_contract(self):
         agents = _CapturingAgents(add_candidate_contract=True)
         factory = Factory(self.repo, agents, recipe())
+        intake_factory = Factory(self.repo, _ApprovedIssueIntakeAgents())
+        run_id = intake_factory.new_run()
+        intake_factory.store.bind_issue(run_id, self.issue)
+        decision = intake_factory.triage_issue_intake(run_id)
+        self.assertEqual(
+            (decision["decision"], decision["status"], decision["review_verdict"]),
+            ("adopt", "reviewed", "PASS"),
+        )
         with self.assertRaises(AgentError):
-            factory._spec(self.make_state())
+            factory._spec(self.make_state(), run_id=run_id)
         self.assertEqual(factory.recipe["checks"][0]["acceptance_contract"], _PUBLIC_CONTRACT)
 
 

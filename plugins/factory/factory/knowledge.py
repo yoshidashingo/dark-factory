@@ -15,9 +15,11 @@ import os
 import re
 import stat
 import sys
+import threading
+import time
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import sources
 from .sources import Repository, SourceError
@@ -1269,11 +1271,12 @@ def add_fact(
     directory = _private_knowledge_dir(repo)
     file_path = directory / "facts.json"
     records = _read_records(file_path, "facts")
-    if any(item.get("id") == fact["id"] for item in records):
-        return next(item for item in records if item.get("id") == fact["id"])
-    records.append(fact)
-    _write_records(file_path, "facts", records)
-    return fact
+    existing = next((item for item in records if item.get("id") == fact["id"]), None)
+    if existing is None:
+        records.append(fact)
+        _write_records(file_path, "facts", records)
+    materialize_knowledge(repo, system=system)
+    return existing if existing is not None else fact
 
 
 def add_rule(
@@ -1302,11 +1305,12 @@ def add_rule(
                 validated_revision=fact["validated_revision"], invalidated_at=None, invalidation_reason=None)
     file_path = directory / "rules.json"
     records = _read_records(file_path, "rules")
-    if any(item.get("id") == rule["id"] for item in records):
-        return next(item for item in records if item.get("id") == rule["id"])
-    records.append(rule)
-    _write_records(file_path, "rules", records)
-    return rule
+    existing = next((item for item in records if item.get("id") == rule["id"]), None)
+    if existing is None:
+        records.append(rule)
+        _write_records(file_path, "rules", records)
+    materialize_knowledge(repo, system=system)
+    return existing if existing is not None else rule
 
 
 def list_knowledge(repo: Repository, *, system: str, revision: str) -> dict[str, Any]:
@@ -1389,12 +1393,184 @@ def invalidate_knowledge(
         records = _read_records(file_path, key)
         for item in records:
             if item.get("id") == record_id and item.get("system") == system:
+                if item["invalidated_at"] is not None:
+                    materialize_knowledge(repo, system=system)
+                    return item
                 item["invalidated_at"] = pinned
                 item["invalidation_reason"] = reason.strip()
                 item["invalidated_by"] = reviewer
                 _write_records(file_path, key, records)
+                materialize_knowledge(repo, system=system)
                 return item
     raise KnowledgeError("knowledge record was not found in the requested system scope")
+
+
+def _catalog_path(system: str) -> str:
+    if not isinstance(system, str) or not _SYSTEM_RE.fullmatch(system):
+        raise KnowledgeError("system scope is invalid")
+    return ".dark-factory/knowledge/system-" + hashlib.sha256(system.encode("ascii")).hexdigest() + ".json"
+
+
+def _catalog_source(value: Any) -> bool:
+    return (
+        isinstance(value, dict) and set(value) == {"path", "blob", "start_line", "end_line", "sha256"}
+        and isinstance(value["path"], str) and sources._safe_relative_path(value["path"])
+        and not sources._is_sensitive_path(value["path"])
+        and not any(sources._windows_component_violations(p) for p in value["path"].split("/"))
+        and isinstance(value["blob"], str) and bool(_OID_RE.fullmatch(value["blob"]))
+        and isinstance(value["sha256"], str) and bool(_SHA_RE.fullmatch(value["sha256"]))
+        and type(value["start_line"]) is int and type(value["end_line"]) is int
+        and 1 <= value["start_line"] <= value["end_line"] <= sources.MAX_BLOB_BYTES
+        and value["end_line"] - value["start_line"] <= 4_000
+    )
+
+
+def _validate_catalog(value: dict[str, Any]) -> str:
+    from . import business_rules
+
+    def oid(v: Any) -> bool:
+        return isinstance(v, str) and bool(_OID_RE.fullmatch(v))
+
+    def ident(v: Any, prefix: str) -> bool:
+        return isinstance(v, str) and bool(re.fullmatch(re.escape(prefix) + r":[0-9a-f]{64}", v))
+
+    def invalidation(v: Any) -> bool:
+        return v is None or oid(v)
+
+    def require(condition: bool) -> None:
+        if not condition:
+            raise KnowledgeError("catalog schema or references are invalid")
+
+    require(isinstance(value, dict) and set(value) == {
+        "schema_version", "system_sha256", "revision", "facts", "rules", "machine_rules"
+    })
+    require(type(value["schema_version"]) is int and value["schema_version"] == 1 and oid(value["revision"]))
+    require(isinstance(value["system_sha256"], str) and bool(_SHA_RE.fullmatch(value["system_sha256"])))
+    for key in ("facts", "rules", "machine_rules"):
+        require(isinstance(value[key], list) and len(value[key]) <= MAX_KNOWLEDGE_RECORDS)
+        require(all(isinstance(item, dict) for item in value[key]))
+        ids = [item.get("id") for item in value[key]]
+        require(all(isinstance(i, str) for i in ids) and ids == sorted(set(ids)))
+    facts = {}
+    for f in value["facts"]:
+        require(set(f) == {"id", "revision", "source", "invalidated_at"})
+        require(ident(f["id"], "fact") and oid(f["revision"]) and _catalog_source(f["source"])
+                and invalidation(f["invalidated_at"]))
+        facts[f["id"]] = f
+    rules = {}
+    for r in value["rules"]:
+        require(set(r) == {"id", "fact_id", "revision", "invalidated_at"})
+        require(ident(r["id"], "rule") and isinstance(r["fact_id"], str) and r["fact_id"] in facts
+                and r["revision"] == facts[r["fact_id"]]["revision"] and invalidation(r["invalidated_at"]))
+        rules[r["id"]] = r
+    for m in value["machine_rules"]:
+        require(set(m) == {"id", "rule_id", "fact_id", "revision", "source", "dependency_paths",
+                           "predicate", "check_id", "issue_number", "generation", "invalidated_at"})
+        require(ident(m["id"], "machine-rule") and isinstance(m["rule_id"], str)
+                and m["rule_id"] in rules and isinstance(m["fact_id"], str) and m["fact_id"] in facts)
+        fact = facts[m["fact_id"]]
+        require(rules[m["rule_id"]]["fact_id"] == m["fact_id"] and m["revision"] == fact["revision"]
+                and m["source"] == fact["source"] and invalidation(m["invalidated_at"]))
+        try:
+            require(business_rules._paths(m["dependency_paths"], "dependency_paths") == m["dependency_paths"])
+            require(business_rules._predicate(m["predicate"]) == m["predicate"])
+        except (ValueError, UnicodeError) as exc:
+            raise KnowledgeError("catalog machine rule is invalid") from exc
+        require(isinstance(m["check_id"], str) and bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", m["check_id"]))
+                and type(m["issue_number"]) is int and 1 <= m["issue_number"] <= 2_147_483_647
+                and type(m["generation"]) is int and m["generation"] >= 1)
+    return value["revision"]
+
+
+def _catalog_can_replace(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    if old["system_sha256"] != new["system_sha256"]:
+        return False
+    for key in ("facts", "rules", "machine_rules"):
+        current = {item["id"]: item for item in new[key]}
+        for item in old[key]:
+            replacement = current.get(item["id"])
+            if replacement is None:
+                return False
+            a, b = dict(item), dict(replacement)
+            before, after = a.pop("invalidated_at"), b.pop("invalidated_at")
+            if a != b or (before is not None and before != after):
+                return False
+    return True
+
+
+def _merge_catalog_baseline(old: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Retain published history as metadata only. Never populate the approval store."""
+    if old["system_sha256"] != candidate["system_sha256"]:
+        raise KnowledgeError("catalog belongs to another system")
+    merged = dict(candidate)
+    for key in ("facts", "rules", "machine_rules"):
+        records = {item["id"]: dict(item) for item in old[key]}
+        for item in candidate[key]:
+            prior = records.get(item["id"])
+            if prior is not None:
+                a, b = dict(prior), dict(item)
+                before, after = a.pop("invalidated_at"), b.pop("invalidated_at")
+                if a != b or (before is not None and after is not None and before != after):
+                    raise KnowledgeError("catalog contains conflicting history")
+                if before is not None:
+                    continue
+            records[item["id"]] = dict(item)
+        merged[key] = sorted(records.values(), key=lambda item: item["id"])
+    _validate_catalog(merged)
+    return merged
+
+
+def materialize_knowledge(repo: Repository, *, system: str) -> str:
+    """Stage a projection of local approvals. Git catalogs never confer approval."""
+    relative = _catalog_path(system)
+    from . import business_rules
+
+    def ancestor(revision: str) -> bool:
+        _revision(repo, revision)
+        return sources.git_run(repo.root, "merge-base", "--is-ancestor", revision, repo.revision,
+                               check=False).returncode == 0
+
+    def included(origin: str, invalidated_at: str | None) -> bool:
+        if not ancestor(origin):
+            return False
+        if invalidated_at is not None and not ancestor(invalidated_at):
+            raise KnowledgeError("knowledge invalidation belongs to another branch")
+        return True
+
+    directory = _private_knowledge_dir(repo)
+    facts, rules, machines = [], [], []
+    for f in _read_records(directory / "facts.json", "facts"):
+        if f["system"] == system and included(f["revision"], f["invalidated_at"]):
+            facts.append({"id": f["id"], "revision": f["revision"], "invalidated_at": f["invalidated_at"],
+                          "source": {"path": f["path"], "blob": f["blob"], "start_line": f["start_line"],
+                                     "end_line": f["end_line"], "sha256": f["evidence_sha256"]}})
+    for r in _read_records(directory / "rules.json", "rules"):
+        if r["system"] == system and included(r["origin_revision"], r["invalidated_at"]):
+            rules.append({"id": r["id"], "fact_id": r["fact_id"], "revision": r["origin_revision"],
+                          "invalidated_at": r["invalidated_at"]})
+    for m in business_rules._read_bindings(repo):
+        if m["system"] == system and included(m["revision"], m["invalidated_at"]):
+            machines.append({"id": m["id"], "rule_id": m["rule_id"], "fact_id": m["fact_id"],
+                             "revision": m["revision"], "source": dict(m["origin"]),
+                             "dependency_paths": list(m["dependency_paths"]), "predicate": dict(m["predicate"]),
+                             "check_id": m["acceptance"]["check_id"], "issue_number": m["scope"]["issue_number"],
+                             "generation": m["generation"], "invalidated_at": m["invalidated_at"]})
+    system_sha256 = hashlib.sha256(system.encode("ascii")).hexdigest()
+    candidate = {"schema_version": 1, "system_sha256": system_sha256, "revision": repo.revision,
+                 "facts": sorted(facts, key=lambda i: i["id"]), "rules": sorted(rules, key=lambda i: i["id"]),
+                 "machine_rules": sorted(machines, key=lambda i: i["id"])}
+    _validate_catalog(candidate)
+    if not facts and not rules and not machines:
+        raise KnowledgeError("no approved local knowledge to publish")
+
+    def validate_existing(value: dict[str, Any]) -> str:
+        revision = _validate_catalog(value)
+        if value["system_sha256"] != system_sha256:
+            raise KnowledgeError("catalog belongs to another system")
+        return revision
+
+    return publish_asset(repo.root, relative, candidate, validate_existing=validate_existing,
+                         can_replace=_catalog_can_replace, merge_baseline=_merge_catalog_baseline)
 
 
 def _emit(value: Any) -> None:
@@ -1425,6 +1601,8 @@ def build_parser() -> argparse.ArgumentParser:
     instructions = sub.add_parser("instructions", help="pin explicitly selected instruction files as data")
     instructions.add_argument("--repo", required=True); instructions.add_argument("--revision", required=True)
     instructions.add_argument("--select", action="append", required=True); instructions.add_argument("--affected", action="append", required=True)
+    materialize = sub.add_parser("materialize", help="stage the informational catalog of approved local knowledge")
+    materialize.add_argument("--repo", required=True); materialize.add_argument("--system", required=True)
     facts = sub.add_parser("facts", help="record or list reviewed system-scoped facts")
     facts_commands = facts.add_subparsers(dest="facts_command", required=True)
     add_fact_parser = facts_commands.add_parser("add")
@@ -1494,6 +1672,8 @@ def main(argv: list[str] | None = None) -> int:
             result = impact_analysis(graph, args.path, max_depth=args.depth)
         elif args.command == "instructions":
             result = instruction_artifact(repo, args.revision, args.select, args.affected)
+        elif args.command == "materialize":
+            result = {"path": materialize_knowledge(repo, system=args.system)}
         elif args.command == "facts" and args.facts_command == "add":
             result = add_fact(repo, system=args.system, revision=args.revision, path=args.path,
                               start_line=args.start, end_line=args.end, text=args.text,
@@ -1552,8 +1732,766 @@ def main(argv: list[str] | None = None) -> int:
         _emit(result)
         return 0
     except (KnowledgeError, SourceError, OSError, ValueError) as exc:
-        _emit({"error": "knowledge_operation_failed", "reason": type(exc).__name__})
+        result = {"error": "knowledge_operation_failed", "reason": type(exc).__name__}
+        if isinstance(exc, KnowledgeError):
+            result["message"] = str(exc)
+        _emit(result)
         return 1
+
+
+_RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
+_OBJECT_ID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+_EDGE_ID_RE = re.compile(r"edge:[0-9a-f]{24}\Z")
+
+
+def _valid_graph_export_path(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or len(value) > 4_096
+        or not sources._safe_relative_path(value)
+        or any(ord(char) < 32 for char in value)
+    ):
+        return False
+    return all(not sources._windows_component_violations(part) for part in value.split("/"))
+
+
+def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
+    """Validate and project a reviewed graph to stable metadata-only JSON."""
+    if not isinstance(value, dict) or not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError("Factory returned invalid graph export data")
+
+    graph_schema_version = value.get("schema_version")
+    if graph_schema_version is None and "schema_version" not in value:
+        graph_schema_version = 1
+        expected_keys = {"revision", "nodes", "edges", "summary", "producer"}
+    elif type(graph_schema_version) is int and graph_schema_version == 1:
+        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
+    elif type(graph_schema_version) is int and graph_schema_version in {
+        2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+    }:
+        expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
+        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+            expected_keys.add("symbol_graph")
+    else:
+        raise ValueError("Factory returned an unsupported graph schema")
+    if (
+        set(value) != expected_keys
+        or value.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
+    ):
+        raise ValueError("Factory returned an invalid reviewed graph artifact")
+
+    revision = value.get("revision")
+    summary = value.get("summary")
+    nodes = value.get("nodes")
+    edges = value.get("edges")
+    if not isinstance(revision, str) or not _OBJECT_ID_RE.fullmatch(revision):
+        raise ValueError("Factory returned an invalid graph revision")
+    expected_summary_keys = {"node_count", "edge_count", "omitted_edges"}
+    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+        expected_summary_keys.add("python_omissions")
+    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        expected_summary_keys.add("python_symbols")
+    if (
+        not isinstance(summary, dict)
+        or set(summary) != expected_summary_keys
+        or not isinstance(nodes, list)
+        or not isinstance(edges, list)
+        or len(nodes) > sources.MAX_SOURCE_FILES
+        or len(edges) > sources.MAX_GRAPH_EDGES
+    ):
+        raise ValueError("Factory returned invalid graph counts or collections")
+    safe_summary: dict[str, Any] = {}
+    for key in ("node_count", "edge_count", "omitted_edges"):
+        count = summary.get(key)
+        if type(count) is not int or not 0 <= count <= 2_147_483_647:
+            raise ValueError("Factory returned invalid graph counts")
+        safe_summary[key] = count
+    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+        omissions = summary.get("python_omissions")
+        if (
+            not isinstance(omissions, dict)
+            or set(omissions) != {"total", "counts", "details", "details_truncated"}
+            or type(omissions.get("total")) is not int
+            or not 0 <= omissions["total"] <= 2_147_483_647
+            or not isinstance(omissions.get("counts"), dict)
+            or not isinstance(omissions.get("details"), list)
+            or len(omissions["details"]) > sources.MAX_PYTHON_OMISSION_DETAILS
+            or type(omissions.get("details_truncated")) is not int
+            or omissions["details_truncated"] != max(0, omissions["total"] - len(omissions["details"]))
+        ):
+            raise ValueError("Factory returned invalid Python graph omissions")
+        omission_counts: dict[str, int] = {}
+        for reason, count in omissions["counts"].items():
+            if (
+                not isinstance(reason, str)
+                or not re.fullmatch(r"python_[a-z_]{1,63}", reason)
+                or type(count) is not int
+                or not 0 <= count <= 2_147_483_647
+            ):
+                raise ValueError("Factory returned invalid Python graph omission counts")
+            omission_counts[reason] = count
+        if sum(omission_counts.values()) != omissions["total"]:
+            raise ValueError("Factory Python graph omission counts do not reconcile")
+        omission_details = []
+        for item in omissions["details"]:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"path", "reason"}
+                or not _valid_graph_export_path(item.get("path"))
+                or item.get("reason") not in omission_counts
+            ):
+                raise ValueError("Factory returned invalid Python graph omission detail")
+            omission_details.append({"path": item["path"], "reason": item["reason"]})
+        safe_summary["python_omissions"] = {
+            "total": omissions["total"],
+            "counts": dict(sorted(omission_counts.items())),
+            "details": omission_details,
+            "details_truncated": omissions["details_truncated"],
+        }
+    safe_symbol_graph = None
+    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        try:
+            safe_symbol_graph = validate_symbol_graph(value.get("symbol_graph"), revision)
+        except KnowledgeError as exc:
+            raise ValueError("Factory returned an invalid Python symbol graph") from exc
+        raw_symbol_summary = summary.get("python_symbols")
+        symbol_summary = safe_symbol_graph["summary"]
+        expected_symbol_summary = {
+            key: symbol_summary[key]
+            for key in ("node_count", "edge_count", "definition_count", "reference_count")
+        }
+        if (
+            not isinstance(raw_symbol_summary, dict)
+            or set(raw_symbol_summary) != set(expected_symbol_summary) | {"omissions"}
+            or any(raw_symbol_summary.get(key) != item for key, item in expected_symbol_summary.items())
+            or raw_symbol_summary.get("omissions") != safe_symbol_graph["omissions"]
+        ):
+            raise ValueError("Factory Python symbol graph summary does not reconcile")
+        safe_summary["python_symbols"] = {
+            **expected_symbol_summary,
+            "omissions": safe_symbol_graph["omissions"],
+        }
+    if safe_summary["node_count"] != len(nodes) or safe_summary["edge_count"] != len(edges):
+        raise ValueError("Factory graph counts do not match the graph collections")
+
+    node_ids: set[str] = set()
+    node_paths: set[str] = set()
+    safe_nodes: list[dict[str, Any]] = []
+    required_node_keys = {"id", "kind", "path", "revision", "blob", "size", "excerpt"}
+    for node in nodes:
+        if not isinstance(node, dict) or set(node) != required_node_keys:
+            raise ValueError("Factory returned an invalid graph node")
+        path = node.get("path")
+        node_id = node.get("id")
+        blob = node.get("blob")
+        size = node.get("size")
+        excerpt = node.get("excerpt")
+        if (
+            not _valid_graph_export_path(path)
+            or not isinstance(node_id, str)
+            or node_id != "file:" + path
+            or node.get("kind") != "file"
+            or node.get("revision") != revision
+            or not isinstance(blob, str)
+            or not _OBJECT_ID_RE.fullmatch(blob)
+            or type(size) is not int
+            or not 0 <= size <= sources.MAX_BLOB_BYTES
+            or not isinstance(excerpt, str)
+            or len(excerpt) > sources.MAX_EXCERPT_CHARS
+            or node_id in node_ids
+            or path in node_paths
+        ):
+            raise ValueError("Factory returned an invalid graph node")
+        node_ids.add(node_id)
+        node_paths.add(path)
+        safe_nodes.append(
+            {"id": node_id, "kind": "file", "path": path, "blob": blob, "size": size}
+        )
+
+    safe_edges: list[dict[str, Any]] = []
+    edge_ids: set[str] = set()
+    expected_edge_keys = {"id", "kind", "source", "target", "revision", "evidence"}
+    expected_evidence_keys = {"revision", "path", "line", "text"}
+    if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+        expected_evidence_keys.add("provenance")
+    for edge in edges:
+        if not isinstance(edge, dict) or set(edge) != expected_edge_keys:
+            raise ValueError("Factory returned an invalid graph edge")
+        evidence = edge.get("evidence")
+        if not isinstance(evidence, dict) or set(evidence) != expected_evidence_keys:
+            raise ValueError("Factory returned invalid graph evidence")
+        source_id = edge.get("source")
+        target_id = edge.get("target")
+        kind = edge.get("kind")
+        evidence_path = evidence.get("path")
+        line = evidence.get("line")
+        text_value = evidence.get("text")
+        if (
+            not isinstance(edge.get("id"), str)
+            or not _EDGE_ID_RE.fullmatch(edge["id"])
+            or edge["id"] in edge_ids
+            or not isinstance(kind, str)
+            or kind not in {"imports", "tests", "documents"}
+            or not isinstance(source_id, str)
+            or not isinstance(target_id, str)
+            or source_id not in node_ids
+            or target_id not in node_ids
+            or edge.get("revision") != revision
+            or evidence.get("revision") != revision
+            or not _valid_graph_export_path(evidence_path)
+            or evidence_path != source_id.removeprefix("file:")
+            or type(line) is not int
+            or line < 1
+            or not isinstance(text_value, str)
+            or len(text_value) > 500
+        ):
+            raise ValueError("Factory returned an invalid graph edge")
+        safe_evidence: dict[str, Any] = {"revision": revision, "path": evidence_path, "line": line}
+        if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+            raw_provenance = evidence.get("provenance")
+            provenance = sources.graph_provenance(raw_provenance)
+            if provenance is None or set(raw_provenance) != {"classification", "method"}:
+                raise ValueError("Factory returned invalid graph provenance")
+            safe_evidence["provenance"] = provenance
+        edge_ids.add(edge["id"])
+        safe_edges.append(
+            {
+                "id": edge["id"],
+                "kind": kind,
+                "source": source_id,
+                "target": target_id,
+                "revision": revision,
+                "evidence": safe_evidence,
+            }
+        )
+
+    result = {
+        "schema_version": 1,
+        "graph_schema_version": graph_schema_version,
+        "run_id": run_id,
+        "revision": revision,
+        "summary": safe_summary,
+        "nodes": safe_nodes,
+        "edges": safe_edges,
+    }
+    if safe_symbol_graph is not None:
+        result["symbol_graph"] = safe_symbol_graph
+    return result
+
+
+class GraphPublicationError(KnowledgeError):
+    """A bounded graph publication failure requiring operator attention."""
+
+
+_publication_condition = threading.Condition()
+_publication_queues: dict[tuple[int, int], list[object]] = {}
+
+
+def _reset_publication_queues() -> None:
+    global _publication_condition, _publication_queues
+    _publication_condition = threading.Condition()
+    _publication_queues = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_publication_queues)
+
+
+def _publication_turn(root_fd: int, deadline: float) -> tuple[tuple[int, int], object]:
+    info = os.fstat(root_fd)
+    key = (info.st_dev, info.st_ino)
+    ticket = object()
+    with _publication_condition:
+        queue = _publication_queues.setdefault(key, [])
+        queue.append(ticket)
+        try:
+            while queue[0] is not ticket:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GraphPublicationError("Another publisher is still active")
+                _publication_condition.wait(remaining)
+            if time.monotonic() >= deadline:
+                raise GraphPublicationError("Another publisher is still active")
+        except BaseException:
+            queue.remove(ticket)
+            if not queue:
+                del _publication_queues[key]
+            _publication_condition.notify_all()
+            raise
+    return key, ticket
+
+
+def _release_publication_turn(turn: tuple[tuple[int, int], object]) -> None:
+    key, ticket = turn
+    with _publication_condition:
+        queue = _publication_queues.get(key)
+        # A forked child has a fresh queue and cannot release its parent's ticket.
+        if queue is None or ticket not in queue:
+            return
+        queue.remove(ticket)
+        if not queue:
+            del _publication_queues[key]
+        _publication_condition.notify_all()
+
+
+_GRAPH_PATH = ".dark-factory/graphs/graph.json"
+_MAX_GRAPH_BYTES = 128 * 1024 * 1024
+
+
+def _history_projection(graph: dict[str, Any], run_id: str) -> dict[str, Any]:
+    """Project reviewed evidence into a revision independent Git representation."""
+    result = _safe_graph_export(graph, run_id)
+    result.pop("run_id")
+
+    def strip_revision(value: Any) -> None:
+        if isinstance(value, dict):
+            value.pop("revision", None)
+            for child in value.values():
+                strip_revision(child)
+        elif isinstance(value, list):
+            for child in value:
+                strip_revision(child)
+
+    revision = result.pop("revision")
+    strip_revision(result)
+    result["revision"] = revision
+    for collection, prefix in ((result, "edge:"), (result.get("symbol_graph"), "symbol-edge:")):
+        if collection is None:
+            continue
+        for edge in collection["edges"]:
+            evidence = edge["evidence"]
+            identity = [edge["kind"], edge["source"], edge["target"], evidence["path"], evidence["line"]]
+            edge["id"] = prefix + hashlib.sha256(_canonical(identity)).hexdigest()[:24]
+        collection["edges"].sort(key=lambda e: (e["source"], e["target"], e["kind"], e["evidence"]["line"]))
+    return result
+
+
+def _history_bytes(value: dict[str, Any]) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def _read_history(data: bytes) -> dict[str, Any]:
+    """Accept only canonical projections that round trip through the export validator."""
+    try:
+        if len(data) > _MAX_GRAPH_BYTES:
+            raise ValueError()
+        value = json.loads(data)
+        revision = value["revision"]
+        raw = json.loads(data)
+        version = raw.pop("graph_schema_version")
+        raw.pop("schema_version")
+        raw["schema_version"] = version
+        raw["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+        for node in raw["nodes"]:
+            node.update(revision=revision, excerpt="")
+        for edge in raw["edges"]:
+            edge["revision"] = revision
+            edge["evidence"].update(revision=revision, text="")
+        symbols = raw.get("symbol_graph")
+        if symbols is not None:
+            symbols["revision"] = revision
+            for node in symbols["nodes"]:
+                node["revision"] = revision
+            for edge in symbols["edges"]:
+                edge["revision"] = revision
+                edge["evidence"]["revision"] = revision
+        projected = _history_projection(raw, "0" * 32)
+        if _history_bytes(projected) != data:
+            raise ValueError()
+        return value
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError) as exc:
+        raise GraphPublicationError("Existing graph is not a valid factory history projection") from exc
+
+
+def materialize_graph(root: Path, run_id: str, graph: dict[str, Any]) -> str:
+    candidate = _history_projection(graph, run_id)
+
+    def validate(value: dict[str, Any]) -> str:
+        return _read_history(_history_bytes(value))["revision"]
+
+    return publish_asset(root, _GRAPH_PATH, candidate, validate_existing=validate)
+
+
+def require_publication_support() -> None:
+    """Publication needs directory handles and advisory locks that Windows lacks."""
+    if os.name != "posix" or not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY")):
+        raise sources.UnsupportedPlatformError("Saving files to the repository requires macOS or Linux")
+
+
+def publish_asset(
+    root: Path, relative: str, candidate: dict[str, Any], *,
+    validate_existing: Callable[[dict[str, Any]], str],
+    can_replace: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+    merge_baseline: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+    skip_if: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+    check_baseline: Callable[[dict[str, Any] | None, str], None] | None = None,
+) -> str:
+    """Publish canonical reviewed metadata and stage only its reserved path."""
+    require_publication_support()
+    import fcntl
+    import shutil
+
+    if not sources.is_generated_asset_path(relative):
+        raise GraphPublicationError("Unsupported publication path")
+    payload = _history_bytes(candidate)
+    if len(payload) > _MAX_GRAPH_BYTES:
+        raise GraphPublicationError("Publication exceeds the size limit")
+    revision = validate_existing(candidate)
+    if not isinstance(revision, str) or not _OID_RE.fullmatch(revision):
+        raise GraphPublicationError("Invalid publication revision")
+
+    def git(*args: str, **kwargs: Any) -> Any:
+        return sources.git_run(root, "-c", "core.hooksPath=/dev/null", *args, **kwargs)
+
+    def key(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+
+    def git_paths(names: tuple[str, ...]) -> dict[str, Path]:
+        # Git emits one raw path per line. Reject ambiguous output, including
+        # paths containing line breaks, before using any of the results.
+        args = tuple(arg for name in names for arg in ("--git-path", name))
+        raw = git("rev-parse", "--path-format=absolute", *args).stdout
+        try:
+            lines = raw.decode("utf-8", "strict").split("\n")
+            if len(lines) != len(names) + 1 or lines[-1] != "":
+                raise ValueError()
+            paths = {}
+            for name, line in zip(names, lines):
+                path = Path(line)
+                if (not path.is_absolute() or any(ord(c) < 32 for c in line)
+                        or path.name != name):
+                    raise ValueError()
+                paths[name] = path
+            return paths
+        except (UnicodeError, ValueError):
+            raise GraphPublicationError("Git returned unsafe administrative paths") from None
+
+    def ancestor(older: str, newer: str) -> bool:
+        # Callers have already established that the identical commit exists.
+        return older == newer or git("merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+    def decode(data: bytes) -> dict[str, Any]:
+        try:
+            if len(data) > _MAX_GRAPH_BYTES:
+                raise ValueError()
+            value = json.loads(data)
+            if not isinstance(value, dict) or _history_bytes(value) != data:
+                raise ValueError()
+            return value
+        except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+            raise GraphPublicationError("Existing publication is not canonical JSON") from exc
+
+    def checked(fd: int, name: str) -> None:
+        if any(key(entry) == key(name) and entry != name for entry in os.listdir(fd)):
+            raise GraphPublicationError("Publication conflicts with a filesystem name")
+
+    descriptors: list[int] = []
+    lock_path = None
+    lock_owned = False
+    turn = None
+    root_locked = False
+    owner_pid = os.getpid()
+    active_error = None
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptors.append(root_fd)
+        deadline = time.monotonic() + 10
+        turn = _publication_turn(root_fd, deadline)
+        while True:
+            try:
+                fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                root_locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise GraphPublicationError("Another publisher is still active") from None
+                time.sleep(0.05)
+
+        parts = relative.split("/")
+        fd = root_fd
+        for name in parts[:-1]:
+            checked(fd, name)
+            try:
+                os.mkdir(name, mode=0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            descriptors.append(fd)
+        filename = parts[-1]
+        checked(fd, filename)
+
+        operations = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                      "rebase-apply", "sequencer")
+        admin_paths = git_paths(("index", *operations))
+        index_path = admin_paths["index"]
+        lock_path = Path(str(index_path) + ".lock")
+        lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        lock_owned = True
+        os.close(lock_fd)
+        if not index_path.is_file() or index_path.is_symlink():
+            raise GraphPublicationError("Git index is missing or unsafe")
+        with index_path.open("rb") as src, lock_path.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+
+        for operation in operations:
+            if admin_paths[operation].exists():
+                raise GraphPublicationError("Finish the active Git operation before publication")
+        head = git("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip()
+        if not ancestor(revision, head):
+            raise GraphPublicationError("Publication revision is not an ancestor of HEAD")
+        if git("rev-parse", "--shared-index-path").stdout.strip():
+            raise GraphPublicationError("Publication does not support a split index")
+        flags = git("ls-files", "--debug", "-z").stdout
+        if any(int(flag, 16) for flag in re.findall(rb"\tflags: ([0-9a-fA-F]+)\n", flags)):
+            raise GraphPublicationError("Git index contains special flags")
+
+        index_blob = None
+        for record in filter(None, git("ls-files", "--stage", "-z").stdout.split(b"\0")):
+            metadata, sep, raw_name = record.partition(b"\t")
+            fields = metadata.decode("ascii").split()
+            if not sep or len(fields) != 3 or fields[2] != "0":
+                raise GraphPublicationError("Git index contains unmerged or invalid entries")
+            name = raw_name.decode("utf-8", "strict")
+            for actual, expected in zip(name.split("/"), parts):
+                if key(actual) != key(expected):
+                    break
+                if actual != expected:
+                    raise GraphPublicationError("Publication conflicts with an index name")
+            if name != relative:
+                if relative.startswith(name + "/") or name.startswith(relative + "/"):
+                    raise GraphPublicationError("Publication conflicts with an index entry")
+                continue
+            if fields[0] != "100644" or index_blob is not None:
+                raise GraphPublicationError("Publication index entry is unsafe")
+            index_blob = git("cat-file", "blob", fields[1]).stdout
+
+        head_blob = None
+        tree = git("--literal-pathspecs", "ls-tree", "-z", head, "--", relative).stdout
+        if tree:
+            meta, sep, path = tree.rstrip(b"\0").partition(b"\t")
+            fields = meta.decode("ascii").split()
+            if not sep or path.decode() != relative or len(fields) != 3 or fields[:2] != ["100644", "blob"]:
+                raise GraphPublicationError("Publication HEAD entry is unsafe")
+            head_blob = git("cat-file", "blob", fields[2]).stdout
+
+        def read_work() -> bytes | None:
+            checked(fd, filename)
+            try:
+                file_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            except FileNotFoundError:
+                return None
+            with os.fdopen(file_fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111 or info.st_size > _MAX_GRAPH_BYTES:
+                    raise GraphPublicationError("Publication working file is unsafe")
+                return stream.read(_MAX_GRAPH_BYTES + 1)
+
+        work_blob = read_work()
+        receipt_dir = index_path.parent / "dark-factory-publications"
+        try:
+            os.mkdir(receipt_dir, 0o700)
+        except FileExistsError:
+            pass
+        receipt_fd = os.open(receipt_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptors.append(receipt_fd)
+        receipt_name = hashlib.sha256(relative.encode()).hexdigest()
+        receipt = None
+        try:
+            receipt_file = os.open(receipt_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=receipt_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(receipt_file, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise GraphPublicationError("Publication receipt is unsafe")
+                receipt = stream.read(65)
+
+        old = decode(head_blob) if head_blob is not None else None
+        if old is not None:
+            old_revision = validate_existing(old)
+            if not ancestor(old_revision, revision):
+                if skip_if is None or not skip_if(old, candidate):
+                    raise GraphPublicationError("Publication revision is older or has diverged")
+        # This comes before the staged bytes are judged: a retry in a clone has
+        # to compare them with the merged payload that was staged.
+        # A clone has no local receipt. Remember only its committed informational
+        # baseline so subsequent publications cannot hide loss of local approvals.
+        baseline_name = receipt_name + ".baseline"
+        baseline_to_save = None
+        if merge_baseline is not None and old is not None:
+            baseline = None
+            try:
+                baseline_fd = os.open(baseline_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                      dir_fd=receipt_fd)
+            except FileNotFoundError:
+                if receipt is None and index_blob == head_blob:
+                    baseline = old
+                    baseline_to_save = _history_bytes(old)
+            else:
+                with os.fdopen(baseline_fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise GraphPublicationError("Publication baseline is unsafe")
+                    baseline = decode(stream.read(_MAX_GRAPH_BYTES + 1))
+                validate_existing(baseline)
+                if can_replace is None or not can_replace(baseline, old):
+                    raise GraphPublicationError("Publication baseline has diverged")
+            if baseline is not None:
+                candidate = merge_baseline(baseline, candidate)
+                if validate_existing(candidate) != revision:
+                    raise GraphPublicationError("Merged publication revision is invalid")
+                payload = _history_bytes(candidate)
+                if len(payload) > _MAX_GRAPH_BYTES:
+                    raise GraphPublicationError("Publication exceeds the size limit")
+        staged = decode(index_blob) if index_blob is not None else None
+        if staged is not None:
+            validate_existing(staged)
+        proven = index_blob is not None and receipt == hashlib.sha256(index_blob).hexdigest().encode()
+        if index_blob != head_blob and index_blob != payload and not proven:
+            raise GraphPublicationError("Publication has unrecognized staged changes")
+        if work_blob != index_blob and not (index_blob == head_blob and work_blob == payload):
+            raise GraphPublicationError("Publication has working changes or was deleted")
+
+        previous = staged if index_blob != head_blob and proven else old
+        if check_baseline is not None:
+            check_baseline(previous, head)
+        skip = False
+        if previous is not None:
+            previous_revision = validate_existing(previous)
+            if not ancestor(previous_revision, head):
+                raise GraphPublicationError("Existing publication does not belong to this branch")
+            if old is not None and not ancestor(validate_existing(old), previous_revision):
+                raise GraphPublicationError("Staged publication has diverged from HEAD")
+            if skip_if is not None and skip_if(previous, candidate):
+                # A superseded checkpoint may come from either direction on the
+                # same history. Divergent histories must still fail closed.
+                skip = (
+                    ancestor(revision, previous_revision) or ancestor(previous_revision, revision)
+                )
+            if not skip and not ancestor(previous_revision, revision):
+                raise GraphPublicationError("Publication revision is older or has diverged")
+            if skip:
+                pass
+            else:
+                a, b = dict(previous), dict(candidate)
+                a.pop("revision", None)
+                b.pop("revision", None)
+                if a == b:
+                    payload = _history_bytes(previous)
+                elif can_replace is not None and not can_replace(previous, candidate):
+                    raise GraphPublicationError("Publication update is not permitted")
+
+        ignored = git("check-ignore", "--no-index", "-q", "--", relative, check=False).returncode
+        if ignored != 1:
+            raise GraphPublicationError("Publication path is ignored or ignore rules cannot be verified")
+
+        def recheck(expected: bytes | None) -> None:
+            if read_work() != expected:
+                raise GraphPublicationError("Publication changed concurrently")
+            if git("rev-parse", "--verify", "HEAD^{commit}").stdout.decode().strip() != head:
+                raise GraphPublicationError("HEAD changed concurrently")
+
+        def write_work(data: bytes) -> None:
+            temp = ".graph-tmp-" + os.urandom(16).hex()
+            temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+            try:
+                with os.fdopen(temp_fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, filename, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+
+        def save_metadata(name: str, data: bytes) -> None:
+            temp = ".metadata-" + os.urandom(16).hex()
+            temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
+            try:
+                with os.fdopen(temp_fd, "wb") as stream:
+                    stream.write(data)
+                os.replace(temp, name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=receipt_fd)
+                except FileNotFoundError:
+                    pass
+
+        if skip:
+            recheck(work_blob)
+            return relative
+
+        if index_blob == payload and work_blob == payload:
+            recheck(payload)
+            if index_blob != head_blob and not proven:
+                # An earlier publication staged these bytes and then failed to
+                # save its receipt. Without it the next update would be refused.
+                save_metadata(receipt_name, hashlib.sha256(payload).hexdigest().encode())
+            return relative
+
+        oid = git("hash-object", "-w", "--no-filters", "--stdin", input_data=payload).stdout.decode("ascii").strip()
+        if not _OID_RE.fullmatch(oid):
+            raise GraphPublicationError("Git returned an invalid object")
+        if index_blob != payload:
+            git("update-index", "--add", "--cacheinfo", "100644", oid, relative, index_file=lock_path)
+        recheck(work_blob)
+        if work_blob != payload:
+            write_work(payload)
+        try:
+            recheck(payload)
+            if index_blob != payload:
+                # Save the committed baseline before the index changes: a retry
+                # could no longer tell it apart from the staged publication.
+                if baseline_to_save is not None:
+                    save_metadata(baseline_name, baseline_to_save)
+                try:
+                    os.replace(lock_path, index_path)
+                    lock_owned = False
+                except BaseException:
+                    # Nothing was published, so nothing may be remembered.
+                    if baseline_to_save is not None and lock_path.exists():
+                        os.unlink(baseline_name, dir_fd=receipt_fd)
+                    raise
+        except (OSError, GraphPublicationError):
+            if work_blob != payload and read_work() == payload:
+                if work_blob is None:
+                    os.unlink(filename, dir_fd=fd)
+                else:
+                    write_work(work_blob)
+            raise
+
+        save_metadata(receipt_name, hashlib.sha256(payload).hexdigest().encode())
+        return relative
+    except (OSError, UnicodeError, NotImplementedError, SourceError) as exc:
+        active_error = GraphPublicationError("Publication failed; check Git locks and path conflicts")
+        raise active_error from exc
+    except BaseException as exc:
+        active_error = exc
+        raise
+    finally:
+        cleanup_error = None
+
+        def cleanup(function: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+            nonlocal cleanup_error
+            try:
+                function(*args, **kwargs)
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+
+        if lock_owned and lock_path is not None and os.getpid() == owner_pid:
+            cleanup(lock_path.unlink, missing_ok=True)
+        for descriptor in reversed(descriptors):
+            if root_locked and descriptor == root_fd and os.getpid() == owner_pid:
+                cleanup(fcntl.flock, descriptor, fcntl.LOCK_UN)
+            cleanup(os.close, descriptor)
+        if turn is not None:
+            cleanup(_release_publication_turn, turn)
+        if cleanup_error is not None:
+            if active_error is None:
+                raise cleanup_error
+            active_error.add_note("Publication cleanup failed: " + type(cleanup_error).__name__)
 
 
 if __name__ == "__main__":

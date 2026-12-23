@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -11,12 +12,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from factory import agents, cli, preview
 from factory.state import (
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
     MAX_STAGE_ATTEMPTS,
     MAX_SPEC_REPAIR_FINDINGS,
     STAGES,
+    StageOwnershipLostError,
     SPEC_REPAIR_GAP_KINDS,
     StateError,
     Store,
@@ -813,6 +816,191 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(callback_count, 1)
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0], results[1])
+
+    def _active_lease(self):
+        return self.store.load(self.run_id)["stages"]["analyze"]["active_lease"]
+
+    def _wait_for(self, condition, message):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, message)
+            time.sleep(0.005)
+
+    def test_lease_renewal_continues_past_a_transient_failure_and_then_stops(self):
+        renewals = []
+        real_renew = self.store._renew_attempt
+
+        def renew(*arguments):
+            renewals.append("failed" if not renewals else "renewed")
+            if len(renewals) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            real_renew(*arguments)
+
+        def produce(_state):
+            initial = self._active_lease()["expires_at_ms"]
+            self._wait_for(lambda: renewals.count("renewed") >= 3, "lease was not renewed")
+            # The failure is visible while the call still runs.
+            history = self.store.load(self.run_id)["stages"]["analyze"]["history"]
+            self.assertEqual(history[-1]["lease_renewal_failures"], 1)
+            self.assertGreater(self._active_lease()["expires_at_ms"], initial)
+            return artifact_for("analyze", "worker-analyze")
+
+        with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 0.01), patch.object(
+            self.store, "_renew_attempt", side_effect=renew
+        ):
+            self.store.run_stage(
+                self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze")
+            )
+            settled = len(renewals)
+            time.sleep(0.1)
+        self.assertEqual(len(renewals), settled)
+        record = Store(self.store.state_dir).load(self.run_id)["stages"]["analyze"]
+        self.assertEqual(record["status"], "passed")
+        self.assertEqual(record["history"][-1]["lease_renewal_failures"], 1)
+        with patch("factory.state._MAX_RENEWAL_FAILURES", 0), self.assertRaisesRegex(StateError, "renewal record"):
+            Store(self.store.state_dir).load(self.run_id)
+
+    def test_lease_renewal_ends_after_stage_failure(self):
+        renewals = []
+
+        def produce(_state):
+            self._wait_for(lambda: renewals, "lease was not renewed")
+            raise TimeoutError("synthetic timeout")
+
+        with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 0.01), patch.object(
+            self.store, "_renew_attempt", side_effect=lambda *_a: renewals.append(1)
+        ):
+            with self.assertRaises(StateError):
+                self.store.run_stage(
+                    self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze")
+                )
+            settled = len(renewals)
+            time.sleep(0.1)
+        self.assertEqual(len(renewals), settled)
+
+    def _replace_owner(self):
+        """Persist another owner's token, as a recovered second process would."""
+        token = "f" * 32
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        with contextlib.closing(self.store._connect(self.run_id)) as db:
+            state = self.store._read_state(db, self.run_id)
+            record = state["stages"]["analyze"]
+            record["active_lease"].update(token=token, token_sha256=digest)
+            record["history"][-1]["token_sha256"] = digest
+            self.store._write_state(db, state)
+            db.commit()
+        return digest
+
+    def test_attempt_that_lost_ownership_cannot_review_or_save(self):
+        renewals = []
+        real_renew = self.store._renew_attempt
+        replacement = []
+
+        def renew(*arguments):
+            renewals.append(1)
+            real_renew(*arguments)
+
+        def produce(_state):
+            replacement.append(self._replace_owner())
+            self._wait_for(lambda: renewals, "lease renewal was not attempted")
+            time.sleep(0.1)
+            return artifact_for("analyze", "worker-analyze")
+
+        with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 0.02), patch.object(
+            self.store, "_renew_attempt", side_effect=renew
+        ), self.assertRaises(StageOwnershipLostError):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                produce,
+                lambda _a, _s: self.fail("a lost attempt must not start its review"),
+            )
+        # Renewal stops at the first ownership rejection instead of retrying.
+        self.assertEqual(len(renewals), 1)
+        record = self.store.load(self.run_id)["stages"]["analyze"]
+        self.assertEqual(record["status"], "running")
+        self.assertNotIn("artifact", record)
+        self.assertEqual(record["history"][-1]["token_sha256"], replacement[0])
+
+    def test_model_call_is_stopped_when_ownership_is_lost(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_path = Path(temporary) / "pid"
+
+            def call(script):
+                agents._run_bounded(
+                    [sys.executable, "-c", script, str(pid_path)], cwd=Path(temporary),
+                    environment=os.environ.copy(), request=b"", timeout_seconds=60,
+                )
+
+            def produce(_state):
+                self._replace_owner()
+                with self.assertRaisesRegex(agents.AgentError, "stopped because the stage lost"):
+                    call("import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(60)")
+                # A retry inside the lost attempt must not start another call.
+                pid = int(pid_path.read_text())
+                pid_path.unlink()
+                with self.assertRaisesRegex(agents.AgentError, "not started"):
+                    call("import sys; open(sys.argv[1],'w').write('started')")
+                self.assertFalse(pid_path.exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                raise RuntimeError("synthetic end of the lost attempt")
+
+            started = time.monotonic()
+            with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 1), self.assertRaises(StageOwnershipLostError):
+                self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+            self.assertLess(time.monotonic() - started, 20)
+        self.assertIsNone(agents.STOP_REQUESTED.get())
+
+    def test_preview_command_is_stopped_when_ownership_is_lost(self):
+        def produce(_state):
+            self._replace_owner()
+            preview._bounded_process([sys.executable, "-c", "import time; time.sleep(60)"], timeout=60)
+
+        started = time.monotonic()
+        with patch("factory.state._STAGE_HEARTBEAT_SECONDS", 1), self.assertRaises(StageOwnershipLostError):
+            self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_lost_ownership_does_not_hide_a_container_that_was_left_behind(self):
+        def produce(_state):
+            self._replace_owner()
+            deployment = preview.PreviewDeployment.__new__(preview.PreviewDeployment)
+            deployment._closed, deployment._start_attempted = False, True
+            deployment._proxy = deployment._proxy_thread = None
+            deployment.context, deployment._docker_host, deployment._environment = "local", "unix:///unused", {}
+            deployment.container_id, deployment.container_name = "a" * 64, "dark-factory-preview-left"
+            with patch.object(deployment, "_docker", side_effect=preview.PreviewError("no answer")):
+                try:
+                    raise preview.PreviewStoppedError("synthetic stop", started=True)
+                except preview.PreviewStoppedError as exc:
+                    deployment.__exit__(type(exc), exc, exc.__traceback__)
+                    raise
+
+        with self.assertRaises(StageOwnershipLostError) as caught:
+            self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+        self.assertEqual(
+            cli._preview_leftover(caught.exception),
+            {"container": "dark-factory-preview-left", "status": "unknown"},
+        )
+
+    def test_attempt_that_lost_ownership_during_review_cannot_save(self):
+        def review(_artifact, _state):
+            self._replace_owner()
+            return review_for("analyze")
+
+        with self.assertRaises(StageOwnershipLostError):
+            self.store.run_stage(
+                self.run_id,
+                "analyze",
+                lambda _state: artifact_for("analyze", "worker-analyze"),
+                review,
+            )
+        state = self.store.load(self.run_id)
+        self.assertNotIn("artifact", state["stages"]["analyze"])
+        self.assertNotIn("analyze", state["reviews"])
+        with self.assertRaises(StateError):
+            self.store.get_artifact(self.run_id, "analyze")
 
     def test_sqlite_run_lock_is_released_after_worker_process_exit(self):
         db_path = self.store.run_dir(self.run_id) / "state.sqlite3"

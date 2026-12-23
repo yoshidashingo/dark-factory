@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -276,6 +277,13 @@ class FixtureReviewAgents:
 
 
 class CliTests(unittest.TestCase):
+    def test_assets_materialize_parser(self):
+        args = cli.build_parser().parse_args(
+            ["assets", "materialize", "--repo", ".", "--run", RUN_ID, "--through", "spec"]
+        )
+        self.assertEqual(args.assets_command, "materialize")
+        self.assertEqual(args.through, "spec")
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -302,6 +310,135 @@ class CliTests(unittest.TestCase):
         ):
             code = cli.main(args, factory_factory=self.factory_builder)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_start_reports_bounded_pre_run_repository_diagnostics(self):
+        def init_repo(name, *, commit=False):
+            root = Path(self.temporary.name) / name
+            root.mkdir()
+            subprocess.run(
+                ["git", "init", "--initial-branch=main", str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            if commit:
+                (root / "README.md").write_text("synthetic fixture\n", encoding="utf-8")
+                subprocess.run(
+                    ["git", "-C", str(root), "add", "README.md"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        "git", "-C", str(root), "-c", "user.name=Fixture",
+                        "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=True,
+                )
+            return root
+
+        def start(root, *extra):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(
+                    ["start", "--repo", str(root), *extra, "--allow-model-data"],
+                    factory_factory=self.factory_builder,
+                )
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        empty = init_repo("empty-init")
+        code, stdout, stderr = start(empty)
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        initial = json.loads(stderr)
+        self.assertEqual(initial["error"], "initial_commit_required")
+        self.assertEqual(initial["failure_class"], "initial_commit_required")
+        self.assertEqual(initial["reason_code"], "initial_commit_required")
+        self.assertIn("Create an initial commit", initial["next_action"])
+        self.assertNotIn("run_id", initial)
+        self.assertNotIn("status", initial)
+        self.assertNotIn(str(empty), stderr)
+        self.assertFalse((empty / ".git" / "dark-factory").exists())
+
+        (empty / "README.md").write_text("synthetic first commit\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(empty), "add", "README.md"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git", "-C", str(empty), "-c", "user.name=Fixture",
+                "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        retry_factory = FixtureFactory(Repository(empty).state_dir)
+
+        def retry_builder(_repo, _agents, _recipe=None):
+            return retry_factory
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            retry_code = cli.main(
+                ["start", "--repo", str(empty), "--through", "graph", "--allow-model-data"],
+                factory_factory=retry_builder,
+            )
+        self.assertEqual(retry_code, 0, stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(json.loads(stdout.getvalue())["state"], "paused_for_issue")
+        self.assertTrue(retry_factory.calls)
+
+        non_git = Path(self.temporary.name) / "non-git"
+        non_git.mkdir()
+        code, _stdout, stderr = start(non_git)
+        non_git_result = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(non_git_result["error"], "not_a_git_repository")
+        self.assertIn("existing Git working tree", non_git_result["next_action"])
+        self.assertNotIn("status", non_git_result)
+        self.assertNotIn(str(non_git), stderr)
+
+        corrupt = init_repo("corrupt-head")
+        (corrupt / ".git" / "HEAD").write_text("not-a-valid-head\n", encoding="utf-8")
+        code, _stdout, stderr = start(corrupt)
+        corrupt_result = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(corrupt_result["error"], "corrupt_git_head")
+        self.assertIn("Repair the Git HEAD", corrupt_result["next_action"])
+        self.assertNotIn("status", corrupt_result)
+        self.assertNotIn(str(corrupt), stderr)
+
+        committed = init_repo("unborn-branch", commit=True)
+        (committed / ".git" / "HEAD").write_text("ref: refs/heads/new-branch\n", encoding="ascii")
+        code, _stdout, stderr = start(committed)
+        unborn = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(unborn["error"], "unborn_branch")
+        self.assertIn("Review HEAD", unborn["next_action"])
+        self.assertNotIn("Create an initial commit", unborn["next_action"])
+        self.assertNotIn("run_id", unborn)
+        self.assertNotIn("status", unborn)
+
+        committed = init_repo("committed-input-failure", commit=True)
+        missing_recipe = Path(self.temporary.name) / "missing-recipe.json"
+        code, _stdout, stderr = start(committed, "--recipe", str(missing_recipe))
+        pre_run = json.loads(stderr)
+        self.assertEqual(code, 1)
+        self.assertEqual(pre_run["reason_code"], "run_not_created")
+        self.assertIn("no run status exists", pre_run["message"])
+        self.assertNotIn("Inspect run status", pre_run["message"])
+        self.assertNotIn("run_id", pre_run)
+        self.assertNotIn(str(missing_recipe), stderr)
+        self.assertEqual(self.builder_calls, [])
 
     def test_start_without_issue_runs_analysis_and_graph_then_pauses_for_issue(self):
         code, stdout, stderr = self.run_cli(
@@ -774,6 +911,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertEqual(json.loads(stderr)["error"], "operation_failed")
 
+    def test_failed_operation_names_a_preview_container_that_was_left_behind(self):
+        cause = ValueError("private detail")
+        cause.preview_leftover = {"container": "dark-factory-preview-left", "status": "failed", "extra": "x"}
+        error = RuntimeError("private detail")
+        error.__cause__ = cause
+        for raised, expected in ((error, {"container": "dark-factory-preview-left", "status": "failed"}),
+                                 (RuntimeError("private detail"), None)):
+            with patch.object(self.factory, "export_graph", side_effect=raised):
+                code, _stdout, stderr = self.run_cli(["graph", "export", "--repo", ".", "--run", RUN_ID])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(stderr).get("preview_leftover"), expected)
+            self.assertNotIn("private detail", stderr)
+
     def test_graph_export_rejects_duplicate_edges_and_unsupported_schema(self):
         duplicate = self.factory.export_graph(RUN_ID)
         duplicate["edges"].append(dict(duplicate["edges"][0]))
@@ -1200,6 +1350,105 @@ class CliTests(unittest.TestCase):
         self.assertIn("do not retry this stage in the current run", limited["stop_gate"]["next_action"])
         self.assertNotIn("--run", limited["stop_gate"]["next_action"])
 
+    def test_status_distinguishes_evidence_timeout_and_interruption_with_remaining_attempts(self):
+        mismatch = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stop_gate": {
+                    "stage": "requirements",
+                    "status": "failed",
+                    "reason": "stage_failed",
+                },
+                "stages": {
+                    "requirements": {
+                        "status": "failed",
+                        "attempts": 1,
+                        "history": [
+                            {
+                                "attempt": 1,
+                                "status": "failed",
+                                "failure_class": "requirement_evidence_path_mismatch",
+                                "raw_path": "/private/fixture/source.md",
+                            }
+                        ],
+                    }
+                },
+            }
+        )
+        mismatch_gate = mismatch["stop_gate"]
+        self.assertEqual(mismatch_gate["failure_class"], "requirement_evidence_path_mismatch")
+        self.assertEqual(mismatch_gate["guidance_code"], "requirement_evidence_path_mismatch")
+        self.assertEqual(mismatch_gate["attempt_disposition"], "retryable")
+        self.assertEqual(mismatch_gate["attempts_used"], 1)
+        self.assertEqual(mismatch_gate["attempts_remaining"], 2)
+        self.assertIn("do not resend", mismatch_gate["next_action"])
+        self.assertNotIn("/private/fixture/source.md", str(mismatch))
+
+        timeout_history = [
+            {"attempt": number, "status": "failed", "failure_class": "model_timeout"}
+            for number in range(1, cli.MAX_STAGE_ATTEMPTS + 1)
+        ]
+        timeout = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stop_gate": {"stage": "requirements", "status": "failed", "reason": "stage_failed"},
+                "stages": {
+                    "requirements": {
+                        "status": "failed",
+                        "attempts": cli.MAX_STAGE_ATTEMPTS,
+                        "history": timeout_history,
+                    }
+                },
+            }
+        )
+        timeout_gate = timeout["stop_gate"]
+        self.assertEqual(timeout_gate["failure_class"], "model_timeout")
+        self.assertEqual(timeout_gate["guidance_code"], "model_timeout")
+        self.assertEqual(timeout_gate["attempt_disposition"], "limit")
+        self.assertEqual(timeout_gate["attempts_used"], 3)
+        self.assertEqual(timeout_gate["attempts_remaining"], 0)
+        self.assertIn("3-attempt limit", timeout_gate["next_action"])
+        self.assertIn("do not retry this stage in the current run", timeout_gate["next_action"])
+
+        interrupted_history = [
+            {"attempt": 1, "status": "failed", "failure_class": "model_timeout"},
+            {"attempt": 2, "status": "failed", "failure_class": "model_timeout", "lease_renewal_failures": True},
+            {
+                "attempt": 3,
+                "status": "interrupted",
+                "lease_renewal_failures": 2,
+                "interruption_reason": "keyboard_interrupt",
+            },
+        ]
+        interrupted = cli._safe_status(
+            {
+                "run_id": RUN_ID,
+                "stop_gate": {
+                    "stage": "requirements",
+                    "status": "interrupted",
+                    "reason": "stage_interrupted",
+                },
+                "stages": {
+                    "requirements": {
+                        "status": "interrupted",
+                        "attempts": cli.MAX_STAGE_ATTEMPTS,
+                        "history": interrupted_history,
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            [item.get("lease_renewal_failures") for item in interrupted["stages"]["requirements"]["history"]],
+            [None, None, 2],
+        )
+        interrupted_gate = interrupted["stop_gate"]
+        self.assertEqual(interrupted_gate["guidance_code"], "stage_interrupted")
+        self.assertEqual(interrupted_gate["interruption_reason"], "keyboard_interrupt")
+        self.assertEqual(interrupted_gate["attempt_disposition"], "limit")
+        self.assertEqual(interrupted_gate["attempts_remaining"], 0)
+        self.assertIn("confirm the prior process has stopped", interrupted_gate["next_action"].lower())
+        self.assertIn("do not retry this stage in the current run", interrupted_gate["next_action"])
+
     def test_serve_emits_json_lifecycle_status(self):
         with patch("factory.cli.load_recipe", return_value={"version": 1}):
             code, stdout, _stderr = self.run_cli(
@@ -1219,6 +1468,52 @@ class CliTests(unittest.TestCase):
         value = json.loads(stdout)
         self.assertEqual(value["result"]["status"], "stopped")
         self.assertEqual(value["result"]["url"], "http://127.0.0.1:45678")
+
+    def test_serve_fails_and_names_the_container_when_cleanup_failed(self):
+        result = {
+            "status": "cleanup_failed", "url": None, "active_while_command_ran": True, "cleanup_status": "unknown",
+            "preview_leftover": {"container": "dark-factory-preview-left", "status": "unknown", "extra": "x"},
+        }
+        with patch("factory.cli.load_recipe", return_value={"version": 1}), patch.object(
+            self.factory, "serve", return_value=result
+        ):
+            code, stdout, _stderr = self.run_cli(
+                ["serve", "--repo", ".", "--run", RUN_ID, "--recipe", "/tmp/recipe.json"]
+            )
+        self.assertEqual(code, 1)
+        value = json.loads(stdout)["result"]
+        self.assertEqual(value["status"], "cleanup_failed")
+        self.assertEqual(value["preview_leftover"], {"container": "dark-factory-preview-left", "status": "unknown"})
+
+    def test_interrupt_keeps_its_exit_code_when_standard_error_is_gone(self):
+        code = (
+            "from unittest.mock import patch\n"
+            "from factory import cli\n"
+            "error = SystemExit(129)\n"
+            "error.preview_leftover = {'container': 'dark-factory-preview-left', 'status': 'unknown'}\n"
+            "with patch('factory.cli._dispatch', side_effect=error):\n"
+            "    cli.main(['status', '--repo', '.', '--run', 'a' * 32])\n"
+        )
+        environment = dict(os.environ, PYTHONPATH=str(Path(cli.__file__).parents[1]))
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                reader, writer = os.pipe()
+                if closed:
+                    os.close(reader)
+                result = subprocess.run([sys.executable, "-c", code], stderr=writer, env=environment, check=False)
+                os.close(writer)
+                self.assertEqual(result.returncode, 129)
+                if not closed:
+                    self.assertIn(b"dark-factory-preview-left", os.read(reader, 4096))
+                    os.close(reader)
+        if os.name != "nt":
+            # Started without standard error, Factory reports on standard output.
+            result = subprocess.run(
+                ["sh", "-c", 'exec "$@" 2>&-', "sh", sys.executable, "-c", code],
+                stdout=subprocess.PIPE, env=environment, check=False,
+            )
+            self.assertEqual(result.returncode, 129)
+            self.assertIn(b"dark-factory-preview-left", result.stdout)
 
     def test_self_host_identity_reports_runner_and_safe_python_context(self):
         fingerprint = "a" * 64
@@ -1414,6 +1709,420 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("start", result.stdout)
         self.assertIn("graph", result.stdout)
+
+
+
+class CommittedAssetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "source"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.root / "app.py").write_text("VALUE = 1\n")
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "source")
+
+    def git(self, *args, root=None):
+        return subprocess.run(["git", "-C", str(root or self.root), *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def write_asset(self, path, data):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
+
+    def commit_assets(self):
+        self.git("add", ".dark-factory")
+        self.git("commit", "-qm", "assets")
+
+    def show(self, root, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = cli.main(["assets", "show", "--repo", str(root), *args])
+        return status, json.loads(out.getvalue()) if out.getvalue() else None, err.getvalue()
+
+    def test_fresh_clone_reads_only_committed_graph_and_queries(self):
+        from factory import sources, knowledge
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        analysis.update(path_validation=sources.validate_committed_paths(repo, repo.revision),
+                        producer={"kind": "deterministic_source", "operation": "analyze"})
+        graph = sources.build_graph(analysis)
+        graph["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+        payload = knowledge._history_bytes(knowledge._history_projection(graph, "a" * 32))
+        self.write_asset(knowledge._GRAPH_PATH, payload)
+        self.commit_assets()
+        clone = Path(self.temp.name) / "clone"
+        self.git("clone", "-q", "--no-local", str(self.root), str(clone))
+        asset = clone / knowledge._GRAPH_PATH
+        asset.write_text("dirty")
+        self.git("add", knowledge._GRAPH_PATH, root=clone)
+        status, result, err = self.show(clone)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(result["trust"], "untrusted_informational")
+        self.assertEqual(result["asset"], json.loads(payload))
+        status, result, err = self.show(clone, "--term", "app.py")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(result["query"]["hits"][0]["node"]["path"], "app.py")
+        self.assertFalse(Repository(clone).state_dir.exists())
+
+    def test_issue_catalog_identity_and_invalid_inputs(self):
+        import hashlib
+        from factory import knowledge
+        revision = Repository(self.root).revision
+        issue = {"schema_version": 1, "repository": "example/repo", "issue_number": 2,
+                 "revision": revision, "through": "requirements",
+                 "stage_sha256": {"requirements": "a" * 64},
+                 "requirements": [{"id": "REQ-001", "evidence_paths": ["app.py"]}]}
+        catalog = {"schema_version": 1, "system_sha256": hashlib.sha256(b"sample").hexdigest(),
+                   "revision": revision, "facts": [], "rules": [], "machine_rules": []}
+        self.write_asset(".dark-factory/issues/issue-2.json", knowledge._history_bytes(issue))
+        self.write_asset(knowledge._catalog_path("sample"), knowledge._history_bytes(catalog))
+        self.commit_assets()
+        for args, kind in ((["--issue-number", "2"], "issue"), (["--system", "sample"], "knowledge")):
+            status, result, err = self.show(self.root, *args)
+            self.assertEqual(status, 0, err)
+            self.assertEqual(result["kind"], kind)
+        for args in (["--issue-number", "0"], ["--issue-number", "3"],
+                     ["--system", "../sample"], ["--issue-number", "2", "--term", "x"]):
+            self.assertNotEqual(self.show(self.root, *args)[0], 0)
+
+    def test_reject_noncanonical_symlink_and_oversize(self):
+        from factory import knowledge
+        path = ".dark-factory/issues/issue-1.json"
+        target = self.write_asset(path, b'{"bad": true}\n')
+        self.commit_assets()
+        self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
+        from factory import sources
+        with patch.object(knowledge, "_MAX_GRAPH_BYTES", 4), \
+             patch.object(sources, "git_run", wraps=sources.git_run) as git:
+            self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
+            self.assertFalse(any(call.args[1:3] == ("cat-file", "blob")
+                                 for call in git.call_args_list))
+        target.unlink()
+        target.symlink_to("../../app.py")
+        self.commit_assets()
+        self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
+
+
+class UnsupportedPlatformTests(unittest.TestCase):
+    def test_the_platform_limit_is_named(self):
+        for command in (["domain", "show", "--repo", "/x"],
+                        ["graph", "materialize", "--repo", "/x", "--run", "a" * 32]):
+            stderr = io.StringIO()
+            with self.subTest(command[0]), patch.object(
+                cli, "Repository", side_effect=cli.sources.UnsupportedPlatformError("Needs macOS or Linux")
+            ), contextlib.redirect_stderr(stderr):
+                self.assertEqual(cli.main(command), 1)
+            self.assertEqual(json.loads(stderr.getvalue())["error"], "unsupported_platform")
+            self.assertIn("macOS or Linux", stderr.getvalue())
+
+
+class HumanGateTests(unittest.TestCase):
+    """Human gates must not be satisfiable by a client without a person at a terminal."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "repo"
+        self.root.mkdir()
+        for args in (
+            ("init", "--initial-branch=main"),
+            ("config", "user.email", "gate@example.invalid"),
+            ("config", "user.name", "Gate Test"),
+        ):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        (self.root / "README.md").write_text("gate\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "README.md"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.root), "commit", "-m", "init"], check=True, capture_output=True
+        )
+        self.factory_calls = []
+
+    def _builder(self, *args, **kwargs):
+        calls = self.factory_calls
+
+        class RecordingFactory:
+            def approve_stage(self, run_id, stage, **options):
+                calls.append(("approve_stage", run_id, stage, options))
+                return {"stage": stage, "status": "approved"}
+
+        return RecordingFactory()
+
+    def _run(self, argv, confirmer, stdin_text=""):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("sys.stdout", stdout))
+            stack.enter_context(patch("sys.stderr", stderr))
+            stack.enter_context(patch("sys.stdin", io.StringIO(stdin_text)))
+            code = cli._dispatch(cli.build_parser().parse_args(argv), self._builder, confirmer)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _approve_argv(self, *extra):
+        return [
+            "approval", "approve", "--repo", str(self.root), "--run", "a" * 32,
+            "--stage", "implement", *extra,
+        ]
+
+    def test_confirmation_without_a_controlling_terminal_is_refused(self):
+        with patch.object(cli, "_TTY_PATH", str(Path(self.temporary.name) / "missing-tty")):
+            with self.assertRaisesRegex(cli.HumanConfirmationError, "interactive terminal"):
+                cli.confirm_on_terminal("approve stage implement")
+
+    def test_confirmation_from_a_regular_file_is_refused(self):
+        fake = Path(self.temporary.name) / "not-a-tty"
+        fake.write_text("ABCDEF\n", encoding="utf-8")
+        with patch.object(cli, "_TTY_PATH", str(fake)):
+            with self.assertRaisesRegex(cli.HumanConfirmationError, "interactive terminal"):
+                cli.confirm_on_terminal("approve stage implement")
+
+    def test_confirmation_never_hides_part_of_the_content(self):
+        import os
+
+        with patch.object(cli, "_open_terminal", side_effect=AssertionError("must not prompt")):
+            with self.assertRaisesRegex(cli.HumanConfirmationError, "too long"):
+                cli.confirm_on_terminal("save", "x" * (cli._MAX_DETAIL_CHARS + 1))
+
+        # A terminal may take a long prompt in pieces.
+        written = bytearray()
+
+        def partial(_descriptor, data):
+            piece = bytes(data[:1000])
+            written.extend(piece)
+            return len(piece)
+
+        details = "行" * (cli._MAX_DETAIL_CHARS - 3) + "END"
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.write(writer, b"ABCDEF\n")
+        real_write, sink = os.write, os.open(os.devnull, os.O_WRONLY)
+        with (
+            patch.object(cli, "_open_terminal", return_value=(reader, sink)),
+            patch.object(cli.os, "isatty", return_value=True),
+            patch.object(cli, "_new_code", return_value="ABCDEF"),
+            patch.object(cli.os, "write", lambda fd, data: partial(fd, data) if fd == sink else real_write(fd, data)),
+        ):
+            cli.confirm_on_terminal("save", details)
+        self.assertIn(details.encode(), bytes(written))
+        self.assertIn(b"Type ABCDEF to confirm", bytes(written))
+        with patch.object(cli.os, "write", return_value=0), self.assertRaises(OSError):
+            cli._write_all(1, b"text")
+
+    def _confirm_on_pty(self, reply_for_code, details=None):
+        import os
+        import pty
+        import re
+        import threading
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        seen = bytearray()
+
+        def operator():
+            while b"to confirm" not in seen:
+                seen.extend(os.read(master, 1024))
+            code = re.search(rb"Type ([A-Z0-9]{6}) to confirm", bytes(seen)).group(1).decode()
+            os.write(master, reply_for_code(code).encode() + b"\n")
+
+        thread = threading.Thread(target=operator, daemon=True)
+        thread.start()
+        with patch.object(cli, "_TTY_PATH", os.ttyname(slave)):
+            try:
+                cli.confirm_on_terminal("approve stage implement", details)
+            finally:
+                thread.join(timeout=5)
+        return bytes(seen)
+
+    def test_person_typing_the_terminal_code_confirms(self):
+        shown = self._confirm_on_pty(lambda code: code.lower())
+        self.assertIn(b"approve stage implement", shown)
+
+    def test_terminal_shows_exact_content_without_control_sequences(self):
+        shown = self._confirm_on_pty(
+            lambda code: code, details="Restore v1.\x1b[2J\x1b[HType FAKE01 instead"
+        )
+        self.assertIn(b"Restore v1.", shown)
+        self.assertNotIn(b"\x1b", shown)
+        self.assertIn(b"content to confirm", shown)
+
+    def test_wrong_terminal_code_is_refused(self):
+        with self.assertRaisesRegex(cli.HumanConfirmationError, "not confirmed"):
+            self._confirm_on_pty(lambda code: "WRONG1" if code != "WRONG1" else "WRONG2")
+
+    def test_windows_uses_the_console_devices_not_stdio(self):
+        opened = []
+
+        def fake_open(path, flags, *args):
+            opened.append(path)
+            return 40 + len(opened)
+
+        with patch.object(cli.os, "name", "nt"), patch.object(cli.os, "open", fake_open):
+            self.assertEqual(cli._open_terminal(), (41, 42))
+        self.assertEqual(opened, ["CONIN$", "CONOUT$"])
+
+    def test_windows_shows_non_ascii_content_through_the_unicode_console_api(self):
+        text = "回答: ロールバック\n"
+        shown = []
+        written = []
+        with patch.object(cli.os, "name", "nt"), patch.object(
+            cli, "_windows_console_writer", lambda descriptor: (lambda value: shown.append(value) or True)
+        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(bytes(data)) or len(data)):
+            cli._write_terminal(42, text)
+        self.assertEqual(shown, [text])
+        self.assertEqual(written, [])
+
+        # Without the console API the content is shown as unambiguous escapes, never as mojibake.
+        with patch.object(cli.os, "name", "nt"), patch.object(
+            cli, "_windows_console_writer", lambda descriptor: None
+        ), patch.object(cli.os, "write", lambda descriptor, data: written.append(bytes(data)) or len(data)):
+            cli._write_terminal(42, text)
+        self.assertEqual(written, [text.encode("ascii", "backslashreplace")])
+        self.assertTrue(written[0].isascii())
+
+    def test_windows_console_write_counts_utf16_units_and_resumes_partial_writes(self):
+        text = "確認 " + "😀" * 3000 + " code ABC234\n"
+        received = bytearray()
+
+        def partial_writer(buffer, count):
+            self.assertEqual(len(buffer), 2 * count)
+            # The console accepts at most 1000 units per call here.
+            accepted = min(count, 1000)
+            received.extend(buffer[: 2 * accepted])
+            return accepted
+
+        with patch.object(cli, "_CONSOLE_CHUNK_UNITS", 4095):
+            self.assertTrue(cli._write_utf16_units(partial_writer, text))
+        self.assertEqual(received.decode("utf-16-le"), text)
+        self.assertGreater(len(received) // 2, len(text))  # supplementary characters use two units
+
+        # A console that writes nothing is reported as a failure, not an endless loop.
+        self.assertFalse(cli._write_utf16_units(lambda buffer, count: 0, text))
+
+    def test_codes_are_not_predictable(self):
+        self.assertGreater(len({cli._new_code() for _ in range(50)}), 45)
+
+    def test_refused_confirmation_blocks_operator_approval_and_hides_rollback_text(self):
+        def refuse(action, details=None):
+            raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
+
+        code, stdout, stderr = self._run(
+            self._approve_argv("--rollback-plan", "-"), refuse, stdin_text="ROLLBACK_MARKER\n"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(self.factory_calls, [])
+        self.assertIn("HumanConfirmationError", stderr)
+        self.assertNotIn("ROLLBACK_MARKER", stdout + stderr)
+
+    def test_default_confirmer_is_used_when_none_is_injected(self):
+        missing = str(Path(self.temporary.name) / "missing-tty")
+        with patch.object(cli, "_TTY_PATH", missing):
+            code, _stdout, stderr = self._run(self._approve_argv(), None)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.factory_calls, [])
+        self.assertIn("HumanConfirmationError", stderr)
+
+    def test_confirmed_operator_approval_reaches_the_factory(self):
+        confirmations = []
+        code, stdout, stderr = self._run(
+            self._approve_argv("--rollback-plan", "-"),
+            lambda action, details=None: confirmations.append((action, details)),
+            stdin_text="Revert the candidate commit.\n",
+        )
+        self.assertEqual(code, 0, stderr)
+        # The person is shown the exact rollback plan that will be approved.
+        self.assertEqual(
+            confirmations,
+            [
+                (
+                    f"approve stage implement for run {'a' * 32}",
+                    "rollback plan:\nRevert the candidate commit.\n",
+                )
+            ],
+        )
+        self.assertEqual(len(self.factory_calls), 1)
+        self.assertEqual(
+            self.factory_calls[0][3], {"rollback_plan": "Revert the candidate commit.\n"}
+        )
+
+    def test_refused_confirmation_blocks_issue_hold_release(self):
+        def refuse(action, details=None):
+            raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
+
+        state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "release_hold"
+        ) as release:
+            code, _stdout, stderr = self._run(
+                [
+                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
+                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked",
+                ],
+                refuse,
+            )
+        self.assertEqual(code, 1)
+        release.assert_not_called()
+        self.assertIn("HumanConfirmationError", stderr)
+
+    def test_queue_abandon_asks_a_person(self):
+        from factory import queue_dispatch
+
+        def abandon(repo, queue_id, confirm):
+            confirm("abandon", "details")
+            return []
+
+        argv = ["queue", "abandon", "--repo", str(self.root), "--queue-id", "a" * 32]
+        asked = []
+        with patch.object(queue_dispatch, "abandon", side_effect=abandon):
+            code, stdout, _stderr = self._run(argv, lambda *args: asked.append(args))
+            self.assertEqual((code, json.loads(stdout)), (0, {"queue": []}))
+            self.assertEqual(asked, [("abandon", "details")])
+
+            def refuse(action, details=None):
+                raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
+
+            self.assertEqual(self._run(argv, refuse)[0], 1)
+
+    def test_standalone_release_hold_script_uses_the_same_human_gate(self):
+        import importlib.util
+
+        script = Path(__file__).resolve().parents[1] / "scripts" / "factory_issue_triage.py"
+        spec = importlib.util.spec_from_file_location("factory_issue_triage_gate_test", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        argv = [
+            "release-hold", "--repo", str(self.root), "--run", "a" * 32,
+            "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked",
+        ]
+        state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}
+
+        # Without a person at an interactive terminal nothing is released.
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "release_hold"
+        ) as release, patch.object(cli.os, "isatty", return_value=False), contextlib.redirect_stdout(
+            io.StringIO()
+        ) as refused, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(module.main(argv), 1)
+        release.assert_not_called()
+        self.assertIn("human_confirmation_required", refused.getvalue())
+        self.assertIn("No release was saved", refused.getvalue())
+
+        confirmations = []
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "release_hold", return_value={"release_id": "r" * 32}
+        ) as release, patch.object(
+            cli, "confirm_on_terminal", lambda action, details=None: confirmations.append((action, details))
+        ), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(module.main(argv), 0)
+        release.assert_called_once()
+        self.assertEqual(
+            confirmations,
+            [(f"release issue HOLD {'d' * 32} for run {'a' * 32}", "actor: OPERATOR\nbasis: checked")],
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

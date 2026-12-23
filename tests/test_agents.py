@@ -1,9 +1,12 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import contextlib
 from pathlib import Path
@@ -63,6 +66,9 @@ class _CaptureStdin(io.BytesIO):
 
 
 class _FakeProcess:
+    # Above every platform's PID range, so a group signal can never hit a process.
+    pid = 2**31 - 1
+
     def __init__(
         self,
         argv,
@@ -100,6 +106,173 @@ class _FakeProcess:
 
     def kill(self):
         self.killed = True
+
+
+@unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups are required")
+class ModelProcessStopTests(unittest.TestCase):
+    """A stopped model call must not leave the CLI or its children running."""
+
+    # The parent starts a child that holds no pipes, reports both PIDs, then hangs.
+    script = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "temporary = sys.argv[1] + '.tmp'\n"
+        "open(temporary, 'w').write(f'{os.getpid()} {child.pid}')\n"
+        "os.replace(temporary, sys.argv[1])\n"
+        "time.sleep(60)\n"
+    )
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.pids_path = Path(self.temporary.name) / "pids"
+
+    def pids(self):
+        deadline = time.monotonic() + 10
+        while not self.pids_path.exists():
+            self.assertLess(time.monotonic(), deadline, "synthetic worker did not start")
+            time.sleep(0.01)
+        return [int(value) for value in self.pids_path.read_text().split()]
+
+    def assert_stopped(self, pids):
+        deadline = time.monotonic() + 5
+        for pid in pids:
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                try:
+                    # Linux keeps an ended child listed until its new parent collects it.
+                    if ") Z " in Path(f"/proc/{pid}/stat").read_text(encoding="utf-8"):
+                        break
+                except OSError:
+                    pass
+                self.assertLess(time.monotonic(), deadline, f"process {pid} is still running")
+                time.sleep(0.02)
+
+    def run_worker(self, timeout_seconds):
+        return agents._run_bounded(
+            [sys.executable, "-c", self.script, str(self.pids_path)],
+            cwd=Path(self.temporary.name),
+            environment=os.environ.copy(),
+            request=b"",
+            timeout_seconds=timeout_seconds,
+        )
+
+    def test_timeout_stops_the_cli_and_its_children(self):
+        with self.assertRaises(agents.AgentTimeoutError):
+            self.run_worker(2)
+        self.assert_stopped(self.pids())
+
+    def test_timeout_still_applies_while_ownership_is_watched(self):
+        token = agents.STOP_REQUESTED.set(threading.Event())
+        self.addCleanup(agents.STOP_REQUESTED.reset, token)
+        with self.assertRaises(agents.AgentTimeoutError):
+            self.run_worker(2)
+        self.assert_stopped(self.pids())
+
+    def test_termination_signal_stops_the_cli_and_restores_the_handler(self):
+        def terminate():
+            self.pids()
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        sender = threading.Thread(target=terminate)
+        sender.start()
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_worker(30)
+        sender.join(5)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assert_stopped(self.pids())
+
+    def test_termination_while_starting_or_joining_threads_stops_the_cli(self):
+        real = {"start": threading.Thread.start, "join": threading.Thread.join}
+        cases = [("start", signal.SIGTERM), ("start", signal.SIGHUP), ("join", signal.SIGTERM)]
+        for method, number in cases:
+            # The test run itself may ignore a signal, for example under nohup.
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+            signal.signal(number, signal.SIG_DFL)
+            with self.subTest(method=method, signal=number):
+                self.pids_path.unlink(missing_ok=True)
+                sent = []
+
+                def interrupted(thread, *args, **kwargs):
+                    if not sent:
+                        sent.append(self.pids())
+                        os.kill(os.getpid(), number)
+                    return real[method](thread, *args, **kwargs)
+
+                def wait(process, timeout=None):
+                    # Let the joining case pass the leader's own wait.
+                    return 0 if method == "join" and not sent else real_wait(process, timeout)
+
+                real_wait = subprocess.Popen.wait
+                with (
+                    patch.object(threading.Thread, method, interrupted),
+                    patch.object(subprocess.Popen, "wait", wait),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    self.run_worker(30)
+                self.assertEqual(stopped.exception.code, 128 + number)
+                self.assertIs(signal.getsignal(number), signal.SIG_DFL)
+                self.assert_stopped(sent[0])
+
+    def test_interrupt_right_after_the_cli_starts_stops_it(self):
+        real_popen = subprocess.Popen
+        for number, expected in ((signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            handler = signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+            signal.signal(number, handler)
+            with self.subTest(signal=number):
+                self.pids_path.unlink(missing_ok=True)
+                started = []
+
+                def popen(*args, **kwargs):
+                    process = real_popen(*args, **kwargs)
+                    started.append(process)
+                    self.pids()
+                    # The caller has no reference to the process yet.
+                    os.kill(os.getpid(), number)
+                    return process
+
+                with patch.object(subprocess, "Popen", popen), self.assertRaises(expected):
+                    self.run_worker(30)
+                for stream in (started[0].stdin, started[0].stdout, started[0].stderr):
+                    stream.close()
+                self.assertIs(signal.getsignal(number), handler)
+                self.assert_stopped(self.pids())
+
+    def test_child_that_keeps_the_pipes_open_is_stopped(self):
+        script = (
+            "import os, subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(sys.argv[1], 'w').write(str(child.pid))\n"
+        )
+        with self.assertRaisesRegex(agents.AgentError, "could not be read safely"):
+            agents._run_bounded(
+                [sys.executable, "-c", script, str(self.pids_path)],
+                cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                request=b"", timeout_seconds=30,
+            )
+        self.assert_stopped(self.pids())
+
+    def test_keyboard_interrupt_stops_the_cli_and_its_children(self):
+        real_wait = subprocess.Popen.wait
+        interrupted = []
+
+        def wait(process, timeout=None):
+            if not interrupted and timeout == 30:
+                self.pids()
+                interrupted.append(True)
+                raise KeyboardInterrupt
+            return real_wait(process, timeout)
+
+        with patch.object(subprocess.Popen, "wait", wait), self.assertRaises(KeyboardInterrupt):
+            self.run_worker(30)
+        self.assert_stopped(self.pids())
 
 
 class CodexAgentsTests(unittest.TestCase):
@@ -178,6 +351,7 @@ class CodexAgentsTests(unittest.TestCase):
             )
 
         process = instances[0]
+        self.assertEqual(process.wait_timeouts, [1800.0])
         argv = process.argv
         self.assertEqual(response, {"answer": "ok"})
         self.assertEqual(
@@ -198,9 +372,9 @@ class CodexAgentsTests(unittest.TestCase):
                     "requested": {
                         "model": "gpt-6-luna",
                         "effort": "max",
-                        "timeout_seconds": 180,
+                        "timeout_seconds": 1800,
                     },
-                    "effective": {"timeout_seconds": 180},
+                    "effective": {"timeout_seconds": 1800},
                     "observed": {
                         "elapsed_ms": metadata["runtime_record"]["observed"]["elapsed_ms"],
                         "outcome": "completed",
@@ -301,7 +475,7 @@ class CodexAgentsTests(unittest.TestCase):
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
         self.assertNotIn("secret source fragment", str(raised.exception))
         self.assertEqual(raised.exception.runtime_record["observed"]["outcome"], "timed_out")
-        self.assertEqual(raised.exception.runtime_record["requested"]["timeout_seconds"], 180)
+        self.assertEqual(raised.exception.runtime_record["requested"]["timeout_seconds"], 1800)
 
     def test_all_factory_wire_schemas_use_recursive_strict_object_rules(self):
         workflow_schemas = {
@@ -554,7 +728,9 @@ class CodexAgentsTests(unittest.TestCase):
                 "title": "Synthetic requirements failure",
                 "body": "Exercise a local nonzero child process.",
                 "url": "https://github.com/fixture/project/issues/1",
-                "state": "open",
+                # Mirror the canonical state returned by sources.read_issue;
+                # triage normalizes this field before binding its approval.
+                "state": "OPEN",
                 "repository": "fixture/project",
             },
         )

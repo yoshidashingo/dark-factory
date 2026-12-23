@@ -12,17 +12,31 @@ factory serve --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json --ttl-
 factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
 ```
 
-The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, the XDG configuration directory on Linux, or `%LOCALAPPDATA%\dark-factory\runtime-auth.key` on Windows. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
+The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, or the XDG configuration directory on Linux. Windows is not supported for preview and verify, because Factory cannot check there that only the operator can read the key. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
+
+## Platforms
+
+Run the stages on macOS or Linux, including WSL. Saving a graph, an issue record, or domain knowledge to the repository needs directory handles and locks that native Windows does not offer. On native Windows, `graph` and later stages, issue triage, and `domain apply` stop with `error: unsupported_platform` before they call a model, start a container, or ask a person to confirm. Read-only commands such as `assets show` and `domain show` are not blocked, but no part of Factory has been verified on a native Windows computer.
+
+JSON output is always UTF-8, also when redirected on a system with another code page.
 
 ## Timeouts, attempts, and progress
 
-Each agent call has a 180 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
+Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
 
 ```text
 factory stage implement --repo . --run <RUN_ID> --agent-timeout implement:worker=300 --allow-model-data
 ```
 
 Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. This prevents an intervening completion or failure from turning an old timeout into retry authorization.
+
+While a model call runs, Factory renews the stage lease every 30 seconds. A transient renewal failure is retried at the next interval, and the number of failures is saved with the next successful renewal or at the end of the attempt; `status` shows it as `lease_renewal_failures`. Factory versions without this field refuse to read a run that contains it, so finish or restart such a run before going back to an older version. If the saved lease names another owner, renewal stops, a model call or preview Docker command in progress is stopped with its child processes, the remaining preview checks are skipped, and the attempt cannot start its review or save its result. The lost attempt ends with `StageOwnershipLostError`; it does not write to the history, which belongs to the new owner. The loss is noticed at the next renewal, so a command can still start in the meantime. The preview container of the lost attempt is still stopped and removed. The run lock, not lease expiry, prevents two processes from executing the same stage. When a lease passes its expiry, `status` reports `stage_lease_expired` without changing the run: confirm that the recorded process has stopped, then rerun the stage. The interrupted attempt still counts toward the budget.
+
+On a timeout, an oversized response, Ctrl-C, or a default `SIGTERM`/`SIGHUP` to Factory, macOS and Linux stop the Codex CLI together with its child processes. A child that starts its own session is outside this control. A forced `SIGKILL` of Factory cannot run any cleanup. On Windows only the CLI process itself is stopped.
+
+A preview Docker command that passes its time limit is stopped together with its process group, and Factory waits at most about two more seconds for its output. A child that started its own session keeps running, but no longer holds up the stage. Stopping the Docker CLI does not stop a check inside the container, so after a check passes its limit Factory removes the container and runs the next check in a new one. When `docker run` itself is cut short or ends without an answer from the Docker Engine, Factory looks for the container for about ten more seconds; if it never appears, the cleanup is reported as `unknown`, not as removed. When a stage command fails and a container may be left, its error output names it in `preview_leftover`; `serve` reports it in its result with the status `cleanup_failed` and exits with 1. Remove it with `docker rm --force <container>`.
+
+A default `SIGTERM` or `SIGHUP` to Factory during a preview, `serve` included, stops the running Docker command and removes the container before Factory exits with 128 plus the signal number. Removal usually takes a few seconds, and more than half a minute if Docker does not answer; further `SIGTERM` or `SIGHUP` signals do not cut it short, but Ctrl-C does. If the removal cannot be confirmed, `preview_leftover` on standard error names the container. A forced `SIGKILL` cannot remove or name it, nor can Factory name it when another signal ends it right after the cleanup: check `docker ps --all` for names that start with `dark-factory-preview-`.
 
 Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
 
@@ -44,6 +58,12 @@ factory approval approve --repo . --run <RUN_ID> --stage spec
 ```
 
 Downstream use remains blocked until the current exact artifact chain is approved. A stale approval must be recorded again through the trusted CLI command.
+
+`approval approve`, `issue-release`, `clarify answer`, and `domain apply` are human gates. Each first reads its input, then shows the exact content to be saved or approved (the answer, the rollback plan, the release actor and basis, or the domain knowledge with the values it replaces, with control characters neutralized; content too long to show in full is refused) and a one-time code on the controlling terminal (`/dev/tty`, or the `CONIN$`/`CONOUT$` console on Windows, written through the console's Unicode API so non-ASCII content is not garbled; if that API is unavailable, non-ASCII characters are shown as escapes), and proceeds only when that code is typed back; without an interactive terminal, as when a model-driven client runs the command, it is refused. The code never appears on stdout or stderr, and piped stdin (an answer or rollback plan) is read separately. This is a local procedural control, not authentication: a process that deliberately allocates and drives a pseudo-terminal could answer it, so agents must hand these commands to the user rather than run them.
+
+## Retry reviews
+
+When an independent reviewer BLOCKs a stage, the reviewer of every later attempt receives `prior_block_obligation`: the latest BLOCK reason code and the union of the feedback IDs from every earlier reviewer BLOCK of that stage (at most 20), read from the durable attempt history so it survives an intervening failed or interrupted attempt. The reviewer must return `prior_block_resolution`, including in a graph recheck: one `cleared`, `confirmed`, or `unresolved` disposition with evidence for each earlier feedback ID, in order. PASS is accepted only when the earlier BLOCK is `resolved` and every ID is `cleared`; otherwise the response is a contract failure. A bounded audit (dispositions and an evidence digest) is saved with the review. Deterministic check failures do not create this obligation because the host reruns the checks on every attempt. A legacy history row that predates recorded feedback IDs takes its IDs from the digest-matched review or from the prior-block record a later attempt preserved; if neither exists, the retry stops instead of reviewing with an empty obligation.
 
 ## Preview lifetime and residue
 

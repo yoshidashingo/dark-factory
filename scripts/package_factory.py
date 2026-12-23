@@ -21,9 +21,9 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.14.11"
+VERSION = "0.14.13"
 TARGETS = ("codex", "claude-code")
-SKILLS = ("start", "stage", "issue", "status", "graph", "serve")
+SKILLS = ("start", "stage", "issue", "status", "graph", "serve", "issue-refine", "knowledge-update")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
 CLAUDE_MARKETPLACE = ".claude-plugin/marketplace.json"
 CODEX_PLUGIN = "plugins/factory/plugin.json"
@@ -321,9 +321,14 @@ def _package_paths(
     if set(skill_files) != expected_skills:
         missing = sorted(expected_skills - set(skill_files))
         extra = sorted(set(skill_files) - expected_skills)
-        raise PackageError(f"Expected exactly six skills; missing={missing}, extra={extra}")
-    if not python_files:
-        raise PackageError("The committed Factory Python package is empty")
+        raise PackageError(f"Expected the configured skills; missing={missing}, extra={extra}")
+    required_modules = {
+        "plugins/factory/factory/queue_dispatch.py",
+        "plugins/factory/factory/domain_knowledge.py",
+        "plugins/factory/factory/issue_refine.py",
+    }
+    if not required_modules.issubset(python_files):
+        raise PackageError(f"Missing required Factory modules: {sorted(required_modules - set(python_files))}")
     required_inputs = {"README.md", "formal/lakefile.toml"}
     missing_inputs = sorted(required_inputs - set(tree))
     if missing_inputs:
