@@ -410,12 +410,19 @@ class Repository:
         return self._revision
 
 
+CODEKB_DIRECTORY = ".dark-factory/codekb"
+
+
 def is_generated_asset_path(path: str) -> bool:
     """Recognize factory publication paths excluded from source evidence."""
     return bool(
         path in {".dark-factory/graphs/graph.json", ".dark-factory/domain/knowledge.json"}
         or re.fullmatch(r"\.dark-factory/issues/issue-[1-9][0-9]*\.json", path)
         or re.fullmatch(r"\.dark-factory/knowledge/system-[0-9a-f]{64}\.json", path)
+        or re.fullmatch(
+            re.escape(CODEKB_DIRECTORY) + r"/(?:business-overview|architecture|code-structure|api-documentation|"
+            r"component-inventory|technology-stack|dependencies|code-quality-assessment|"
+            r"reverse-engineering-timestamp)\.md", path)
     )
 
 

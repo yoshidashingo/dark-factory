@@ -99,6 +99,7 @@ def write_test_zip(
         "plugins/factory/factory/__main__.py": (b"\n", "100644"),
         "plugins/factory/factory/clarification.py": (b"VALUE = 'clarification'\n", "100644"),
         "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
+        "plugins/factory/factory/codekb.py": (b"VALUE = 'codekb'\n", "100644"),
         "plugins/factory/factory/domain_knowledge.py": (b"VALUE = 'domain'\n", "100644"),
         "plugins/factory/factory/issue_refine.py": (b"VALUE = 'refine'\n", "100644"),
         "plugins/factory/factory/queue_dispatch.py": (b"VALUE = 'queue'\n", "100644"),
@@ -497,7 +498,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke_module.SmokeError, "must include the English README language link"):
                 smoke_module.inspect_package(missing_reverse_link, target="codex")
 
-            for module in ("domain_knowledge", "issue_refine", "queue_dispatch"):
+            for module in ("codekb", "domain_knowledge", "issue_refine", "queue_dispatch"):
                 with self.subTest(module=module):
                     missing_module = write_test_zip(
                         Path(temporary) / f"missing-{module}.zip",

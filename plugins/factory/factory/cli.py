@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import CodexAgents
-from . import clarification, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from . import clarification, codekb, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
@@ -783,6 +783,11 @@ def build_parser() -> argparse.ArgumentParser:
         _add_repo(operation)
         if action == "apply":
             operation.add_argument("--approve", required=True, help="exact proposal digest")
+
+    codekb_parser = commands.add_parser("codekb", help="check the documents that explain this repository")
+    codekb_actions = codekb_parser.add_subparsers(dest="codekb_action", required=True)
+    _add_repo(codekb_actions.add_parser("status", help="tell whether the saved documents describe HEAD"))
+    _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
 
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
@@ -3660,11 +3665,12 @@ def _show_committed_asset(args: argparse.Namespace) -> dict[str, Any]:
 
 
 _MAX_DOMAIN_INPUT_BYTES = 65_536
+_MAX_CODEKB_INPUT_BYTES = 8 * 1024 * 1024
 
 
-def _domain_payload() -> dict[str, Any]:
-    raw = sys.stdin.buffer.read(_MAX_DOMAIN_INPUT_BYTES + 1)
-    if len(raw) > _MAX_DOMAIN_INPUT_BYTES:
+def _domain_payload(limit: int = _MAX_DOMAIN_INPUT_BYTES) -> dict[str, Any]:
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit:
         raise ValueError("domain input exceeds limit")
 
     def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -3705,6 +3711,13 @@ def _dispatch(
                     confirm=confirm_human if args.domain_action == "apply" else None,
                 )
             _emit(result)
+            return 0
+        if args.command == "codekb":
+            if args.codekb_action == "check":
+                candidate = _domain_payload(_MAX_CODEKB_INPUT_BYTES)
+                _emit(codekb.check(Repository(args.repo), candidate))
+            else:
+                _emit(codekb.status(Repository(args.repo)))
             return 0
         if args.command == "assets" and args.assets_command == "show":
             _emit(_show_committed_asset(args))
@@ -4271,6 +4284,15 @@ def _dispatch(
                 "message": f"{exc}. Run this step there, for example in WSL.",
                 "error_type": type(exc).__name__,
                 **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
+            }, sys.stderr)
+            return 1
+        if args.command == "codekb":
+            _emit({
+                "error": "codekb_operation_failed",
+                "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
+                "where": getattr(exc, "where", ""),
+                "message": "Nothing was saved. Check the candidate against the CodeKB guide.",
+                "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
         if args.command == "domain" and isinstance(exc, ConfirmationTooLongError):

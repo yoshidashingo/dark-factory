@@ -13,6 +13,8 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 
 [ドメインワークフロー](docs/domain-workflow.md)で根拠付き知識の提案と承認、依頼の質問・依存関係付き分割を行います。リモートの Issue は作成しません。
 
+リポジトリを説明する文書の検査と、最新かどうかの確認は[CodeKBの説明](docs/codekb.md)を参照してください。文書の作成と保存はまだ使えません。
+
 ## インストールして試す
 
 macOSまたはLinuxにGitとPython 3.11以降を用意し（Windowsでは WSL を使います。[対応環境](docs/runtime-controls.md#platforms)）、公開リポジトリをcloneします。

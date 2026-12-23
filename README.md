@@ -13,6 +13,8 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 
 Use [the domain workflow](docs/domain-workflow.md) to propose evidence-backed knowledge, approve its digest, and refine requests into dependent issues. The commands work locally and do not create remote issues.
 
+[The CodeKB guide](docs/codekb.md) describes how to check evidence-backed documents about a repository. Generating and saving them is not available yet.
+
 ## Install and try it
 
 Install Git and Python 3.11 or later on macOS or Linux (on Windows, use WSL; see [platforms](docs/runtime-controls.md#platforms)). Clone the public repository.
