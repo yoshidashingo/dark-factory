@@ -1,0 +1,8 @@
+{
+  "number": 1,
+  "state": "OPEN",
+  "url": "https://github.com/example/field-master/issues/1",
+  "repository": "example/field-master",
+  "title": "設定項目マスターの更新で、取得できなくなった項目を要確認にする",
+  "body": "logic.py の reconcile(current, observed) と test_logic.py だけを変更する。入力は空も含む文字列IDのリスト2つ。入力を変更せず、辞書で master（両方の和集合）と review（current にだけある項目）を返す。どちらも昇順で重複なし。現行 [1日の予算, 配信地域]、取得 [配信地域, 入札戦略, 入札戦略] → master [1日の予算, 入札戦略, 配信地域]、review [1日の予算]。取得が空なら全件を残し全件を要確認にする。返した master と同じ取得内容で再実行すると master と review を含む辞書全体が一致する。この例では review は引き続き [1日の予算]。この3例を unittest で検証する。\n\n移行対象は既存の logic.py と test_logic.py の2件で、変更後の全ファイルもこの2件。どちらも更新する。テストでは項目追加が発生した例で返された master を使い、同じ取得値で再実行する。外部の検証レシピがHTTP確認用サーバーを用意する。変更前の SHA-256 は次のとおり。\nlogic.py 526351806db903768cb5498cff712a0462fef342cbc86d0f37a25d1578f8cdff\ntest_logic.py 495157d3898e69d0889d36b430f5aabf8c57ef5812cd8be25f6019300dc232d8"
+}
