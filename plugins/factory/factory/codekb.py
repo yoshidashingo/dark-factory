@@ -797,7 +797,7 @@ def _recover(root: Path, parent: int, unfinished: dict[str, str]) -> None:
     """Finish or undo a save that was killed. The index tells which one applies.
 
     Only an untouched generated set is ever discarded. A person's edit stops it.
-    ``unfinished`` holds what a killed save was going to stage.
+    ``unfinished`` holds what a killed first save was going to stage.
     """
     if _exists(parent, _PREVIOUS):
         index = _index(root)
@@ -823,6 +823,7 @@ class _IndexLock:
     index is built in ``draft``, which exists until it replaces the index.
     ``owner`` is empty, is made first and is removed last, so files of these
     names in any other state belong to somebody else and are left alone.
+    ``first`` exists only once a save that found no documents puts some in place.
     """
 
     def __init__(self, index: Path):
@@ -830,11 +831,16 @@ class _IndexLock:
         self.lock = Path(f"{index}.lock")
         self.owner = index.with_name("dark-factory-codekb.owner")
         self.draft = index.with_name("dark-factory-codekb.index")
-        self.drafts = (self.draft, Path(f"{self.draft}.lock"))
+        self.first = index.with_name("dark-factory-codekb.first")
+        self.drafts = (self.draft, Path(f"{self.draft}.lock"), self.first)
 
     def unfinished(self, root: Path) -> dict[str, str]:
-        """Return the documents that a running or killed save has not staged yet."""
-        if self._owned() is None or not os.path.lexists(self.draft):
+        """Return the documents that a running or killed first save has not staged yet.
+
+        The draft alone is no evidence: it starts as a copy of the index, which
+        may list an older version.
+        """
+        if self._owned() is None or not all(map(os.path.lexists, (self.draft, self.first))):
             return {}
         try:
             return _index(root, self.draft)
@@ -987,6 +993,7 @@ def save(
         if parent is None:
             raise CodeKBError("directory_unsafe")
         lock: _IndexLock | None = None
+        undecided = False  # a first save is neither finished nor undone
         try:
             paths = _git_paths(root, ("index", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                                       "rebase-merge", "rebase-apply", "sequencer"))
@@ -1020,6 +1027,7 @@ def save(
                                 f"{DIRECTORY}/{name}", index_file=lock.draft)
             if _head(repo) != head:
                 raise CodeKBError("source_changed")
+            undecided = old is None
             try:
                 if old is not None:
                     _rename(parent, _NAME, _PREVIOUS)
@@ -1031,12 +1039,16 @@ def save(
                     if _read(parent, _NAME) is not None:
                         raise CodeKBError("store_changed")
                     _remove(parent, _NAME)
+                if old is None:
+                    lock.first.touch(0o600)
                 _rename(parent, _NEW, _NAME)
                 os.replace(lock.draft, lock.index)
             except BaseException:
                 if lock.draft.exists():  # the index was not replaced
                     _restore(parent, old is None)
+                undecided = False
                 raise
+            undecided = False
             # The save is complete. A leftover copy is removed by the next save.
             with contextlib.suppress(OSError, CodeKBError):
                 if _store_digest(_read(parent, _PREVIOUS)) == before["store"]:
@@ -1044,7 +1056,7 @@ def save(
         except (OSError, UnicodeError, sources.SourceError) as exc:
             raise CodeKBError("save_failed") from exc
         finally:
-            if lock is not None:
+            if lock is not None and not undecided:  # else the next snapshot needs its evidence
                 with contextlib.suppress(CodeKBError):  # the next save removes or reports it
                     lock.release()
             with contextlib.suppress(OSError, CodeKBError):

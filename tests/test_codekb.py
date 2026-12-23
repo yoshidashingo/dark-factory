@@ -576,6 +576,42 @@ class CodeKBTests(unittest.TestCase):
         self.assertEqual(self.files(), first)
         self.assertEqual(self.status()[0], "current")
 
+    def test_a_version_unstaged_after_a_killed_save_is_kept(self):
+        self.save()
+        first = self.files()
+        before = codekb.snapshot(self.repo)
+        # A kill leaves the draft behind, which still lists the older version.
+        with patch.object(codekb, "_check_git", side_effect=KeyboardInterrupt), \
+             patch.object(codekb._IndexLock, "release"), self.assertRaises(KeyboardInterrupt):
+            codekb.save(self.repo, self.second(), before)
+        (self.root / ".git/index.lock").unlink()
+        self.git("reset", "-q")
+        self.assertEqual(self.status()[0], "current")
+        codekb.snapshot(self.repo)
+        self.assertEqual(self.files(), first)
+        self.assertEqual(self.status()[0], "current")
+
+    def test_a_first_save_whose_undo_is_interrupted_is_not_current(self):
+        replace = os.replace
+        for error in (KeyboardInterrupt, OSError):
+            with self.subTest(error=error):
+                def failed(source, target, **kw):
+                    if str(source).endswith("dark-factory-codekb.index"):
+                        raise error
+                    return replace(source, target, **kw)
+
+                before = codekb.snapshot(self.repo)
+                with patch.object(codekb.os, "replace", failed), \
+                     patch.object(codekb, "_restore", side_effect=KeyboardInterrupt), \
+                     self.assertRaises(KeyboardInterrupt):
+                    codekb.save(self.repo, self.candidate(), before)
+                self.assertEqual(self.status(), ("unknown", "save_interrupted"))
+                self.assertEqual(codekb.snapshot(self.repo)["store"], "absent")
+                self.assertEqual(self.status()[0], "missing")
+        self.save()
+        self.assertEqual(self.status()[0], "current")
+        self.assertEqual([p.name for p in (self.root / ".git").glob("dark-factory-codekb*")], [])
+
     def test_files_of_somebody_else_are_left_alone(self):
         before = codekb.snapshot(self.repo)
         git = self.root / ".git"
