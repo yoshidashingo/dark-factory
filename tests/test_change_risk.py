@@ -263,6 +263,10 @@ class ChangeRiskTests(unittest.TestCase):
             with self.subTest(argv):
                 paths = risk.recipe_check_paths({"checks": [{"argv": ["python3", *argv]}]})
                 self.assertIn("-check.py", paths)
+        for option in ("--config=custom/verify.json", "-c=custom/verify.json", "-ccustom/verify.json"):
+            with self.subTest(option):
+                paths = risk.recipe_check_paths({"checks": [{"argv": ["npm", "test", "--", option]}]})
+                self.assertIn("custom/verify.json", paths)
         paths = risk.recipe_check_paths({"checks": [{"argv": ["pytest", "-q", "--verbose"]}]})
         self.assertFalse([path for path in paths if path.startswith("-")])
         self._add_plain_module_with_test()

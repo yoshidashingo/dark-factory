@@ -306,11 +306,13 @@ def recipe_check_paths(recipe: Any) -> list[str]:
                     found.update(_python_module_paths(option.group(1)))
                 else:
                     expect_module = True
-            # After ``--`` a leading dash belongs to a file name.
-            path = _recipe_token_path("./" + token if operands and token.startswith("-") else token)
+            # After ``--`` a leading dash may belong to a file name or to an
+            # option of a forwarded command, so keep both readings.
+            for value in {token, "./" + token} if operands and token.startswith("-") else (token,):
+                path = _recipe_token_path(value)
+                if path is not None:
+                    found.add(path)
             operands = operands or token == "--"
-            if path is not None:
-                found.add(path)
             found.update(_attached_short_option_paths(token))
     return sorted(found)
 

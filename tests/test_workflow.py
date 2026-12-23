@@ -2354,7 +2354,13 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 self.factory.materialize_issue(first, stage)
         self.assertEqual(asset.read_bytes(), published)
-        # The order is unknown when no local run produced the saved requirements.
+        # The order is unknown when no local run produced the saved requirements,
+        # or when an attempt of an older version has no start time.
+        history = [{"status": "passed", "artifact_sha256": "a" * 64}]
+        legacy = {"stages": {"requirements": {"history": history}}}
+        self.assertIsNone(self.factory.store.requirements_started_at(legacy, "a" * 64))
+        history.append({"status": "passed", "artifact_sha256": "a" * 64, "started_at_ms": 5})
+        self.assertEqual(self.factory.store.requirements_started_at(legacy, "a" * 64), 5)
         with patch.object(self.factory.store, "find_requirements_started_at", return_value=None):
             with self.assertRaises(Exception):
                 self.factory.materialize_issue(first, "implement")

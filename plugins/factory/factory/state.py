@@ -2241,9 +2241,10 @@ class Store:
     @staticmethod
     def requirements_started_at(state: dict[str, Any], digest: str) -> int | None:
         """Return when the passed requirements attempt with this artifact started."""
-        times = [entry["started_at_ms"] for entry in state["stages"]["requirements"]["history"]
+        times = [entry.get("started_at_ms") for entry in state["stages"]["requirements"]["history"]
                  if entry.get("status") == "passed" and entry.get("artifact_sha256") == digest]
-        return max(times, default=None)
+        # Attempts of older versions may lack the time, so their order is unknown.
+        return max((value for value in times if value is not None), default=None)
 
     def find_requirements_started_at(self, digest: str) -> int | None:
         """Look for that attempt in every local run. Unreadable runs do not count."""

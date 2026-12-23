@@ -939,7 +939,7 @@ class SourceKnowledgeTests(unittest.TestCase):
         self.git("commit", "-m", "Publish catalog")
         real_replace = os.replace
         path = knowledge._catalog_path(system)
-        for failing in ("index", "receipt"):
+        for failing in ("index", "baseline", "receipt"):
             with self.subTest(failing):
                 clone = Path(self.temporary.name) / f"clone-{failing}"
                 subprocess.run(["git", "clone", "--quiet", str(self.root), str(clone)], check=True)
@@ -951,15 +951,16 @@ class SourceKnowledgeTests(unittest.TestCase):
                                               end_line=1, text=text, reviewer="operator", approved=True)
 
                 def replace(source, target, *args, **kwargs):
-                    if (str(target).endswith("/index") if failing == "index"
-                            else str(source).startswith(".metadata-") and not str(target).endswith(".baseline")):
+                    baseline = str(target).endswith(".baseline")
+                    if {"index": str(target).endswith("/index"), "baseline": baseline,
+                            "receipt": str(source).startswith(".metadata-") and not baseline}[failing]:
                         raise OSError("synthetic failure")
                     return real_replace(source, target, *args, **kwargs)
 
                 with patch.object(knowledge.os, "replace", replace), self.assertRaises(knowledge.KnowledgeError):
                     add("New fact", "README.md")
                 # A baseline is remembered only for a publication that reached the index.
-                self.assertEqual(len(os.listdir(saved)), 0 if failing == "index" else 1)
+                self.assertEqual(len(os.listdir(saved)), 1 if failing == "receipt" else 0)
                 knowledge.materialize_knowledge(repo, system=system)
                 self.assertEqual(len(os.listdir(saved)), 2)
                 add("Another fact", "src/module.py")
