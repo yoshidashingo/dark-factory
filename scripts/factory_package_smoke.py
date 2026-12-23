@@ -960,13 +960,15 @@ def _install_claude(
 def _environment() -> dict[str, Any]:
     """Record where the check ran; a result says nothing about another platform."""
     git_version = None
-    # Windows also looks in the current directory, which may hold an untrusted
-    # git.exe. That lookup returns a relative path, so accept absolute ones only.
+    # The current directory may hold an untrusted git. Windows looks there first
+    # and returns a relative path; PATH may also name it by its absolute path.
+    # The version is optional, so skip it instead of searching further.
     executable = shutil.which("git")
     if executable is not None and os.path.isabs(executable):
         try:
-            git = subprocess.run([executable, "--version"], capture_output=True, encoding="utf-8", timeout=10, check=False)
-            git_version = git.stdout.strip() or None
+            if not os.path.samefile(os.path.dirname(executable), os.curdir):
+                git = subprocess.run([executable, "--version"], capture_output=True, encoding="utf-8", timeout=10, check=False)
+                git_version = git.stdout.strip() or None
         except (OSError, subprocess.TimeoutExpired):
             pass
     return {

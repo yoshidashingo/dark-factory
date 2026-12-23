@@ -11,7 +11,7 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -2393,6 +2393,18 @@ class Store:
         if not (run_dir / _DB_NAME).is_file() or (run_dir / _DB_NAME).is_symlink():
             raise StateError("Unknown run ID")
         return run_dir
+
+    def hold_stage_admission(self, run_id: str) -> Any:
+        """Return a context in which no stage of this run can start.
+
+        ``run_stage`` admits a stage under the same lock and refuses a run
+        without a directory, so such a run needs no lock.
+        """
+        try:
+            run_dir = self.run_dir(run_id)
+        except StateError:
+            return nullcontext()
+        return _RunFileLock(run_dir / "stage.lock")
 
     def get_artifact(self, run_id: str, stage: str) -> dict[str, Any]:
         """Return an artifact only after its review and prerequisite chain validate."""

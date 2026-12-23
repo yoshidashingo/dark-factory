@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, issue_intake, preview, workflow
+from factory import cli, issue_intake, knowledge, preview, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
@@ -2242,7 +2242,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(upgraded["through"], "implement")
         self.assertEqual(upgraded["implementation_paths"], ["index.html"])
         self.assertEqual(upgraded["criteria"][0]["check_ids"], ["review-heading"])
-        with self.assertRaises(Exception):
+        with self.assertRaises(knowledge.GraphPublicationError):
             self.factory.materialize_issue(run_id, "requirements")
         staged = self.git_text("diff", "--cached", "--name-only").splitlines()
         self.assertIn(relative, staged)
@@ -2307,7 +2307,7 @@ class WorkflowTests(unittest.TestCase):
         published = asset.read_bytes()
         old_factory.materialize_issue(first, "requirements", automatic=True)
         self.assertEqual(asset.read_bytes(), published)
-        with self.assertRaises(Exception):
+        with self.assertRaises(knowledge.GraphPublicationError):
             old_factory.materialize_issue(first, "requirements")
         self.assertEqual(asset.read_bytes(), published)
         self.assertIn(".dark-factory/issues/issue-7.json",
@@ -2343,7 +2343,7 @@ class WorkflowTests(unittest.TestCase):
         advanced = json.loads(asset.read_text())
         self.assertEqual((advanced["through"], advanced["revision"]), ("spec", original["revision"]))
         self.assertNotEqual(advanced["stage_sha256"]["requirements"], original["stage_sha256"]["requirements"])
-        with self.assertRaises(Exception):
+        with self.assertRaises(knowledge.GraphPublicationError):
             self.factory.materialize_issue(first, "requirements")
         # The older run keeps working, but never replaces the newer checkpoint.
         published = asset.read_bytes()
@@ -2351,7 +2351,7 @@ class WorkflowTests(unittest.TestCase):
         self.factory.run_stage(first, "implement")
         self.assertEqual(asset.read_bytes(), published)
         for stage in ("spec", "implement"):
-            with self.assertRaises(Exception):
+            with self.assertRaises(knowledge.GraphPublicationError):
                 self.factory.materialize_issue(first, stage)
         self.assertEqual(asset.read_bytes(), published)
         # The order is unknown when no local run produced the saved requirements,
@@ -2362,7 +2362,7 @@ class WorkflowTests(unittest.TestCase):
         history.append({"status": "passed", "artifact_sha256": "a" * 64, "started_at_ms": 5})
         self.assertEqual(self.factory.store.requirements_started_at(legacy, "a" * 64), 5)
         with patch.object(self.factory.store, "find_requirements_started_at", return_value=None):
-            with self.assertRaises(Exception):
+            with self.assertRaises(knowledge.GraphPublicationError):
                 self.factory.materialize_issue(first, "implement")
         self.assertEqual(asset.read_bytes(), published)
         # A different digest for a later stage of the same chain is still refused.
