@@ -21,6 +21,7 @@ _RUNTIME_MODULE_NAMES = (
     "business_rules",
     "clarification",
     "cli",
+    "codekb",
     "delivery",
     "domain_knowledge",
     "issue_refine",
