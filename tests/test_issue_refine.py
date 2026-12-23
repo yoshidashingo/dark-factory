@@ -357,6 +357,11 @@ class RefineTests(unittest.TestCase):
                                     ["注文を登録する", "```注文を削除する```", "コードブロック1（1行、未照合）: CSV"]),
             "text after an opening fence": ("注文を登録する\n~~~ 注文を削除する\n~~~",
                                             ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する"]),
+            "only a tag on a fence": ("注文を登録する\n~~~DeleteOrders\n~~~",
+                                      ["注文を登録する", "コードブロック1（1行、未照合）: DeleteOrders"]),
+            "code in folded text": (
+                "注文を登録する\n<details>\n<summary>ログ</summary>\n\n```\n注文を削除する\n```\n\n</details>",
+                ["注文を登録する", "<details>", "<summary>ログ</summary>", "コードブロック1（1行、未照合）: 注文を削除する", "</details>"]),
             "short prose inside another clause": ("CSV出力を追加\nCSV", ["CSV出力を追加", "CSV"]),
             "code block": ("注文を登録する\n\n```\nCSV出力\n```", ["注文を登録する", "コードブロック1（1行、未照合）: CSV出力"]),
             "tilde fence": ("注文を登録する\n\n~~~text\n注文を削除する。\n```\n~~~~\nCSV",
@@ -405,6 +410,17 @@ class RefineTests(unittest.TestCase):
             f"一覧\n~~~\na\n```\n~~~\n{change}\n```\nb\n```",
             f"一覧\n2. 二\n   ~~~\nx\n   ~~~\n{change}\n~~~\ny\n~~~",
             f"一覧\n\n~~~\n{change}",
+            f"> 引用\n2. 二\n\n    {change}",
+            f"> 引用\n===\n    {change}",
+            f"- 一覧\n> 引用\n\n  ~~~\nx\n  ~~~\n{change}\n~~~\ny\n~~~",
+            f"<!--\n~~~\n-->\n\n- {change}\n\n~~~\nx\n~~~",
+            f"<!-- a -->\n~~~\nx\n~~~\n{change}\n~~~\ny\n~~~",
+            f"<div>\n~~~\n</div>\n\n- {change}\n\n~~~\nx\n~~~",
+            f"<b>\n~~~\n</b>\n\n- {change}\n\n~~~\nx\n~~~",
+            f"- <pre>\n  ~~~\n- {change}\n\n~~~\nx\n~~~",
+            f"一覧\n01. 二\n\n    {change}",
+            f"-\n\n  ~~~\nx\n  ~~~\n{change}\n~~~\ny\n~~~",
+            f"[a]: /u\n===\n    {change}",
         ):
             with self.subTest(body=body):
                 found = self.call("grill", {"request": body})["requirements"]
