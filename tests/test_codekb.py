@@ -513,6 +513,69 @@ class CodeKBTests(unittest.TestCase):
         self.refused("documents_changed", codekb.snapshot, self.repo)
         self.assertTrue(target.read_bytes().endswith(b"PERSON\n"))
 
+    def test_an_unstaged_version_survives_a_killed_save_and_a_killed_recovery(self):
+        self.save()
+        self.git("reset", "-q")  # the documents stay, and nothing is staged
+        first = self.files()
+        code = (
+            "import json, os, sys\n"
+            "from factory import codekb, sources\n"
+            "repo = sources.Repository(sys.argv[1]); point = sys.argv[2]\n"
+            "candidate = json.load(sys.stdin); before = codekb.snapshot(repo)\n"
+            "stop = lambda *a, **k: os._exit(9)\n"
+            "if point == 'copy':\n"
+            "    def copy(source, target): open(target, 'wb').write(b'DIRC'); stop()\n"
+            "    codekb.shutil.copyfile = copy\n"
+            "elif point == 'cleanup':\n"
+            "    def failed(source, target, **kw):\n"
+            "        codekb._IndexLock.release = stop\n"
+            "        raise OSError\n"
+            "    codekb.os.replace = failed\n"
+            "elif point == 'rollback':\n"
+            "    remove = codekb._remove; replace = os.replace\n"
+            "    def failed(source, target, **kw):\n"
+            "        codekb._remove = lambda parent, name: stop() if not codekb._exists(parent, codekb._PREVIOUS) "
+            "else remove(parent, name)\n"
+            "        raise OSError\n"
+            "    codekb.os.replace = failed\n"
+            "else: setattr(codekb, point, stop)\n"
+            "codekb.save(repo, candidate, before)\n"
+        )
+        environment = {**os.environ, "PYTHONPATH": str(Path(codekb.__file__).parents[1])}
+        for point in ("copy", "_check_git", "_write_new", "_rename", "rollback", "cleanup"):
+            for killed_again in (False, True):
+                with self.subTest(point=point, killed_again=killed_again):
+                    done = subprocess.run([sys.executable, "-c", code, str(self.root), point],
+                                          input=json.dumps(self.second()).encode(), env=environment,
+                                          capture_output=True)
+                    self.assertEqual(done.returncode, 9, done.stderr.decode())
+                    self.assertEqual(self.status()[0], "current")
+                    if killed_again:
+                        with patch.object(codekb, "_recover", side_effect=KeyboardInterrupt), \
+                             self.assertRaises(KeyboardInterrupt):
+                            codekb.snapshot(self.repo)
+                    codekb.snapshot(self.repo)
+                    self.assertEqual(self.files(), first)
+                    self.assertEqual(self.status()[0], "current")
+                    self.assertEqual(os.listdir(self.directory.parent), ["codekb"])
+
+    def test_a_killed_first_save_is_undone_after_a_killed_recovery(self):
+        self.kill_during(3)
+        with patch.object(codekb, "_recover", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            codekb.snapshot(self.repo)
+        self.assertEqual(self.status(), ("unknown", "save_interrupted"))
+        self.assertEqual(codekb.snapshot(self.repo)["store"], "absent")
+        self.assertEqual(self.status()[0], "missing")
+
+    def test_staged_documents_are_never_taken_for_an_unfinished_save(self):
+        self.kill_during(3)
+        (self.root / ".git/index.lock").unlink()
+        self.git("add", codekb.DIRECTORY)
+        first = self.files()
+        codekb.snapshot(self.repo)
+        self.assertEqual(self.files(), first)
+        self.assertEqual(self.status()[0], "current")
+
     def test_files_of_somebody_else_are_left_alone(self):
         before = codekb.snapshot(self.repo)
         git = self.root / ".git"

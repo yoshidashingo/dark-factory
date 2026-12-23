@@ -621,10 +621,11 @@ def _read(parent: int, name: str) -> dict[str, bytes] | None:
         os.close(directory)
 
 
-def _index(root: Path) -> dict[str, str]:
+def _index(root: Path, index_file: Path | None = None) -> dict[str, str]:
     """Return {document: blob} for the staged documents."""
     result = {}
-    raw = sources.git_run(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", DIRECTORY).stdout
+    raw = sources.git_run(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", DIRECTORY,
+                          index_file=index_file).stdout
     for record in filter(None, raw.split(b"\0")):
         metadata, _, raw_path = record.partition(b"\t")
         mode, oid, stage = metadata.decode("ascii").split()
@@ -666,7 +667,8 @@ def status(repo: sources.Repository) -> dict[str, Any]:
         index = _index(repo.root)
         if _exists(parent, _PREVIOUS) and not _matches_index(repo.root, documents, index):
             raise CodeKBError("save_interrupted")
-        if documents is not None and not index and _index_lock(repo.root).unfinished():
+        if documents is not None and not index and _matches_index(
+                repo.root, documents, _index_lock(repo.root).unfinished(repo.root)):
             raise CodeKBError("save_interrupted")
         if documents is None:
             if index:
@@ -791,11 +793,11 @@ def _intact(documents: dict[str, bytes] | None) -> bool:
         return False
 
 
-def _recover(root: Path, parent: int, unfinished: bool) -> None:
+def _recover(root: Path, parent: int, unfinished: dict[str, str]) -> None:
     """Finish or undo a save that was killed. The index tells which one applies.
 
     Only an untouched generated set is ever discarded. A person's edit stops it.
-    ``unfinished`` tells that a killed save had not replaced the index yet.
+    ``unfinished`` holds what a killed save was going to stage.
     """
     if _exists(parent, _PREVIOUS):
         index = _index(root)
@@ -806,8 +808,10 @@ def _recover(root: Path, parent: int, unfinished: bool) -> None:
             _restore(parent, False)
         else:
             raise CodeKBError("save_interrupted")
-    elif unfinished and not _index(root) and _intact(_read(parent, _NAME)):
-        _restore(parent, True)  # the first save put its documents in place, but never staged them
+    elif unfinished and not _index(root) and _matches_index(root, _read(parent, _NAME), unfinished):
+        # The first save put exactly these documents in place, but never staged
+        # them. Any others are an older version that a person took out of the index.
+        _restore(parent, True)
     _remove(parent, _NEW)
 
 
@@ -828,9 +832,14 @@ class _IndexLock:
         self.draft = index.with_name("dark-factory-codekb.index")
         self.drafts = (self.draft, Path(f"{self.draft}.lock"))
 
-    def unfinished(self) -> bool:
-        """Tell whether a save is running, or was killed, before the index was replaced."""
-        return self._owned() is not None and os.path.lexists(self.draft)
+    def unfinished(self, root: Path) -> dict[str, str]:
+        """Return the documents that a running or killed save has not staged yet."""
+        if self._owned() is None or not os.path.lexists(self.draft):
+            return {}
+        try:
+            return _index(root, self.draft)
+        except (CodeKBError, sources.SourceError):
+            return {}  # killed while it was still copying the index
 
     def _owned(self) -> os.stat_result | None:
         """Return the state of ``owner``, or None when there is nothing to clean up."""
@@ -880,7 +889,7 @@ def snapshot(repo: sources.Repository) -> dict[str, str]:
     """
     with _locked(repo.root):
         lock = _index_lock(repo.root)
-        unfinished = lock.unfinished()
+        unfinished = lock.unfinished(repo.root)
         head = _head(repo)
         documents = None
         parent = None
@@ -982,7 +991,7 @@ def save(
             paths = _git_paths(root, ("index", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                                       "rebase-merge", "rebase-apply", "sequencer"))
             lock = _IndexLock(paths["index"])
-            unfinished = lock.unfinished()
+            unfinished = lock.unfinished(root)
             lock.acquire()
             _recover(root, parent, unfinished)
             old = _read(parent, _NAME)
