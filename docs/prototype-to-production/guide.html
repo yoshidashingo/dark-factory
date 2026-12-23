@@ -1,0 +1,554 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>プロトタイプから本番への移行ガイド</title><style>:root{--ink:#193348;--muted:#526878;--accent:#086b73;--line:#d8e3e8;--paper:#fff;--wash:#eef6f6}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:#edf2f4;color:var(--ink);font-family:system-ui,-apple-system,"Hiragino Sans","Yu Gothic",Meiryo,sans-serif;font-size:16px;line-height:1.8}
+header.hero{background:#12384a;color:white;padding:44px max(5vw,24px);border-bottom:5px solid #28a6a5}
+.hero .eyebrow{letter-spacing:.16em;font-size:.8rem;color:#a9dddd;font-weight:700}
+.hero h1{font-size:clamp(1.7rem,4vw,2.9rem);line-height:1.35;margin:.35em 0}
+.hero p{margin:0;color:#d7ecee}
+main{max-width:1120px;margin:auto;padding:28px 24px 64px}
+article,nav{background:white;border:1px solid var(--line);border-radius:12px;padding:clamp(18px,3vw,38px);margin:0 0 24px}
+nav ul{display:flex;gap:8px 16px;flex-wrap:wrap;list-style:none;padding:0}
+a{color:var(--accent);text-underline-offset:3px}
+h1,h2,h3{line-height:1.4;scroll-margin-top:1em}
+h2{font-size:1.55rem;border-bottom:2px solid var(--accent);padding-bottom:.35em;margin-top:2em}
+h3{font-size:1.15rem;color:var(--accent);margin-top:1.5em}
+p{margin:.65em 0}
+blockquote{margin:1em 0;padding:.65em 1em;background:var(--wash);border-left:4px solid var(--accent)}
+pre{position:relative;background:#173448;color:#f1f7f8;padding:38px 16px 16px;border-radius:8px;overflow:auto;line-height:1.55}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,"Hiragino Sans",monospace;font-size:.88em}
+:not(pre)>code{background:#eaf2f3;padding:.12em .3em;border-radius:3px;overflow-wrap:anywhere}
+.copy{position:absolute;top:6px;right:8px;border:1px solid #7598a7;background:#244c61;color:white;border-radius:5px;padding:3px 10px;cursor:pointer;font:inherit;font-size:.75rem}
+.table-wrap{overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:.9em}
+th,td{border:1px solid var(--line);padding:.55em .7em;text-align:left;vertical-align:top}
+th{background:#dcefee;color:#12494c}tr:nth-child(even){background:#f5f8f9}
+@media(max-width:650px){main{padding:12px 10px 30px}article,nav{padding:16px;border-radius:8px}body{font-size:15px}.hero{padding:24px!important}table{min-width:560px}}
+@page{size:A4;margin:19mm 15mm 19mm;@top-left{content:"プロトタイプから本番への移行ガイド";font-size:8pt;color:#526878}@bottom-right{content:counter(page) " / " counter(pages);font-size:9pt;color:#526878}}
+@media print{
+ html,body{background:white;font-size:9.8pt;line-height:1.52;color:#193348}
+ header.hero{background:white;color:#193348;padding:0 0 5mm;border-bottom:2pt solid #086b73}
+ .hero .eyebrow,.hero p{color:#526878}.hero h1{font-size:24pt}
+ main{padding:0;max-width:none}article,nav{border:0;border-radius:0;margin:0;padding:0}
+ nav,.copy{display:none!important}
+ h2{font-size:16pt;break-after:avoid-page;margin:6mm 0 2mm}
+ h3{font-size:11pt;break-after:avoid-page;margin:4mm 0 1mm}
+ h2+*,h3+*{break-before:avoid-page}
+ p,li{orphans:3;widows:3}
+ pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow:visible;background:#edf3f5;color:#193348;border:1px solid #d8e3e8;padding:3mm;border-radius:2mm;break-inside:avoid;font-size:9pt}
+ pre code{white-space:inherit;overflow-wrap:anywhere}
+ .table-wrap{overflow:visible}table{min-width:0;font-size:8pt}thead{display:table-header-group}tr{break-inside:avoid}
+ blockquote{break-inside:avoid}a{color:inherit;text-decoration:none}
+ .stage{break-before:auto}
+}
+
+body{overflow-wrap:anywhere}pre{overflow-wrap:normal}
+</style></head><body><header class="hero"><div class="eyebrow">移行実践ガイド</div><h1>プロトタイプから本番への移行ガイド</h1><p>根拠を確認し、変更案を検証し、人の判断で本番化を準備する。</p></header><main><article><section><p>動くプロトタイプの挙動を確認し、移行先の要件と検証条件を整え、 dark-factory でレビュー可能な変更案を作ります。 本番への反映には移行先の運用手順と承認が必要です。</p>
+</section><section><h2 id="7段階の全体像">7段階の全体像</h2>
+<table>
+<thead>
+<tr>
+<th>段階</th>
+<th>入力</th>
+<th>成果物</th>
+<th>次への引継ぎ</th>
+<th>演習と本番作業</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 プロトタイプ把握</td>
+<td>コード、実行例</td>
+<td>挙動と根拠</td>
+<td>確認した版と未確認事項</td>
+<td>演習はデモ。本番は安全な環境で再現</td>
+</tr>
+<tr>
+<td>2 ナレッジベース化</td>
+<td>固定版、依存関係</td>
+<td>グラフ、確認済み知識</td>
+<td>根拠の場所と適用範囲</td>
+<td>演習は手書き整理とグラフ。本番は担当者が根拠を確認</td>
+</tr>
+<tr>
+<td>3 本番向け要件</td>
+<td>知識、業務判断</td>
+<td>要件、受け入れ条件</td>
+<td>未決事項と合意内容</td>
+<td>演習は記入と見本照合。本番は業務責任者が判断</td>
+</tr>
+<tr>
+<td>4 変更対象・指示</td>
+<td>移行先、Issue</td>
+<td>対象と変更指示</td>
+<td>既存利用側の契約、検査条件</td>
+<td>演習は模擬 Issue。本番は正式な変更依頼</td>
+</tr>
+<tr>
+<td>5 生成・検証</td>
+<td>固定版、承認したレシピ</td>
+<td>候補、検査結果</td>
+<td>候補コミットと停止理由</td>
+<td>演習はローカル検証。本番は隔離環境で検査</td>
+</tr>
+<tr>
+<td>6 人の確認</td>
+<td>差分、検査、リスク</td>
+<td>レビュー判断</td>
+<td>承認記録と残るリスク</td>
+<td>演習は見本と比較。本番は担当者が承認</td>
+</tr>
+<tr>
+<td>7 本番化準備</td>
+<td>承認済み候補、運用計画</td>
+<td>配備・監視・切戻し計画</td>
+<td>実施責任者と判断基準</td>
+<td>演習は計画まで。本番配備は別作業</td>
+</tr>
+</tbody>
+</table>
+</section><section><h2 id="自分の案件に置き換える">自分の案件に置き換える</h2>
+<p>以下の引用枠はプラグインとの会話に貼る依頼文です。 コード枠はシェルで実行する CLI の例です。どちらか一方を選びます。 各段階の依頼文を案件の値に書き換えてください。</p>
+<table>
+<thead>
+<tr>
+<th>置換する値</th>
+<th>演習での値</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>〈プロトタイプの絶対パス〉</td>
+<td>演習ルートの prototype</td>
+</tr>
+<tr>
+<td>〈移行先の絶対パス〉</td>
+<td>演習ルートの work</td>
+</tr>
+<tr>
+<td>〈run ID〉</td>
+<td>対象リポジトリの出力にある run_id</td>
+</tr>
+<tr>
+<td>〈変更依頼〉</td>
+<td>example/field-master#1 の模擬 Issue</td>
+</tr>
+<tr>
+<td>〈レシピの絶対パス〉</td>
+<td>演習ルートの recipe.json</td>
+</tr>
+<tr>
+<td>〈調査語〉</td>
+<td>logic.py</td>
+</tr>
+</tbody>
+</table>
+<p>プロトタイプを開いて調査し、移行先を開いて変更を開始します。 それぞれのコミットと run を区別してください。 一般の会話で行う要件整理や人の承認はプラグインの自動操作に含まれません。 factory:graph は既存 run のグラフを参照します。 factory:issue は既存 run に指定した Issue を結び付けます。 移行先に run がない場合は factory:start から開始します。 CLI の --issue-fixture は架空の演習に限定してください。</p>
+</section><section><h2 id="演習の準備">演習の準備</h2>
+<p><a href="guide.pdf">PDF</a> と <a href="guide.html">HTML</a> は本ガイドの閲覧用です。 <a href="field-master-lab.zip">演習 ZIP</a> を展開し、field-master-lab 内を 作業ディレクトリにしてください。<a href="field-master-lab/">演習ファイル</a> と <a href="verification.md">検証記録</a> も参照できます。</p>
+<p>Git、Python 3.11 以降、Codex CLI 0.162.1 を用意します。 Claude Code から導入する場合もモデル実行には Codex CLI が必要です。 プレビューと検証にはローカル Docker Engine とレシピ指定の既存イメージが 必要です。利用環境とイメージは recipe.json と公開版の説明で確認してください。 モデルを使う工程では、送信先と送信する内容を確認して明示的に同意します。 秘密情報、顧客情報、実データは演習にも入力しないでください。</p>
+<h3 id="展開して作業ディレクトリへ移動">展開して作業ディレクトリへ移動</h3>
+<p>ZIP を新しい Git 管理外のフォルダーへ展開します。 ターミナルで展開先へ移動し、次のコマンドを実行してください。</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> field-master-lab</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="bu">pwd</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="fu">ls</span> <span class="at">-la</span></span></code></pre></div>
+<p><code>prototype/</code> と <code>issue.json</code> が表示されることを確認します。 以降のコマンドはこのディレクトリから実行します。</p>
+<h3 id="公開版の導入と確認">公開版の導入と確認</h3>
+<p>以下は演習ルートから実行します。公開版の取得とモデル実行には ネットワーク接続が必要です。既に同名ディレクトリがある場合は停止し、 新しい演習ディレクトリを用意してください。</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="bu">pwd</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="fu">ls</span> <span class="at">-la</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> config user.name</span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> config user.email</span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> <span class="at">--version</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> login status</span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a><span class="ex">docker</span> image inspect python:3.12-slim</span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> clone <span class="at">--depth</span> 1 <span class="at">--branch</span> v0.14.11 <span class="dt">\</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>  https://github.com/yoshidashingo/dark-factory.git dark-factory</span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> <span class="at">-C</span> dark-factory describe <span class="at">--tags</span> <span class="at">--exact-match</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">--version</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> <span class="at">--version</span></span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a><span class="va">F</span><span class="op">=</span><span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/dark-factory/plugins/factory/bin/factory&quot;</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a><span class="va">APP</span><span class="op">=</span><span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/work&quot;</span></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a><span class="va">R</span><span class="op">=</span><span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/recipe.json&quot;</span></span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a><span class="bu">test</span> <span class="at">-f</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> <span class="kw">&amp;&amp;</span> <span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> workflow</span></code></pre></div>
+<p>演習ルートは既存 Git リポジトリの外に置きます。 Git の名前とメールは端末内だけで確認し、共有しないでください。 必要な環境やイメージがない場合は停止し、許可された方法で準備します。 Docker が使えない場合やモデル実行が時間切れの場合は、まず次の モデル不要の見本確認で演習を続けられます。 実行前に同梱の <code>candidate/logic.py</code> を読み、内容を確認してください。</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-B</span> check_sample.py candidate</span></code></pre></div>
+<p>タグが v0.14.11 と一致しなければ先へ進みません。 同じシェルで続けると変数を再利用できます。 新しいタブでは演習ルートへ戻り、F、APP、R と必要な run ID を 再設定します。 手順は macOS で実測しています。Windows 実機は未検証です。 Windows では Git Bash 等の対応するシェルを使い、パスを引用してください。 PowerShell では変数代入と改行の書式を読み替えます。</p>
+<h3 id="プラグインから使う場合">プラグインから使う場合</h3>
+<p>Codex では dark-factory のルートで次を実行して登録します。 既存登録がある場合は登録元と版を先に確認してください。</p>
+<div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> dark-factory</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> plugin marketplace add <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">&quot;</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="ex">codex</span> plugin add factory@dark-factory</span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> ..</span></code></pre></div>
+<p>Claude Code で登録する場合は dark-factory のルートで次を実行します。</p>
+<div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> dark-factory</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">claude</span> plugin marketplace add <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">&quot;</span> <span class="at">--scope</span> user</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="ex">claude</span> plugin install factory@dark-factory <span class="at">--scope</span> user <span class="at">--yes</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> ..</span></code></pre></div>
+<p>対象アプリを開いて factory:start、factory:graph、factory:issue、 factory:status を依頼できます。以下の各段階には依頼文と CLI の例を示します。 依頼文には対象パスと停止位置を必ず含めます。 プラグインは工程を実行します。要件の判断、レシピ作成と承認は人が行います。 CLI の例とプラグインの依頼を同じ run に重ねて実行する必要はありません。</p>
+</section><section class="stage"><h2 id="1-プロトタイプ把握">1 プロトタイプ把握</h2>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<p>prototype/logic.py と prototype/demo.py を読み、デモを実行します。 現行設定名は「1日の予算・配信地域」です。入力と出力を記録してください。 グラフはコミット済みファイルを対象とするため、演習用リポジトリを作ります。 既存の .git がある場合は初期化せず、対象とコミットを確認してください。 対象の run が既にある場合は、その ID を確認して再利用し、 初期化と新規開始を繰り返しません。</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">(</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>  <span class="bu">set</span> <span class="at">-e</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>  <span class="ex">python3</span> <span class="at">-B</span> prototype/demo.py</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>  <span class="bu">test</span> ! <span class="at">-e</span> prototype/.git</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>  <span class="fu">git</span> <span class="at">-C</span> prototype init</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>  <span class="fu">git</span> <span class="at">-C</span> prototype <span class="at">-c</span> core.autocrlf=false add logic.py demo.py</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>  <span class="fu">git</span> <span class="at">-C</span> prototype commit <span class="at">-m</span> <span class="st">&quot;Record prototype&quot;</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a><span class="kw">)</span></span></code></pre></div>
+<p>コミットには Git の user.name と user.email が必要です。 未設定なら組織の手順に従い対象リポジトリで設定します。失敗したら設定を確認し、 個人情報を含む値を共有しないでください。</p>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>以下の master と review は移行後の仮の目標です。 現行コードの実行結果は後述のリストだけです。 今回の入力は「配信地域・入札戦略・入札戦略」です。 マスターは「1日の予算」「入札戦略」「配信地域」、 確認対象は「1日の予算」です。現行コードの出力は ['入札戦略', '配信地域'] です。 「1日の予算」は消え、辞書や review はまだありません。 順序、重複、未指定項目を観察します。 実行結果と期待する本番動作が違う場合は、その差を記録します。</p>
+<h3 id="依頼文と停止条件">依頼文と停止条件</h3>
+<blockquote>
+<p>factory:start 対象は〈プロトタイプの絶対パス〉です。演習では prototype を開きます。 コミット済みコードを分析し、ソースグラフまでで停止してください。 現行設定と今回の入力の挙動を根拠付きで示してください。</p>
+</blockquote>
+<p>モデル送信に同意した場合の CLI は次のとおりです。</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> start <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/prototype&quot;</span> <span class="dt">\</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--through</span> graph <span class="at">--allow-model-data</span></span></code></pre></div>
+<p>出力の run_id を記録します。未コミットの変更はグラフに入りません。 デモ失敗、版の不一致、送信への同意不足では停止してください。</p>
+</section><section class="stage"><h2 id="2-ナレッジベース化">2 ナレッジベース化</h2>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<p>前段の run_id を PROTO_RUN に設定します。移行先の RUN と分けます。グラフで定義、参照、依存関係を 確認し、knowledge.md に事実と出典、推測、未確認事項を分けて記入します。 グラフは静的な根拠の手掛かりです。動的な呼び出しは原文と実行で確認します。</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="va">PROTO_RUN</span><span class="op">=</span>実際のプロトタイプのrun_id</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> graph query <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/prototype&quot;</span> <span class="dt">\</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>  <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$PROTO_RUN</span><span class="st">&quot;</span> logic.py</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> graph export <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/prototype&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$PROTO_RUN</span><span class="st">&quot;</span></span></code></pre></div>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>「重複した入札戦略の扱い」を調べ、コードの該当行とデモ結果を記録します。 演習の query.hit_count は 1、hits[0].node.path は logic.py です。 demo.py:1 から logic.py への imports は python-import / INFERRED として 示されます。固定コミットとファイルを照合してください。知識の記録は人が 確認してから承認します。検索結果が空でも依存関係がないとは断定しません。</p>
+<h3 id="依頼文と停止条件">依頼文と停止条件</h3>
+<blockquote>
+<p>factory:graph 対象は〈プロトタイプの絶対パス〉、run は〈run ID〉です。 〈調査語〉を検索し、固定版と根拠のある参照を示してください。 推測と未確認事項を分け、コードは変更しないでください。</p>
+</blockquote>
+<p>根拠が見つからない場合は knowledge.md に未確認と記載し、 原文を確認するまで業務ルールとして確定しません。</p>
+<h3 id="根拠を指示に移す">根拠を指示に移す</h3>
+<p>knowledge.md の記録から、次の対応を人が確認します。</p>
+<table>
+<thead>
+<tr>
+<th>根拠</th>
+<th>仮説</th>
+<th>要件と具体的な指示</th>
+<th>検査</th>
+<th>人の判断</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>F1 取得値だけを返す</td>
+<td>H1 未取得項目を残す必要がある</td>
+<td>R1 master は和集合、review は現行から今回取得した項目を引いた差集合（1日の予算）</td>
+<td>reconcile</td>
+<td>業務責任者が保持方針を決定</td>
+</tr>
+<tr>
+<td>F3 既存テストは追加と重複を確認</td>
+<td>H1 の適用に伴い契約が変わる</td>
+<td>R3 通常は master に入札戦略を追加、空取得は全現行を review に残す。再実行は master と review が一致するテストを書く</td>
+<td>unit-cases</td>
+<td>利用側担当者が移行を確認</td>
+</tr>
+</tbody>
+</table>
+<p>実際の ID と根拠は knowledge.md に照合してください。 プロトタイプを開いた通常の会話では、次のように依頼できます。</p>
+<blockquote>
+<p>〈プロトタイプの絶対パス〉の固定版を読み、〈調査語〉の定義、 呼び出し元、入力と出力を行番号付きで整理してください。 確認できた事実と仮説を分け、knowledge.md の形式で案を示してください。 外部資料は入力許可を確認できたものだけ参照し、ファイルは変更しないでください。</p>
+</blockquote>
+<p>人が内容を確認して知識を確定します。実案件の移行先では既存ファイルを 複製せず、対象の現状と差分を確認してから変更指示に根拠を添えます。</p>
+<h3 id="グラフ知識記録markdown-の渡し方">グラフ、知識記録、Markdown の渡し方</h3>
+<table>
+<thead>
+<tr>
+<th>種類</th>
+<th>工程への渡り方</th>
+<th>人が行うこと</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ソースグラフ</td>
+<td>固定コミットの構造と参照を示します。要件工程は選ばれた固定版のファイルとグラフ概要を使います。</td>
+<td>原文と版を確認し、重要な根拠を Issue に書きます。</td>
+</tr>
+<tr>
+<td>fact / rule</td>
+<td><code>knowledge facts add</code> と <code>rules add</code> は Git 管理領域に承認記録を保存します。記録だけでは通常の要件・実装へ自動反映されません。</td>
+<td>記録を読み、決定した内容と出典を Issue に移します。</td>
+</tr>
+<tr>
+<td>リポジトリ内 Markdown</td>
+<td>対象リポジトリの固定コミットに含まれ、工程の参照対象に選ばれた場合に内容が渡ります。未コミットの編集や別リポジトリの文書は対象外です。</td>
+<td>文書をレビューしてコミットし、Issue に相対パス、版、必要な記述を明記します。</td>
+</tr>
+</tbody>
+</table>
+<p>型付き業務ルールの機能は、単一返金の金額を通貨の最小単位で比較する 上限判定に限られます。任意の日本語ルールや演習の要確認方針を 自動化する機能ではありません。 利用する場合は、同じ Issue、system、revision、許可パスに対応する <code>machine-rules add</code> の明示承認とレシピ内の acceptance check の指定が必要です。 対象の根拠と依存パスを許可範囲に含め、鮮度を確認してください。 詳しい操作は公開版の <code>docs/business-rules.md</code> にあります。 通常の演習では型付き binding は作らず、確認した内容を Issue に移します。</p>
+<p>任意でプロトタイプの事実を記録する場合は、公開版の CLI で次を使います。 事実の出典を確認し、仮ルールを記録することについて責任者の明示承認を 得た場合だけ実行します。仮ルールの業務上の採否は別途判断してください。 先に人が <code>prototype/logic.py</code> の 3 行目を確認し、承認できる場合だけ実行します。 <code>FACT_ID</code> は最初の出力の完全な <code>id</code> に置き換えてください。</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="bu">export</span> <span class="va">PYTHONPATH</span><span class="op">=</span><span class="st">&quot;</span><span class="va">$(</span><span class="fu">dirname</span> <span class="st">&quot;</span><span class="va">$(</span><span class="fu">dirname</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span><span class="va">)</span><span class="st">&quot;</span><span class="va">)</span><span class="st">&quot;</span></span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="va">REV</span><span class="op">=</span><span class="st">&quot;</span><span class="va">$(</span><span class="fu">git</span> <span class="at">-C</span> prototype rev-parse HEAD<span class="va">)</span><span class="st">&quot;</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-B</span> <span class="at">-m</span> factory.knowledge facts add <span class="dt">\</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>  <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/prototype&quot;</span> <span class="at">--system</span> field-master <span class="at">--revision</span> <span class="st">&quot;</span><span class="va">$REV</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  <span class="at">--path</span> logic.py <span class="at">--start</span> 3 <span class="at">--end</span> 3 <span class="dt">\</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>  <span class="at">--text</span> <span class="st">&#39;The function returns sorted unique observed IDs.&#39;</span> <span class="dt">\</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reviewer</span> operator <span class="at">--approve</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a><span class="va">FACT_ID</span><span class="op">=</span><span class="st">&quot;返されたfactの完全なID&quot;</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-B</span> <span class="at">-m</span> factory.knowledge rules add <span class="dt">\</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>  <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/prototype&quot;</span> <span class="at">--system</span> field-master <span class="at">--fact-id</span> <span class="st">&quot;</span><span class="va">$FACT_ID</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>  <span class="at">--text</span> <span class="st">&#39;Review current IDs missing from the latest observation.&#39;</span> <span class="dt">\</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a>  <span class="at">--reviewer</span> operator <span class="at">--approve</span></span></code></pre></div>
+<p>記録を確認するときは次を使います。出力には facts と rules が含まれます。</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-B</span> <span class="at">-m</span> factory.knowledge facts list <span class="dt">\</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/prototype&quot;</span> <span class="at">--system</span> field-master <span class="at">--revision</span> <span class="st">&quot;</span><span class="va">$REV</span><span class="st">&quot;</span></span></code></pre></div>
+<p>この rule は仮の保持方針を記録した例です。業務判断を得てから承認してください。 移行先では別の Git リポジトリになるため、記録が自動共有されません。 演習の <code>issue.json</code> の本文を確認し、実案件では根拠と合意した条件を 正式な Issue に記載します。 演習の scope 検査は移行先の全ファイルを <code>logic.py</code> と <code>test_logic.py</code> の 2 件に限定します。ここへ <code>knowledge.md</code> を追加すると 検査が失敗します。実案件で Markdown を対象リポジトリに置く場合は、 変更前に許可範囲と検査の対象ファイルを運用者が見直してください。</p>
+</section><section class="stage"><h2 id="3-本番向け要件">3 本番向け要件</h2>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<p>knowledge.md を使い、draft.md に要件と受け入れ条件を記入します。 先に自分で書き、見本と照合してください。重複、未知の名前、空入力、 既存利用側の戻り値を確認します。field-master/ の基準関数とテストも読みます。</p>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>今回の入力で「入札戦略」を何回扱うか、確認対象の「1日の予算」を どう扱うかを明記します。要求とテストを一対一で追えるようにし、 判断が必要な事項には決定者と根拠を付けます。実業務では責任者の合意を得ます。</p>
+<h3 id="一般の会話と人による確認">一般の会話と人による確認</h3>
+<p>この段階は移行先をまだ開きません。以下は通常の会話への依頼例です。 Factory は外部の knowledge.md を自動で取り込みません。 確認した根拠と決定を次段の Issue に明記してください。</p>
+<blockquote>
+<p>knowledge.md と draft.md を読み、現行の欠落項目の扱いと 再実行時の master、review の期待値を要件にまとめてください。 根拠の場所、未決事項、受け入れ条件を分けてください。 コード変更や Factory の実行はしないでください。</p>
+</blockquote>
+<p>実案件では「〈承認した知識ファイル〉を読み、〈業務判断〉を踏まえて 〈変更依頼〉の受け入れ条件を整理してください」と置き換えます。 見本と照合し、業務責任者が合意した内容だけを Issue に移します。</p>
+</section><section class="stage"><h2 id="4-変更対象指示">4 変更対象・指示</h2>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<p>移行先は prototype と別の work リポジトリにします。 移行するコードと既存利用側の基準テストを配置し、内容を照合します。</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">(</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>  <span class="bu">set</span> <span class="at">-e</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>  <span class="bu">test</span> ! <span class="at">-e</span> work</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>  <span class="fu">mkdir</span> work</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>  <span class="fu">cp</span> prototype/logic.py work/</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>  <span class="fu">cp</span> field-master/test_logic.py work/</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>  <span class="fu">cmp</span> prototype/logic.py work/logic.py</span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>  <span class="fu">cmp</span> field-master/test_logic.py work/test_logic.py</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>  <span class="kw">(</span><span class="bu">cd</span> work <span class="kw">&amp;&amp;</span> <span class="ex">python3</span> <span class="at">-B</span> <span class="at">-m</span> unittest discover<span class="kw">)</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>  <span class="fu">git</span> <span class="at">-C</span> work init</span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>  <span class="fu">git</span> <span class="at">-C</span> work <span class="at">-c</span> core.autocrlf=false add logic.py test_logic.py</span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>  <span class="fu">git</span> <span class="at">-C</span> work commit <span class="at">-m</span> <span class="st">&quot;Import prototype logic and baseline tests&quot;</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="kw">)</span></span></code></pre></div>
+<p>基準テストが失敗したら停止し、移行元とテストの前提を確認します。 cmp に差が出た場合は上書きせず、改行設定と元ファイルを確認します。 nothing to commit や想定と異なるブランチ名の場合も、対象と状態を確認します。 実案件では対象ファイル、変更禁止範囲、互換性、受け入れ条件を 通常の GitHub Issue に記載します。Jira 等から転記する場合は公開範囲を確認し、 共有可能な情報だけを移します。Factory は Jira 等を直接読みません。</p>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>模擬 Issue の本文を確認してください。</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-c</span> <span class="st">&#39;import json; print(json.load(open(&quot;issue.json&quot;))[&quot;body&quot;])&#39;</span></span></code></pre></div>
+<p>同梱の candidate/ は辞書を返す reconcile と、追加・空取得・再実行を 確認するテストの見本です。見本を work にコピーして生成結果と混同しません。 演習では issue.json の example/field-master#1 を模擬 Issue として使います。 実在の Issue を検索しません。変更対象は logic.py と必要なテストを確認し、 既存利用側の互換性を別途検証します。</p>
+<h3 id="実案件の書き換え例">実案件の書き換え例</h3>
+<p>通常の会話で変更指示案を作る場合は次のように依頼します。</p>
+<blockquote>
+<p>あなたは変更依頼の整理担当です。入力は〈承認済み知識〉、 〈対象コード〉、〈業務判断〉です。〈変更対象ファイル〉の 〈関数〉について、〈期待する出力〉を満たす変更指示を作ってください。 〈非対象ファイル・利用側〉は変更対象から除き、互換性の確認方法、 〈テスト入力と期待値〉、停止条件を明記してください。 出力は Issue 本文案とし、コード変更や公開は行わないでください。</p>
+</blockquote>
+<p>演習の具体例は <code>logic.py</code> の <code>reconcile</code> と <code>test_logic.py</code> を対象に、 現行と取得の和集合および現行から取得を引いた差集合を辞書で返す指示です。 実案件の GitHub Issue は対象リポジトリの <code>origin</code> と一致し、 <code>gh</code> が認証済みであることを確認します。 実 Issue を使う場合は <code>--issue-fixture</code> を外します。</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> start <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--issue</span> <span class="st">&quot;owner/repository#123&quot;</span> <span class="at">--through</span> requirements <span class="dt">\</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>  <span class="at">--allow-model-data</span></span></code></pre></div>
+<h3 id="依頼文と停止条件">依頼文と停止条件</h3>
+<blockquote>
+<p>factory:start 対象は work です。模擬 Issue example/field-master#1 と 〈演習ルート〉/issue.json を使い、 要件まで進めてください。実在の Issue の取得や公開はしないでください。</p>
+<p>実案件への書換例は「対象は〈移行先の絶対パス〉です。 〈変更依頼〉を要件まで進めてください。確認済みの 〈レシピの絶対パス〉を使用し、停止理由を報告してください」です。</p>
+</blockquote>
+<p>factory:issue は同じ移行先の既存 run が Issue 待ちの場合に使います。 その場合の依頼は「factory:issue 対象は〈移行先〉、run は〈run ID〉です。 〈変更依頼〉を結び付けて要件まで進めてください」とします。 新しい移行先には新しい run を作ります。演習では以下を使います。</p>
+<div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> start <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--issue</span> <span class="st">&quot;example/field-master#1&quot;</span> <span class="at">--issue-fixture</span> <span class="st">&quot;</span><span class="va">$PWD</span><span class="st">/issue.json&quot;</span> <span class="dt">\</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>  <span class="at">--through</span> requirements <span class="at">--allow-model-data</span></span></code></pre></div>
+<p>start の出力で completed_through=requirements を確認します。 その出力の 32 文字の run_id を次に設定してください。</p>
+<div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="va">RUN</span><span class="op">=</span><span class="st">&quot;今回の移行先の32文字のID&quot;</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> status <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span></span></code></pre></div>
+<p>next_action と停止ゲートを確認します。プロトタイプの RUN は 再利用しません。Issue の採用には担当と独立レビューの一致が必要です。 hold、reject、欠けたレビューでは停止し、理由を確認します。</p>
+<h3 id="要件確認で止まった場合">要件確認で止まった場合</h3>
+<p>status が waiting_for_clarification を示した場合は質問を表示します。</p>
+<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> clarify show <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span></span></code></pre></div>
+<p>選択肢と根拠を確認し、回答を非公開ファイルに一行で保存します。 実際の質問 ID とファイルのパスを指定してください。 <code>ANSWER_FILE</code> に回答ファイルの絶対パスを設定します。</p>
+<div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="fu">cat</span> <span class="st">&quot;</span><span class="va">$ANSWER_FILE</span><span class="st">&quot;</span> <span class="kw">|</span> <span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> clarify answer <span class="dt">\</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span> <span class="at">--question</span> QUESTION_ID</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> start <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>  <span class="at">--through</span> requirements <span class="at">--allow-model-data</span></span></code></pre></div>
+<p>回答は権限や承認を付与しません。Issue 判定自体が保留の場合は 質問回答とは異なります。次の停止例を確認してください。</p>
+</section><section class="stage"><h2 id="5-生成検証">5 生成・検証</h2>
+<p>F は公開版の factory 実行ファイルの絶対パスです。 コード、Issue、要件などの工程データを設定済み Codex モデルへ送ることに 同意する場合だけ、送信先と内容を確認して --allow-model-data を指定します。</p>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<p>recipe.json は運用者が用意する検査手順です。要件通過後、仕様段階より前に内容と 実行コマンド、イメージを確認します。演習では syntax、scope、 reconcile、unit-cases、edge-cases の検査を使います。 候補生成とプレビューはローカルのレビュー用ブランチを対象に進みます。 レシピは対象リポジトリの外に置き、同じファイルを使い続けます。</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> start <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span> <span class="dt">\</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">--through</span> verify <span class="at">--recipe</span> <span class="st">&quot;</span><span class="va">$R</span><span class="st">&quot;</span> <span class="at">--allow-model-data</span></span></code></pre></div>
+<h3 id="レシピを渡す時点">レシピを渡す時点</h3>
+<p>仕様を作る前に <code>--recipe "$R"</code> を指定してください。 レシピなしで仕様が承認されると、<code>acceptance_mapping_status</code> は <code>unevaluated</code> になり、受け入れ基準の <code>check_ids</code> は空です。 検査との対応が確認された状態は <code>evaluated</code> です。 評価済みの対応表でも、検査を実行するまでは合格を意味しません。 状態出力の <code>status.acceptance_mapping.mapping_status</code> と <code>status.acceptance_mapping.approval</code> を確認してください。</p>
+<p>仕様承認後にレシピを追加・変更した場合、同じ run の承認済み段階は 書き換えられません。<code>fresh_spec_approval_required</code> を確認したら停止し、 レシピを確認して新しい run を開始します。移行先と Issue を指定し直し、 要件、仕様のレビューと必要な人の承認を改めて行ってください。 仕様で承認済みのレシピが変わらず、再開時の指定だけを忘れた場合は、 同じレシピを指定して 再開できます。レシピを後付けして評価を省略することはできません。</p>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>状態は次のコマンドで確認します。</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> status <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span> <span class="at">--recipe</span> <span class="st">&quot;</span><span class="va">$R</span><span class="st">&quot;</span></span></code></pre></div>
+<p>start の出力の completed_through=verify と、 status の status.stages.preview.status、 status.stages.verify.status を確認します。途中の report が pending なら 未実行の段階が残っている場合があります。完了した段階と停止理由を確認し、 両方が passed であることを確認してください。 report=pending、stop_gate.stage=report はこの到達点では正常です。 verify が通るまで検証完了と扱いません。</p>
+<p>候補では今回の入力をマスターと確認対象に照合します。 scope、reconcile、unit-cases は同じ候補で再確認する対象です。 edge-cases は三つの ID から作る 1,600 組を検査します。 既存利用側の互換性は基準テストでも別に確認します。 recipe.json の全検査と結果を照合し、実行していない検査を合格にしません。</p>
+<h3 id="依頼文と停止条件">依頼文と停止条件</h3>
+<blockquote>
+<p>factory:start 対象は〈移行先の絶対パス〉、run は〈run ID〉です。 承認済みの〈レシピの絶対パス〉を使い、verify まで進めてください。 停止ゲート、検査結果、候補コミットを報告してください。</p>
+</blockquote>
+<p>プレビュー以降は Docker とレシピの一致が必要です。検査失敗時は status の stop_gate と next_action を確認します。仕様確定後のレシピ追加や変更には新規 run が必要です。 既存の承認に混ぜず、必要に応じ新しい run で仕様から評価します。 モデルの失敗や試行上限では同じ run を無限に再実行しません。</p>
+</section><section class="stage"><h2 id="6-人の確認">6 人の確認</h2>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<div class="sourceCode" id="cb1"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="st">&quot;</span><span class="va">$F</span><span class="st">&quot;</span> status <span class="at">--repo</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> <span class="at">--run</span> <span class="st">&quot;</span><span class="va">$RUN</span><span class="st">&quot;</span> <span class="at">--recipe</span> <span class="st">&quot;</span><span class="va">$R</span><span class="st">&quot;</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> <span class="at">-C</span> <span class="st">&quot;</span><span class="va">$APP</span><span class="st">&quot;</span> diff HEAD <span class="st">&quot;factory/</span><span class="va">$RUN</span><span class="st">&quot;</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="ex">python3</span> <span class="at">-B</span> check_sample.py candidate</span></code></pre></div>
+<p>後者は内容を確認した同梱見本だけの確認です。 <code>check_sample.py</code> は対象の Python をホスト上で読み込み実行します。 生成された未知の <code>logic.py</code> をこのコマンドに渡さないでください。Factory が生成した候補の合格を示すものでは ありません。見本の candidate/ と実際の候補の差分を読み、 既存利用側の呼び出し方、戻り値、例外、順序を確認してください。 実候補は差分を読み、承認済みレシピの隔離環境で検査してください。 追加の検査が必要なら運用者が安全なレシピを設計し、新しい run で評価します。</p>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>候補コミット、基準コミット、検査結果、要件とテストの対応を確認します。 旧関数はリスト、新関数は辞書を返します。受け入れテストの更新が成功しても、 既存利用側との互換性は別途確認が必要です。 検査に通っても業務上の判断は担当者が行います。高リスクまたは不明な 変更は独立レビューとロールバック承認の条件を確認します。</p>
+<h3 id="依頼文と停止条件">依頼文と停止条件</h3>
+<blockquote>
+<p>factory:status 対象は〈移行先の絶対パス〉、run は〈run ID〉です。 〈レシピの絶対パス〉を指定して、承認状態、検査結果、停止理由を示してください。 承認操作や追加実行は行わないでください。</p>
+</blockquote>
+<p>status は読み取り専用です。承認が必要な場合は対象の成果物と レビューを人が確認し、明示的な承認操作を行います。 差分に未確認の変更があれば承認を保留します。</p>
+</section><section class="stage"><h2 id="7-本番化準備">7 本番化準備</h2>
+<h3 id="操作対象と手順">操作対象と手順</h3>
+<p>検証済み候補を移行先チームへ渡すため、基準と候補の SHA、検査結果、 未解決事項、承認者を記録します。日次マスターの版と取得日時を記録し、正常な空の取得と取得失敗を区別します。 取得失敗時に空入力を渡して全項目を要確認にしないよう、上流の失敗処理を 別途設計します。配備先の設定、認証、データ移行、 権限、監視、切り戻しは移行先の手順で別途準備します。 Factory は本番配備を実行しません。</p>
+<h3 id="入力例と期待結果">入力例と期待結果</h3>
+<p>配備前に担当者、承認期限、段階的な公開方法、監視指標と警報先を 決めます。エラー率や処理時間の悪化時に誰が停止し、どの版へ戻すかを 定めます。例えば日次の取得成功率が低下したら運用当番に通知し、 取得失敗が続く場合は自動更新を停止する案を作ります。 決裁者は検証結果、利用側の互換性、監視通知の試験、 切り戻し手順の確認がそろった時点で公開可否を判断します。 具体的なしきい値と判定時間は運用責任者が合意します。 演習は計画を記入したところで終了します。</p>
+<h3 id="依頼文と停止条件">依頼文と停止条件</h3>
+<blockquote>
+<p>〈候補 SHA〉を引き渡す前に、〈監視基準〉、承認者、 切り戻し条件と責任者を整理してください。 本番配備、外部公開、権限変更は実行しないでください。</p>
+</blockquote>
+<p>承認者、監視、切り戻し手順が未確定なら配備を止めます。 候補 SHA はレビューしたコミットを識別します。レシピは検査内容を固定し、 Factory は承認済みの内容との一致を確認します。自案件では運用者が 対象ファイル、検査コマンド、実行イメージを見直し、変更時は新しい run で 仕様と検査を再評価します。 本番障害時は運用責任者の手順に従い、変更を停止し、影響を確認して 切り戻します。監視と復旧結果を記録し、再配備は改めて承認します。</p>
+</section><section><h2 id="停止例を読む">停止例を読む</h2>
+<p>公開版 v0.14.11 の旧演習では、再実行で一致させる範囲が master だけか、 review も含む辞書全体かが未確定となり、Issue 判定が保留に なりました。status.issue_intake.gate.allowed=false、 state=paused_for_issue_decision を確認したら先へ進みません。 next_step.action に従い根拠を見直し、新しい判定が必要な場合は 新規 run を用意します。保留を無視した実装や同じ判定の連打はしません。 今回の演習では辞書全体が一致する条件を issue.json に明記しています。</p>
+<h3 id="実案件での互換性確認">実案件での互換性確認</h3>
+<p>辞書を返す候補は、リストを返していた既存関数と呼び出し契約が変わります。 既存の利用側を検索し、移行方法と影響範囲を確認してください。 利用側が対象外なら、互換性を確認できるまで公開を止めます。 必要な変更は担当者と合意して別途計画し、対象範囲に含めます。</p>
+</section><section><h2 id="困ったとき">困ったとき</h2>
+<ul>
+<li>グラフに変更が見えない場合は固定コミットと作業ツリーを確認します。 新しい内容が必要なら新しい版で run を開始します。</li>
+<li>run_id、対象パス、レシピが違う場合は停止し、同じシェルの変数を 確認します。既存 run を別リポジトリに流用しません。</li>
+<li>質問待ちは clarify show で確認します。検査失敗は入力と検査条件を 見直し、status が示す次の操作に従います。</li>
+<li>Docker が使えない場合はローカル Engine と指定イメージを確認します。 リモート Docker や秘密情報を使って回避しません。</li>
+<li>Git の改行設定や表示差で比較が変わった場合は、差分と core.autocrlf を確認します。無関係なファイルを一括追加しません。</li>
+</ul>
+</section><section class="stage"><h2 id="検証記録">検証記録</h2>
+<h3 id="2026年12月18日">2026年12月18日</h3>
+<ul>
+<li>v0.14.12 の別サンプルで検証した。旧匿名 ID は <code>aa7ee7ae…</code> だった。</li>
+<li>プレビューは HTTP 200 を返した。構文を含む確認は基準版 1/5、候補版 5/5 で、1,600 組を確認した。</li>
+<li>同じ候補の再検査は 3/3 だった。</li>
+</ul>
+<h3 id="2026年12月21日">2026年12月21日</h3>
+<p>v0.14.11 で架空のサンプルを検証した。</p>
+<ul>
+<li>旧実行 <code>8215f8d9…</code> は <code>paused_for_issue_decision</code> で停止した。再実行時に <code>master</code> だけの一致を求めるか、<code>review</code> を含む辞書全体の一致を求めるかが曖昧だった。</li>
+<li>新サンプルのプロトタイプ実行 <code>16ba65d9…</code> は graph まで完了し、requirements は issue 待ちとなった。graph query と export を確認した。</li>
+<li>別の実行 <code>ee619b99…</code> では架空 issue を指定し、requirements の完了を確認した。</li>
+</ul>
+<h3 id="factory-の実行結果">Factory の実行結果</h3>
+<ul>
+<li>実行 <code>ee619b99…</code> は analyze、graph、requirements、spec、implement、preview、verify を通過した。指定した到達点は verify で、report は未実行。</li>
+<li>verify の静的確認、受け入れ確認、Red Team 確認が通過した。レシピの 5 項目と回帰確認 3 項目が通過した。</li>
+<li>基準コミットと Factory のレビュー用コミットの差分は 2 ファイルだった。作業ツリーの未コミット差分はなく、<code>git diff --check</code> も通過した。プレビューの残存コンテナは 0 件だった。</li>
+<li>この実行結果は同梱見本の独立比較とは別に記録した。</li>
+</ul>
+<h3 id="受け入れ確認の対応">受け入れ確認の対応</h3>
+<p>実行 <code>ee619b99…</code> の <code>acceptance_mapping</code> は <code>approved</code>、<code>evaluated</code> だった。要件と基準の未対応はともに 0 件だった。以下はこの実行の対応で、<code>knowledge.md</code> の <code>R1</code> 等とは別の採番を使う。</p>
+<table>
+<thead>
+<tr>
+<th>要件</th>
+<th>基準</th>
+<th>確認 ID</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>REQ-001</code></td>
+<td><code>AC-001</code></td>
+<td><code>reconcile</code></td>
+</tr>
+<tr>
+<td><code>REQ-002</code></td>
+<td><code>AC-002</code></td>
+<td><code>reconcile</code></td>
+</tr>
+<tr>
+<td><code>REQ-003</code></td>
+<td><code>AC-003</code></td>
+<td><code>reconcile</code></td>
+</tr>
+<tr>
+<td><code>REQ-004</code></td>
+<td><code>AC-004</code></td>
+<td><code>reconcile</code>, <code>unit-cases</code></td>
+</tr>
+<tr>
+<td><code>REQ-005</code></td>
+<td><code>AC-005</code></td>
+<td><code>reconcile</code>, <code>unit-cases</code></td>
+</tr>
+<tr>
+<td><code>REQ-006</code></td>
+<td><code>AC-006</code></td>
+<td><code>reconcile</code>, <code>unit-cases</code></td>
+</tr>
+<tr>
+<td><code>REQ-007</code></td>
+<td><code>AC-007</code></td>
+<td><code>scope</code></td>
+</tr>
+<tr>
+<td><code>REQ-008</code></td>
+<td><code>AC-008</code></td>
+<td><code>unit-cases</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="生成コミットの独立確認">生成コミットの独立確認</h3>
+<ul>
+<li>レビュー用コミットから <code>logic.py</code> と <code>test_logic.py</code> のみを一時フォルダへ抽出した。差分では、現行と取得の和集合を <code>master</code>、現行にあって今回取得できなかった項目を <code>review</code> にしてソートする処理と、入力不変・空入力・再実行のテストを確認した。</li>
+<li>同梱の <code>check_sample.py</code> を抽出先に対して実行し、1,600 組が通過した。これは生成コミットの検査で、下記の同梱見本 <code>candidate/</code> の Docker 比較とは別の実行だった。</li>
+</ul>
+<h3 id="実行環境">実行環境</h3>
+<ul>
+<li>ホストは macOS 27.3、arm64、Python 3.14.6、Git 2.54.0、Codex CLI 0.162.1。Docker 29.10.2 でローカルの <code>python:3.12-slim</code> を使用した。</li>
+<li>Factory はプラグイン同梱 CLI v0.14.11 から実行した。Docker 比較も同版の preview を使用した。</li>
+</ul>
+<h3 id="docker-による同梱見本の独立比較">Docker による同梱見本の独立比較</h3>
+<table>
+<thead>
+<tr>
+<th>確認</th>
+<th>基準版</th>
+<th>同梱見本 <code>candidate/</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>プレビュー</td>
+<td>HTTP 200</td>
+<td>HTTP 200</td>
+</tr>
+<tr>
+<td>レシピの確認</td>
+<td>1/5</td>
+<td>5/5</td>
+</tr>
+<tr>
+<td>回帰確認</td>
+<td>0/3</td>
+<td>3/3</td>
+</tr>
+<tr>
+<td>未対応の回帰確認 ID</td>
+<td>拒否</td>
+<td>拒否</td>
+</tr>
+<tr>
+<td>コンテナの停止と削除</td>
+<td>成功</td>
+<td>成功</td>
+</tr>
+</tbody>
+</table>
+<p>基準版で合格したのは構文確認だった。対象ファイルの変更を求める <code>scope</code> は、基準版が不合格になる設計とした。回帰確認は同じ候補の指定項目を再実行した結果であり、利用者との互換性は未確認。</p>
+<p>外部ネットワークを無効にし、ローカルにあるイメージを使用した。レシピの SHA-256 は <code>5559ce5ce131cea0773cc9679d09599e61aff2b8c03a3ecbad570c97b93fb821</code>。</p>
+<h3 id="確認範囲">確認範囲</h3>
+<p>実行したのはプラグイン同梱 CLI。自然文プロンプトでクライアントが同じ操作を行うかは未検証。UI、他の OS、外部接続、呼出元との連携、本番環境も未確認。</p>
+<h3 id="knowledge-cli-の任意演習">knowledge CLI の任意演習</h3>
+<ul>
+<li>使い捨ての架空リポジトリで、ガイドの <code>facts add</code> と <code>rules add</code> を実行した。返された完全な fact ID を指定し、<code>facts list</code> で facts 1 件、rules 1 件を確認した。</li>
+<li>別の独立リポジトリでは facts、rules とも 0 件だった。</li>
+<li>根拠ファイルを変更して新しいコミットを指定すると、現行の facts、rules はともに 0 件となり、各 1 件が <code>stale_revision_changed</code> として表示された。</li>
+<li>承認はこの架空演習の記録に限った。実案件の承認や Factory の要件への自動反映は確認対象外とした。</li>
+</ul>
+</section></article></main><script>const nav=document.createElement('nav');nav.setAttribute('aria-label','目次');const label=document.createElement('strong');label.textContent='目次';nav.appendChild(label);const list=document.createElement('ul');document.querySelectorAll('article h2').forEach((h,i)=>{if(!h.id)h.id='section-'+i;const li=document.createElement('li');const a=document.createElement('a');a.href='#'+h.id;a.textContent=h.textContent;li.appendChild(a);list.appendChild(li)});nav.appendChild(list);document.querySelector('article').before(nav);document.querySelectorAll('pre').forEach(pre=>{const b=document.createElement('button');b.className='copy';b.textContent='コピー';b.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(pre.querySelector('code')?.textContent||pre.textContent);b.textContent='コピー済み'}catch(e){b.textContent='コピーできません'}setTimeout(()=>b.textContent='コピー',1800)});pre.appendChild(b)});document.querySelectorAll('table').forEach(t=>{let w=document.createElement('div');w.className='table-wrap';t.before(w);w.appendChild(t)});</script></body></html>

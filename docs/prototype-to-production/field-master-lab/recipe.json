@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "image": "python:3.12-slim",
+  "argv": [
+    "python3",
+    "-I",
+    "-B",
+    "-c",
+    "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom logic import reconcile\\n\\nimport json\\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\\nclass Sample(BaseHTTPRequestHandler):\\n    def do_GET(self):\\n        if self.path not in ('/', '/sample.json'):\\n            self.send_error(404)\\n            return\\n        data=json.dumps(reconcile(['1日の予算','配信地域'], ['配信地域','入札戦略','入札戦略'])).encode()\\n        self.send_response(200)\\n        self.send_header('Content-Type','application/json')\\n        self.send_header('Content-Length',str(len(data)))\\n        self.end_headers()\\n        self.wfile.write(data)\\nHTTPServer(('127.0.0.1',8000), Sample).serve_forever()\")"
+  ],
+  "port": 8000,
+  "health_path": "/sample.json",
+  "checks": [
+    {
+      "id": "syntax",
+      "category": "static",
+      "description": "Compile both Python files without writing bytecode.",
+      "argv": [
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "exec(\"from pathlib import Path\\nfor f in ['logic.py', 'test_logic.py']:\\n    compile(Path(f).read_bytes(), f, 'exec')\\nprint('Both modules compile')\")"
+      ],
+      "timeout_seconds": 30,
+      "baseline_mode": "compare"
+    },
+    {
+      "id": "scope",
+      "category": "acceptance",
+      "description": "Only logic.py and test_logic.py change. Both differ from the original from their pinned SHA-256 values. The full snapshot must consist of exactly these two files. No other files.",
+      "argv": [
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "exec(\"from pathlib import Path\\nimport hashlib\\nbase={'logic.py': '526351806db903768cb5498cff712a0462fef342cbc86d0f37a25d1578f8cdff', 'test_logic.py': '495157d3898e69d0889d36b430f5aabf8c57ef5812cd8be25f6019300dc232d8'}\\nfiles={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in Path('.').rglob('*') if p.is_file()}\\nassert files.keys()==base.keys()\\nassert {p for p in base if base[p]!=files[p]}=={'logic.py','test_logic.py'}\\nprint('Two intended files changed')\")"
+      ],
+      "timeout_seconds": 30,
+      "baseline_mode": "compare",
+      "regression_paths": [
+        "logic.py",
+        "test_logic.py"
+      ],
+      "acceptance_contract": {
+        "path": "logic.py",
+        "expected_format": "Python 3",
+        "properties": [
+          "only-logic-and-test-logic-changed",
+          "exact-two-file-inventory"
+        ]
+      }
+    },
+    {
+      "id": "reconcile",
+      "category": "acceptance",
+      "description": "Verify the dictionary result for string ID lists: sorted unique master union and review difference, unchanged inputs, empty lists, duplicates and idempotent replay. Direct and local HTTP sample: current 1日の予算,配信地域 and observed 配信地域,入札戦略,入札戦略 yield master 1日の予算,入札戦略,配信地域 and review 1日の予算. With empty observations keep all current IDs in both lists. Replay the returned master with identical observations.",
+      "argv": [
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom logic import reconcile\\n\\nimport json, urllib.request\\nfor a,b in [(['1日の予算','配信地域'],['配信地域','入札戦略','入札戦略']), (['1日の予算','配信地域'],['配信地域','入札戦略']), (['1日の予算','配信地域'],[]), ([],[]), ([],['配信地域']), (['z','1日の予算','1日の予算'],['Z','1日の予算','9']), (['1日の予算'],['配信地域'])]:\\n    x,y=a[:],b[:]\\n    exp={'master':sorted(set(a)|set(b)), 'review':sorted(set(a)-set(b))}\\n    actual=reconcile(x,y)\\n    assert actual==exp and x==a and y==b\\n    assert reconcile(exp['master'][:],b[:])==exp\\nwith urllib.request.urlopen('http://127.0.0.1:8000/sample.json',timeout=3) as req:\\n    assert json.load(req)=={'master':['1日の予算','入札戦略','配信地域'],'review':['1日の予算']}\\nprint('Sample, empty, repeated, ordering, input preservation and HTTP response passed')\")"
+      ],
+      "timeout_seconds": 30,
+      "baseline_mode": "compare",
+      "regression_paths": [
+        "logic.py"
+      ],
+      "acceptance_contract": {
+        "path": "logic.py",
+        "expected_format": "Python 3",
+        "properties": [
+          "master-union",
+          "review-difference",
+          "sorted-unique",
+          "inputs-preserved",
+          "empty-lists",
+          "repeat-stable"
+        ]
+      }
+    },
+    {
+      "id": "unit-cases",
+      "category": "acceptance",
+      "description": "Run test_logic.py via unittest. Confirm calls for the 1日の予算,配信地域 plus 配信地域,入札戦略,入札戦略 sample, empty observations and a nontrivial replay pair: reuse the first result master with identical observed IDs and require identical results. The replay pair may use its own input lists.",
+      "argv": [
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom logic import reconcile\\n\\nimport unittest, logic\\nseen=[]\\ndef observe(current,observed):\\n    old,new=list(current),list(observed)\\n    actual=reconcile(current,observed)\\n    expect={'master':sorted(set(old)|set(new)), 'review':sorted(set(old)-set(new))}\\n    assert current==old and observed==new and actual==expect\\n    seen.append((old,new,expect))\\n    return actual\\nlogic.reconcile=observe\\ntests=unittest.defaultTestLoader.discover('/workspace', pattern='test_logic.py')\\nresult=unittest.TextTestRunner(verbosity=2).run(tests)\\nassert result.wasSuccessful() and result.testsRun>0 and not result.skipped\\nassert any(a==['1日の予算','配信地域'] and b==['配信地域','入札戦略','入札戦略'] for a,b,r in seen)\\nassert any(old and not new for old,new,r in seen)\\nassert any(new and out['master']!=old and out['master']==next_old and new==next_new and out==next_out for i,(old,new,out) in enumerate(seen) for next_old,next_new,next_out in seen[i+1:])\\nprint('Three required examples exercised')\")"
+      ],
+      "timeout_seconds": 30,
+      "baseline_mode": "compare",
+      "regression_paths": [
+        "logic.py",
+        "test_logic.py"
+      ],
+      "acceptance_contract": {
+        "path": "test_logic.py",
+        "expected_format": "Python 3",
+        "properties": [
+          "unittest-sample",
+          "empty-observations",
+          "replayed-master"
+        ]
+      }
+    },
+    {
+      "id": "edge-cases",
+      "category": "red_team",
+      "description": "Verify all 1600 pairs of short lists over three IDs, including missing IDs, duplicates and repeats.",
+      "argv": [
+        "python3",
+        "-I",
+        "-B",
+        "-c",
+        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom logic import reconcile\\nfrom itertools import product\\ncases = [list(s) for n in range(4) for s in product(['1日の予算', '配信地域', '入札戦略'], repeat=n)]\\nfor old, observed in product(cases, repeat=2):\\n    before, latest = old[:], observed[:]\\n    result = reconcile(old, observed)\\n    expected = {'master': [c for c in sorted(['1日の予算', '配信地域', '入札戦略']) if c in before or c in latest],\\n                'review': [c for c in sorted(['1日の予算', '配信地域', '入札戦略']) if c in before and c not in latest]}\\n    assert old == before and observed == latest\\n    assert result == expected, (old, observed, result, expected)\\n    assert reconcile(result['master'][:], latest[:]) == expected\\nprint('PASS', len(cases)**2, 'pairs; addition, retention, review, ordering, uniqueness, repeated input, input preservation')\\nprint(reconcile(['1日の予算','配信地域'], ['配信地域','入札戦略','入札戦略']))\")"
+      ],
+      "timeout_seconds": 30,
+      "baseline_mode": "compare"
+    }
+  ]
+}
