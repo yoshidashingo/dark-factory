@@ -9,6 +9,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 from pathlib import Path
 import time
@@ -541,16 +542,31 @@ def abandon(repo, queue_id, confirm):
             raise intake.IssueIntakeError("queue entry is not a stopped run")
         return row
 
+    def stages(run_id):
+        """Describe the saved run. A stage with a live lease is executing now."""
+        try:
+            saved = Store(repo.state_dir).load(run_id)["stages"]
+        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+            return "saved state could not be read"
+        for name, record in saved.items():
+            lease = record.get("active_lease")
+            if lease is not None and lease["expires_at_ms"] > time.time() * 1000:
+                raise intake.IssueIntakeError(f"stage {name} of this run is executing; stop it first")
+        return ", ".join(f"{name} {record['status']}" + (
+            f" (process {record['active_lease']['owner_pid']}, lease expired)" if "active_lease" in record else "")
+            for name, record in saved.items() if record["status"] != "pending") or "none started"
+
     with closing(store._connect()) as db:
         store._schema(db)
         seen = read(db)
+    progress = stages(seen[3])
     confirm(f"abandon queue entry {queue_id}",
-            f"issue: {seen[0]}\nbase: {seen[1]}\nrun: {seen[3]}\nreason: {seen[4]}\n"
+            f"issue: {seen[0]}\nbase: {seen[1]}\nrun: {seen[3]}\nreason: {seen[4]}\nstages: {progress}\n"
             "Confirm only if you inspected this run and none of its processes is still running.")
     with closing(store._connect()) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            if read(db) != seen:
+            if read(db) != seen or stages(seen[3]) != progress:
                 raise intake.IssueIntakeError("queue entry changed during confirmation")
             db.execute("UPDATE intake_queue SET status='held',updated_at_ms=? WHERE queue_id=?",
                        (int(time.time() * 1000), queue_id))

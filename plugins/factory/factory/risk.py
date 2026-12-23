@@ -292,7 +292,7 @@ def recipe_check_paths(recipe: Any) -> list[str]:
     checks = recipe.get("checks") if isinstance(recipe, dict) else None
     for check in checks if isinstance(checks, list) else []:
         argv = check.get("argv") if isinstance(check, dict) else None
-        expect_module = False
+        expect_module = operands = False
         for token in argv if isinstance(argv, list) else []:
             if not isinstance(token, str) or not token:
                 expect_module = False
@@ -306,7 +306,9 @@ def recipe_check_paths(recipe: Any) -> list[str]:
                     found.update(_python_module_paths(option.group(1)))
                 else:
                     expect_module = True
-            path = _recipe_token_path(token)
+            # After ``--`` a leading dash belongs to a file name.
+            path = _recipe_token_path("./" + token if operands and token.startswith("-") else token)
+            operands = operands or token == "--"
             if path is not None:
                 found.add(path)
             found.update(_attached_short_option_paths(token))

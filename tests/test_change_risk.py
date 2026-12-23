@@ -259,7 +259,7 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertTrue(risk.is_verification_control_path("checks/acceptance check.py", paths))
 
     def test_dash_prefixed_check_file_requires_the_high_risk_path(self) -> None:
-        for argv in (["./-check.py"], ["/workspace/-check.py"], ["-m", "-check"]):
+        for argv in (["./-check.py"], ["/workspace/-check.py"], ["-m", "-check"], ["--", "-check.py"]):
             with self.subTest(argv):
                 paths = risk.recipe_check_paths({"checks": [{"argv": ["python3", *argv]}]})
                 self.assertIn("-check.py", paths)

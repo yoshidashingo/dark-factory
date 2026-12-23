@@ -3362,10 +3362,6 @@ def _issue_asset_can_replace(old: dict[str, Any], new: dict[str, Any]) -> bool:
         return False
     if old["revision"] != new["revision"]:
         return True  # Publisher independently checks Git ancestry.
-    if old["stage_sha256"]["requirements"] != new["stage_sha256"]["requirements"]:
-        # Newly approved requirements start their own chain of stages, as a
-        # fresh run does. It has reached at least the stage that it replaces.
-        return True
     return all(new["stage_sha256"].get(k) == v for k, v in old["stage_sha256"].items()) and all(
         new.get(k) == v for k, v in old.items() if k not in {"through", "stage_sha256"}
     )
@@ -5062,16 +5058,35 @@ class Factory:
             return revision
         options: dict[str, Any] = {}
         if automatic:
-            stages = STAGES[STAGES.index("requirements"):]
             def skip_checkpoint(old: dict[str, Any], new: dict[str, Any]) -> bool:
                 if stages.index(old["through"]) > stages.index(new["through"]):
                     return True
+                if newer_chain(old, new) is False:
+                    return True  # a resumed older run keeps the newer checkpoint
                 return (old["revision"] == new["revision"] and old["through"] == new["through"]
                     and {k: v for k, v in old.items() if k != "stage_sha256"}
                     == {k: v for k, v in new.items() if k != "stage_sha256"})
             options["skip_if"] = skip_checkpoint
+
+        def newer_chain(old: dict[str, Any], new: dict[str, Any]) -> bool | None:
+            """Tell whether ``new`` rests on later requirements. None when the order is unknown.
+
+            Approved requirements start their own chain of stages, as a fresh
+            run does, so two chains at one revision share no digests.
+            """
+            if (old["revision"] != new["revision"]
+                    or old["stage_sha256"]["requirements"] == new["stage_sha256"]["requirements"]):
+                return None
+            before = self.store.find_requirements_started_at(old["stage_sha256"]["requirements"])
+            after = self.store.requirements_started_at(state, new["stage_sha256"]["requirements"])
+            return None if before is None or after is None else before < after
+
+        def can_replace(old: dict[str, Any], new: dict[str, Any]) -> bool:
+            if stages.index(new["through"]) >= stages.index(old["through"]) and newer_chain(old, new):
+                return True
+            return _issue_asset_can_replace(old, new)
         return knowledge.publish_asset(self.repo.root, relative, asset,
-                                       validate_existing=validate_existing, can_replace=_issue_asset_can_replace,
+                                       validate_existing=validate_existing, can_replace=can_replace,
                                        **options)
 
     def serve(

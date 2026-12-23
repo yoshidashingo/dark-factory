@@ -2328,16 +2328,16 @@ class WorkflowTests(unittest.TestCase):
             return run
 
         first = start_run()
-        get_artifact = self.factory.store.get_artifact
         original = json.loads(asset.read_text())
+        respond = self.agent.respond
 
-        def fresh_artifact(run, stage):
-            artifact = get_artifact(run, stage)
-            if run != first and stage == "requirements":
-                artifact["summary"] = "Equivalent requirements from a fresh session."
-            return artifact
+        def fresh_session(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "requirements" and role == "worker":
+                response["summary"] = "Equivalent requirements from a fresh session."
+            return response, metadata
 
-        with patch.object(self.factory.store, "get_artifact", side_effect=fresh_artifact):
+        with patch.object(self.agent, "respond", side_effect=fresh_session):
             second = start_run()
             self.factory.run_stage(second, "spec")
         advanced = json.loads(asset.read_text())
@@ -2345,6 +2345,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(advanced["stage_sha256"]["requirements"], original["stage_sha256"]["requirements"])
         with self.assertRaises(Exception):
             self.factory.materialize_issue(first, "requirements")
+        # The older run keeps working, but never replaces the newer checkpoint.
+        published = asset.read_bytes()
+        self.factory.run_stage(first, "spec")
+        self.factory.run_stage(first, "implement")
+        self.assertEqual(asset.read_bytes(), published)
+        for stage in ("spec", "implement"):
+            with self.assertRaises(Exception):
+                self.factory.materialize_issue(first, stage)
+        self.assertEqual(asset.read_bytes(), published)
+        # The order is unknown when no local run produced the saved requirements.
+        with patch.object(self.factory.store, "find_requirements_started_at", return_value=None):
+            with self.assertRaises(Exception):
+                self.factory.materialize_issue(first, "implement")
+        self.assertEqual(asset.read_bytes(), published)
         # A different digest for a later stage of the same chain is still refused.
         changed = copy.deepcopy(advanced)
         changed["stage_sha256"]["spec"] = "0" * 64

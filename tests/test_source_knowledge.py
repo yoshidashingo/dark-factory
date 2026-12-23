@@ -932,6 +932,41 @@ class SourceKnowledgeTests(unittest.TestCase):
         self.assertEqual(len(catalog["facts"]), 3)
         self.assertEqual(len(catalog["rules"]), 2)
 
+    def test_clone_recovers_from_a_publication_that_failed_partway(self):
+        system = "service-a"
+        old = knowledge.add_fact(self.repo, system=system, revision=self.revision, path="README.md",
+                                 start_line=1, end_line=1, text="Original fact", reviewer="operator", approved=True)
+        self.git("commit", "-m", "Publish catalog")
+        real_replace = os.replace
+        path = knowledge._catalog_path(system)
+        for failing in ("index", "receipt"):
+            with self.subTest(failing):
+                clone = Path(self.temporary.name) / f"clone-{failing}"
+                subprocess.run(["git", "clone", "--quiet", str(self.root), str(clone)], check=True)
+                repo = Repository(clone)
+                saved = clone / ".git/dark-factory-publications"
+
+                def add(text, source):
+                    return knowledge.add_fact(repo, system=system, revision=repo.revision, path=source, start_line=1,
+                                              end_line=1, text=text, reviewer="operator", approved=True)
+
+                def replace(source, target, *args, **kwargs):
+                    if (str(target).endswith("/index") if failing == "index"
+                            else str(source).startswith(".metadata-") and not str(target).endswith(".baseline")):
+                        raise OSError("synthetic failure")
+                    return real_replace(source, target, *args, **kwargs)
+
+                with patch.object(knowledge.os, "replace", replace), self.assertRaises(knowledge.KnowledgeError):
+                    add("New fact", "README.md")
+                # A baseline is remembered only for a publication that reached the index.
+                self.assertEqual(len(os.listdir(saved)), 0 if failing == "index" else 1)
+                knowledge.materialize_knowledge(repo, system=system)
+                self.assertEqual(len(os.listdir(saved)), 2)
+                add("Another fact", "src/module.py")
+                facts = {item["id"] for item in json.loads((clone / path).read_text())["facts"]}
+                self.assertIn(old["id"], facts)
+                self.assertEqual(len(facts), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

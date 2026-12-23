@@ -172,7 +172,10 @@ Runtime authorization is not inherited from Git.
 
 
 Issue materialization retains the earlier complete checkpoint until a newer
-approved run reaches the same stage. A partial run cannot downgrade it. Once
+approved run reaches the same stage. A partial run cannot downgrade it. At one
+revision, the run whose requirements were started later is the newer one. An
+older run that is resumed keeps the newer checkpoint, and a checkpoint from an
+unknown run is not replaced. Once
 the newer revision reaches that stage with approval, it can replace the
 previous snapshot. A graph-only commit followed by a fresh full workflow
 must not count generated graph content as source changes. The path audit

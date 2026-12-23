@@ -328,17 +328,18 @@ def _is_empty_unborn_repository(root: Path) -> bool:
         if log.returncode != 0 or (root / os.fsdecode(log.stdout.rstrip(b"\r\n"))).stat().st_size:
             raise UnbornBranchNeedsReview()
     except FileNotFoundError:
-        # Reflogs may be turned off, so look for a commit that lost its reference.
-        objects = git_run(
-            root, "cat-file", "--batch-all-objects", "--unordered",
-            "--batch-check=%(objecttype)", check=False,
-        )
-        if objects.returncode != 0:
-            raise CorruptGitHead() from None
-        if b"commit" in objects.stdout.split():
-            raise UnbornBranchNeedsReview() from None
+        pass
     except OSError:
         raise CorruptGitHead() from None
+    # Reflogs may be off or emptied, so look for a commit that lost its reference.
+    objects = git_run(
+        root, "cat-file", "--batch-all-objects", "--unordered",
+        "--batch-check=%(objecttype)", check=False,
+    )
+    if objects.returncode != 0:
+        raise CorruptGitHead()
+    if b"commit" in objects.stdout.split():
+        raise UnbornBranchNeedsReview()
     return True
 
 

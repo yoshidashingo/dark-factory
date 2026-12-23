@@ -172,7 +172,10 @@ class SourcesTests(unittest.TestCase):
         (git / "packed-refs").unlink(missing_ok=True)
         with self.assertRaises(UnbornBranchNeedsReview):
             Repository(lost_ref)
-        # Without a log, the commit objects still show that there was a history.
+        # Without a usable log, the commit objects still show that there was a history.
+        (git / "logs" / "HEAD").write_bytes(b"")
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
         shutil.rmtree(git / "logs")
         with self.assertRaises(UnbornBranchNeedsReview):
             Repository(lost_ref)

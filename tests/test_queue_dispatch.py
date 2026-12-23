@@ -172,6 +172,30 @@ class QueueDispatchTests(unittest.TestCase):
             queue.abandon(self.repo, entry["queue_id"], refuse)
         with self.assertRaises(intake.IssueIntakeError):
             self.add(1, through="spec", recipe=recipe, rerun=True)
+
+        def steal(action, details):
+            with closing(self.store._connect()) as db:
+                db.execute("UPDATE intake_dispatch SET reason='interrupted' WHERE queue_id=?", (entry["queue_id"],))
+                db.commit()
+
+        with self.assertRaises(intake.IssueIntakeError):
+            queue.abandon(self.repo, entry["queue_id"], steal)
+        self.assertEqual(queue.list_items(self.repo)[0]["reason"], "interrupted")
+
+        lease = {"owner_pid": 7, "expires_at_ms": 10 ** 15}
+        saved = {"stages": {"analyze": {"status": "running", "active_lease": lease}, "graph": {"status": "pending"}}}
+        with patch.object(queue.Store, "load", return_value=saved):
+            with self.assertRaisesRegex(intake.IssueIntakeError, "analyze of this run is executing"):
+                queue.abandon(self.repo, entry["queue_id"], confirm)
+            self.assertEqual(confirmed, [])
+            lease["expires_at_ms"] = 1
+
+            def resume(action, details):
+                self.assertIn("analyze running (process 7, lease expired)", details)
+                lease["expires_at_ms"] = 10 ** 15
+
+            with self.assertRaises(intake.IssueIntakeError):
+                queue.abandon(self.repo, entry["queue_id"], resume)
         rows = queue.abandon(self.repo, entry["queue_id"], confirm)
         self.assertEqual((rows[0]["status"], rows[0]["reason"], rows[0]["run_id"]), ("held", "abandoned", "a" * 32))
         self.assertIn("a" * 32, confirmed[0][1])
