@@ -26,6 +26,17 @@ def _text(value, limit=4000):
     return value.strip()
 
 
+def _unix_newlines(value):
+    """Use one line ending everywhere, as saved knowledge accepts no other."""
+    if isinstance(value, str):
+        return value.replace("\r\n", "\n").replace("\r", "\n")
+    if isinstance(value, list):
+        return [_unix_newlines(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _unix_newlines(item) for key, item in value.items()}
+    return value
+
+
 def _undecided(value):
     return (value in {"判断を保留する", "保留して根拠を確認する", "未定", "保留", "不明", "後で決める"}
             or bool(re.fullmatch(r"(?:まだ)?(?:未定|不明|保留)(?:です|とする)?[。.]?", value)))
@@ -634,6 +645,7 @@ def run(repo, action, payload, approval=None):
         raise ValueError("Unsupported refinement action or approval")
     if not isinstance(payload, dict) or set(payload) - {"request", "questions", "answers", "plan", "exclusions"}:
         raise ValueError("Invalid refinement payload")
+    payload = _unix_newlines(payload)
     request = _request(payload.get("request"))
     graph = domain_knowledge.current(repo)
     if "plan" in payload:

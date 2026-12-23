@@ -1,4 +1,5 @@
 """Local refinement, scope binding and draft generation contracts."""
+import json
 import subprocess
 import tempfile
 import unittest
@@ -77,6 +78,29 @@ class RefineTests(unittest.TestCase):
                          [("rounding", "明細ごとに丸める", "existing")])
         changed = dict(payload, questions=[dict(payload["questions"][0], context="見積の税額")])
         self.assertEqual(self.call("grill", changed)["question"]["id"], "rounding")
+
+    def test_line_endings_do_not_change_the_result(self):
+        payload = {"request": "変更内容: 税額を計算する\n受け入れ条件: 100円の税は10円", "questions": [{
+            "id": "rounding", "question": "端数を\nどう丸めますか。", "recommendation": "合計で\n丸める",
+            "options": ["合計で\n丸める", "切り上げる"], "depends_on": [], "context": "請求の\n税額",
+            "tradeoff": "差額が\n出る。", "change_cost": "計算の\n修正を要する。"}],
+            "answers": [{"question_id": "rounding", "answer": "明細ごとに\n丸める"}]}
+
+        def with_ending(value, ending):
+            return json.loads(json.dumps(value).replace("\\n", json.dumps(ending)[1:-1]))
+
+        for action in ("grill", "split"):
+            expected = self.call(action, payload)
+            self.assertIn("knowledge_proposal", expected)
+            for ending in ("\r\n", "\r"):
+                with self.subTest(action=action, ending=ending):
+                    self.assertEqual(self.call(action, with_ending(payload, ending)), expected)
+        # An approved answer is found again whichever line ending comes back.
+        review = domain_knowledge.run(self.repo, "propose", expected["knowledge_proposal"])
+        domain_knowledge.run(self.repo, "apply", expected["knowledge_proposal"], review["approval_digest"],
+                             confirm=lambda *_: None)
+        result = self.call("grill", with_ending(payload, "\r\n"))
+        self.assertEqual(result["decisions"][0]["source"], "existing")
 
     def test_stored_answer_that_settles_nothing_is_asked_again(self):
         payload = {"request": "請求を改善する"}
