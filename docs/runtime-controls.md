@@ -33,7 +33,7 @@ factory start --repo . --allow-model-data --agent-runtime claude-code
 | `codex` (default) | Codex CLI 0.162.1 | `gpt-6-luna`, `max` |
 | `claude-code` | Claude Code 2.1.351 or a later 2.x release | `claude-opus-5-5`, `max` |
 
-`start`, `stage`, `issue`, `queue run`, and `scripts/factory_issue_triage.py triage` accept the option. Without it, Factory reads `DARK_FACTORY_AGENT_RUNTIME`, then uses `codex`. Factory never switches to the other runtime after a failure. Pass the option (or set the variable) for every command of a run. If a run has already used Claude Code and neither is given, Factory stops instead of sending its data to Codex; `queue run` holds such an entry with the reason `agent_runtime_choice_required`. This check reads the saved call records, so it cannot see a call that is still running, one that was killed before its attempt was saved, or a standalone triage.
+`start`, `stage`, `issue`, `queue run`, and `scripts/factory_issue_triage.py triage` accept the option. Without it, Factory reads `DARK_FACTORY_AGENT_RUNTIME`, then uses `codex`. Factory never switches to the other runtime after a failure. Pass the option (or set the variable) for every command of a run. If a run has already used Claude Code and neither is given, Factory stops instead of sending its data to Codex; `queue run` holds such an entry with the reason `agent_runtime_choice_required`. This check reads the saved call records, so it cannot see a call that is still running, a call that was interrupted or killed, or a call made by `factory_issue_triage.py triage`. Pass the option yourself in those cases.
 
 Factory 0.14.13 and earlier accept only Codex call records and refuse to read a run that used Claude Code. Finish such a run with a version that has this option.
 

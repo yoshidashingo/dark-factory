@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory import cli, issue_intake
+from factory.agents import AgentRuntimeError
 from factory.sources import Repository
 from factory.state import STAGES, Store
 from factory.workflow import Factory
@@ -439,6 +440,13 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("run_id", pre_run)
         self.assertNotIn(str(missing_recipe), stderr)
         self.assertEqual(self.builder_calls, [])
+
+        with patch.object(cli, "_factory", side_effect=AgentRuntimeError("Choose a runtime")):
+            code, _stdout, stderr = start(committed)
+        unavailable = json.loads(stderr)
+        self.assertEqual((code, unavailable["error"], unavailable["message"]),
+                         (1, "agent_runtime_unavailable", "Choose a runtime."))
+        self.assertNotIn("reason_code", unavailable)
 
     def test_start_without_issue_runs_analysis_and_graph_then_pauses_for_issue(self):
         code, stdout, stderr = self.run_cli(

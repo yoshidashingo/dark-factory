@@ -4381,7 +4381,7 @@ def _dispatch(
             else:
                 diagnostic["error"] = "asset_publication_failed"
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
-        if args.command == "start" and not run_initialized:
+        if args.command == "start" and not run_initialized and not isinstance(exc, AgentRuntimeError):
             diagnostic.update(
                 {
                     "reason_code": "run_not_created",
