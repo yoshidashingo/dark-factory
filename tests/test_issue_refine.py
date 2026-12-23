@@ -354,13 +354,15 @@ class RefineTests(unittest.TestCase):
             "bare section names": ("## 目的\n## 受け入れ条件:\n## 対象外\n- 取消\n## 作業\n注文を登録する",
                                    ["注文を登録する"]),
             "text on fence lines": ("注文を登録する\n```注文を削除する```\n```python\nCSV\n```",
-                                    ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する", "CSV"]),
+                                    ["注文を登録する", "```注文を削除する```", "コードブロック1（1行、未照合）: CSV"]),
+            "text after an opening fence": ("注文を登録する\n~~~ 注文を削除する\n~~~",
+                                            ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する"]),
             "short prose inside another clause": ("CSV出力を追加\nCSV", ["CSV出力を追加", "CSV"]),
             "code block": ("注文を登録する\n\n```\nCSV出力\n```", ["注文を登録する", "コードブロック1（1行、未照合）: CSV出力"]),
             "tilde fence": ("注文を登録する\n\n~~~text\n注文を削除する。\n```\n~~~~\nCSV",
                             ["注文を登録する", "コードブロック1（2行、未照合）: 注文を削除する。", "CSV"]),
             "longer fence": ("注文を登録する\n````\n```\n注文を削除する。\n```\n````",
-                             ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する。"]),
+                             ["注文を登録する", "コードブロック1（3行、未照合）: 注文を削除する。"]),
             "indented code": ("注文を登録する\n\n    注文を削除する。\n\n\t- CSVを追加\n\nPDF",
                               ["注文を登録する", "コードブロック1（2行、未照合）: 注文を削除する。", "PDF"]),
             "indented code after a heading": ("注文を登録する\n## 作業\n    注文を削除する。",
@@ -384,6 +386,29 @@ class RefineTests(unittest.TestCase):
                 everything = self.call("split", {
                     "request": request, "plan": self.plan(all=[r["id"] for r in requirements])})
                 self.assertEqual(everything["coverage"]["status"], "mapped")
+
+    def test_a_change_that_markdown_does_not_read_as_code_is_kept(self):
+        change = "注文を削除する"
+        for body in (
+            f"- 一覧\n    - CSV\n\n  補足。\n\n    - {change}",
+            f"1. 一覧\n    - CSV\n\n   補足。\n\n     {change}",
+            f"一覧\n\n　　　　{change}",
+            f"一覧\n\n\u00a0\u00a0\u00a0\u00a0{change}",
+            f"一覧\u2028\u2028    {change}",
+            f"一覧\n    # メモ\n    {change}",
+            f"- - 一覧\n\n      {change}",
+            f"一覧\n\n-\n  一覧\n\n    {change}",
+            f"- 一覧\n  ~~~\n  x\n- {change}\n- PDF\n  ~~~\n  y\n  ~~~",
+            f"一覧\n\n    ~~~\n\n{change}\n\n    ~~~",
+            f"一覧\n~~~\na\n~~~ b\n~~~\n\n{change}\n\n~~~\nz\n~~~",
+            f"一覧\n~~~\na\n    ~~~\nb\n~~~\n\n{change}\n\n~~~\nz\n~~~",
+            f"一覧\n~~~\na\n```\n~~~\n{change}\n```\nb\n```",
+            f"一覧\n2. 二\n   ~~~\nx\n   ~~~\n{change}\n~~~\ny\n~~~",
+            f"一覧\n\n~~~\n{change}",
+        ):
+            with self.subTest(body=body):
+                found = self.call("grill", {"request": body})["requirements"]
+                self.assertIn(("change", change), [(r["kind"], r["text"]) for r in found])
 
     def test_joined_list_items_are_covered_by_their_only_draft(self):
         body = "## 目的\n確認\n## 対象外\n取消\n## 作業\n- CSV出力\n- PDF出力\n## 受け入れ条件\n一覧に出る"

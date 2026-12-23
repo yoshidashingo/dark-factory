@@ -379,40 +379,92 @@ _ACTION = re.compile(
     r"^(?:add|fix|remove|show|read|validate|support|implement|prevent|enable|disable|store|return|expose)\b", re.I)
 
 
-_LIST_MARKER = re.compile(r"\s*(?:[-*+]\s+|[0-9]+[.)、]\s*)")
+_FENCE = re.compile(r"(`{3,})([^`]*)$|(~{3,})(.*)$")
+_ITEM = re.compile(r"(?:[-*+]|([0-9]{1,9})[.)])(?: +|$)")
+_RULE = re.compile(r"([-*_])(?: *\1){2,} *$")
 
 
-def _split_indented_code(body):
-    """Return the text without its indented code blocks, and the lines of each block.
+def _split_code(body):
+    """Return the text without its code blocks, and the lines of each block.
 
-    As in Markdown, indentation makes code only after a blank line, a heading or
-    the start, and within a list only beyond the text of the item.
+    This follows the block structure of Markdown. When in doubt a line stays in
+    the text, because a requested change must not be taken for code. A fence
+    that is never closed is therefore not a block.
     """
     kept, blocks = [], []
-    offset, paragraph, in_code = 0, False, False
-    for line in body.splitlines():
-        expanded = line.expandtabs(4)
-        indent = len(expanded) - len(expanded.lstrip())
-        if not line.strip():
+    items = []           # columns where the text of the open list items starts
+    paragraph = False    # the next line could continue a paragraph
+    code = fence = None  # the open indented block, and the open fence
+    for line in body.split("\n"):
+        text = line.expandtabs(4)
+        indent = len(text) - len(text.lstrip(" "))
+        blank = indent == len(text)
+        if fence:
+            base = items[-1] if items else 0
+            if blank or indent >= base:
+                fence["raw"].append(line)
+                if indent < base + 4 and re.fullmatch(fence["close"], text[indent:]):
+                    blocks.append(fence["lines"])
+                    fence = None
+                elif not blank:
+                    fence["lines"].append(line.strip())
+                continue
+            kept += fence["raw"]  # its list item ended first
+            fence = None
+        if blank:
             paragraph = False
             kept.append(line)
             continue
-        if not paragraph and indent >= offset + 4:
-            if not in_code:
-                blocks.append([])
-            blocks[-1].append(line.strip())
-            in_code = True
+        level = [x for x in items if x <= indent]
+        column = level[-1] if level else 0
+        if indent >= column + 4:
+            if paragraph:
+                kept.append(line)
+                continue
+            items = level
+            if code is None:
+                code = []
+                blocks.append(code)
+            code.append(line.strip())
             continue
-        in_code = False
-        marker = _LIST_MARKER.match(expanded)
-        if marker:
-            offset, paragraph = marker.end(), True
-        else:
-            if indent < offset and not paragraph:
-                offset = 0
-            paragraph = not re.match(r"\s*#{1,6}\s", line)
+        code = None
+        column, rest = indent, text[indent:]
+        continues = paragraph and level == items
+        if continues and re.fullmatch(r"(?:=+|-+) *", rest):  # an underlined heading
+            paragraph = False
+            kept.append(line)
+            continue
+        opened = False
+        while not _RULE.match(rest):
+            item = _ITEM.match(rest)
+            if not item or continues and (item.end() == len(rest) or item.group(1) not in (None, "1")):
+                break
+            width = item.end()
+            marker = len(item.group().rstrip(" "))
+            if width == len(rest) or width > marker + 4:
+                width = marker + 1
+            column, rest = column + width, rest[width:]
+            level = [*level, column]
+            opened, continues = True, False
+            if not rest or rest.startswith(" "):
+                break
+        found = _FENCE.match(rest)
+        starts = opened or found or _RULE.match(rest) or re.match(r"#{1,6}(?: |$)", rest)
+        if starts or not paragraph:
+            items = level
+        if found:
+            mark, note = (found.group(1), found.group(2)) if found.group(1) else (found.group(3), found.group(4))
+            note = note.strip()  # text on the fence line counts, a language tag does not
+            fence = {"close": re.escape(mark[0]) + "{%d,} *" % len(mark), "raw": [line],
+                     "lines": [] if re.fullmatch(r"[A-Za-z0-9_+.#-]*", note) else [note]}
+            paragraph = False
+            continue
+        paragraph = bool(rest) and not rest.startswith(" ") and not (
+            _RULE.match(rest) or re.match(r"#{1,6}(?: |$)", rest))
         kept.append(line)
-    return "\n".join(kept), blocks
+    if fence:
+        kept += fence["raw"]
+    return "\n".join(kept), [block for block in blocks if block]
 
 
 def _scan(request):
@@ -425,29 +477,12 @@ def _scan(request):
     text (its parts).
     """
     lines, exclusions, acceptance, background, listed, unclear = [], [], [], [], [], []
-    blocks = []
-
-    def report(content):
+    body, blocks = _split_code(request["body"])
+    for number, content in enumerate(blocks, 1):
         # Code is excluded from task inference and never executed, but a reader
         # must know that its content was not compared.
-        blocks.append(len(content))
-        unclear.append(f"コードブロック{len(blocks)}（{len(content)}行、未照合）: {content[0][:200]}")
-
-    def fence(match):
-        mark = match.group(1)[0]
-        content = [x.strip().strip(mark).strip() for x in match.group().strip().splitlines()]
-        for edge in (0, -1):  # text on a fence line counts, a language tag does not
-            if re.fullmatch(r"[A-Za-z0-9_+.#-]*", content[edge]):
-                content[edge] = ""
-        content = [x for x in content if x]
-        if content:
-            report(content)
-        return ""
-
-    body = re.sub(r"(?ms)^\s*(`{3,}(?!`)|~{3,}(?!~)).*?^\s*\1[^\n]*", fence, request["body"])
-    body, indented = _split_indented_code(body)
-    for content in indented:
-        report(content)
+        shown = next((x for x in content if re.search(r"\w", x)), content[0])
+        unclear.append(f"コードブロック{number}（{len(content)}行、未照合）: {shown[:200]}")
     section, context_only, mixed_exclusion = "work", False, False
     for line in body.splitlines():
         heading = re.match(r"^\s*#{1,6}\s*(.+)", line)
