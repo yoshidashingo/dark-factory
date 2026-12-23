@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     sys.path.insert(0, str(PLUGIN_ROOT))
     from factory import issue_intake
-    from factory.agents import create_agents, require_same_agent_runtime
+    from factory.agents import AgentRuntimeError, create_agents, require_same_agent_runtime
     from factory.sources import Repository, SourceError, read_issue
     from factory.state import StateError, Store
 
@@ -295,6 +295,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         raise issue_intake.IssueIntakeError("unsupported command")
+    except AgentRuntimeError as exc:
+        _emit({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        return 1
     except issue_intake.IssueInputRequiresOperatorChoice as exc:
         _emit(
             {

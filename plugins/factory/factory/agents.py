@@ -1202,6 +1202,7 @@ def _elapsed_ms(started: float) -> int:
 MAX_CLAUDE_SCHEMA_BYTES = 120_000
 # The stream repeats the response in the tool call and in the final result.
 MAX_CLAUDE_EVENT_BYTES = 4 * MAX_RESPONSE_BYTES
+MAX_CLAUDE_EVENT_LINES = 65_536
 _CLAUDE_OUTPUT_TOOL = "StructuredOutput"
 _CLAUDE_SYSTEM_PROMPT = (
     "You are one isolated step of a software delivery pipeline. Standard input is a single JSON "
@@ -1309,7 +1310,7 @@ def _probe_claude_runtime(
 
 def _decode_claude_events(raw: bytes) -> list[dict[str, Any]]:
     lines = raw.splitlines()
-    if not lines or len(raw) > MAX_CLAUDE_EVENT_BYTES:
+    if not lines or len(raw) > MAX_CLAUDE_EVENT_BYTES or len(lines) > MAX_CLAUDE_EVENT_LINES:
         raise AgentError("Claude Code returned invalid session events")
     events = []
     for line in lines:

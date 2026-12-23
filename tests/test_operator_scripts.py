@@ -220,6 +220,9 @@ class DoctorScriptTests(unittest.TestCase):
                 self.module, "diagnose", return_value={"checks": checks}
             ), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(self.module.main([]), expected)
+                for chosen, status in (("codex", codex), ("claude-code", claude), ("other", "missing")):
+                    with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": chosen}):
+                        self.assertEqual(self.module.main([]), 0 if status == "available" else 1)
                 checks["docker"]["status"] = "missing"
                 self.assertEqual(self.module.main([]), 1)
 

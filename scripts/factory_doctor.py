@@ -428,8 +428,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
     ready = {name: item["status"] == "available" for name, item in report["checks"].items()}
     # Model stages need only the runtime that the operator chose.
-    runtimes = [ready.pop("codex"), ready.pop("claude_code")]
-    return 0 if any(runtimes) and all(ready.values()) else 1
+    runtimes = {"codex": ready.pop("codex"), "claude-code": ready.pop("claude_code")}
+    chosen = os.environ.get("DARK_FACTORY_AGENT_RUNTIME")
+    runtime_ready = runtimes.get(chosen, False) if chosen else any(runtimes.values())
+    return 0 if runtime_ready and all(ready.values()) else 1
 
 
 if __name__ == "__main__":
