@@ -26,6 +26,8 @@ _MAX_TIMEOUT_SECONDS = 1_800
 _MAX_ELAPSED_MS = 86_400_000
 _OUTCOMES = frozenset({"completed", "timed_out", "failed", "preflight_failed"})
 _OBSERVATION_STATUSES = frozenset({"observed", "unobserved"})
+CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_EFFORT = "max"
 _CLAUDE_MIN_VERSION = (2, 1, 351)
 
 
@@ -38,23 +40,32 @@ def claude_version_supported(value: Any) -> bool:
     return parts[0] == _CLAUDE_MIN_VERSION[0] and parts >= _CLAUDE_MIN_VERSION
 
 
+def is_claude_model(value: Any) -> bool:
+    """Accept the requested model or a dated release of that same model."""
+
+    return isinstance(value, str) and (
+        re.fullmatch(re.escape(CLAUDE_MODEL) + r"(?:-[0-9]{8})?", value) is not None
+    )
+
+
 class _Executor(NamedTuple):
     model: str
     effort: str
     version_supported: Callable[[Any], bool]
     version_source: str
     provider_source: str
+    provider_model_supported: Callable[[Any], bool]
 
 
 # Each executor has one fixed set of values, so a record cannot mix two of them.
 _EXECUTORS = {
     "codex-cli": _Executor(
         _MODEL, _EFFORT, lambda value: value == _CODEX_VERSION,
-        "codex --version", "codex JSONL events",
+        "codex --version", "codex JSONL events", lambda value: True,
     ),
     "claude-code": _Executor(
-        "claude-opus-5-5", "max", claude_version_supported,
-        "claude --version", "claude stream-json events",
+        CLAUDE_MODEL, CLAUDE_EFFORT, claude_version_supported,
+        "claude --version", "claude stream-json events", is_claude_model,
     ),
 }
 
@@ -209,7 +220,11 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
                 raise RuntimeProfileError("Unobserved provider values must remain empty")
         elif reported is None or source != profile.provider_source:
             raise RuntimeProfileError("Observed provider values require an approved source")
-        elif key == "provider_model" and (not isinstance(reported, str) or len(reported) > 128):
+        elif key == "provider_model" and (
+            not isinstance(reported, str)
+            or len(reported) > 128
+            or not profile.provider_model_supported(reported)
+        ):
             raise RuntimeProfileError("Observed provider model is invalid")
         elif key == "provider_effort" and (
             not isinstance(reported, str)

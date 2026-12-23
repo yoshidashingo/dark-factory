@@ -426,7 +426,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(PLUGIN_ROOT))
     report = diagnose()
     sys.stdout.write(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
-    return 0 if all(item["status"] == "available" for item in report["checks"].values()) else 1
+    ready = {name: item["status"] == "available" for name, item in report["checks"].items()}
+    # Model stages need only the runtime that the operator chose.
+    runtimes = [ready.pop("codex"), ready.pop("claude_code")]
+    return 0 if any(runtimes) and all(ready.values()) else 1
 
 
 if __name__ == "__main__":

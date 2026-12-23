@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .agents import (
     AGENT_RUNTIME_VARIABLE,
     AGENT_RUNTIMES,
+    AgentRuntimeError,
     ClaudeAgents,
     CodexAgents,
     create_agents,
@@ -991,9 +992,11 @@ def _factory(
         if key in timeout_overrides:
             raise ValueError("Agent timeout for a stage/role may be specified only once")
         timeout_overrides[key] = seconds
+    allow_model_data = bool(getattr(args, "allow_model_data", False))
     agents = create_agents(
-        bool(getattr(args, "allow_model_data", False)),
-        runtime=getattr(args, "agent_runtime", None),
+        allow_model_data,
+        # Without consent no CLI is started, so the choice does not matter yet.
+        runtime=getattr(args, "agent_runtime", None) if allow_model_data else "codex",
         timeout_overrides=timeout_overrides,
     )
     if self_host is None:
@@ -1030,7 +1033,7 @@ def _require_same_agent_runtime(args: argparse.Namespace, factory: Any, run_id: 
         for entry in stage.get("history", [])
         for record in project_call_records(entry.get("runtime"), stage=name)
     ):
-        raise ValueError(
+        raise AgentRuntimeError(
             "This run used Claude Code; pass --agent-runtime claude-code or codex to continue it"
         )
 
@@ -4366,6 +4369,8 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
+        if isinstance(exc, AgentRuntimeError):
+            diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":

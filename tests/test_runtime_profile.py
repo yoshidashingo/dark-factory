@@ -122,6 +122,8 @@ class RuntimeProfileTests(unittest.TestCase):
             {"executor_kind": "other"},
             {"provider_model_status": "observed", "provider_model": "claude-opus-5-5",
              "provider_model_source": "codex JSONL events"},
+            {"provider_model_status": "observed", "provider_model": "gpt-6-luna",
+             "provider_model_source": "claude stream-json events"},
         ):
             with self.subTest(change=change), self.assertRaises(RuntimeProfileError):
                 self.record(**{**claude, **change})

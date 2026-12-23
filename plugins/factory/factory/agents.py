@@ -29,7 +29,10 @@ from typing import Any, Iterator
 from . import clarification
 from .runtime_profile import (
     RuntimeProfileError,
+    CLAUDE_EFFORT,
+    CLAUDE_MODEL,
     claude_version_supported,
+    is_claude_model,
     make_call_record,
     validate_timeout_overrides,
 )
@@ -113,6 +116,10 @@ class AgentError(ValueError):
     """Raised when a Codex request or its response cannot be trusted."""
 
     runtime_record: dict[str, Any] | None = None
+
+
+class AgentRuntimeError(AgentError):
+    """Raised with a fixed message when the operator must act on the chosen runtime."""
 
 
 # Set by the owner of a stage when its result can no longer be saved.
@@ -1190,8 +1197,6 @@ def _elapsed_ms(started: float) -> int:
     return min(86_400_000, int(elapsed * 1_000))
 
 
-CLAUDE_MODEL = "claude-opus-5-5"
-CLAUDE_EFFORT = "max"
 # The schema travels as one process argument; Linux caps a single one at 128 KiB.
 MAX_CLAUDE_SCHEMA_BYTES = 120_000
 # The stream repeats the response in the tool call and in the final result.
@@ -1230,11 +1235,11 @@ def _claude_environment() -> tuple[str, dict[str, str]]:
         raise AgentError("Claude Code runtime environment is unavailable")
     executable = shutil.which("claude", path=path)
     if executable is None:
-        raise AgentError("Claude Code CLI is unavailable")
+        raise AgentRuntimeError("Claude Code CLI is unavailable")
     try:
         executable_path = str(Path(executable).resolve(strict=True))
     except (OSError, RuntimeError) as exc:
-        raise AgentError("Claude Code CLI is unavailable") from exc
+        raise AgentRuntimeError("Claude Code CLI is unavailable") from exc
 
     environment = {
         "PATH": path,
@@ -1294,21 +1299,15 @@ def _probe_claude_runtime(
             raise AgentError("Claude Code execution options are not verified")
     except (AgentError, UnicodeError) as exc:
         # Probe diagnostics are intentionally fixed and never include CLI output.
-        raise AgentError("Claude Code runtime verification failed") from exc
+        raise AgentRuntimeError(
+            "Claude Code runtime verification failed; 2.1.351 or a later 2.x release is required"
+        ) from exc
     return {"version": match.group(1), "version_source": "claude --version"}
-
-
-def _is_claude_model(value: Any) -> bool:
-    """Accept the requested model or a dated release of that same model."""
-
-    return isinstance(value, str) and (
-        re.fullmatch(re.escape(CLAUDE_MODEL) + r"(?:-[0-9]{8})?", value) is not None
-    )
 
 
 def _decode_claude_events(raw: bytes) -> list[dict[str, Any]]:
     lines = raw.splitlines()
-    if not lines or len(raw) > MAX_CLAUDE_EVENT_BYTES or len(lines) > MAX_EVENT_LINES:
+    if not lines or len(raw) > MAX_CLAUDE_EVENT_BYTES:
         raise AgentError("Claude Code returned invalid session events")
     events = []
     for line in lines:
@@ -1323,17 +1322,22 @@ def _decode_claude_events(raw: bytes) -> list[dict[str, Any]]:
 
 
 def _claude_failure(raw: bytes) -> AgentError:
-    """Name a sign-in problem; every other failure keeps one fixed message."""
+    """Classify a sign-in or schema failure; any other one keeps a fixed message."""
 
     try:
         events = _decode_claude_events(raw)
     except AgentError:
         events = []
     if any(
+        event["type"] == "result" and event.get("subtype") == "error_max_structured_output_retries"
+        for event in events
+    ):
+        return AgentResponseContractError("Claude Code response did not match the response schema")
+    if any(
         event.get("error") == "authentication_failed" or event.get("api_error_status") == 401
         for event in events
     ):
-        return AgentError("Claude Code is not signed in; run claude and sign in, then retry")
+        return AgentRuntimeError("Claude Code is not signed in; run claude and sign in, then retry")
     return AgentError("Claude Code returned an unsuccessful status")
 
 
@@ -1346,12 +1350,13 @@ def _read_claude_events(raw: bytes) -> tuple[dict[str, Any], Any]:
     """
 
     events = _decode_claude_events(raw)
-    first = events[0]
+    starts = [
+        event for event in events if event["type"] == "system" and event.get("subtype") == "init"
+    ]
+    first = starts[0] if len(starts) == 1 else {}
     session_id = first.get("session_id")
     if (
-        first["type"] != "system"
-        or first.get("subtype") != "init"
-        or not isinstance(session_id, str)
+        not isinstance(session_id, str)
         or not session_id.strip()
         or session_id != session_id.strip()
         or len(session_id) > 256
@@ -1362,23 +1367,27 @@ def _read_claude_events(raw: bytes) -> tuple[dict[str, Any], Any]:
         first.get("tools") != [_CLAUDE_OUTPUT_TOOL]
         or first.get("mcp_servers") != []
         or first.get("skills") not in (None, [])
-        or not _is_claude_model(first.get("model"))
+        or not is_claude_model(first.get("model"))
     ):
         raise AgentError("Claude Code session was not isolated as requested")
 
     provider_model: str | None = None
     result: dict[str, Any] | None = None
-    for event in events[1:]:
+    started = False
+    for event in events:
         kind = event["type"]
-        if result is not None and kind in {"assistant", "user", "result"}:
-            raise AgentError("Claude Code returned more than one result")
+        if event is first:
+            started = True
+            continue
+        # Notices may come before the start of the session, but no activity may.
+        if kind in {"assistant", "user", "result"} and (not started or result is not None):
+            raise AgentError("Claude Code returned activity outside its session")
         if event.get("session_id", session_id) != session_id:
             raise AgentError("Claude Code did not return one valid session identity")
         if kind == "system":
             subtype = event.get("subtype")
             if (
                 not isinstance(subtype, str)
-                or subtype == "init"
                 or subtype.startswith(("hook_", "task_"))
                 or "fallback" in subtype
             ):
@@ -1386,6 +1395,8 @@ def _read_claude_events(raw: bytes) -> tuple[dict[str, Any], Any]:
         elif kind in {"assistant", "user"}:
             message = event.get("message")
             content = message.get("content") if isinstance(message, dict) else None
+            if kind == "user" and isinstance(content, str):
+                content = []  # A text reminder from the CLI itself.
             if event.get("parent_tool_use_id") is not None or not isinstance(content, list):
                 raise AgentError("Claude Code attempted a forbidden tool or model fallback")
             for block in content:
@@ -1399,7 +1410,7 @@ def _read_claude_events(raw: bytes) -> tuple[dict[str, Any], Any]:
                 if not allowed:
                     raise AgentError("Claude Code attempted a forbidden tool or model fallback")
             if kind == "assistant":
-                if not _is_claude_model(message.get("model")):
+                if not is_claude_model(message.get("model")):
                     raise AgentError("Claude Code attempted a forbidden tool or model fallback")
                 provider_model = message["model"]
         elif kind == "result":
@@ -1452,8 +1463,13 @@ class ClaudeAgents(CodexAgents):
                 raise AgentError("Response schema exceeds the configured limit")
             executable, environment = _claude_environment()
             with _neutral_temp_dir() as temp_name:
-                directory = Path(temp_name).resolve()
-                executor_version = _probe_claude_runtime(executable, environment, directory)["version"]
+                root = Path(temp_name).resolve()
+                executor_version = _probe_claude_runtime(executable, environment, root)["version"]
+                directory = root / "work"
+                try:
+                    directory.mkdir(mode=0o700)
+                except OSError as exc:
+                    raise AgentError("Claude Code request could not be prepared") from exc
                 argv = [
                     executable,
                     "--print",
@@ -1541,7 +1557,7 @@ def resolve_agent_runtime(runtime: str | None) -> str:
     if runtime is None:
         runtime = os.environ.get(AGENT_RUNTIME_VARIABLE) or "codex"
     if runtime not in AGENT_RUNTIMES:
-        raise AgentError("Agent runtime must be codex or claude-code")
+        raise AgentRuntimeError("Agent runtime must be codex or claude-code")
     return runtime
 
 

@@ -1,3 +1,4 @@
+import argparse
 import io
 import json
 import os
@@ -1078,6 +1079,8 @@ class ClaudeAgentsTests(unittest.TestCase):
     def events(self, *, answer=None, init=None, message=None, result=None, extra=()):
         answer = {"answer": "ok"} if answer is None else answer
         return [
+            # Claude Code 2.1.351 can send this notice before the session starts.
+            {"type": "system", "subtype": "ui_invalidate", "event": "ui.render", "session_id": "session-1"},
             {
                 "type": "system", "subtype": "init", "session_id": "session-1",
                 "tools": ["StructuredOutput"], "mcp_servers": [], "skills": [],
@@ -1183,7 +1186,7 @@ class ClaudeAgentsTests(unittest.TestCase):
 
     def test_session_with_tools_or_another_model_is_rejected(self):
         tool = {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]}
-        subagent = self.events()[3] | {"parent_tool_use_id": "tool-1"}
+        subagent = self.events()[4] | {"parent_tool_use_id": "tool-1"}
         cases = {
             "offered tool": self.events(init={"tools": ["StructuredOutput", "Bash"]}),
             "MCP server": self.events(init={"mcp_servers": [{"name": "x"}]}),
@@ -1201,8 +1204,11 @@ class ClaudeAgentsTests(unittest.TestCase):
             "error result": self.events(result={"is_error": True}),
             "missing result": self.events()[:-1],
             "two results": self.events() + self.events()[-1:],
-            "no init": self.events()[1:],
-            "no answer": [self.events()[0], self.events()[-1]],
+            "no init": self.events()[2:],
+            "two starts": self.events()[1:2] + self.events(),
+            "hook before the start": [{"type": "system", "subtype": "hook_started"}, *self.events()],
+            "answer before the start": self.events()[4:5] + self.events(),
+            "no answer": [self.events()[1], self.events()[-1]],
         }
         for name, events in cases.items():
             self.put_events(*events)
@@ -1231,13 +1237,18 @@ class ClaudeAgentsTests(unittest.TestCase):
             self.assertRegex(caught.exception.session_sha256, r"\A[0-9a-f]{64}\Z")
             self.assertNotIn("UNTRUSTED", str(caught.exception))
 
-    def test_failed_cli_names_only_a_sign_in_problem(self):
+    def test_failed_cli_is_classified_without_its_text(self):
         self.put("exit", "1")
         self.put_events(*self.events(result={"is_error": True, "result": "UNTRUSTED"}))
         with self.assertRaisesRegex(AgentError, r"\AClaude Code returned an unsuccessful status\Z"):
             self.respond()
         self.put_events(*self.events(result={"is_error": True, "api_error_status": 401}))
-        with self.assertRaisesRegex(AgentError, "not signed in"):
+        with self.assertRaisesRegex(agents.AgentRuntimeError, "not signed in"):
+            self.respond()
+        self.put_events(*self.events(
+            result={"is_error": True, "subtype": "error_max_structured_output_retries"}
+        ))
+        with self.assertRaisesRegex(agents.AgentResponseContractError, "response schema"):
             self.respond()
 
     def test_timeout_is_recorded_as_a_model_timeout(self):
@@ -1276,6 +1287,23 @@ class ClaudeAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentError, "must be codex or claude-code"):
                 agents.create_agents(True)
 
+    def test_text_reminder_from_the_cli_is_accepted(self):
+        reminder = {
+            "type": "user", "session_id": "session-1", "parent_tool_use_id": None,
+            "message": {"role": "user", "content": "Call the output tool."},
+        }
+        self.put_events(*self.events(extra=[reminder]))
+        self.assertEqual(self.respond()[0], {"answer": "ok"})
+
+    def test_invalid_environment_choice_stops_only_model_commands(self):
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "other"}):
+            build = lambda allow: cli._factory(
+                argparse.Namespace(allow_model_data=allow), None, None, lambda _repo, chosen, _recipe: chosen
+            )
+            self.assertIs(type(build(False)), CodexAgents)
+            with self.assertRaisesRegex(agents.AgentRuntimeError, "must be codex or claude-code"):
+                build(True)
+
     def test_every_model_command_accepts_the_choice(self):
         parser = cli.build_parser()
         run_id = "a" * 32
@@ -1290,10 +1318,6 @@ class ClaudeAgentsTests(unittest.TestCase):
                     [*argv, "--repo", ".", "--allow-model-data", "--agent-runtime", "claude-code"]
                 )
                 self.assertEqual(args.agent_runtime, "claude-code")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
     def test_a_claude_run_does_not_continue_on_codex_without_a_choice(self):
         _response, metadata = self.respond()
@@ -1310,10 +1334,14 @@ if __name__ == "__main__":
         base = ["start", "--repo", ".", "--allow-model-data"]
         check = cli._require_same_agent_runtime
         args = parser.parse_args([*base, "--run", run_id])
-        with self.assertRaisesRegex(ValueError, "This run used Claude Code"):
+        with self.assertRaisesRegex(agents.AgentRuntimeError, "This run used Claude Code"):
             check(args, Fixture(), run_id)
         with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
             check(args, Fixture(), run_id)
         check(parser.parse_args(base), Fixture(), None)
         for runtime in ("codex", "claude-code"):
             check(parser.parse_args([*base, "--run", run_id, "--agent-runtime", runtime]), Fixture(), run_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

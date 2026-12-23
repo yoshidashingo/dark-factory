@@ -9,7 +9,7 @@ python3 scripts/factory_doctor.py --json
 python3 scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to/recipe.json
 ```
 
-`factory_doctor.py` はPython、Git、GitHub CLI、Codex CLI、Claude Code、Dockerを診断します。モデルを使う工程に必要なのは、CodexとClaude Codeのうち選んだ一方だけです。Codexの診断では、空の一時 `CODEX_HOME` から版、無効化機能、`exec` の必要なオプションをローカルで確認します。Claude Codeの診断では、空の一時 `CLAUDE_CONFIG_DIR` から版と必要なオプションをローカルで確認します。Docker daemonへ接続するのはローカルUnix socket（Windowsではlocal named pipe）だけです。TCP、SSH、その他のremote contextは接続せず、`remote_not_probed` として報告します。診断はissueの取得、認証、model呼び出し、Dockerコンテナ起動を行いません。
+`factory_doctor.py` はPython、Git、GitHub CLI、Codex CLI、Claude Code、Dockerを診断します。モデルを使う工程に必要なのは、CodexとClaude Codeのうち選んだ一方だけです。終了コードも、どちらか一方が使えれば0になります（ほかの項目がすべて `available` の場合）。Codexの診断では、空の一時 `CODEX_HOME` から版、無効化機能、`exec` の必要なオプションをローカルで確認します。Claude Codeの診断では、空の一時 `CLAUDE_CONFIG_DIR` から版と必要なオプションをローカルで確認します。Docker daemonへ接続するのはローカルUnix socket（Windowsではlocal named pipe）だけです。TCP、SSH、その他のremote contextは接続せず、`remote_not_probed` として報告します。診断はissueの取得、認証、model呼び出し、Dockerコンテナ起動を行いません。
 
 `factory_recipe_check.py` はrecipeを読み、重複JSONキー、重複check ID、必須カテゴリ、recipeの配置場所、既存のpreview正規化規則を確認します。Dockerもmodelも起動しません。recipeは対象リポジトリの外に置き、`static`、`acceptance`、`red_team` のcheckを含めます。`examples/cli-preview-recipe.json` は3カテゴリを1つずつ含むCLI preview用の例です。
 

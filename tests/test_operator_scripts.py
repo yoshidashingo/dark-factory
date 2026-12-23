@@ -210,6 +210,19 @@ class DoctorScriptTests(unittest.TestCase):
         self.assertEqual(report["checks"]["claude_code"]["status"], "missing")
         self.assertEqual(report["checks"]["docker"]["status"], "missing")
 
+    def test_one_available_model_runtime_is_enough(self):
+        for codex, claude, expected in (
+            ("available", "missing", 0), ("missing", "available", 0), ("missing", "unsupported", 1),
+        ):
+            checks = {name: {"status": "available"} for name in ("python", "git", "gh", "docker")}
+            checks.update({"codex": {"status": codex}, "claude_code": {"status": claude}})
+            with self.subTest(codex=codex, claude=claude), patch.object(
+                self.module, "diagnose", return_value={"checks": checks}
+            ), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.module.main([]), expected)
+                checks["docker"]["status"] = "missing"
+                self.assertEqual(self.module.main([]), 1)
+
     def test_valid_local_probes_are_deterministic_and_docker_uses_only_local_unix_socket(self):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
