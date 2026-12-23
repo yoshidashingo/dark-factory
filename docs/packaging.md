@@ -8,10 +8,10 @@ The package command requires `--source-commit` with the full SHA of the clean wo
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.13-codex.zip
+  --output dist/factory-0.14.14-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.13-claude-code.zip
+  --output dist/factory-0.14.14-claude-code.zip
 ```
 
 For each ZIP, the packager writes a detached file named `<zip-name>.provenance.json`. It lists the target, version, source commit, ZIP SHA-256, and each member's path, Git mode, size, and SHA-256. This metadata is an integrity record, not a digital signature.
@@ -26,7 +26,7 @@ The report records the operating system, architecture, Python and Git versions u
 
 ```sh
 python3 scripts/factory_package_smoke.py --target codex \
-  --zip dist/factory-0.14.13-codex.zip \
+  --zip dist/factory-0.14.14-codex.zip \
   --upgrade-from dist/factory-0.14.11-codex.zip
 ```
 
