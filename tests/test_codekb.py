@@ -540,6 +540,16 @@ class CodeKBTests(unittest.TestCase):
         self.refused("path_name_conflict", codekb.snapshot, self.repo)
         self.assertEqual(self.status(), ("unknown", "path_name_conflict"))
         self.assertEqual((other / ".DS_Store").read_text(), "finder")
+        shutil.rmtree(base)
+        (self.root / ".Dark-Factory").mkdir()
+        with patch.object(codekb.os, "mkdir") as mkdir:  # Linux would create a second folder
+            self.refused("path_name_conflict", codekb.save, self.repo, self.candidate(), before)
+        mkdir.assert_not_called()
+        self.refused("path_name_conflict", codekb.snapshot, self.repo)
+        self.assertEqual(self.status(), ("unknown", "path_name_conflict"))
+        names = [name for name in os.listdir(self.root) if name.casefold() == ".dark-factory"]
+        self.assertEqual(names, [".Dark-Factory"])  # nothing was created next to it
+        self.assertEqual(os.listdir(self.root / ".Dark-Factory"), [])
 
     def test_a_staged_deletion_is_not_undone(self):
         self.save()
@@ -548,6 +558,12 @@ class CodeKBTests(unittest.TestCase):
         self.refused("uncommitted_deletion", self.save)
         self.assertFalse(self.directory.exists())
         self.assertEqual(len(self.git("diff", "--cached", "--diff-filter=D", "--name-only").splitlines()), 9)
+        self.git("reset", "-q", "--hard")
+        self.git("rm", "-r", "-q", "--cached", codekb.DIRECTORY)  # the files stay
+        before = codekb.snapshot(self.repo)
+        self.refused("uncommitted_deletion", codekb.save, self.repo, self.second(), before)
+        self.assertEqual(self.git("ls-files", codekb.DIRECTORY), "")
+        self.assertEqual(self.status()[0], "current")
         self.git("commit", "-m", "remove")
         self.save()
         self.assertEqual(self.status()[0], "current")

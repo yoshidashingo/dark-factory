@@ -554,8 +554,19 @@ def _name_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
+def _check_spelling(directory: Path | int, *expected: str) -> None:
+    """Refuse an entry that differs from ours only in case or Unicode form.
+
+    macOS would open that folder instead, and Linux would keep both.
+    """
+    keys = set(map(_name_key, expected))
+    if any(name not in expected and _name_key(name) in keys for name in os.listdir(directory)):
+        raise CodeKBError("path_name_conflict")
+
+
 def _open_parent(root: Path) -> int | None:
     base = DIRECTORY.rsplit("/", 1)[0]
+    _check_spelling(root, base)
     try:
         parent = os.open(root / base, _OPEN_DIRECTORY)
     except FileNotFoundError:
@@ -563,11 +574,7 @@ def _open_parent(root: Path) -> int | None:
     except OSError:
         raise CodeKBError("directory_unsafe") from None
     try:
-        # macOS may open a folder of another spelling, which is not ours to use.
-        for names, expected in ((os.listdir(root), (base,)), (os.listdir(parent), (_NAME, _NEW, _PREVIOUS))):
-            for name in names:
-                if name not in expected and _name_key(name) in map(_name_key, expected):
-                    raise CodeKBError("path_name_conflict")
+        _check_spelling(parent, _NAME, _NEW, _PREVIOUS)
     except BaseException:
         os.close(parent)
         raise
@@ -961,6 +968,7 @@ def save(
     root = repo.root
     with _locked(root):
         base = root / DIRECTORY.rsplit("/", 1)[0]
+        _check_spelling(root, base.name)
         try:
             os.mkdir(base, 0o755)
             created = True
