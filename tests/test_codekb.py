@@ -373,6 +373,10 @@ class CodeKBTests(unittest.TestCase):
         self.assertEqual(result["status"], "saved")
         staged = set(self.git("diff", "--cached", "--name-only").splitlines())
         self.assertEqual(staged, {"staged.txt", *(f"{codekb.DIRECTORY}/{name}" for name in codekb.DOCUMENTS)})
+        for name, data in self.files().items():
+            blob = subprocess.run(["git", "-C", str(self.root), "cat-file", "blob", f":{codekb.DIRECTORY}/{name}"],
+                                  check=True, capture_output=True).stdout
+            self.assertEqual(blob, data)
         self.assertEqual(self.git("diff", "--name-only"), "README.md")
         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "作業中\n")
         self.assertEqual(sorted(os.listdir(self.directory.parent)), ["codekb"])
@@ -494,6 +498,59 @@ class CodeKBTests(unittest.TestCase):
                     self.assertIn("二回目の説明", self.files()["business-overview.md"].decode())
                 else:
                     self.assertEqual(self.files(), recovered)
+
+    def test_a_killed_first_save_is_undone(self):
+        self.kill_during(3)  # the documents are in place, but not staged
+        self.assertEqual(len(self.files()), 9)
+        self.assertEqual(self.status(), ("unknown", "save_interrupted"))
+        self.assertEqual(codekb.snapshot(self.repo)["store"], "absent")
+        self.assertEqual(self.status()[0], "missing")
+        self.assertEqual(os.listdir(self.directory.parent), [])
+        self.assertFalse((self.root / ".git/index.lock").exists())
+        self.kill_during(3)
+        target = self.directory / "architecture.md"
+        target.write_bytes(target.read_bytes() + b"PERSON\n")
+        self.refused("documents_changed", codekb.snapshot, self.repo)
+        self.assertTrue(target.read_bytes().endswith(b"PERSON\n"))
+
+    def test_files_of_somebody_else_are_left_alone(self):
+        before = codekb.snapshot(self.repo)
+        git = self.root / ".git"
+        for name, text in (("dark-factory-codekb.owner", "mine"), ("dark-factory-codekb.index", ""),
+                           ("dark-factory-codekb.index.lock", "mine")):
+            with self.subTest(name):
+                (git / name).write_text(text)
+                self.refused("git_state_unsupported", codekb.snapshot, self.repo)
+                self.refused("git_state_unsupported", codekb.save, self.repo, self.candidate(), before)
+                self.assertEqual((git / name).read_text(), text)
+                self.assertFalse((git / "index.lock").exists())
+                (git / name).unlink()
+        base = self.directory.parent
+        self.assertFalse(base.exists())  # the refused saves removed what they created
+        base.mkdir()
+        self.git("update-index", "--add", "--cacheinfo", "100644",
+                 self.git("rev-parse", "HEAD:README.md"), f"{codekb.DIRECTORY}/other.md")
+        self.refused("index_conflict", codekb.save, self.repo, self.candidate(), before)
+        self.assertTrue(base.is_dir())  # it was there before
+        self.git("reset", "-q")
+        other = base / "CodeKB"
+        other.mkdir()
+        (other / ".DS_Store").write_text("finder")
+        self.refused("path_name_conflict", codekb.save, self.repo, self.candidate(), before)
+        self.refused("path_name_conflict", codekb.snapshot, self.repo)
+        self.assertEqual(self.status(), ("unknown", "path_name_conflict"))
+        self.assertEqual((other / ".DS_Store").read_text(), "finder")
+
+    def test_a_staged_deletion_is_not_undone(self):
+        self.save()
+        self.git("commit", "-m", "documents")
+        self.git("rm", "-r", "-q", codekb.DIRECTORY)
+        self.refused("uncommitted_deletion", self.save)
+        self.assertFalse(self.directory.exists())
+        self.assertEqual(len(self.git("diff", "--cached", "--diff-filter=D", "--name-only").splitlines()), 9)
+        self.git("commit", "-m", "remove")
+        self.save()
+        self.assertEqual(self.status()[0], "current")
 
     def test_changes_during_the_work_stop_the_save(self):
         self.save()
@@ -687,6 +744,33 @@ class CodeKBTests(unittest.TestCase):
                 edited.write_bytes(original)
                 codekb.snapshot(self.repo)
                 self.assertEqual(self.status()[0], "current")
+
+    def test_a_staged_edit_after_an_interruption_keeps_the_previous_version(self):
+        self.save()
+        self.kill_during(4)
+        (self.root / ".git/index.lock").unlink()
+        target = self.directory / "architecture.md"
+        target.write_bytes(target.read_bytes() + b"PERSON\n")
+        self.git("add", codekb.DIRECTORY)
+        self.refused("save_interrupted", codekb.snapshot, self.repo)
+        previous = self.directory.parent / ".codekb-previous"
+        self.assertEqual({path.name for path in previous.iterdir()}, set(codekb.DOCUMENTS))
+        self.assertTrue(target.read_bytes().endswith(b"PERSON\n"))
+
+    def test_an_edit_just_before_the_old_copy_is_deleted_is_kept(self):
+        self.save()
+        previous = self.directory.parent / ".codekb-previous"
+        discard = codekb._discard_previous
+
+        def edit_first(*args):
+            target = previous / "architecture.md"
+            target.write_bytes(target.read_bytes() + b"PERSON\n")
+            discard(*args)
+
+        with patch.object(codekb, "_discard_previous", edit_first):
+            self.save(self.second())
+        self.assertTrue((previous / "architecture.md").read_bytes().endswith(b"PERSON\n"))
+        self.refused("save_interrupted", codekb.snapshot, self.repo)
 
     def test_an_old_copy_that_was_partly_deleted_never_blocks_a_save(self):
         self.save()

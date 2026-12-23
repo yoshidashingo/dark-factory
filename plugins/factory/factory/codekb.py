@@ -550,13 +550,28 @@ _IGNORED = frozenset({".DS_Store"})
 _OPEN_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def _open_parent(root: Path) -> int | None:
+    base = DIRECTORY.rsplit("/", 1)[0]
     try:
-        return os.open(root / DIRECTORY.rsplit("/", 1)[0], _OPEN_DIRECTORY)
+        parent = os.open(root / base, _OPEN_DIRECTORY)
     except FileNotFoundError:
         return None
     except OSError:
         raise CodeKBError("directory_unsafe") from None
+    try:
+        # macOS may open a folder of another spelling, which is not ours to use.
+        for names, expected in ((os.listdir(root), (base,)), (os.listdir(parent), (_NAME, _NEW, _PREVIOUS))):
+            for name in names:
+                if name not in expected and _name_key(name) in map(_name_key, expected):
+                    raise CodeKBError("path_name_conflict")
+    except BaseException:
+        os.close(parent)
+        raise
+    return parent
 
 
 def _exists(parent: int, name: str) -> bool:
@@ -644,6 +659,8 @@ def status(repo: sources.Repository) -> dict[str, Any]:
         index = _index(repo.root)
         if _exists(parent, _PREVIOUS) and not _matches_index(repo.root, documents, index):
             raise CodeKBError("save_interrupted")
+        if documents is not None and not index and _index_lock(repo.root).unfinished():
+            raise CodeKBError("save_interrupted")
         if documents is None:
             if index:
                 raise CodeKBError("documents_missing")
@@ -729,14 +746,22 @@ def _rename(parent: int, old: str, new: str) -> None:
     os.rename(old, new, src_dir_fd=parent, dst_dir_fd=parent)
 
 
-def _discard_previous(parent: int) -> None:
-    """Delete the old copy. The caller has checked that nobody edited it.
+def _discard_previous(parent: int, expected: str) -> None:
+    """Delete the old copy, unless it is no longer the ``expected`` one.
 
     One rename gives it up first, so a deletion that stops partway leaves a
     remainder that the next save removes without having to judge it.
     """
     _remove(parent, _NEW)
     _rename(parent, _PREVIOUS, _NEW)
+    # Looked at only now, so an edit made since the caller's check is kept.
+    try:
+        unchanged = _store_digest(_read(parent, _NEW)) == expected
+    except CodeKBError:
+        unchanged = False
+    if not unchanged:
+        _rename(parent, _NEW, _PREVIOUS)
+        raise CodeKBError("save_interrupted")
     _remove(parent, _NEW)
 
 
@@ -759,20 +784,23 @@ def _intact(documents: dict[str, bytes] | None) -> bool:
         return False
 
 
-def _recover(root: Path, parent: int) -> None:
+def _recover(root: Path, parent: int, unfinished: bool) -> None:
     """Finish or undo a save that was killed. The index tells which one applies.
 
     Only an untouched generated set is ever discarded. A person's edit stops it.
+    ``unfinished`` tells that a killed save had not replaced the index yet.
     """
     if _exists(parent, _PREVIOUS):
         index = _index(root)
         documents, previous = _read(parent, _NAME), _read(parent, _PREVIOUS)
-        if _matches_index(root, documents, index) and _intact(previous):
-            _discard_previous(parent)
+        if _matches_index(root, documents, index) and _intact(documents) and _intact(previous):
+            _discard_previous(parent, _store_digest(previous))
         elif (not index or _matches_index(root, previous, index)) and (documents is None or _intact(documents)):
             _restore(parent, False)
         else:
             raise CodeKBError("save_interrupted")
+    elif unfinished and not _index(root) and _intact(_read(parent, _NAME)):
+        _restore(parent, True)  # the first save put its documents in place, but never staged them
     _remove(parent, _NEW)
 
 
@@ -782,6 +810,8 @@ class _IndexLock:
     ``owner`` and the lock are one file with two names, so a save that was
     killed leaves the evidence that lets the next one remove its lock. The new
     index is built in ``draft``, which exists until it replaces the index.
+    ``owner`` is empty, is made first and is removed last, so files of these
+    names in any other state belong to somebody else and are left alone.
     """
 
     def __init__(self, index: Path):
@@ -789,6 +819,23 @@ class _IndexLock:
         self.lock = Path(f"{index}.lock")
         self.owner = index.with_name("dark-factory-codekb.owner")
         self.draft = index.with_name("dark-factory-codekb.index")
+        self.drafts = (self.draft, Path(f"{self.draft}.lock"))
+
+    def unfinished(self) -> bool:
+        """Tell whether a save is running, or was killed, before the index was replaced."""
+        return self._owned() is not None and os.path.lexists(self.draft)
+
+    def _owned(self) -> os.stat_result | None:
+        """Return the state of ``owner``, or None when there is nothing to clean up."""
+        try:
+            owner = os.lstat(self.owner)
+        except FileNotFoundError:
+            if any(map(os.path.lexists, self.drafts)):
+                raise CodeKBError("git_state_unsupported") from None
+            return None
+        if not stat.S_ISREG(owner.st_mode) or owner.st_size:
+            raise CodeKBError("git_state_unsupported")
+        return owner
 
     def acquire(self) -> None:
         self.release()
@@ -803,13 +850,20 @@ class _IndexLock:
 
     def release(self) -> None:
         try:
+            owner = self._owned()
+            if owner is None:
+                return
             with contextlib.suppress(FileNotFoundError):
-                if os.path.samestat(os.lstat(self.owner), os.lstat(self.lock)):
+                if os.path.samestat(owner, os.lstat(self.lock)):
                     self.lock.unlink()
-            for path in (self.draft, Path(f"{self.draft}.lock"), self.owner):
+            for path in (*self.drafts, self.owner):
                 path.unlink(missing_ok=True)
         except OSError:
             raise CodeKBError("git_state_unsupported") from None
+
+
+def _index_lock(root: Path) -> _IndexLock:
+    return _IndexLock(_git_paths(root, ("index",))["index"])
 
 
 def snapshot(repo: sources.Repository) -> dict[str, str]:
@@ -818,16 +872,23 @@ def snapshot(repo: sources.Repository) -> dict[str, str]:
     Pass the result to :func:`save`, which refuses when either has changed.
     """
     with _locked(repo.root):
-        _IndexLock(_git_paths(repo.root, ("index",))["index"]).release()
+        lock = _index_lock(repo.root)
+        unfinished = lock.unfinished()
         head = _head(repo)
         documents = None
-        parent = _open_parent(repo.root)
-        if parent is not None:
-            try:
-                _recover(repo.root, parent)
+        parent = None
+        try:
+            parent = _open_parent(repo.root)
+            if parent is not None:
+                _recover(repo.root, parent, unfinished)
                 documents = _read(parent, _NAME)
-            finally:
+        except Exception:
+            lock.release()  # Git must work for the person who sorts this out
+            raise
+        finally:
+            if parent is not None:
                 os.close(parent)
+        lock.release()  # only now, so a recovery that is killed can still be repeated
         if documents is not None:
             _parse(documents)
         return {"revision": head, "source_fingerprint": _fingerprint(_tree(repo, head)),
@@ -855,13 +916,10 @@ def _check_git(root: Path, paths: dict[str, Path]) -> None:
     if any(int(flag, 16) for flag in flags):
         raise CodeKBError("git_state_unsupported")
 
-    def key(name: str) -> str:
-        return unicodedata.normalize("NFC", name).casefold()
-
     parts = DIRECTORY.split("/")
     for raw in filter(None, git("ls-files", "-z").stdout.split(b"\0")):
         for depth, (actual, expected) in enumerate(zip(os.fsdecode(raw).split("/"), parts)):
-            if key(actual) != key(expected):
+            if _name_key(actual) != _name_key(expected):
                 break
             if actual != expected:
                 raise CodeKBError("path_name_conflict")
@@ -903,8 +961,11 @@ def save(
     root = repo.root
     with _locked(root):
         base = root / DIRECTORY.rsplit("/", 1)[0]
-        with contextlib.suppress(FileExistsError):
+        try:
             os.mkdir(base, 0o755)
+            created = True
+        except FileExistsError:
+            created = False
         parent = _open_parent(root)
         if parent is None:
             raise CodeKBError("directory_unsafe")
@@ -913,8 +974,9 @@ def save(
             paths = _git_paths(root, ("index", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                                       "rebase-merge", "rebase-apply", "sequencer"))
             lock = _IndexLock(paths["index"])
+            unfinished = lock.unfinished()
             lock.acquire()
-            _recover(root, parent)
+            _recover(root, parent, unfinished)
             old = _read(parent, _NAME)
             _check_git(root, paths)
             head = _head(repo)
@@ -929,6 +991,9 @@ def save(
                 _parse(old)
             if index and not _matches_index(root, old, index):
                 raise CodeKBError("unstaged_changes")
+            if not index and sources.git_run(root, "--literal-pathspecs", "ls-tree", "-r", "-z", head,
+                                             "--", DIRECTORY).stdout:
+                raise CodeKBError("uncommitted_deletion")
 
             _write_new(parent, documents)
             for name, data in documents.items():
@@ -958,7 +1023,7 @@ def save(
             # The save is complete. A leftover copy is removed by the next save.
             with contextlib.suppress(OSError, CodeKBError):
                 if _store_digest(_read(parent, _PREVIOUS)) == before["store"]:
-                    _discard_previous(parent)
+                    _discard_previous(parent, before["store"])
         except (OSError, UnicodeError, sources.SourceError) as exc:
             raise CodeKBError("save_failed") from exc
         finally:
@@ -968,8 +1033,9 @@ def save(
             with contextlib.suppress(OSError, CodeKBError):
                 _remove(parent, _NEW)
             os.close(parent)
-            with contextlib.suppress(OSError):
-                os.rmdir(base)  # only when this call created it and saved nothing
+            if created:
+                with contextlib.suppress(OSError):
+                    os.rmdir(base)  # only when nothing was saved
     return {"status": "saved", "directory": DIRECTORY, "revision": manifest["revision"],
             "coverage": manifest["coverage"], "documents": sorted(documents)}
 
