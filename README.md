@@ -148,6 +148,23 @@ Check a run without resuming it.
 python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
 ```
 
+## Requests during a run
+
+`factory:start` creates a run (as does `factory:stage` for `analyze` only); `factory:issue` binds an Issue to an existing run. For an existing run, you can also use these plugin requests.
+None of them bypass the run's gates. A request may report only a generic error when it stops or fails, so use `factory:status` to see the stop gate and next action, if any.
+
+- Run `factory:status` to show the state of run `RUN_ID`, with its stop gate and next action when present.
+- Run `factory:stage` to run only the `spec` stage of run `RUN_ID`.
+- Run `factory:graph` to find files and evidence related to `checkout` in the source graph of run `RUN_ID`.
+- Run `factory:serve` to open the verified preview of run `RUN_ID` locally.
+
+`status` is read-only; it never resumes or approves a run, and it does not show artifact or Issue bodies.
+`stage` runs exactly one stage, and the CLI enforces stage order and independent review.
+To rerun a stage whose previous attempt was `BLOCK` after changing its artifact, pass a reason code with `--retry-reason`.
+`graph` returns only committed files as evidence, and can also export the reviewed graph as JSON.
+`serve` requires an approved recipe and starts a read-only, loopback-only preview.
+For CLI examples, see [Runtime controls](docs/runtime-controls.md).
+
 ## Workflow
 
 ```mermaid
