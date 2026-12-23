@@ -16,7 +16,7 @@ import time
 import uuid
 
 from . import issue_intake as intake
-from .state import STAGES, Store
+from .state import STAGES, StateError, Store
 
 
 def _dump(value):
@@ -563,18 +563,22 @@ def abandon(repo, queue_id, confirm):
     confirm(f"abandon queue entry {queue_id}",
             f"issue: {seen[0]}\nbase: {seen[1]}\nrun: {seen[3]}\nreason: {seen[4]}\nstages: {progress}\n"
             "Confirm only if you inspected this run and none of its processes is still running.")
-    with closing(store._connect()) as db:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            if read(db) != seen or stages(seen[3]) != progress:
-                raise intake.IssueIntakeError("queue entry changed during confirmation")
-            db.execute("UPDATE intake_queue SET status='held',updated_at_ms=? WHERE queue_id=?",
-                       (int(time.time() * 1000), queue_id))
-            db.execute("UPDATE intake_dispatch SET reason='abandoned' WHERE queue_id=?", (queue_id,))
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
+    try:
+        # No stage may start between the last look at the run and the update.
+        with Store(repo.state_dir).hold_stage_admission(seen[3]), closing(store._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                if read(db) != seen or stages(seen[3]) != progress:
+                    raise intake.IssueIntakeError("queue entry changed during confirmation")
+                db.execute("UPDATE intake_queue SET status='held',updated_at_ms=? WHERE queue_id=?",
+                           (int(time.time() * 1000), queue_id))
+                db.execute("UPDATE intake_dispatch SET reason='abandoned' WHERE queue_id=?", (queue_id,))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+    except StateError as exc:
+        raise intake.IssueIntakeError("a stage of this run is starting; stop it first") from exc
     return list_items(repo)
 
 

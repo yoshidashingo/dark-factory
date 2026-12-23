@@ -9,8 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from factory import issue_intake as intake, queue_dispatch as queue
+from factory import issue_intake as intake, queue_dispatch as queue, state
 from factory.sources import Repository
+from factory.state import StateError
 
 
 class QueueDispatchTests(unittest.TestCase):
@@ -206,6 +207,40 @@ class QueueDispatchTests(unittest.TestCase):
         claim = self.claim()
         self.assertEqual((claim["queue_id"], claim["run_id"]), (replacement["queue_id"], None))
         claim["lock"].close()
+
+    def test_no_stage_can_start_while_a_run_is_being_abandoned(self):
+        entry = self.add(1)
+        runs = queue.Store(self.repo.state_dir)
+        run_id = runs.create(self.repo.revision)
+        claim = self.claim()
+        queue._update(self.store, claim, "held", "stage_failed", run_id=run_id)
+        claim["lock"].close()
+        load = queue.Store.load
+        blocked = []
+
+        def probe():
+            try:
+                with runs.hold_stage_admission(run_id):
+                    blocked.append(False)
+            except StateError:
+                blocked.append(True)
+
+        def checked_load(store, value):
+            probe()
+            return load(store, value)
+
+        with patch.object(state, "_BUSY_TIMEOUT_MS", 50):
+            # A stage that is being admitted right now stops the update.
+            with runs.hold_stage_admission(run_id):
+                with self.assertRaisesRegex(intake.IssueIntakeError, "is starting"):
+                    queue.abandon(self.repo, entry["queue_id"], lambda *_: None)
+            self.assertEqual(queue.list_items(self.repo)[0]["reason"], "stage_failed")
+            with patch.object(queue.Store, "load", checked_load):
+                rows = queue.abandon(self.repo, entry["queue_id"], lambda *_: None)
+            self.assertEqual(rows[0]["reason"], "abandoned")
+            # Free while the person decides, held for the last look, free again.
+            probe()
+        self.assertEqual(blocked, [False, True, False])
 
     def test_reconcile_checks_spec_recipe_and_independent_decision(self):
         from factory.workflow import _canonical_digest
