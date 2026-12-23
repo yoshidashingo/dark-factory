@@ -729,6 +729,17 @@ def _rename(parent: int, old: str, new: str) -> None:
     os.rename(old, new, src_dir_fd=parent, dst_dir_fd=parent)
 
 
+def _discard_previous(parent: int) -> None:
+    """Delete the old copy. The caller has checked that nobody edited it.
+
+    One rename gives it up first, so a deletion that stops partway leaves a
+    remainder that the next save removes without having to judge it.
+    """
+    _remove(parent, _NEW)
+    _rename(parent, _PREVIOUS, _NEW)
+    _remove(parent, _NEW)
+
+
 def _restore(parent: int, first_save: bool) -> None:
     """Undo a swap from whatever state it reached, using only what is on disk."""
     if _exists(parent, _PREVIOUS):
@@ -757,7 +768,7 @@ def _recover(root: Path, parent: int) -> None:
         index = _index(root)
         documents, previous = _read(parent, _NAME), _read(parent, _PREVIOUS)
         if _matches_index(root, documents, index) and _intact(previous):
-            _remove(parent, _PREVIOUS)
+            _discard_previous(parent)
         elif (not index or _matches_index(root, previous, index)) and (documents is None or _intact(documents)):
             _restore(parent, False)
         else:
@@ -791,11 +802,14 @@ class _IndexLock:
         shutil.copyfile(self.index, self.draft)
 
     def release(self) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            if os.path.samestat(os.lstat(self.owner), os.lstat(self.lock)):
-                self.lock.unlink()
-        for path in (self.draft, Path(f"{self.draft}.lock"), self.owner):
-            path.unlink(missing_ok=True)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.samestat(os.lstat(self.owner), os.lstat(self.lock)):
+                    self.lock.unlink()
+            for path in (self.draft, Path(f"{self.draft}.lock"), self.owner):
+                path.unlink(missing_ok=True)
+        except OSError:
+            raise CodeKBError("git_state_unsupported") from None
 
 
 def snapshot(repo: sources.Repository) -> dict[str, str]:
@@ -930,6 +944,11 @@ def save(
                     # Looked at only now, so an edit made while this ran is kept.
                     if _store_digest(_read(parent, _PREVIOUS)) != before["store"]:
                         raise CodeKBError("store_changed")
+                elif _exists(parent, _NAME):
+                    # An emptied folder may still hold a Finder file.
+                    if _read(parent, _NAME) is not None:
+                        raise CodeKBError("store_changed")
+                    _remove(parent, _NAME)
                 _rename(parent, _NEW, _NAME)
                 os.replace(lock.draft, lock.index)
             except BaseException:
@@ -939,12 +958,13 @@ def save(
             # The save is complete. A leftover copy is removed by the next save.
             with contextlib.suppress(OSError, CodeKBError):
                 if _store_digest(_read(parent, _PREVIOUS)) == before["store"]:
-                    _remove(parent, _PREVIOUS)
+                    _discard_previous(parent)
         except (OSError, UnicodeError, sources.SourceError) as exc:
             raise CodeKBError("save_failed") from exc
         finally:
             if lock is not None:
-                lock.release()
+                with contextlib.suppress(CodeKBError):  # the next save removes or reports it
+                    lock.release()
             with contextlib.suppress(OSError, CodeKBError):
                 _remove(parent, _NEW)
             os.close(parent)

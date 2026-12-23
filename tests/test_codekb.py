@@ -328,6 +328,8 @@ class CodeKBTests(unittest.TestCase):
             ("record_invalid", lambda: record.write_bytes(saved[record.name].replace(b'"partial"', b'"full"')
                                                           .replace(b'"kind": "full"', b'"kind": "all"'))),
             ("record_invalid", lambda: record.write_text("# empty\n")),
+            ("record_invalid", lambda: record.write_bytes(saved[record.name] + "\n承認済み\n".encode())),
+            ("directory_unsafe", lambda: (target.unlink(), os.mkfifo(target))),
             ("directory_unsafe", lambda: (target.unlink(), target.symlink_to(record))),
         ):
             with self.subTest(reason=reason):
@@ -596,8 +598,12 @@ class CodeKBTests(unittest.TestCase):
         components[1]["name"] = "a_b"
         components[0]["depends_on"] = ["a_b"]
         candidate["documents"]["dependencies.md"]["external"]["items"][0]["version"] = "<b>"
-        candidate["documents"]["code-structure.md"]["patterns"]["not_found"]["note"] = "[x](y)"
+        self.write("a_b/c.py", "x = 1\n")
+        self.commit("underscore")
+        candidate["revision"] = self.git("rev-parse", "HEAD")
+        candidate["documents"]["code-structure.md"]["patterns"]["not_found"].update(note="[x](y)", searched=["a_b/"])
         documents = codekb.build(self.repo, candidate)
+        self.assertIn(b"a\\_b/", documents["code-structure.md"])
         self.assertIn(b"\xe4\xbe\x9d\xe5\xad\x98\xe5\x85\x88: a\\_b\n", documents["component-inventory.md"])
         self.assertIn(b"(\\<b\\>)", documents["dependencies.md"])
         self.assertIn(b"\\[x\\](y)", documents["code-structure.md"])
@@ -645,6 +651,12 @@ class CodeKBTests(unittest.TestCase):
         head = self.git("rev-parse", "HEAD")
         self.git("update-index", "--add", "--cacheinfo", "160000", head, "vendor/lib")
         self.git("commit", "-m", "submodule")
+        with patch.object(codekb, "_has_submodule", return_value=False):
+            claimed = codekb.build(self.repo, self.candidate())
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for name, data in claimed.items():
+            (self.directory / name).write_bytes(data)
+        self.assertEqual(self.status(), ("unknown", "record_invalid"))
         documents = codekb.build(self.repo, self.candidate())
         manifest = codekb._parse(documents)
         self.assertEqual(manifest["coverage"]["kind"], "partial")
@@ -674,6 +686,64 @@ class CodeKBTests(unittest.TestCase):
                 edited.write_bytes(original)
                 codekb.snapshot(self.repo)
                 self.assertEqual(self.status()[0], "current")
+
+    def test_an_old_copy_that_was_partly_deleted_never_blocks_a_save(self):
+        self.save()
+        real = os.unlink
+        for error in (KeyboardInterrupt, OSError):
+            for recovering in (False, True):
+                with self.subTest(error=error.__name__, recovering=recovering):
+                    if recovering:
+                        self.kill_during(4)
+                    before = None if recovering else codekb.snapshot(self.repo)
+                    calls = []
+
+                    def unlink(path, *args, **kwargs):
+                        if kwargs.get("dir_fd") is not None:
+                            calls.append(path)
+                            if len(calls) == 4:
+                                raise error
+                        real(path, *args, **kwargs)
+
+                    with patch.object(codekb.os, "unlink", unlink):
+                        try:
+                            if recovering:
+                                codekb.snapshot(self.repo)
+                            else:
+                                self.save(self.second(), before)
+                        except (KeyboardInterrupt, OSError):
+                            pass
+                    self.assertGreaterEqual(len(calls), 4)
+                    self.assertEqual(self.status()[0], "current")
+                    codekb.snapshot(self.repo)
+                    self.assertEqual(os.listdir(self.directory.parent), ["codekb"])
+                    self.save()
+
+    def test_an_edit_during_the_final_cleanup_is_kept(self):
+        self.save()
+        before = codekb.snapshot(self.repo)
+        previous = self.directory.parent / ".codekb-previous/architecture.md"
+        real = os.replace
+
+        def replace(source, target, **kwargs):
+            real(source, target, **kwargs)
+            if str(source).endswith("codekb.index"):
+                previous.write_bytes(previous.read_bytes() + b"PERSON\n")
+
+        with patch.object(codekb.os, "replace", replace):
+            self.save(self.second(), before)
+        self.assertTrue(previous.read_bytes().endswith(b"PERSON\n"))
+        self.refused("save_interrupted", codekb.snapshot, self.repo)
+        # The guide: keep the edit elsewhere and delete the edited folder.
+        for path in previous.parent.iterdir():
+            path.unlink()
+        previous.parent.rmdir()
+        codekb.snapshot(self.repo)
+        self.assertEqual(self.status()[0], "current")
+
+    def test_an_owner_file_that_cannot_be_removed_is_reported(self):
+        (self.root / ".git/dark-factory-codekb.owner").mkdir()
+        self.refused("git_state_unsupported", codekb.snapshot, self.repo)
 
     def during_save(self, action):
         """Run ``action`` after the checks and before the swap."""
@@ -769,6 +839,7 @@ class CodeKBTests(unittest.TestCase):
             path.unlink()
         self.git("commit", "-am", "remove")
         self.assertTrue(self.directory.is_dir())
+        (self.directory / ".DS_Store").write_bytes(b"x")
         self.assertEqual(self.status(), ("missing", "never_created"))
         self.save()
         self.assertEqual(self.status()[0], "current")
