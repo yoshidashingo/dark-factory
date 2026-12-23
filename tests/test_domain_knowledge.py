@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -34,6 +35,32 @@ class DomainKnowledgeTests(unittest.TestCase):
     def apply(self, payload):
         proposal = dk.run(self.repo, "propose", payload)
         return dk.run(self.repo, "apply", payload, proposal["approval_digest"], confirm=lambda *_: None)
+
+    def test_evidence_from_a_file_with_crlf(self):
+        block = {"entries": [{"id": "refund", "label": "返金", "context": "販売", "kind": "term", "text": "代金を返す"}],
+                 "edges": []}
+        body = "# 用語集\n- 注文: 購入の依頼\n続き\n```domain-knowledge\n" + json.dumps(
+            block, ensure_ascii=False, indent=1) + "\n```\n"
+        data = body.replace("\n", "\r\n").encode()
+        (self.root / "crlf.md").write_bytes(data)
+        self.git("-c", "core.autocrlf=false", "add", "crlf.md")
+        self.git("commit", "-m", "crlf")
+        self.repo = sources.Repository(self.root)
+        self.assertEqual(self.apply({"paths": ["crlf.md"]})["status"], "applied")
+        for ident, quote in (("lf", "- 注文: 購入の依頼\n続き"), ("crlf", "- 注文: 購入の依頼\r\n続き\r\n")):
+            with self.subTest(ident):
+                evidence = {"path": "crlf.md", "start": 2, "end": 3, "quote": quote}
+                self.assertEqual(self.apply({"entries": [
+                    self.entry(ident, context=ident, evidence=evidence)], "edges": []})["status"], "applied")
+        saved = {node["id"]: node["evidence"] for node in dk.current(self.repo)["nodes"]}
+        self.assertTrue(all("\r" not in item["quote"] for item in saved.values()))
+        original = b"".join(data.splitlines(keepends=True)[1:3])
+        self.assertEqual(saved["lf"]["sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(saved["lf"]["blob"], self.git("rev-parse", "HEAD:crlf.md"))
+        self.assertEqual(dk.stale_items(self.repo, dk.current(self.repo)), {"nodes": [], "edges": []})
+        with self.assertRaises(ValueError):
+            dk.run(self.repo, "propose", {"entries": [self.entry("bad", evidence={
+                "path": "crlf.md", "start": 2, "end": 3, "quote": "- 注文: 購入の依頼 続き"})], "edges": []})
 
     def test_apply_stages_only_graph_and_continues(self):
         (self.root / "other.txt").write_text("unrelated")
