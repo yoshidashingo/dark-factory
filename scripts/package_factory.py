@@ -324,6 +324,7 @@ def _package_paths(
         raise PackageError(f"Expected the configured skills; missing={missing}, extra={extra}")
     required_modules = {
         "plugins/factory/factory/queue_dispatch.py",
+        "plugins/factory/factory/codekb.py",
         "plugins/factory/factory/domain_knowledge.py",
         "plugins/factory/factory/issue_refine.py",
     }
