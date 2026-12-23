@@ -28,13 +28,11 @@ def _text(value, limit=4000):
 
 def _unix_newlines(value):
     """Use one line ending everywhere, as saved knowledge accepts no other."""
-    if isinstance(value, str):
-        return value.replace("\r\n", "\n").replace("\r", "\n")
     if isinstance(value, list):
         return [_unix_newlines(item) for item in value]
     if isinstance(value, dict):
         return {key: _unix_newlines(item) for key, item in value.items()}
-    return value
+    return domain_knowledge._unix_newlines(value)
 
 
 def _undecided(value):
@@ -381,6 +379,132 @@ _ACTION = re.compile(
     r"^(?:add|fix|remove|show|read|validate|support|implement|prevent|enable|disable|store|return|expose)\b", re.I)
 
 
+_FENCE = re.compile(r"(`{3,})([^`]*)$|(~{3,})(.*)$")
+_ITEM = re.compile(r"(?:[-*+]|([0-9]{1,9})[.)])(?: +|$)")
+_RULE = re.compile(r"([-*_])(?: *\1){2,} *$")
+_HEADING = re.compile(r"#{1,6}(?: |$)")
+_LINK_DEFINITION = re.compile(
+    r"""\[(?:[^][\\]|\\.)+\]: *\S+(?: +(?:"[^"]*"|'[^']*'|\([^()]*\)))? *$""")
+# How an HTML block starts, and the text that ends it. None is a blank line.
+_HTML = tuple((re.compile(start, re.I), end and re.compile(end, re.I)) for start, end in (
+    (r"<(?:script|pre|style|textarea)(?:[ >]|$)", r"</(?:script|pre|style|textarea)>"),
+    (r"<!--", r"-->"), (r"<\?", r"\?>"), (r"<!\[CDATA\[", r"\]\]>"), (r"<![a-z]", r">"),
+    (r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|"
+     r"div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|"
+     r"link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
+     r"th|thead|title|tr|track|ul)(?: |/?>|$)", None)))
+_HTML_TAG = re.compile(  # any other tag, alone on its line
+    r"""<(?:[a-z][a-z0-9-]*(?: +[a-z_:][a-z0-9_.:-]*(?: *= *(?:[^ "'=<>`]+|'[^']*'|"[^"]*"))?)* */?|/[a-z][a-z0-9-]* *)> *$""",
+    re.I)
+
+
+def _split_code(body):
+    """Return the text without its code blocks, and the lines of each block.
+
+    This follows the block structure of Markdown. When in doubt a line stays in
+    the text, because a requested change must not be taken for code. A fence
+    that is never closed is therefore not a block.
+    """
+    kept, blocks = [], []
+    items = []           # columns where the text of the open list items starts
+    paragraph = False    # the next line could continue a paragraph
+    quoted = False       # that paragraph is in a block quote
+    defines = False      # that paragraph has only link definitions so far
+    empty_item = False   # the last line opened a list item without text
+    code = fence = html = None  # the open indented block, fence and HTML block
+    for line in body.split("\n"):
+        text = line.expandtabs(4)
+        indent = len(text) - len(text.lstrip(" "))
+        blank = indent == len(text)
+        if fence:
+            base = items[-1] if items else 0
+            if blank or indent >= base:
+                fence["raw"].append(line)
+                if indent < base + 4 and re.fullmatch(fence["close"], text[indent:]):
+                    blocks.append(fence["lines"] or fence["tag"])
+                    fence = None
+                elif not blank:
+                    fence["lines"].append(line.strip())
+                continue
+            kept += fence["raw"]  # its list item ended first
+            fence = None
+        if html:
+            if blank or indent >= (items[-1] if items else 0):
+                kept.append(line)
+                if html[1].search(text) if html[1] else blank:
+                    html = None
+                continue
+            html = None
+        if blank:
+            if empty_item:
+                items = items[:-1]
+            paragraph = empty_item = False
+            kept.append(line)
+            continue
+        empty_item = False
+        level = [x for x in items if x <= indent]
+        column = level[-1] if level else 0
+        if indent >= column + 4:
+            if paragraph:
+                kept.append(line)
+                continue
+            items = level
+            if code is None:
+                code = []
+                blocks.append(code)
+            code.append(line.strip())
+            continue
+        code = None
+        column, rest = indent, text[indent:]
+        continues = paragraph and not quoted and level == items
+        if continues and not defines and re.fullmatch(r"(?:=+|-+) *", rest):  # an underlined heading
+            paragraph = False
+            kept.append(line)
+            continue
+        opened = False
+        while not _RULE.match(rest):
+            item = _ITEM.match(rest)
+            if not item or continues and (item.end() == len(rest) or int(item.group(1) or 1) != 1):
+                break
+            width = item.end()
+            marker = len(item.group().rstrip(" "))
+            if width == len(rest) or width > marker + 4:
+                width = marker + 1
+            column, rest = column + width, rest[width:]
+            level = [*level, column]
+            opened, continues = True, False
+            if not rest or rest.startswith(" "):
+                break
+        found = _FENCE.match(rest)
+        quote = rest.startswith(">")
+        html = next((x for x in _HTML if x[0].match(rest)), None)
+        if html is None and (opened or not paragraph) and _HTML_TAG.match(rest):
+            html = (_HTML_TAG, None)
+        ends = _RULE.match(rest) or _HEADING.match(rest) or html  # these leave no open paragraph
+        fresh = opened or quote or found or ends or not paragraph
+        if fresh:
+            items = level
+        if found:
+            mark, note = (found.group(1), found.group(2)) if found.group(1) else (found.group(3), found.group(4))
+            note = note.strip()  # text on the fence line counts, a language tag does not
+            fence = {"close": re.escape(mark[0]) + "{%d,} *" % len(mark), "raw": [line],
+                     "lines": [], "tag": [note] if note else []}
+            if not re.fullmatch(r"[A-Za-z0-9_+.#-]*", note):
+                fence["lines"].append(note)
+            paragraph = False
+            continue
+        if html and html[1] and html[1].search(rest):
+            html = None  # it ends on the same line
+        empty_item = opened and not rest
+        paragraph = bool(rest) and not rest.startswith(" ") and not ends
+        quoted = quote or quoted and not fresh
+        defines = bool(_LINK_DEFINITION.match(rest)) and (fresh or defines)
+        kept.append(line)
+    if fence:
+        kept += fence["raw"]
+    return "\n".join(kept), [block for block in blocks if block]
+
+
 def _scan(request):
     """Return clauses, exclusions, acceptance, background, listed work, open text and stand-in parts.
 
@@ -391,22 +515,12 @@ def _scan(request):
     text (its parts).
     """
     lines, exclusions, acceptance, background, listed, unclear = [], [], [], [], [], []
-    fences = []
-
-    def fence(match):
-        # Fenced code is excluded from task inference and never executed, but a
-        # reader must know that its content was not compared.
-        content = [x.strip().strip("`").strip() for x in match.group().strip().splitlines()]
-        for edge in (0, -1):  # text on a fence line counts, a language tag does not
-            if re.fullmatch(r"[A-Za-z0-9_+.#-]*", content[edge]):
-                content[edge] = ""
-        content = [x for x in content if x]
-        if content:
-            fences.append(len(content))
-            unclear.append(f"コードブロック{len(fences)}（{len(content)}行、未照合）: {content[0][:200]}")
-        return ""
-
-    body = re.sub(r"(?ms)^\s*```.*?^\s*```[^\n]*", fence, request["body"])
+    body, blocks = _split_code(request["body"])
+    for number, content in enumerate(blocks, 1):
+        # Code is excluded from task inference and never executed, but a reader
+        # must know that its content was not compared.
+        shown = next((x for x in content if re.search(r"\w", x)), content[0])
+        unclear.append(f"コードブロック{number}（{len(content)}行、未照合）: {shown[:200]}")
     section, context_only, mixed_exclusion = "work", False, False
     for line in body.splitlines():
         heading = re.match(r"^\s*#{1,6}\s*(.+)", line)
