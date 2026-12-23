@@ -334,7 +334,7 @@ def _stop_reason(repo, run_id, fallback):
     return fallback
 
 
-def _execute(repo, item, store):
+def _execute(repo, item, store, agent_runtime=None):
     # Imports remain local to avoid a CLI import cycle.
     from . import cli
     from .preview import load_recipe
@@ -345,7 +345,7 @@ def _execute(repo, item, store):
         _update(store, item, "failed", "binding_changed")
         return
     recipe = load_recipe(config["recipe"]["path"], repo.root) if config["recipe"] else None
-    args = SimpleNamespace(allow_model_data=True, agent_timeout=[])
+    args = SimpleNamespace(allow_model_data=True, agent_timeout=[], agent_runtime=agent_runtime)
     factory = cli._factory(args, repo, recipe, None)
     run_id = item["run_id"]
     if run_id is None:
@@ -421,9 +421,13 @@ def _handle_exception(store, item, repo):
         _update(store, item, "held", _stop_reason(repo, row[0], "execution_stopped"))
 
 
-def run(repo, *, allow_model_data=False, batch=1, parallel_width=1):
+def run(repo, *, allow_model_data=False, batch=1, parallel_width=1, agent_runtime=None):
     if allow_model_data is not True:
         raise intake.IssueIntakeError("queue run requires explicit model-data consent")
+    from .agents import resolve_agent_runtime
+
+    # Settle the choice before an entry is claimed.
+    agent_runtime = resolve_agent_runtime(agent_runtime)
     if type(batch) is not int or not 1 <= batch <= 64:
         raise intake.IssueIntakeError("queue batch must be from one through sixty-four")
     if type(parallel_width) is not int or not 1 <= parallel_width <= intake.MAX_QUEUE_WIDTH:
@@ -443,7 +447,7 @@ def run(repo, *, allow_model_data=False, batch=1, parallel_width=1):
             if intake.canonical_repo_key(current) != key:
                 _update(store, item, "failed", "binding_changed")
                 continue
-            _execute(current, item, store)
+            _execute(current, item, store, agent_runtime)
         except Exception:
             # Never expose model output, subprocess stderr or exception text.
             # The run may still own a process. Do not automatically retry it.

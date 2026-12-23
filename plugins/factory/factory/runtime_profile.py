@@ -8,7 +8,7 @@ is shared by persistence and status projections.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 
 _STAGES = frozenset(
@@ -26,8 +26,37 @@ _MAX_TIMEOUT_SECONDS = 1_800
 _MAX_ELAPSED_MS = 86_400_000
 _OUTCOMES = frozenset({"completed", "timed_out", "failed", "preflight_failed"})
 _OBSERVATION_STATUSES = frozenset({"observed", "unobserved"})
-_VERSION_SOURCE = "codex --version"
-_PROVIDER_SOURCE = "codex JSONL events"
+_CLAUDE_MIN_VERSION = (2, 1, 351)
+
+
+def claude_version_supported(value: Any) -> bool:
+    """Accept the verified Claude Code release and later ones in the same major."""
+
+    if not isinstance(value, str) or len(value) > 32 or _VERSION_RE.fullmatch(value) is None:
+        return False
+    parts = tuple(int(part) for part in value.split("."))
+    return parts[0] == _CLAUDE_MIN_VERSION[0] and parts >= _CLAUDE_MIN_VERSION
+
+
+class _Executor(NamedTuple):
+    model: str
+    effort: str
+    version_supported: Callable[[Any], bool]
+    version_source: str
+    provider_source: str
+
+
+# Each executor has one fixed set of values, so a record cannot mix two of them.
+_EXECUTORS = {
+    "codex-cli": _Executor(
+        _MODEL, _EFFORT, lambda value: value == _CODEX_VERSION,
+        "codex --version", "codex JSONL events",
+    ),
+    "claude-code": _Executor(
+        "claude-opus-5-5", "max", claude_version_supported,
+        "claude --version", "claude stream-json events",
+    ),
+}
 
 
 class RuntimeProfileError(ValueError):
@@ -38,8 +67,9 @@ def make_call_record(
     *,
     stage: str,
     role: str,
-    requested_model: str = _MODEL,
-    requested_effort: str = _EFFORT,
+    executor_kind: str = "codex-cli",
+    requested_model: str | None = None,
+    requested_effort: str | None = None,
     requested_timeout_seconds: int,
     effective_timeout_seconds: int,
     elapsed_ms: int | None,
@@ -55,13 +85,16 @@ def make_call_record(
 ) -> dict[str, Any]:
     """Build and validate one adapter-call record without filling observations."""
 
+    profile = _EXECUTORS.get(executor_kind) if isinstance(executor_kind, str) else None
+    if profile is None:
+        raise RuntimeProfileError("Runtime executor observation is invalid")
     return validate_call_record(
         {
             "stage": stage,
             "role": role,
             "requested": {
-                "model": requested_model,
-                "effort": requested_effort,
+                "model": profile.model if requested_model is None else requested_model,
+                "effort": profile.effort if requested_effort is None else requested_effort,
                 "timeout_seconds": requested_timeout_seconds,
             },
             "effective": {"timeout_seconds": effective_timeout_seconds},
@@ -69,7 +102,7 @@ def make_call_record(
                 "elapsed_ms": elapsed_ms,
                 "outcome": outcome,
                 "executor": {
-                    "kind": "codex-cli",
+                    "kind": executor_kind,
                     "version": executor_version,
                     "status": "observed" if executor_version is not None else "unobserved",
                     "source": executor_version_source,
@@ -108,13 +141,18 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
     requested = value.get("requested")
     effective = value.get("effective")
     observed = value.get("observed")
+    executor = observed.get("executor") if isinstance(observed, dict) else None
+    kind = executor.get("kind") if isinstance(executor, dict) else None
+    profile = _EXECUTORS.get(kind) if isinstance(kind, str) else None
+    if profile is None:
+        raise RuntimeProfileError("Runtime executor observation is invalid")
     if (
         not isinstance(requested, dict)
         or set(requested) != {"model", "effort", "timeout_seconds"}
         or not isinstance(requested.get("model"), str)
-        or requested.get("model") != _MODEL
+        or requested.get("model") != profile.model
         or not isinstance(requested.get("effort"), str)
-        or requested.get("effort") != _EFFORT
+        or requested.get("effort") != profile.effort
         or type(requested.get("timeout_seconds")) is not int
         or not 1 <= requested["timeout_seconds"] <= _MAX_TIMEOUT_SECONDS
     ):
@@ -141,12 +179,10 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
     if not isinstance(outcome, str) or outcome not in _OUTCOMES:
         raise RuntimeProfileError("Runtime outcome is invalid")
 
-    executor = observed.get("executor")
-    if not isinstance(executor, dict) or set(executor) != {"kind", "version", "status", "source"}:
+    if set(executor) != {"kind", "version", "status", "source"}:
         raise RuntimeProfileError("Runtime executor observation is invalid")
     if (
-        executor.get("kind") != "codex-cli"
-        or not isinstance(executor.get("status"), str)
+        not isinstance(executor.get("status"), str)
         or executor.get("status") not in _OBSERVATION_STATUSES
     ):
         raise RuntimeProfileError("Runtime executor observation is invalid")
@@ -154,7 +190,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
     version_status = executor.get("status")
     version_source = executor.get("source")
     if version_status == "observed":
-        if version != _CODEX_VERSION or version_source != _VERSION_SOURCE:
+        if not profile.version_supported(version) or version_source != profile.version_source:
             raise RuntimeProfileError("Runtime executor observation is unsupported")
     elif version is not None or version_source is not None:
         raise RuntimeProfileError("Unobserved runtime executor values must remain empty")
@@ -171,7 +207,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
         if status == "unobserved":
             if reported is not None or source is not None:
                 raise RuntimeProfileError("Unobserved provider values must remain empty")
-        elif reported is None or source != _PROVIDER_SOURCE:
+        elif reported is None or source != profile.provider_source:
             raise RuntimeProfileError("Observed provider values require an approved source")
         elif key == "provider_model" and (not isinstance(reported, str) or len(reported) > 128):
             raise RuntimeProfileError("Observed provider model is invalid")
@@ -198,7 +234,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
             "elapsed_ms": elapsed,
             "outcome": outcome,
             "executor": {
-                "kind": "codex-cli",
+                "kind": kind,
                 "version": version,
                 "status": version_status,
                 "source": version_source,

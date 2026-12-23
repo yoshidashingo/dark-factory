@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -385,6 +386,27 @@ def diagnose(
             }
         except Exception:
             checks["codex"] = {"status": "unsupported", "runtime_capabilities": "unverified"}
+
+    claude = shutil.which("claude", path=search_path)
+    if claude is None:
+        checks["claude_code"] = {"status": "missing"}
+    else:
+        try:
+            from factory.agents import _probe_claude_runtime
+
+            with tempfile.TemporaryDirectory(prefix="dark-factory-doctor-") as directory:
+                claude_probe = _probe_claude_runtime(
+                    str(Path(claude).resolve(strict=True)),
+                    _child_env(search_path, environment),
+                    Path(directory).resolve(),
+                )
+            checks["claude_code"] = {
+                "status": "available",
+                "version": claude_probe["version"],
+                "runtime_capabilities": "verified",
+            }
+        except Exception:
+            checks["claude_code"] = {"status": "unsupported", "runtime_capabilities": "unverified"}
 
     checks["docker"] = _docker_check(
         path=search_path,

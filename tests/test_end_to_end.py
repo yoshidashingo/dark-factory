@@ -968,7 +968,7 @@ class QueueAcceptanceAgents:
 
 def queue_acceptance_dispatch_process(repo, auth, barrier, results):
     with (
-        patch("factory.cli.CodexAgents", return_value=QueueAcceptanceAgents()),
+        patch("factory.cli.create_agents", return_value=QueueAcceptanceAgents()),
         patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": auth}),
     ):
         barrier.wait(timeout=20)
@@ -994,7 +994,7 @@ class QueueAcceptanceTests(unittest.TestCase):
         self.git("add", "index.html", "README.md")
         self.git("commit", "-m", "Fixture")
         self.agents = QueueAcceptanceAgents()
-        p = patch("factory.cli.CodexAgents", return_value=self.agents)
+        p = patch("factory.cli.create_agents", return_value=self.agents)
         p.start()
         self.addCleanup(p.stop)
         p = patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.root / "auth")})

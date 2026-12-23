@@ -73,7 +73,7 @@ class QueueDispatchTests(unittest.TestCase):
         self.add(1)
         self.add(2)
         calls = []
-        def execute(repo, item, store):
+        def execute(repo, item, store, agent_runtime):
             calls.append(item["issue"])
             if item["issue"].endswith("#1"):
                 raise RuntimeError("untrusted diagnostic")

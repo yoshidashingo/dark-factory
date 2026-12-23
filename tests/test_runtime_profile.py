@@ -103,6 +103,29 @@ class RuntimeProfileTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(RuntimeProfileError):
                 validate_call_record(value)
 
+    def test_executor_records_cannot_mix_values_of_two_runtimes(self):
+        claude = {
+            "executor_kind": "claude-code",
+            "executor_version": "2.1.351",
+            "executor_version_source": "claude --version",
+        }
+        record = self.record(**claude)
+        self.assertEqual(record["requested"]["model"], "claude-opus-5-5")
+        self.assertEqual(validate_call_record(record), record)
+        for change in (
+            {"requested_model": "gpt-6-luna"},
+            {"executor_version": "0.162.1"},
+            {"executor_version": "2.1.350"},
+            {"executor_version": "3.0.0"},
+            {"executor_version_source": "codex --version"},
+            {"executor_kind": "codex-cli"},
+            {"executor_kind": "other"},
+            {"provider_model_status": "observed", "provider_model": "claude-opus-5-5",
+             "provider_model_source": "codex JSONL events"},
+        ):
+            with self.subTest(change=change), self.assertRaises(RuntimeProfileError):
+                self.record(**{**claude, **change})
+
     def test_projection_drops_invalid_or_wrong_stage_records(self):
         valid = self.record()
         other_stage = self.record(stage="verify")

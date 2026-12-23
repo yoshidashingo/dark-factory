@@ -65,7 +65,12 @@ def _parser() -> argparse.ArgumentParser:
     triage.add_argument("--comment-id", action="append", type=_comment_id, default=[])
     triage.add_argument("--comments-fixture", type=Path, help="offline fixture for selected comment IDs")
     triage.add_argument("--redecision-after-release", help="fresh review after this saved HOLD release ID")
-    triage.add_argument("--allow-model-data", action="store_true", help="explicitly permit local Codex triage")
+    triage.add_argument("--allow-model-data", action="store_true", help="explicitly permit local model triage")
+    triage.add_argument(
+        "--agent-runtime",
+        choices=("codex", "claude-code"),
+        help="CLI that runs the triage (default: DARK_FACTORY_AGENT_RUNTIME, then codex)",
+    )
 
     release = commands.add_parser("release-hold", help="record an operator release before fresh independent triage")
     release.add_argument("--repo", required=True, help="target Git repository")
@@ -115,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     sys.path.insert(0, str(PLUGIN_ROOT))
     from factory import issue_intake
-    from factory.agents import CodexAgents
+    from factory.agents import create_agents
     from factory.sources import Repository, SourceError, read_issue
     from factory.state import StateError, Store
 
@@ -185,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if not args.allow_model_data:
                     raise issue_intake.IssueIntakeError("--allow-model-data is required for triage")
-                agents = CodexAgents(allow_model_data=True)
+                agents = create_agents(True, runtime=args.agent_runtime)
                 if args.run is None:
                     result = issue_intake.triage_issue(
                         issue,

@@ -67,7 +67,7 @@ Open the application repository you want to change, then choose one natural-lang
 - Run `factory:start` with GitHub Issue `owner/repository#123` and proceed through requirements.
 - Run `factory:issue` to attach GitHub Issue `owner/repository#123` to waiting run `RUN_ID` and continue through requirements.
 
-Model-backed stages require your explicit consent to send bounded stage data. Both clients execute them through Codex CLI 0.162.1.
+Model-backed stages require your explicit consent to send bounded stage data. Both clients execute them through Codex CLI 0.162.1 by default. To run them with headless Claude Code (`claude -p`) instead, ask for the Claude Code runtime or pass `--agent-runtime claude-code`; Codex is then not needed. See [Runtime controls](docs/runtime-controls.md#agent-runtime).
 
 ## Choose a starting point
 
@@ -205,7 +205,7 @@ Add pinned issues with `factory queue add`, inspect them with `factory queue lis
 
 | Operation | Requirement |
 | --- | --- |
-| Model-backed stages | Codex CLI 0.162.1 for both plugins |
+| Model-backed stages | Codex CLI 0.162.1 (default), or Claude Code 2.1.351 or later 2.x with `--agent-runtime claude-code` |
 | Live GitHub Issues | Authenticated `gh` for read-only Issue and comment access |
 | Preview, verify, or serve | Local Docker Engine and an existing immutable image named by the recipe |
 | Formal checks | Lean 4.31.0 |

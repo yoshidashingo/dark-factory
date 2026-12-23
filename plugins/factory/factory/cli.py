@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import CodexAgents
+from .agents import AGENT_RUNTIMES, CodexAgents, create_agents
 from . import clarification, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
@@ -572,7 +572,16 @@ def _add_recipe(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_agent_runtime(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--agent-runtime",
+        choices=AGENT_RUNTIMES,
+        help="CLI that runs model-backed stages (default: DARK_FACTORY_AGENT_RUNTIME, then codex)",
+    )
+
+
 def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
+    _add_agent_runtime(parser)
     parser.add_argument(
         "--agent-timeout",
         action="append",
@@ -675,6 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
     _add_repo(queue_run)
     _add_consent(queue_run)
+    _add_agent_runtime(queue_run)
     queue_run.add_argument("--batch", type=int, default=1)
     queue_run.add_argument("--parallel-width", type=int, default=1)
     queue_reconcile = queue_actions.add_parser("reconcile", help="check a manually resumed saved run")
@@ -975,8 +985,9 @@ def _factory(
         if key in timeout_overrides:
             raise ValueError("Agent timeout for a stage/role may be specified only once")
         timeout_overrides[key] = seconds
-    agents = CodexAgents(
+    agents = create_agents(
         bool(getattr(args, "allow_model_data", False)),
+        runtime=getattr(args, "agent_runtime", None),
         timeout_overrides=timeout_overrides,
     )
     if self_host is None:
@@ -3732,7 +3743,8 @@ def _dispatch(
                 result = queue_dispatch.abandon(repo, args.queue_id, confirm_human)
             else:
                 result = queue_dispatch.run(repo, allow_model_data=args.allow_model_data,
-                                            batch=args.batch, parallel_width=args.parallel_width)
+                                            batch=args.batch, parallel_width=args.parallel_width,
+                                            agent_runtime=args.agent_runtime)
             _emit({"queue": result})
             return 0
 

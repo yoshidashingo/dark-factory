@@ -183,7 +183,7 @@ class IssueTriageScriptTests(unittest.TestCase):
             self.assertEqual((result["decision"], result["status"]), ("adopt", "reviewed"))
             self.assertEqual([call[1] for call in fixture_agents.calls], ["worker", "reviewer"])
             self.assertEqual(fixture_agents.calls[0][2]["issue"]["number"], 31)
-            constructor.assert_called_once_with(allow_model_data=True)
+            constructor.assert_called_once_with(True, timeout_overrides=None)
             self.assertEqual(_git(repo.root, "rev-parse", "HEAD"), before_head)
             self.assertEqual(_git(repo.root, "status", "--porcelain"), before_status)
             self.assertFalse(repo.state_dir.exists())
@@ -207,6 +207,7 @@ class DoctorScriptTests(unittest.TestCase):
         self.assertEqual(report["checks"]["git"]["status"], "missing")
         self.assertEqual(report["checks"]["gh"]["status"], "missing")
         self.assertEqual(report["checks"]["codex"]["status"], "missing")
+        self.assertEqual(report["checks"]["claude_code"]["status"], "missing")
         self.assertEqual(report["checks"]["docker"]["status"], "missing")
 
     def test_valid_local_probes_are_deterministic_and_docker_uses_only_local_unix_socket(self):
