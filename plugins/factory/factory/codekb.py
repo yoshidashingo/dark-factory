@@ -33,6 +33,7 @@ MAX_DIAGRAM_CHARS = 8_000
 MAX_SECTION_ITEMS = 500
 MAX_ITEM_EVIDENCE = 20
 MAX_EVIDENCE = 5_000
+MAX_SEARCHED = 200
 MAX_COVERAGE_ENTRIES = 2_000
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 
@@ -105,7 +106,8 @@ _INSTRUCTION_RE = re.compile(
 )
 _DIAGRAM_START_RE = re.compile(r"(?:flowchart|graph) (?:TB|TD|BT|RL|LR)\s*\n|sequenceDiagram\s*\n")
 _DIAGRAM_UNSAFE_RE = re.compile(
-    r"```|~~~|%%\{|://|(?:^|[\n;])\s*(?:click|links?|properties)\b|javascript:|<(?!br\s*/?>|[-=<.])", re.I
+    r"```|~~~|%%\{|@\{|//|[\\&#]|url\s*\(|javascript:|<(?!br\s*/?>|[-=<.])|"
+    r"(?:^|[\n;])\s*(?:click|links?|properties|style|classDef|linkStyle)\b", re.I
 )
 # Files left out for these reasons hold no source text that could be explained.
 _NOT_SOURCE = frozenset({"binary", "non_regular_file"})
@@ -156,8 +158,7 @@ def _head(repo: sources.Repository) -> str:
     return sources.git_run(repo.root, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode("ascii").strip()
 
 
-def _range_sha256(content: str, start: int, end: int) -> tuple[str, str] | None:
-    lines = content.splitlines(keepends=True)
+def _range_sha256(lines: list[str], start: int, end: int) -> tuple[str, str] | None:
     if not 1 <= start <= end <= len(lines):
         return None
     text = "".join(lines[start - 1:end])
@@ -167,11 +168,13 @@ def _range_sha256(content: str, start: int, end: int) -> tuple[str, str] | None:
 class _Blobs:
     def __init__(self, repo: sources.Repository):
         self._root = repo.root
-        self._cache: dict[str, str] = {}
+        self._cache: dict[str, list[str]] = {}
 
-    def text(self, oid: str) -> str:
+    def lines(self, oid: str) -> list[str]:
+        """Split at LF only, as Git does. knowledge.source_range counts more line ends."""
         if oid not in self._cache:
-            self._cache[oid] = sources.git_run(self._root, "cat-file", "blob", oid).stdout.decode("utf-8")
+            text = sources.git_run(self._root, "cat-file", "blob", oid).stdout.decode("utf-8")
+            self._cache[oid] = re.findall(r"[^\n]*\n|[^\n]+", text)
         return self._cache[oid]
 
 
@@ -210,23 +213,47 @@ def _diagram(value: Any, where: str) -> str:
     return text
 
 
+def _source_files(repo: sources.Repository, revision: str) -> tuple[dict[str, str], dict[str, int], bool]:
+    """Return {path: blob}, the counts of files left out, and whether a submodule exists."""
+    analysis = sources.analyze(repo, revision)
+    omitted = dict(analysis["summary"]["omissions"])
+    files = {}
+    for item in analysis["files"]:
+        try:
+            # Names reach the documents too, so they must be as safe as text.
+            _safe_text(item["path"], 4_096, "path")
+            files[item["path"]] = item["blob"]
+        except CodeKBError:
+            omitted["unsafe_name"] = omitted.get("unsafe_name", 0) + 1
+    return files, omitted, _has_submodule(_tree(repo, revision))
+
+
+def _has_submodule(tree: dict[str, tuple[str, str]]) -> bool:
+    return any(mode == "160000" for mode, _ in tree.values())
+
+
+def _in_source(entry: Any, paths: list[str]) -> bool:
+    return isinstance(entry, str) and (entry == "./" or any(_covers(entry, path) for path in paths))
+
+
 def _covers(entry: str, path: str) -> bool:
     return entry == "./" or path == entry or (entry.endswith("/") and path.startswith(entry))
 
 
-def _coverage(raw: Any, analysis: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+def _coverage(
+    raw: Any, paths: list[str], omissions: dict[str, int], submodule: bool,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Return the recorded coverage and the class of each readable source file."""
     where = "coverage"
     classes = ("analyzed", "skimmed", "unread")
     value = _object(raw, set(classes), where)
-    paths = [item["path"] for item in analysis["files"]]
     owner: dict[str, str] = {}
     for name in classes:
         for index, entry in enumerate(_list(value[name], MAX_COVERAGE_ENTRIES, f"{where}.{name}")):
             at = f"{where}.{name}[{index}]"
             if not isinstance(entry, str) or entry in owner:
                 raise CodeKBError("duplicate_or_invalid_path", at)
-            if not any(_covers(entry, path) for path in paths):
+            if not _in_source(entry, paths):
                 raise CodeKBError("path_not_in_source", at)
             owner[entry] = name
     found: dict[str, str] = {}
@@ -236,8 +263,7 @@ def _coverage(raw: Any, analysis: dict[str, Any]) -> tuple[dict[str, Any], dict[
         choices = [path, *("/".join(parts[:n]) + "/" for n in range(len(parts) - 1, 0, -1)), "./"]
         found[path] = next((owner[choice] for choice in choices if choice in owner), "unread")
     counts = {name: sum(1 for item in found.values() if item == name) for name in classes}
-    omissions = dict(analysis["summary"]["omissions"])
-    full = counts["analyzed"] == len(paths) and set(omissions) <= _NOT_SOURCE
+    full = counts["analyzed"] == len(paths) and set(omissions) <= _NOT_SOURCE and not submodule
     return {
         "kind": "full" if full else "partial",
         **{name: sorted(entry for entry, kind in owner.items() if kind == name) for name in classes},
@@ -255,7 +281,7 @@ def _check_evidence(
         raise CodeKBError("evidence_path_not_in_source", where)
     if type(start) is not int or type(end) is not int:
         raise CodeKBError("evidence_range_invalid", where)
-    selected = _range_sha256(blobs.text(files[path]), start, end)
+    selected = _range_sha256(blobs.lines(files[path]), start, end)
     if selected is None:
         raise CodeKBError("evidence_range_invalid", where)
     if not isinstance(wanted, str) or not re.search(r"\w", wanted) or wanted not in selected[0]:
@@ -267,17 +293,19 @@ def _check_evidence(
 
 def _check_section(
     raw: Any, where: str, extras: frozenset[str], needs_diagram: bool,
-    paths: list[str], evidence: Any,
+    coverage: dict[str, str], evidence: Any,
 ) -> dict[str, Any]:
     if isinstance(raw, dict) and set(raw) == {"not_found"}:
         at = f"{where}.not_found"
         value = _object(raw["not_found"], {"note", "searched"}, at)
-        searched = _list(value["searched"], MAX_ITEM_EVIDENCE, f"{at}.searched")
+        searched = _list(value["searched"], MAX_SEARCHED, f"{at}.searched")
         if not searched:
             raise CodeKBError("invalid_list", f"{at}.searched")
         for index, entry in enumerate(searched):
-            if not isinstance(entry, str) or not any(_covers(entry, path) for path in paths):
+            if not _in_source(entry, list(coverage)):
                 raise CodeKBError("path_not_in_source", f"{at}.searched[{index}]")
+            if any(kind == "unread" and _covers(entry, path) for path, kind in coverage.items()):
+                raise CodeKBError("searched_path_marked_unread", f"{at}.searched[{index}]")
         return {"not_found": {"note": _safe_text(value["note"], MAX_TEXT_CHARS, f"{at}.note"),
                               "searched": searched}}
     value = _object(raw, {"items"}, where)
@@ -334,8 +362,13 @@ def _component_names(section: dict[str, Any]) -> None:
 def _escape(text: str) -> str:
     """Show text literally, except that balanced `code spans` stay code."""
     parts = _CODE_SPAN_RE.split(text)
-    shown = "".join(part if n % 2 else _MARKDOWN_RE.sub(r"\\\1", part) for n, part in enumerate(parts))
-    return re.sub(r"^([-+]|[0-9]+[.)])(?=\s|$)", lambda match: match[1][:-1] + "\\" + match[1][-1], shown)
+    # Outside code, no bare address becomes a link.
+    shown = "".join(
+        part if n % 2 else re.sub(r":(?=//)|(?<=www)\.", r"\\\g<0>", _MARKDOWN_RE.sub(r"\\\1", part), flags=re.I)
+        for n, part in enumerate(parts)
+    )
+    # No first character starts a list or a rule.
+    return re.sub(r"^([-+]|[0-9]+[.)](?=\s|$))", lambda match: match[1][:-1] + "\\" + match[1][-1], shown)
 
 
 def _link(entry: dict[str, Any]) -> str:
@@ -423,9 +456,8 @@ def build(repo: sources.Repository, candidate: Any, *, created_at: str | None = 
     except knowledge.KnowledgeError:
         raise CodeKBError("revision_not_found") from None
     documents = _object(value["documents"], set(_LAYOUT), "documents")
-    analysis = sources.analyze(repo, revision)
-    coverage, classes = _coverage(value["coverage"], analysis)
-    files = {item["path"]: item["blob"] for item in analysis["files"]}
+    files, omitted, submodule = _source_files(repo, revision)
+    coverage, classes = _coverage(value["coverage"], list(files), omitted, submodule)
     blobs = _Blobs(repo)
     cited: dict[tuple[str, int, int], dict[str, Any]] = {}
 
@@ -440,7 +472,7 @@ def build(repo: sources.Repository, candidate: Any, *, created_at: str | None = 
     for name, (_, layout) in _LAYOUT.items():
         raw = _object(documents[name], set(layout), f"documents.{name}")
         sections = {
-            key: _check_section(raw[key], f"documents.{name}.{key}", extras, needs_diagram, list(files), evidence)
+            key: _check_section(raw[key], f"documents.{name}.{key}", extras, needs_diagram, classes, evidence)
             for key, (_, extras, needs_diagram) in layout.items()
         }
         if name == "component-inventory.md":
@@ -491,6 +523,9 @@ def _parse(documents: dict[str, bytes]) -> dict[str, Any]:
             and set(coverage["file_counts"]) == {"analyzed", "skimmed", "unread"}
             and all(map(_is_count, coverage["file_counts"].values()))
             and all(map(_is_count, coverage["omitted_files"].values()))
+            and (coverage["kind"] == "partial" or (
+                not coverage["file_counts"]["skimmed"] and not coverage["file_counts"]["unread"]
+                and set(coverage["omitted_files"]) <= _NOT_SOURCE))
             and set(manifest["documents"]) == set(_LAYOUT)
             and isinstance(manifest["evidence"], list) and len(manifest["evidence"]) <= MAX_EVIDENCE
             and all(set(entry) == {"path", "start", "end", "blob", "sha256"} and isinstance(entry["path"], str)
@@ -511,6 +546,7 @@ def _parse(documents: dict[str, bytes]) -> dict[str, Any]:
 _NAME = DIRECTORY.rsplit("/", 1)[1]
 _NEW = f".{_NAME}-new"
 _PREVIOUS = f".{_NAME}-previous"
+_IGNORED = frozenset({".DS_Store"})
 _OPEN_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -532,7 +568,7 @@ def _exists(parent: int, name: str) -> bool:
 
 
 def _read(parent: int, name: str) -> dict[str, bytes] | None:
-    """Read the documents in one directory without following links."""
+    """Read the documents in one directory without following links. An empty one holds none."""
     try:
         directory = os.open(name, _OPEN_DIRECTORY, dir_fd=parent)
     except FileNotFoundError:
@@ -542,6 +578,8 @@ def _read(parent: int, name: str) -> dict[str, bytes] | None:
     try:
         result = {}
         for entry in os.listdir(directory):
+            if entry in _IGNORED:
+                continue
             if entry not in DOCUMENTS:
                 raise CodeKBError("unexpected_file")
             try:
@@ -556,7 +594,7 @@ def _read(parent: int, name: str) -> dict[str, bytes] | None:
                 raise CodeKBError("document_too_large")
             # Git may check text out with CRLF. A rendered document has no CR.
             result[entry] = data.replace(b"\r\n", b"\n")
-        return result
+        return result or None
     finally:
         os.close(directory)
 
@@ -615,12 +653,14 @@ def status(repo: sources.Repository) -> dict[str, Any]:
         result.update({key: manifest[key] for key in ("revision", "created_at", "language", "coverage")})
         if _fingerprint(tree) != manifest["source_fingerprint"]:
             return {**result, "status": "stale", "reason": "source_changed"}
+        if manifest["coverage"]["kind"] == "full" and _has_submodule(tree):
+            raise CodeKBError("record_invalid")
         blobs = _Blobs(repo)
         for entry in manifest["evidence"]:
             found = tree.get(entry["path"])
             selected = None
             if found is not None and found[1] == entry["blob"]:
-                selected = _range_sha256(blobs.text(entry["blob"]), entry["start"], entry["end"])
+                selected = _range_sha256(blobs.lines(entry["blob"]), entry["start"], entry["end"])
             if selected is None or selected[1] != entry["sha256"]:
                 raise CodeKBError("evidence_invalid")
         return {**result, "status": "current", "reason": "source_unchanged"}
@@ -673,12 +713,12 @@ def _locked(root: Path) -> Iterator[None]:
 
 def _remove(parent: int, name: str) -> None:
     """Remove a directory that holds nothing but documents."""
-    documents = _read(parent, name)
-    if documents is None:
+    if not _exists(parent, name):
         return
+    documents = _read(parent, name) or {}
     directory = os.open(name, _OPEN_DIRECTORY, dir_fd=parent)
     try:
-        for entry in documents:
+        for entry in (*documents, *_IGNORED.intersection(os.listdir(directory))):
             os.unlink(entry, dir_fd=directory)
     finally:
         os.close(directory)
@@ -701,17 +741,61 @@ def _restore(parent: int, first_save: bool) -> None:
     _remove(parent, _NEW)
 
 
+def _intact(documents: dict[str, bytes] | None) -> bool:
+    try:
+        return documents is not None and _parse(documents) is not None
+    except CodeKBError:
+        return False
+
+
 def _recover(root: Path, parent: int) -> None:
-    """Finish or undo a save that was killed. The index tells which one applies."""
+    """Finish or undo a save that was killed. The index tells which one applies.
+
+    Only an untouched generated set is ever discarded. A person's edit stops it.
+    """
     if _exists(parent, _PREVIOUS):
         index = _index(root)
-        if _matches_index(root, _read(parent, _NAME), index):
+        documents, previous = _read(parent, _NAME), _read(parent, _PREVIOUS)
+        if _matches_index(root, documents, index) and _intact(previous):
             _remove(parent, _PREVIOUS)
-        elif not index or _matches_index(root, _read(parent, _PREVIOUS), index):
+        elif (not index or _matches_index(root, previous, index)) and (documents is None or _intact(documents)):
             _restore(parent, False)
         else:
             raise CodeKBError("save_interrupted")
     _remove(parent, _NEW)
+
+
+class _IndexLock:
+    """Hold Git's index lock, and prove later that a leftover lock is ours.
+
+    ``owner`` and the lock are one file with two names, so a save that was
+    killed leaves the evidence that lets the next one remove its lock. The new
+    index is built in ``draft``, which exists until it replaces the index.
+    """
+
+    def __init__(self, index: Path):
+        self.index = index
+        self.lock = Path(f"{index}.lock")
+        self.owner = index.with_name("dark-factory-codekb.owner")
+        self.draft = index.with_name("dark-factory-codekb.index")
+
+    def acquire(self) -> None:
+        self.release()
+        os.close(os.open(self.owner, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        try:
+            os.link(self.owner, self.lock)
+        except FileExistsError:
+            raise CodeKBError("git_index_locked") from None
+        if self.index.is_symlink() or not self.index.is_file():
+            raise CodeKBError("git_state_unsupported")
+        shutil.copyfile(self.index, self.draft)
+
+    def release(self) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(os.lstat(self.owner), os.lstat(self.lock)):
+                self.lock.unlink()
+        for path in (self.draft, Path(f"{self.draft}.lock"), self.owner):
+            path.unlink(missing_ok=True)
 
 
 def snapshot(repo: sources.Repository) -> dict[str, str]:
@@ -720,6 +804,7 @@ def snapshot(repo: sources.Repository) -> dict[str, str]:
     Pass the result to :func:`save`, which refuses when either has changed.
     """
     with _locked(repo.root):
+        _IndexLock(_git_paths(repo.root, ("index",))["index"]).release()
         head = _head(repo)
         documents = None
         parent = _open_parent(repo.root)
@@ -809,20 +894,13 @@ def save(
         parent = _open_parent(root)
         if parent is None:
             raise CodeKBError("directory_unsafe")
-        lock: Path | None = None
+        lock: _IndexLock | None = None
         try:
-            _recover(root, parent)
             paths = _git_paths(root, ("index", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
                                       "rebase-merge", "rebase-apply", "sequencer"))
-            lock_path = Path(str(paths["index"]) + ".lock")
-            try:
-                os.close(os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
-            except FileExistsError:
-                raise CodeKBError("git_index_locked") from None
-            lock = lock_path
-            if paths["index"].is_symlink() or not paths["index"].is_file():
-                raise CodeKBError("git_state_unsupported")
-            shutil.copyfile(paths["index"], lock)
+            lock = _IndexLock(paths["index"])
+            lock.acquire()
+            _recover(root, parent)
             old = _read(parent, _NAME)
             _check_git(root, paths)
             head = _head(repo)
@@ -843,31 +921,32 @@ def save(
                 oid = sources.git_run(root, "hash-object", "-w", "--no-filters", "--stdin",
                                       input_data=data).stdout.decode("ascii").strip()
                 sources.git_run(root, "update-index", "--add", "--cacheinfo", "100644", oid,
-                                f"{DIRECTORY}/{name}", index_file=lock)
+                                f"{DIRECTORY}/{name}", index_file=lock.draft)
             if _head(repo) != head:
                 raise CodeKBError("source_changed")
-            if _store_digest(_read(parent, _NAME)) != before["store"]:
-                raise CodeKBError("store_changed")
             try:
                 if old is not None:
                     _rename(parent, _NAME, _PREVIOUS)
+                    # Looked at only now, so an edit made while this ran is kept.
+                    if _store_digest(_read(parent, _PREVIOUS)) != before["store"]:
+                        raise CodeKBError("store_changed")
                 _rename(parent, _NEW, _NAME)
-                os.replace(lock, paths["index"])
+                os.replace(lock.draft, lock.index)
             except BaseException:
-                if lock.exists():
+                if lock.draft.exists():  # the index was not replaced
                     _restore(parent, old is None)
                 raise
-            lock = None
             # The save is complete. A leftover copy is removed by the next save.
             with contextlib.suppress(OSError, CodeKBError):
-                _remove(parent, _PREVIOUS)
+                if _store_digest(_read(parent, _PREVIOUS)) == before["store"]:
+                    _remove(parent, _PREVIOUS)
         except (OSError, UnicodeError, sources.SourceError) as exc:
             raise CodeKBError("save_failed") from exc
         finally:
             if lock is not None:
-                lock.unlink(missing_ok=True)
-                with contextlib.suppress(OSError, CodeKBError):
-                    _remove(parent, _NEW)
+                lock.release()
+            with contextlib.suppress(OSError, CodeKBError):
+                _remove(parent, _NEW)
             os.close(parent)
             with contextlib.suppress(OSError):
                 os.rmdir(base)  # only when this call created it and saved nothing
