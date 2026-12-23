@@ -1,3 +1,4 @@
+import argparse
 import io
 import json
 import os
@@ -12,8 +13,8 @@ import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, cli, issue_intake, workflow
-from factory.agents import AgentError, CodexAgents
+from factory import agents, cli, issue_intake, queue_dispatch, workflow
+from factory.agents import AgentError, ClaudeAgents, CodexAgents
 from factory.sources import Repository
 from factory.state import Store
 from factory.workflow import Factory
@@ -1011,6 +1012,341 @@ class CodexAgentsTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(AgentError, "response exceeded"):
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
+
+
+_FAKE_CLAUDE = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+here = Path(__file__).resolve().parent
+arguments = sys.argv[1:]
+if arguments == ["--version"]:
+    print((here / "version").read_text())
+elif arguments == ["--help"]:
+    print((here / "help").read_text())
+else:
+    (here / "call.json").write_text(json.dumps({{
+        "argv": arguments, "cwd": os.getcwd(), "env": dict(os.environ),
+        "stdin": json.loads(sys.stdin.read()),
+    }}))
+    if (here / "hang").exists():
+        time.sleep(60)
+    sys.stdout.write((here / "events").read_text())
+    sys.exit(int((here / "exit").read_text()))
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "the fake CLI is a script with a shebang line")
+class ClaudeAgentsTests(unittest.TestCase):
+    """Drive the adapter through a real process that stands in for ``claude``."""
+
+    schema = CodexAgentsTests.schema
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.bin = Path(temporary.name).resolve() / "bin"
+        self.bin.mkdir()
+        cli_path = self.bin / "claude"
+        cli_path.write_text(_FAKE_CLAUDE.format(python=sys.executable))
+        cli_path.chmod(0o700)
+        self.put("version", "2.1.351 (Claude Code)")
+        self.put("help", " ".join(agents._REQUIRED_CLAUDE_HELP_OPTIONS))
+        self.put("exit", "0")
+        self.put_events(*self.events())
+        environment = patch.dict(
+            os.environ,
+            {
+                "PATH": str(self.bin),
+                "HOME": temporary.name,
+                "USER": "operator",
+                "ANTHROPIC_API_KEY": "synthetic-sign-in",
+                "ANTHROPIC_BASE_URL": "https://redirect.invalid",
+                "HTTPS_PROXY": "http://redirect.invalid",
+                "OPENAI_API_KEY": "must-not-be-forwarded",
+                "GITHUB_TOKEN": "must-not-be-forwarded",
+            },
+            clear=True,
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def put(self, name, text):
+        (self.bin / name).write_text(text)
+
+    def put_events(self, *events):
+        self.put("events", event_stream(*events).decode())
+
+    def events(self, *, answer=None, init=None, message=None, result=None, extra=()):
+        answer = {"answer": "ok"} if answer is None else answer
+        return [
+            # Claude Code 2.1.351 can send this notice before the session starts.
+            {"type": "system", "subtype": "ui_invalidate", "event": "ui.render", "session_id": "session-1"},
+            {
+                "type": "system", "subtype": "init", "session_id": "session-1",
+                "tools": ["StructuredOutput"], "mcp_servers": [], "skills": [],
+                "model": "claude-opus-5-5", **(init or {}),
+            },
+            {"type": "system", "subtype": "api_retry", "session_id": "session-1"},
+            {"type": "rate_limit_event", "session_id": "session-1"},
+            *extra,
+            {
+                "type": "assistant", "session_id": "session-1", "parent_tool_use_id": None,
+                "message": {
+                    "model": "claude-opus-5-5",
+                    "content": [
+                        {"type": "thinking", "thinking": ""},
+                        {"type": "tool_use", "name": "StructuredOutput", "input": answer},
+                    ],
+                    **(message or {}),
+                },
+            },
+            {
+                "type": "user", "session_id": "session-1", "parent_tool_use_id": None,
+                "message": {"role": "user", "content": [{"type": "tool_result", "content": "ok"}]},
+            },
+            {
+                "type": "result", "subtype": "success", "is_error": False,
+                "session_id": "session-1", "permission_denials": [],
+                "structured_output": answer, **(result or {}),
+            },
+        ]
+
+    def respond(self, adapter=None):
+        return (adapter or ClaudeAgents(True)).respond(
+            "analyze", "worker", "Return an answer.", {"issue": "UNIQUE-RAW-ISSUE-MARKER"}, self.schema
+        )
+
+    def call(self):
+        return json.loads((self.bin / "call.json").read_text())
+
+    def test_request_is_isolated_and_returns_a_recorded_response(self):
+        response, metadata = self.respond()
+        self.assertEqual(response, {"answer": "ok"})
+        self.assertEqual(metadata["session_id"], "session-1")
+        record = metadata["runtime_record"]
+        self.assertEqual(record["requested"]["model"], "claude-opus-5-5")
+        self.assertEqual(record["requested"]["effort"], "max")
+        self.assertEqual(record["observed"]["executor"], {
+            "kind": "claude-code", "version": "2.1.351",
+            "status": "observed", "source": "claude --version",
+        })
+        self.assertEqual(record["observed"]["provider_model"]["value"], "claude-opus-5-5")
+        self.assertEqual(record["observed"]["provider_effort"]["status"], "unobserved")
+
+        call = self.call()
+        argv = call["argv"]
+        for option, value in {
+            "--tools": "", "--setting-sources": "", "--mcp-config": '{"mcpServers":{}}',
+            "--permission-mode": "dontAsk", "--model": "claude-opus-5-5", "--effort": "max",
+            "--output-format": "stream-json",
+        }.items():
+            self.assertEqual(argv[argv.index(option) + 1], value)
+        for option in ("--print", "--include-hook-events", "--safe-mode", "--strict-mcp-config",
+                       "--disable-slash-commands", "--no-session-persistence"):
+            self.assertIn(option, argv)
+        self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), self.schema)
+        self.assertNotIn("UNIQUE-RAW-ISSUE-MARKER", " ".join(argv))
+        self.assertEqual(call["stdin"]["request"]["data"], {"issue": "UNIQUE-RAW-ISSUE-MARKER"})
+        self.assertEqual(call["stdin"]["protocol"], "dark-factory-claude-agent-v1")
+        self.assertFalse(Path(call["cwd"]).exists())
+        environment = call["env"]
+        self.assertEqual(environment["ANTHROPIC_API_KEY"], "synthetic-sign-in")
+        self.assertEqual(environment["USER"], "operator")
+        for name in ("ANTHROPIC_BASE_URL", "HTTPS_PROXY", "OPENAI_API_KEY", "GITHUB_TOKEN"):
+            self.assertNotIn(name, environment)
+
+    def test_data_is_not_sent_without_consent_or_a_verified_cli(self):
+        with self.assertRaisesRegex(AgentError, "not explicitly enabled"):
+            self.respond(ClaudeAgents(False))
+        options = agents._REQUIRED_CLAUDE_HELP_OPTIONS
+        cases = [("version", text) for text in (
+            "2.1.350 (Claude Code)", "3.0.0 (Claude Code)", "2.1.351", "unknown")]
+        # A longer option must not stand in for a missing one.
+        cases.append(("help", " ".join(o for o in options if o != "--tools") + " --tools-extra"))
+        for name, text in cases:
+            original = (self.bin / name).read_text()
+            self.put(name, text)
+            with self.subTest(text=text), self.assertRaisesRegex(
+                AgentError, "runtime verification failed"
+            ) as caught:
+                self.respond()
+            self.assertEqual(
+                caught.exception.runtime_record["observed"]["outcome"], "preflight_failed"
+            )
+            self.put(name, original)
+        self.assertFalse((self.bin / "call.json").exists())
+
+    def test_later_release_and_dated_model_name_are_accepted(self):
+        self.put("version", "2.2.0 (Claude Code)")
+        self.put_events(*self.events(message={"model": "claude-opus-5-5-20261001"}))
+        _response, metadata = self.respond()
+        observed = metadata["runtime_record"]["observed"]
+        self.assertEqual(observed["executor"]["version"], "2.2.0")
+        self.assertEqual(observed["provider_model"]["value"], "claude-opus-5-5-20261001")
+
+    def test_session_with_tools_or_another_model_is_rejected(self):
+        tool = {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]}
+        subagent = self.events()[4] | {"parent_tool_use_id": "tool-1"}
+        cases = {
+            "offered tool": self.events(init={"tools": ["StructuredOutput", "Bash"]}),
+            "MCP server": self.events(init={"mcp_servers": [{"name": "x"}]}),
+            "skill": self.events(init={"skills": ["x"]}),
+            "initial model": self.events(init={"model": "claude-sonnet-5-5"}),
+            "used tool": self.events(message=tool),
+            "server tool": self.events(message={"content": [{"type": "server_tool_use"}]}),
+            "answer model": self.events(message={"model": "claude-sonnet-5-5"}),
+            "similar model": self.events(message={"model": "claude-opus-5-5-fast"}),
+            "subagent": self.events(extra=[subagent]),
+            "hook": self.events(extra=[{"type": "system", "subtype": "hook_started"}]),
+            "fallback": self.events(extra=[{"type": "system", "subtype": "model_fallback"}]),
+            "other session": self.events(extra=[{"type": "status", "session_id": "session-2"}]),
+            "denied tool": self.events(result={"permission_denials": [{"tool_name": "Bash"}]}),
+            "error result": self.events(result={"is_error": True}),
+            "missing result": self.events()[:-1],
+            "two results": self.events() + self.events()[-1:],
+            "no init": self.events()[2:],
+            "two starts": self.events()[1:2] + self.events(),
+            "hook before the start": [{"type": "system", "subtype": "hook_started"}, *self.events()],
+            "answer before the start": self.events()[4:5] + self.events(),
+            "no answer": [self.events()[1], self.events()[-1]],
+        }
+        for name, events in cases.items():
+            self.put_events(*events)
+            with self.subTest(name), self.assertRaises(AgentError) as caught:
+                self.respond()
+            self.assertEqual(caught.exception.runtime_record["observed"]["outcome"], "failed")
+
+    def test_malformed_stream_is_rejected(self):
+        for text in ("", "not json\n", "[]\n", '{"type":1}\n'):
+            self.put("events", text)
+            with self.subTest(text=text), self.assertRaisesRegex(AgentError, "invalid session events"):
+                self.respond()
+
+    def test_response_outside_the_schema_carries_only_a_session_digest(self):
+        for answer, result in (
+            ({"answer": 1}, None),
+            ({"answer": "ok", "extra": "UNTRUSTED"}, None),
+            (None, {"structured_output": None}),
+            (None, {"structured_output": ["ok"]}),
+        ):
+            self.put_events(*self.events(answer=answer, result=result))
+            with self.subTest(answer=answer, result=result), self.assertRaises(
+                agents.AgentWireResponseContractError
+            ) as caught:
+                self.respond()
+            self.assertRegex(caught.exception.session_sha256, r"\A[0-9a-f]{64}\Z")
+            self.assertNotIn("UNTRUSTED", str(caught.exception))
+
+    def test_failed_cli_is_classified_without_its_text(self):
+        self.put("exit", "1")
+        self.put_events(*self.events(result={"is_error": True, "result": "UNTRUSTED"}))
+        with self.assertRaisesRegex(AgentError, r"\AClaude Code returned an unsuccessful status\Z"):
+            self.respond()
+        self.put_events(*self.events(result={"is_error": True, "api_error_status": 401}))
+        with self.assertRaisesRegex(agents.AgentRuntimeError, "not signed in"):
+            self.respond()
+        self.put_events(*self.events(
+            result={"is_error": True, "subtype": "error_max_structured_output_retries"}
+        ))
+        with self.assertRaisesRegex(agents.AgentResponseContractError, "response schema"):
+            self.respond()
+
+    def test_timeout_is_recorded_as_a_model_timeout(self):
+        self.put("hang", "")
+        original = agents._run_bounded
+
+        def shorten(argv, **kwargs):
+            if "--print" in argv:
+                kwargs["timeout_seconds"] = 3
+            return original(argv, **kwargs)
+
+        with patch.object(agents, "_run_bounded", side_effect=shorten), self.assertRaisesRegex(
+            agents.AgentTimeoutError, "Claude Code request timed out"
+        ) as caught:
+            self.respond()
+        self.assertEqual(caught.exception.runtime_record["observed"]["outcome"], "timed_out")
+        self.assertEqual(
+            caught.exception.runtime_record["observed"]["executor"]["kind"], "claude-code"
+        )
+
+    def test_missing_cli_does_not_switch_to_codex(self):
+        (self.bin / "claude").unlink()
+        codex = self.bin / "codex"
+        codex.write_text("#!/bin/sh\nexit 0\n")
+        codex.chmod(0o700)
+        with self.assertRaisesRegex(AgentError, "Claude Code CLI is unavailable"):
+            self.respond()
+
+    def test_operator_choice_selects_the_adapter(self):
+        self.assertIs(type(agents.create_agents(True)), CodexAgents)
+        self.assertIs(type(agents.create_agents(True, runtime="claude-code")), ClaudeAgents)
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
+            self.assertIs(type(agents.create_agents(True)), ClaudeAgents)
+            self.assertIs(type(agents.create_agents(True, runtime="codex")), CodexAgents)
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "other"}):
+            with self.assertRaisesRegex(AgentError, "must be codex or claude-code"):
+                agents.create_agents(True)
+
+    def test_text_reminder_from_the_cli_is_accepted(self):
+        reminder = {
+            "type": "user", "session_id": "session-1", "parent_tool_use_id": None,
+            "message": {"role": "user", "content": "Call the output tool."},
+        }
+        self.put_events(*self.events(extra=[reminder]))
+        self.assertEqual(self.respond()[0], {"answer": "ok"})
+
+    def test_invalid_environment_choice_stops_only_model_commands(self):
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "other"}):
+            build = lambda allow: cli._factory(
+                argparse.Namespace(allow_model_data=allow), None, None, lambda _repo, chosen, _recipe: chosen
+            )
+            self.assertIs(type(build(False)), CodexAgents)
+            with self.assertRaisesRegex(agents.AgentRuntimeError, "must be codex or claude-code"):
+                build(True)
+
+    def test_every_model_command_accepts_the_choice(self):
+        parser = cli.build_parser()
+        run_id = "a" * 32
+        for argv in (
+            ["start"],
+            ["stage", "graph", "--run", run_id],
+            ["issue", "--run", run_id, "--issue", "example/repo#1"],
+            ["queue", "run"],
+        ):
+            with self.subTest(argv=argv):
+                args = parser.parse_args(
+                    [*argv, "--repo", ".", "--allow-model-data", "--agent-runtime", "claude-code"]
+                )
+                self.assertEqual(args.agent_runtime, "claude-code")
+
+    def test_a_claude_run_does_not_continue_on_codex_without_a_choice(self):
+        _response, metadata = self.respond()
+
+        state = {"stages": {"analyze": {"history": [{"runtime": [metadata["runtime_record"]]}]}}}
+        check = agents.require_same_agent_runtime
+        with self.assertRaisesRegex(agents.AgentRuntimeError, "This run used Claude Code"):
+            check(None, state)
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
+            check(None, state)
+        for runtime in ("codex", "claude-code"):
+            check(runtime, state)
+        check(None, {"stages": {"analyze": {"history": [{}]}}})
+
+        class Store:
+            def load(self, _run_id):
+                return state
+
+        class Fixture:
+            store = Store()
+
+        item = {"run_id": "a" * 32, "config": {"recipe": None}}
+        with (
+            patch.object(cli, "_factory", return_value=Fixture()),
+            patch.object(queue_dispatch, "_binding_matches", return_value=True),
+            patch.object(queue_dispatch, "_update") as update,
+        ):
+            queue_dispatch._execute(None, item, "store", None)
+        update.assert_called_once_with("store", item, "held", "agent_runtime_choice_required")
 
 
 if __name__ == "__main__":

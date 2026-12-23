@@ -47,4 +47,4 @@ Status may report a pending clarification ID and round, but never question or an
 cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --repo <target-repository> --run <run-id> --question <question-id>
 ```
 
-For a scoped self-host run, add the same `--recipe <path> --self-host-grant <absolute-path>` to both commands. Status alone never submits an answer or resumes a stage. Resume the original `start --run --through <target> --allow-model-data` command to continue its authorized target after requirements review, or run only `stage requirements --allow-model-data` when the original request was a single stage.
+For a scoped self-host run, add the same `--recipe <path> --self-host-grant <absolute-path>` to both commands. Status alone never submits an answer or resumes a stage. Resume the original `start --run --through <target> --allow-model-data` command to continue its authorized target after requirements review, or run only `stage requirements --allow-model-data` when the original request was a single stage. If the run uses `--agent-runtime claude-code`, repeat that option on every command that has `--allow-model-data`.

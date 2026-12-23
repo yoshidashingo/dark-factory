@@ -67,7 +67,8 @@ claude plugin install factory@dark-factory --scope user --yes
 - `factory:issue` GitHub Issue `owner/repository#123` を待機中のrun `RUN_ID` に紐付け、要件整理まで再開してください。
 
 モデルを使う工程は、工程データをモデルへ送ることに明示的な同意を得てから実行します。
-どちらのクライアントでもモデル実行にはCodex CLI 0.162.1を使います。
+どちらのクライアントでも、既定ではCodex CLI 0.162.1でモデルを実行します。
+Codexの代わりにヘッドレスのClaude Code（`claude -p`）で実行する場合は、その旨を依頼するか `--agent-runtime claude-code` を付けます。この場合、Codexは不要です。詳細は[実行環境の制御](docs/runtime-controls.md#agent-runtime)を参照してください。
 
 ## 開始方法を選ぶ
 
@@ -234,7 +235,7 @@ flowchart TB
 
 | 操作 | 必要な環境 |
 | --- | --- |
-| モデルを使う工程 | 両クライアントともCodex CLI 0.162.1 |
+| モデルを使う工程 | Codex CLI 0.162.1（既定）、または `--agent-runtime claude-code` を付けてClaude Code 2.1.351以降の2.x |
 | GitHub Issueの読み取り | 認証済み `gh`。Issueとコメントは読み取り専用 |
 | プレビュー、検証、ローカル表示 | ローカルDocker Engineとレシピで指定した既存イメージ |
 | 形式検査 | Lean 4.31.0 |

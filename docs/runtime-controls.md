@@ -20,6 +20,27 @@ Run the stages on macOS or Linux, including WSL. Saving a graph, an issue record
 
 JSON output is always UTF-8, also when redirected on a system with another code page.
 
+## Agent runtime
+
+Model-backed stages run through one CLI, chosen by the operator:
+
+```text
+factory start --repo . --allow-model-data --agent-runtime claude-code
+```
+
+| `--agent-runtime` | CLI | Requested model and effort |
+| --- | --- | --- |
+| `codex` (default) | Codex CLI 0.162.1 | `gpt-6-luna`, `max` |
+| `claude-code` | Claude Code 2.1.351 or a later 2.x release | `claude-opus-5-5`, `max` |
+
+`start`, `stage`, `issue`, `queue run`, and `scripts/factory_issue_triage.py triage` accept the option. Without it, Factory reads `DARK_FACTORY_AGENT_RUNTIME`, then uses `codex`. Factory never switches to the other runtime after a failure. Pass the option (or set the variable) for every command of a run. If a run has already used Claude Code and neither is given, Factory stops instead of sending its data to Codex; `queue run` holds such an entry with the reason `agent_runtime_choice_required`. This check reads the saved call records, so it cannot see a call that is still running, a call that was interrupted or killed, or a call made by `factory_issue_triage.py triage`. Pass the option yourself in those cases.
+
+Factory 0.14.13 and earlier accept only Codex call records and refuse to read a run that used Claude Code. Finish such a run with a version that has this option.
+
+With `claude-code`, each worker and reviewer call is a separate `claude -p` process in an empty temporary directory. Before sending data, Factory checks the version and the required options without signing in. The call offers no tools, MCP servers, or skills, ignores user, project, and local settings, and does not save the session. Settings and hooks managed by an organization still apply, and Factory cannot prevent or detect them before the call. Do not use this runtime where a managed hook runs: the hook can receive the request, and the response is rejected afterwards. Factory also rejects the response if the session reported any other tool, a subagent, or an answer from another model, or if the answer does not match the response schema. Later 2.x releases are accepted because Claude Code updates often; these checks run on every call.
+
+Sign in with `claude` first, or set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. When an API key is set, Claude Code may bill it instead of a subscription. Endpoint, proxy, Amazon Bedrock, and Google Vertex AI settings are not passed on, so those setups are not supported. The response schema is passed as a process argument, so other processes of the same computer can read it while the call runs; stage data goes through standard input.
+
 ## Timeouts, attempts, and progress
 
 Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
@@ -32,7 +53,7 @@ Timeout overrides do not change the model-data consent requirement. One stage ha
 
 While a model call runs, Factory renews the stage lease every 30 seconds. A transient renewal failure is retried at the next interval, and the number of failures is saved with the next successful renewal or at the end of the attempt; `status` shows it as `lease_renewal_failures`. Factory versions without this field refuse to read a run that contains it, so finish or restart such a run before going back to an older version. If the saved lease names another owner, renewal stops, a model call or preview Docker command in progress is stopped with its child processes, the remaining preview checks are skipped, and the attempt cannot start its review or save its result. The lost attempt ends with `StageOwnershipLostError`; it does not write to the history, which belongs to the new owner. The loss is noticed at the next renewal, so a command can still start in the meantime. The preview container of the lost attempt is still stopped and removed. The run lock, not lease expiry, prevents two processes from executing the same stage. When a lease passes its expiry, `status` reports `stage_lease_expired` without changing the run: confirm that the recorded process has stopped, then rerun the stage. The interrupted attempt still counts toward the budget.
 
-On a timeout, an oversized response, Ctrl-C, or a default `SIGTERM`/`SIGHUP` to Factory, macOS and Linux stop the Codex CLI together with its child processes. A child that starts its own session is outside this control. A forced `SIGKILL` of Factory cannot run any cleanup. On Windows only the CLI process itself is stopped.
+On a timeout, an oversized response, Ctrl-C, or a default `SIGTERM`/`SIGHUP` to Factory, macOS and Linux stop the model CLI together with its child processes. A child that starts its own session is outside this control. A forced `SIGKILL` of Factory cannot run any cleanup. On Windows only the CLI process itself is stopped.
 
 A preview Docker command that passes its time limit is stopped together with its process group, and Factory waits at most about two more seconds for its output. A child that started its own session keeps running, but no longer holds up the stage. Stopping the Docker CLI does not stop a check inside the container, so after a check passes its limit Factory removes the container and runs the next check in a new one. When `docker run` itself is cut short or ends without an answer from the Docker Engine, Factory looks for the container for about ten more seconds; if it never appears, the cleanup is reported as `unknown`, not as removed. When a stage command fails and a container may be left, its error output names it in `preview_leftover`; `serve` reports it in its result with the status `cleanup_failed` and exits with 1. Remove it with `docker rm --force <container>`.
 

@@ -18,7 +18,7 @@ class WorkflowDefinitionTests(unittest.TestCase):
             contextlib.redirect_stderr(error),
             patch.object(cli, "Repository") as repository,
             patch.object(cli, "Store") as store,
-            patch.object(cli, "CodexAgents") as agents,
+            patch.object(cli, "create_agents") as agents,
             patch.object(cli, "load_recipe") as load_recipe,
             patch.object(cli.sources, "read_issue") as read_issue,
             patch.object(cli.sources, "_github_origin") as github_origin,

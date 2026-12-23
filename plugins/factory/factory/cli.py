@@ -13,7 +13,14 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import CodexAgents
+from .agents import (
+    AGENT_RUNTIMES,
+    AgentRuntimeError,
+    ClaudeAgents,
+    CodexAgents,
+    create_agents,
+    require_same_agent_runtime,
+)
 from . import clarification, codekb, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
@@ -572,7 +579,16 @@ def _add_recipe(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_agent_runtime(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--agent-runtime",
+        choices=AGENT_RUNTIMES,
+        help="CLI that runs model-backed stages (default: DARK_FACTORY_AGENT_RUNTIME, then codex)",
+    )
+
+
 def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
+    _add_agent_runtime(parser)
     parser.add_argument(
         "--agent-timeout",
         action="append",
@@ -675,6 +691,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
     _add_repo(queue_run)
     _add_consent(queue_run)
+    _add_agent_runtime(queue_run)
     queue_run.add_argument("--batch", type=int, default=1)
     queue_run.add_argument("--parallel-width", type=int, default=1)
     queue_reconcile = queue_actions.add_parser("reconcile", help="check a manually resumed saved run")
@@ -980,8 +997,11 @@ def _factory(
         if key in timeout_overrides:
             raise ValueError("Agent timeout for a stage/role may be specified only once")
         timeout_overrides[key] = seconds
-    agents = CodexAgents(
-        bool(getattr(args, "allow_model_data", False)),
+    allow_model_data = bool(getattr(args, "allow_model_data", False))
+    agents = create_agents(
+        allow_model_data,
+        # Without consent no CLI is started, so the choice does not matter yet.
+        runtime=getattr(args, "agent_runtime", None) if allow_model_data else "codex",
         timeout_overrides=timeout_overrides,
     )
     if self_host is None:
@@ -3469,6 +3489,11 @@ def _pause_for_issue_triage(
 ) -> None:
     safe_result = _safe_issue_triage(result)
     next_step = None
+    runtime_parts = (
+        ["--agent-runtime", "claude-code"]
+        if isinstance(getattr(factory, "agents", None), ClaudeAgents)
+        else []
+    )
     if result.get("decision") == "hold" and result.get("decision_id"):
         release_command = " ".join(
             shlex.quote(item)
@@ -3497,6 +3522,7 @@ def _pause_for_issue_triage(
             "--through",
             "requirements",
             "--allow-model-data",
+            *runtime_parts,
             "--issue-redecision-after-release",
             "RELEASE_ID",
         ]
@@ -3530,6 +3556,7 @@ def _pause_for_issue_triage(
             "--through",
             "requirements",
             "--allow-model-data",
+            *runtime_parts,
             "--issue-body-range",
             "START:END",
         ]
@@ -3543,6 +3570,7 @@ def _pause_for_issue_triage(
             "--through",
             "requirements",
             "--allow-model-data",
+            *runtime_parts,
             "--issue-hold-truncated",
         ]
         next_step = {
@@ -3745,7 +3773,8 @@ def _dispatch(
                 result = queue_dispatch.abandon(repo, args.queue_id, confirm_human)
             else:
                 result = queue_dispatch.run(repo, allow_model_data=args.allow_model_data,
-                                            batch=args.batch, parallel_width=args.parallel_width)
+                                            batch=args.batch, parallel_width=args.parallel_width,
+                                            agent_runtime=args.agent_runtime)
             _emit({"queue": result})
             return 0
 
@@ -3962,6 +3991,11 @@ def _dispatch(
             self_host=scoped_grant,
             holdout_scenario=holdout_scenario,
         )
+        saved_run = run_id or getattr(args, "recover_from", None)
+        if saved_run is not None and getattr(args, "allow_model_data", False):
+            store = getattr(factory, "store", None)
+            if store is not None:
+                require_same_agent_runtime(args.agent_runtime, store.load(saved_run))
         event_sink = (
             (lambda event: write_event(sys.stderr, event))
             if getattr(args, "events", False)
@@ -4338,6 +4372,8 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
+        if isinstance(exc, AgentRuntimeError):
+            diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":
@@ -4345,7 +4381,7 @@ def _dispatch(
             else:
                 diagnostic["error"] = "asset_publication_failed"
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
-        if args.command == "start" and not run_initialized:
+        if args.command == "start" and not run_initialized and not isinstance(exc, AgentRuntimeError):
             diagnostic.update(
                 {
                     "reason_code": "run_not_created",

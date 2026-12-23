@@ -162,6 +162,7 @@ class IssueTriageScriptTests(unittest.TestCase):
             before_head = _git(repo.root, "rev-parse", "HEAD")
             before_status = _git(repo.root, "status", "--porcelain")
             with (
+                patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": ""}),
                 patch.object(agents, "CodexAgents", return_value=fixture_agents) as constructor,
                 contextlib.redirect_stdout(stdout),
             ):
@@ -183,7 +184,7 @@ class IssueTriageScriptTests(unittest.TestCase):
             self.assertEqual((result["decision"], result["status"]), ("adopt", "reviewed"))
             self.assertEqual([call[1] for call in fixture_agents.calls], ["worker", "reviewer"])
             self.assertEqual(fixture_agents.calls[0][2]["issue"]["number"], 31)
-            constructor.assert_called_once_with(allow_model_data=True)
+            constructor.assert_called_once_with(True, timeout_overrides=None)
             self.assertEqual(_git(repo.root, "rev-parse", "HEAD"), before_head)
             self.assertEqual(_git(repo.root, "status", "--porcelain"), before_status)
             self.assertFalse(repo.state_dir.exists())
@@ -207,7 +208,24 @@ class DoctorScriptTests(unittest.TestCase):
         self.assertEqual(report["checks"]["git"]["status"], "missing")
         self.assertEqual(report["checks"]["gh"]["status"], "missing")
         self.assertEqual(report["checks"]["codex"]["status"], "missing")
+        self.assertEqual(report["checks"]["claude_code"]["status"], "missing")
         self.assertEqual(report["checks"]["docker"]["status"], "missing")
+
+    def test_one_available_model_runtime_is_enough(self):
+        for codex, claude, expected in (
+            ("available", "missing", 0), ("missing", "available", 0), ("missing", "unsupported", 1),
+        ):
+            checks = {name: {"status": "available"} for name in ("python", "git", "gh", "docker")}
+            checks.update({"codex": {"status": codex}, "claude_code": {"status": claude}})
+            with self.subTest(codex=codex, claude=claude), patch.object(
+                self.module, "diagnose", return_value={"checks": checks}
+            ), patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": ""}), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.module.main([]), expected)
+                for chosen, status in (("codex", codex), ("claude-code", claude), ("other", "missing")):
+                    with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": chosen}):
+                        self.assertEqual(self.module.main([]), 0 if status == "available" else 1)
+                checks["docker"]["status"] = "missing"
+                self.assertEqual(self.module.main([]), 1)
 
     def test_valid_local_probes_are_deterministic_and_docker_uses_only_local_unix_socket(self):
         bin_dir = self.root / "bin"

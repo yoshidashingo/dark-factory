@@ -11,7 +11,7 @@ Use the factory CLI to create or resume a run. With no issue supplied, the defau
 
 For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument), including paths supplied by the user.
 
-Use the user's target repository path. If it is not stated, use the active workspace only when it is clearly the intended target; otherwise ask. This command requires `--allow-model-data`, which permits bounded stage data to be sent to the configured Codex model. Check whether the user has already explicitly authorized that data transfer; ask only if authorization is absent, and do not ask twice.
+Use the user's target repository path. If it is not stated, use the active workspace only when it is clearly the intended target; otherwise ask. This command requires `--allow-model-data`, which permits bounded stage data to be sent to the model of the selected runtime: Codex by default, or Claude when the command has `--agent-runtime claude-code` or the environment sets `DARK_FACTORY_AGENT_RUNTIME=claude-code`. Name that recipient when you ask for consent. Add the option only when the user chooses Claude Code. If the selected CLI is missing or fails, report it and let the user choose; never switch runtimes on your own. Before using Claude Code, tell the user not to use it where an organization-managed Claude Code hook runs, because the hook can receive the request. Check whether the user has already explicitly authorized that data transfer; ask only if authorization is absent, and do not ask twice.
 
 Run:
 
@@ -42,7 +42,7 @@ cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --r
 
 For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on both clarification commands.
 
-Resume the original start command with the same `--through` target and existing model-data consent, omitting `--issue` because the exact issue is already bound. This resumes requirements, then continues automatically through the authorized target after independent review passes:
+Resume the original start command with the same `--through` target and existing model-data consent, omitting `--issue` because the exact issue is already bound. If the run uses `--agent-runtime claude-code`, repeat that option on every command that has `--allow-model-data`. This resumes requirements, then continues automatically through the authorized target after independent review passes:
 
 ```text
 python3 <plugin-root>/bin/factory start --repo <target-repository> --run <run-id> --through <original-target> --allow-model-data
