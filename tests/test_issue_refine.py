@@ -418,6 +418,8 @@ class RefineTests(unittest.TestCase):
             f"<div>\n~~~\n</div>\n\n- {change}\n\n~~~\nx\n~~~",
             f"<b>\n~~~\n</b>\n\n- {change}\n\n~~~\nx\n~~~",
             f"- <pre>\n  ~~~\n- {change}\n\n~~~\nx\n~~~",
+            f"- <!--\nx\n~~~\n-->\n~~~\n{change}\n~~~",
+            f"<!-- a -->\n~~~\n<!-- b -->\n~~~\n{change}\n~~~",
             f"一覧\n01. 二\n\n    {change}",
             f"-\n\n  ~~~\nx\n  ~~~\n{change}\n~~~\ny\n~~~",
             f"[a]: /u\n===\n    {change}",
