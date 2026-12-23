@@ -1141,7 +1141,7 @@ class ClaudeAgentsTests(unittest.TestCase):
             "--output-format": "stream-json",
         }.items():
             self.assertEqual(argv[argv.index(option) + 1], value)
-        for option in ("--print", "--safe-mode", "--strict-mcp-config",
+        for option in ("--print", "--include-hook-events", "--safe-mode", "--strict-mcp-config",
                        "--disable-slash-commands", "--no-session-persistence"):
             self.assertIn(option, argv)
         self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), self.schema)

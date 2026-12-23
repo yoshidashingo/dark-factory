@@ -1211,6 +1211,7 @@ _CLAUDE_SYSTEM_PROMPT = (
 _REQUIRED_CLAUDE_HELP_OPTIONS = (
     "--disable-slash-commands",
     "--effort",
+    "--include-hook-events",
     "--json-schema",
     "--mcp-config",
     "--model",
@@ -1477,6 +1478,8 @@ class ClaudeAgents(CodexAgents):
                     "--output-format",
                     "stream-json",
                     "--verbose",
+                    # Without this the stream would hide a managed hook that ran.
+                    "--include-hook-events",
                     "--safe-mode",
                     "--setting-sources",
                     "",
