@@ -41,6 +41,10 @@ def _text(value: Any) -> str:
     return value
 
 
+def _unix_newlines(value: Any) -> Any:
+    return value.replace("\r\n", "\n").replace("\r", "\n") if isinstance(value, str) else value
+
+
 def _id(value: Any) -> str:
     if not isinstance(value, str) or not ID.fullmatch(value):
         raise ValueError("Invalid knowledge ID")
@@ -60,11 +64,13 @@ def _evidence(repo: sources.Repository, raw: Any, revision: str, *, stored: bool
     start, end = raw["start"], raw["end"]
     if type(start) is not int or type(end) is not int or not 1 <= start <= end or end-start > 200:
         raise ValueError("Invalid evidence line range")
-    quote = _text(raw["quote"])
+    # Saved text has LF only, so a quote from a CRLF file is compared and kept
+    # in that form. The blob and the hash still identify the original bytes.
+    quote = _text(raw["quote"] if stored else _unix_newlines(raw["quote"]))
     rev = raw["revision"] if stored else revision
     blob = sources.read_pinned_blob(repo, rev, raw["path"])
     selected = "".join(blob["content"].splitlines(keepends=True)[start-1:end])
-    if end > len(blob["content"].splitlines(keepends=True)) or selected.rstrip("\r\n") != quote.rstrip("\r\n"):
+    if end > len(blob["content"].splitlines(keepends=True)) or _unix_newlines(selected).rstrip("\n") != quote.rstrip("\n"):
         raise ValueError("Evidence quote does not match committed lines")
     result = {"path": raw["path"], "start": start, "end": end, "quote": quote,
               "revision": rev, "blob": blob["blob"],

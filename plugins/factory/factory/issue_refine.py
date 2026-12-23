@@ -28,13 +28,11 @@ def _text(value, limit=4000):
 
 def _unix_newlines(value):
     """Use one line ending everywhere, as saved knowledge accepts no other."""
-    if isinstance(value, str):
-        return value.replace("\r\n", "\n").replace("\r", "\n")
     if isinstance(value, list):
         return [_unix_newlines(item) for item in value]
     if isinstance(value, dict):
         return {key: _unix_newlines(item) for key, item in value.items()}
-    return value
+    return domain_knowledge._unix_newlines(value)
 
 
 def _undecided(value):
@@ -381,6 +379,42 @@ _ACTION = re.compile(
     r"^(?:add|fix|remove|show|read|validate|support|implement|prevent|enable|disable|store|return|expose)\b", re.I)
 
 
+_LIST_MARKER = re.compile(r"\s*(?:[-*+]\s+|[0-9]+[.)、]\s*)")
+
+
+def _split_indented_code(body):
+    """Return the text without its indented code blocks, and the lines of each block.
+
+    As in Markdown, indentation makes code only after a blank line, a heading or
+    the start, and within a list only beyond the text of the item.
+    """
+    kept, blocks = [], []
+    offset, paragraph, in_code = 0, False, False
+    for line in body.splitlines():
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip())
+        if not line.strip():
+            paragraph = False
+            kept.append(line)
+            continue
+        if not paragraph and indent >= offset + 4:
+            if not in_code:
+                blocks.append([])
+            blocks[-1].append(line.strip())
+            in_code = True
+            continue
+        in_code = False
+        marker = _LIST_MARKER.match(expanded)
+        if marker:
+            offset, paragraph = marker.end(), True
+        else:
+            if indent < offset and not paragraph:
+                offset = 0
+            paragraph = not re.match(r"\s*#{1,6}\s", line)
+        kept.append(line)
+    return "\n".join(kept), blocks
+
+
 def _scan(request):
     """Return clauses, exclusions, acceptance, background, listed work, open text and stand-in parts.
 
@@ -391,22 +425,29 @@ def _scan(request):
     text (its parts).
     """
     lines, exclusions, acceptance, background, listed, unclear = [], [], [], [], [], []
-    fences = []
+    blocks = []
+
+    def report(content):
+        # Code is excluded from task inference and never executed, but a reader
+        # must know that its content was not compared.
+        blocks.append(len(content))
+        unclear.append(f"コードブロック{len(blocks)}（{len(content)}行、未照合）: {content[0][:200]}")
 
     def fence(match):
-        # Fenced code is excluded from task inference and never executed, but a
-        # reader must know that its content was not compared.
-        content = [x.strip().strip("`").strip() for x in match.group().strip().splitlines()]
+        mark = match.group(1)[0]
+        content = [x.strip().strip(mark).strip() for x in match.group().strip().splitlines()]
         for edge in (0, -1):  # text on a fence line counts, a language tag does not
             if re.fullmatch(r"[A-Za-z0-9_+.#-]*", content[edge]):
                 content[edge] = ""
         content = [x for x in content if x]
         if content:
-            fences.append(len(content))
-            unclear.append(f"コードブロック{len(fences)}（{len(content)}行、未照合）: {content[0][:200]}")
+            report(content)
         return ""
 
-    body = re.sub(r"(?ms)^\s*```.*?^\s*```[^\n]*", fence, request["body"])
+    body = re.sub(r"(?ms)^\s*(`{3,}(?!`)|~{3,}(?!~)).*?^\s*\1[^\n]*", fence, request["body"])
+    body, indented = _split_indented_code(body)
+    for content in indented:
+        report(content)
     section, context_only, mixed_exclusion = "work", False, False
     for line in body.splitlines():
         heading = re.match(r"^\s*#{1,6}\s*(.+)", line)

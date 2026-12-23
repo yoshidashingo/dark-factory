@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -626,7 +627,13 @@ class EnvironmentProbeTests(unittest.TestCase):
                  mock.patch.object(smoke_module.subprocess, "run") as run:
                 self.assertIsNone(smoke_module._environment()["git"])
                 run.assert_not_called()
-        self.assertRegex(smoke_module._environment()["git"], r"^git version ")
+        with tempfile.TemporaryDirectory() as elsewhere:
+            found = str(Path(elsewhere) / "git")
+            answer = subprocess.CompletedProcess([found, "--version"], 0, stdout="git version 2.50.0\n")
+            with mock.patch.object(smoke_module.shutil, "which", return_value=found), \
+                 mock.patch.object(smoke_module.subprocess, "run", return_value=answer) as run:
+                self.assertEqual(smoke_module._environment()["git"], "git version 2.50.0")
+            self.assertEqual(run.call_args.args[0], [found, "--version"])
 
 
 if __name__ == "__main__":

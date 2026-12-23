@@ -357,6 +357,19 @@ class RefineTests(unittest.TestCase):
                                     ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する", "CSV"]),
             "short prose inside another clause": ("CSV出力を追加\nCSV", ["CSV出力を追加", "CSV"]),
             "code block": ("注文を登録する\n\n```\nCSV出力\n```", ["注文を登録する", "コードブロック1（1行、未照合）: CSV出力"]),
+            "tilde fence": ("注文を登録する\n\n~~~text\n注文を削除する。\n```\n~~~~\nCSV",
+                            ["注文を登録する", "コードブロック1（2行、未照合）: 注文を削除する。", "CSV"]),
+            "longer fence": ("注文を登録する\n````\n```\n注文を削除する。\n```\n````",
+                             ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する。"]),
+            "indented code": ("注文を登録する\n\n    注文を削除する。\n\n\t- CSVを追加\n\nPDF",
+                              ["注文を登録する", "コードブロック1（2行、未照合）: 注文を削除する。", "PDF"]),
+            "indented code after a heading": ("注文を登録する\n## 作業\n    注文を削除する。",
+                                              ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する。"]),
+            "indented code in a list": ("- 注文を登録する\n\n      注文を削除する。\n- PDF",
+                                        ["注文を登録する", "コードブロック1（1行、未照合）: 注文を削除する。", "PDF"]),
+            "indented text that is not code": (
+                "注文を登録する\n    注文を削除する\n\n- 一覧\n    - CSV\n\n    PDFを追加\n\n1. 検索\n\n   履歴を表示する",
+                ["注文を登録する", "注文を削除する", "一覧", "CSV", "PDFを追加", "検索", "履歴を表示する"]),
         }
         for name, (request, expected) in cases.items():
             with self.subTest(name):
