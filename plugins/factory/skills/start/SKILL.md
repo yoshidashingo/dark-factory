@@ -42,7 +42,7 @@ cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --r
 
 For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on both clarification commands.
 
-Resume the original start command with the same `--through` target and existing model-data consent, omitting `--issue` because the exact issue is already bound. This resumes requirements, then continues automatically through the authorized target after independent review passes:
+Resume the original start command with the same `--through` target and existing model-data consent, omitting `--issue` because the exact issue is already bound. If the run uses `--agent-runtime claude-code`, repeat that option on every command that has `--allow-model-data`. This resumes requirements, then continues automatically through the authorized target after independent review passes:
 
 ```text
 python3 <plugin-root>/bin/factory start --repo <target-repository> --run <run-id> --through <original-target> --allow-model-data

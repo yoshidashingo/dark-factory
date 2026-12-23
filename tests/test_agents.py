@@ -1277,7 +1277,7 @@ class ClaudeAgentsTests(unittest.TestCase):
                 agents.create_agents(True)
 
     def test_every_model_command_accepts_the_choice(self):
-        parser = cli._parser() if hasattr(cli, "_parser") else cli.build_parser()
+        parser = cli.build_parser()
         run_id = "a" * 32
         for argv in (
             ["start"],
@@ -1294,3 +1294,26 @@ class ClaudeAgentsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_a_claude_run_does_not_continue_on_codex_without_a_choice(self):
+        _response, metadata = self.respond()
+
+        class Saved:
+            def load(self, _run_id):
+                return {"stages": {"analyze": {"history": [{"runtime": [metadata["runtime_record"]]}]}}}
+
+        class Fixture:
+            store = Saved()
+
+        parser = cli.build_parser()
+        run_id = "a" * 32
+        base = ["start", "--repo", ".", "--allow-model-data"]
+        check = cli._require_same_agent_runtime
+        args = parser.parse_args([*base, "--run", run_id])
+        with self.assertRaisesRegex(ValueError, "This run used Claude Code"):
+            check(args, Fixture(), run_id)
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
+            check(args, Fixture(), run_id)
+        check(parser.parse_args(base), Fixture(), None)
+        for runtime in ("codex", "claude-code"):
+            check(parser.parse_args([*base, "--run", run_id, "--agent-runtime", runtime]), Fixture(), run_id)

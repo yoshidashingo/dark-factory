@@ -13,7 +13,13 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import AGENT_RUNTIMES, CodexAgents, create_agents
+from .agents import (
+    AGENT_RUNTIME_VARIABLE,
+    AGENT_RUNTIMES,
+    ClaudeAgents,
+    CodexAgents,
+    create_agents,
+)
 from . import clarification, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
@@ -1004,6 +1010,29 @@ def _factory(
             holdout_scenario=holdout_scenario,
         )
     return builder(repo, agents, recipe, self_host=self_host)
+
+
+def _require_same_agent_runtime(args: argparse.Namespace, factory: Any, run_id: str | None) -> None:
+    """Do not send a run that used Claude Code to the default CLI without a choice."""
+
+    if (
+        run_id is None
+        or not getattr(args, "allow_model_data", False)
+        or getattr(args, "agent_runtime", None) is not None
+        or os.environ.get(AGENT_RUNTIME_VARIABLE)
+        or getattr(factory, "store", None) is None
+    ):
+        return
+    stages = factory.store.load(run_id).get("stages", {})
+    if any(
+        record["observed"]["executor"]["kind"] == ClaudeAgents.executor_kind
+        for name, stage in stages.items()
+        for entry in stage.get("history", [])
+        for record in project_call_records(entry.get("runtime"), stage=name)
+    ):
+        raise ValueError(
+            "This run used Claude Code; pass --agent-runtime claude-code or codex to continue it"
+        )
 
 
 def _run_stage(
@@ -3475,6 +3504,11 @@ def _pause_for_issue_triage(
 ) -> None:
     safe_result = _safe_issue_triage(result)
     next_step = None
+    runtime_parts = (
+        ["--agent-runtime", "claude-code"]
+        if isinstance(getattr(factory, "agents", None), ClaudeAgents)
+        else []
+    )
     if result.get("decision") == "hold" and result.get("decision_id"):
         release_command = " ".join(
             shlex.quote(item)
@@ -3503,6 +3537,7 @@ def _pause_for_issue_triage(
             "--through",
             "requirements",
             "--allow-model-data",
+            *runtime_parts,
             "--issue-redecision-after-release",
             "RELEASE_ID",
         ]
@@ -3536,6 +3571,7 @@ def _pause_for_issue_triage(
             "--through",
             "requirements",
             "--allow-model-data",
+            *runtime_parts,
             "--issue-body-range",
             "START:END",
         ]
@@ -3549,6 +3585,7 @@ def _pause_for_issue_triage(
             "--through",
             "requirements",
             "--allow-model-data",
+            *runtime_parts,
             "--issue-hold-truncated",
         ]
         next_step = {
@@ -3961,6 +3998,7 @@ def _dispatch(
             self_host=scoped_grant,
             holdout_scenario=holdout_scenario,
         )
+        _require_same_agent_runtime(args, factory, run_id or getattr(args, "recover_from", None))
         event_sink = (
             (lambda event: write_event(sys.stderr, event))
             if getattr(args, "events", False)
