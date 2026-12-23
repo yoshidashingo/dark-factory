@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -734,12 +735,30 @@ class CodeKBTests(unittest.TestCase):
             self.save(self.second(), before)
         self.assertTrue(previous.read_bytes().endswith(b"PERSON\n"))
         self.refused("save_interrupted", codekb.snapshot, self.repo)
-        # The guide: keep the edit elsewhere and delete the edited folder.
-        for path in previous.parent.iterdir():
-            path.unlink()
-        previous.parent.rmdir()
-        codekb.snapshot(self.repo)
-        self.assertEqual(self.status()[0], "current")
+
+    def test_the_recovery_steps_of_the_guide_work_in_every_state(self):
+        self.save()
+        for step, name in ((2, ".codekb-previous"), (3, "codekb"), (3, ".codekb-previous"),
+                           (4, "codekb"), (4, ".codekb-previous")):
+            with self.subTest(step=step, edited=name):
+                self.kill_during(step)
+                target = self.directory.parent / name / "architecture.md"
+                target.write_bytes(target.read_bytes() + b"PERSON\n")
+                self.refused("save_interrupted", codekb.snapshot, self.repo)
+                for folder in ("codekb", ".codekb-previous"):
+                    shutil.rmtree(self.directory.parent / folder, ignore_errors=True)
+                self.git("restore", codekb.DIRECTORY)
+                self.assertEqual(self.status()[0], "current")
+                self.save()
+
+    def test_a_document_written_into_an_emptied_folder_is_kept(self):
+        self.directory.mkdir(parents=True)
+        target = self.directory / "architecture.md"
+        before = codekb.snapshot(self.repo)
+        with self.during_save(lambda: target.write_text("PERSON\n")):
+            self.refused("store_changed", codekb.save, self.repo, self.candidate(), before)
+        self.assertEqual(target.read_text(), "PERSON\n")
+        self.assertEqual(self.git("ls-files", codekb.DIRECTORY), "")
 
     def test_an_owner_file_that_cannot_be_removed_is_reported(self):
         (self.root / ".git/dark-factory-codekb.owner").mkdir()
