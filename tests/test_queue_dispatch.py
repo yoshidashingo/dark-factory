@@ -128,6 +128,61 @@ class QueueDispatchTests(unittest.TestCase):
         self.assertEqual(claim["config"]["depends_on"], [])
         claim["lock"].close()
 
+    def test_integrated_dependency_does_not_form_a_cycle(self):
+        self.add(2)
+        done = self.claim()
+        queue._update(self.store, done, "done", "target_passed", run_id="a" * 32)
+        done["lock"].close()
+        self.add(1, depends_on=["example/repo#2"])
+        self.add(2, rerun=True, depends_on=["example/repo#1"])
+
+        def completed(db, repo, key, base, issue):
+            return issue == "example/repo#2"
+
+        with patch.object(queue, "_completed", completed):
+            claim = self.claim()
+            self.assertEqual(claim["issue"], "example/repo#1")
+            claim["lock"].close()
+
+    def test_person_can_replace_a_stopped_run_with_changed_inputs(self):
+        recipe = self._recipe()
+        entry = self.add(1, through="spec", recipe=recipe)
+        confirmed = []
+
+        def confirm(action, details):
+            confirmed.append((action, details))
+
+        with self.assertRaises(intake.IssueIntakeError):
+            queue.abandon(self.repo, entry["queue_id"], confirm)  # queued
+        claim = self.claim()
+        queue._update(self.store, claim, "claimed", "running", run_id="a" * 32)
+        with self.assertRaises(intake.IssueIntakeError):
+            queue.abandon(self.repo, entry["queue_id"], confirm)  # its dispatcher is alive
+        queue._update(self.store, claim, "held", "stage_blocked", run_id="a" * 32)
+        claim["lock"].close()
+        recipe.write_text('{"corrected":true}')
+        with self.assertRaises(intake.IssueIntakeError):
+            self.add(1, through="spec", recipe=recipe, rerun=True)
+        self.assertEqual(confirmed, [])
+
+        def refuse(action, details):
+            raise RuntimeError("not confirmed")
+
+        with self.assertRaises(RuntimeError):
+            queue.abandon(self.repo, entry["queue_id"], refuse)
+        with self.assertRaises(intake.IssueIntakeError):
+            self.add(1, through="spec", recipe=recipe, rerun=True)
+        rows = queue.abandon(self.repo, entry["queue_id"], confirm)
+        self.assertEqual((rows[0]["status"], rows[0]["reason"], rows[0]["run_id"]), ("held", "abandoned", "a" * 32))
+        self.assertIn("a" * 32, confirmed[0][1])
+        with self.assertRaises(intake.IssueIntakeError):
+            queue.reconcile(self.repo, entry["queue_id"])
+        replacement = self.add(1, through="spec", recipe=recipe, rerun=True)
+        self.assertNotEqual(replacement["queue_id"], entry["queue_id"])
+        claim = self.claim()
+        self.assertEqual((claim["queue_id"], claim["run_id"]), (replacement["queue_id"], None))
+        claim["lock"].close()
+
     def test_reconcile_checks_spec_recipe_and_independent_decision(self):
         from factory.workflow import _canonical_digest
         recipe = self._recipe()

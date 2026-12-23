@@ -1809,10 +1809,6 @@ class CommittedAssetTests(unittest.TestCase):
         self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    unittest.main()
-
-
 class UnsupportedPlatformTests(unittest.TestCase):
     def test_the_platform_limit_is_named(self):
         for command in (["domain", "show", "--repo", "/x"],
@@ -2072,6 +2068,25 @@ class HumanGateTests(unittest.TestCase):
         release.assert_not_called()
         self.assertIn("HumanConfirmationError", stderr)
 
+    def test_queue_abandon_asks_a_person(self):
+        from factory import queue_dispatch
+
+        def abandon(repo, queue_id, confirm):
+            confirm("abandon", "details")
+            return []
+
+        argv = ["queue", "abandon", "--repo", str(self.root), "--queue-id", "a" * 32]
+        asked = []
+        with patch.object(queue_dispatch, "abandon", side_effect=abandon):
+            code, stdout, _stderr = self._run(argv, lambda *args: asked.append(args))
+            self.assertEqual((code, json.loads(stdout)), (0, {"queue": []}))
+            self.assertEqual(asked, [("abandon", "details")])
+
+            def refuse(action, details=None):
+                raise cli.HumanConfirmationError("This operation must be run by a person in an interactive terminal")
+
+            self.assertEqual(self._run(argv, refuse)[0], 1)
+
     def test_standalone_release_hold_script_uses_the_same_human_gate(self):
         import importlib.util
 
@@ -2090,9 +2105,11 @@ class HumanGateTests(unittest.TestCase):
             issue_intake.IssueIntakeStore, "release_hold"
         ) as release, patch.object(cli.os, "isatty", return_value=False), contextlib.redirect_stdout(
             io.StringIO()
-        ), contextlib.redirect_stderr(io.StringIO()):
+        ) as refused, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(module.main(argv), 1)
         release.assert_not_called()
+        self.assertIn("human_confirmation_required", refused.getvalue())
+        self.assertIn("No release was saved", refused.getvalue())
 
         confirmations = []
         with patch.object(cli.Store, "load", return_value=state), patch.object(
@@ -2106,3 +2123,7 @@ class HumanGateTests(unittest.TestCase):
             confirmations,
             [(f"release issue HOLD {'d' * 32} for run {'a' * 32}", "actor: OPERATOR\nbasis: checked")],
         )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

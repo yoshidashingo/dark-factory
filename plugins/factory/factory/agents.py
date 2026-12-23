@@ -712,6 +712,44 @@ def _exit_on_termination() -> Iterator[None]:
             signal.signal(number, signal.SIG_DFL)
 
 
+@contextmanager
+def _defer_interrupts() -> Iterator[None]:
+    """Hold back interrupts until the caller knows which process to stop.
+
+    An interrupt between the start of the CLI and the caller's reference to it
+    would leave the CLI running. The first one is raised when the block ends.
+    """
+    pending: list[tuple[Any, int, Any]] = []
+    previous: dict[int, Any] = {}
+
+    def record(number: int, frame: Any) -> None:
+        pending.append((previous[number], number, frame))
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                number = getattr(signal, name, None)
+                handler = signal.getsignal(number) if number is not None else None
+                # Ignored and default signals keep their meaning, for the child too.
+                if callable(handler):
+                    previous[number] = handler
+                    signal.signal(number, record)
+        yield
+    finally:
+        interruption: BaseException | None = None
+        for number, handler in previous.items():
+            while signal.getsignal(number) is record:
+                try:
+                    signal.signal(number, handler)
+                except BaseException as exc:  # an already restored signal arrived
+                    interruption = exc
+        if interruption is not None:
+            raise interruption
+        if pending:
+            handler, number, frame = pending[0]
+            handler(number, frame)
+
+
 def _run_bounded(
     argv: list[str],
     *,
@@ -750,21 +788,7 @@ def _run_bounded_process(
     stop = STOP_REQUESTED.get()
     if stop is not None and stop.is_set():
         raise AgentError("Codex request was not started because the stage lost its ownership")
-    try:
-        process = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(cwd),
-            env=environment,
-            close_fds=True,
-            # Lead a process group so a stop also reaches the CLI's children.
-            start_new_session=True,
-        )
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise AgentError("Codex CLI could not be started") from exc
-
+    process: Any = None
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     limits = {"stdout": MAX_EVENT_BYTES, "stderr": MAX_STDERR_BYTES}
     overflow = threading.Event()
@@ -775,6 +799,8 @@ def _run_bounded_process(
 
     def kill() -> None:
         nonlocal killed
+        if process is None:
+            return
         with kill_lock:
             if killed:
                 return
@@ -824,12 +850,6 @@ def _run_bounded_process(
             except (OSError, ValueError):
                 pass
 
-    assert process.stdout is not None and process.stderr is not None
-    readers = [
-        threading.Thread(target=drain, args=("stdout", process.stdout), daemon=True),
-        threading.Thread(target=drain, args=("stderr", process.stderr), daemon=True),
-    ]
-    writer = threading.Thread(target=send, daemon=True)
     timed_out = False
     stopped = False
 
@@ -848,6 +868,27 @@ def _run_bounded_process(
                     raise
 
     try:
+        with _defer_interrupts():
+            try:
+                process = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(cwd),
+                    env=environment,
+                    close_fds=True,
+                    # Lead a process group so a stop also reaches the CLI's children.
+                    start_new_session=True,
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise AgentError("Codex CLI could not be started") from exc
+        assert process.stdout is not None and process.stderr is not None
+        readers = [
+            threading.Thread(target=drain, args=("stdout", process.stdout), daemon=True),
+            threading.Thread(target=drain, args=("stderr", process.stderr), daemon=True),
+        ]
+        writer = threading.Thread(target=send, daemon=True)
         for thread in (*readers, writer):
             thread.start()
         try:
@@ -867,10 +908,11 @@ def _run_bounded_process(
         # The CLI runs in its own session, so a terminal interrupt does not
         # reach it. Stop it before the interrupted attempt is recorded.
         kill()
-        try:
-            process.wait(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         raise
     threads_stuck = any(thread.is_alive() for thread in (*readers, writer))
     if threads_stuck:

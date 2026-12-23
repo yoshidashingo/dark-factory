@@ -2403,14 +2403,35 @@ def publish_asset(
                 except FileNotFoundError:
                     pass
 
+        def save_metadata(name: str, data: bytes) -> None:
+            temp = ".metadata-" + os.urandom(16).hex()
+            temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
+            try:
+                with os.fdopen(temp_fd, "wb") as stream:
+                    stream.write(data)
+                os.replace(temp, name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=receipt_fd)
+                except FileNotFoundError:
+                    pass
+
         if skip:
             recheck(work_blob)
             return relative
 
         if index_blob == payload and work_blob == payload:
             recheck(payload)
+            if index_blob != head_blob and not proven:
+                # An earlier publication staged these bytes and then failed to
+                # save its receipt. Without it the next update would be refused.
+                save_metadata(receipt_name, hashlib.sha256(payload).hexdigest().encode())
             return relative
 
+        # Save the committed baseline before the index changes: a retry could no
+        # longer tell it apart from the staged publication.
+        if baseline_to_save is not None:
+            save_metadata(baseline_name, baseline_to_save)
         oid = git("hash-object", "-w", "--no-filters", "--stdin", input_data=payload).stdout.decode("ascii").strip()
         if not _OID_RE.fullmatch(oid):
             raise GraphPublicationError("Git returned an invalid object")
@@ -2432,29 +2453,7 @@ def publish_asset(
                     write_work(work_blob)
             raise
 
-        if baseline_to_save is not None:
-            temp = ".baseline-" + os.urandom(16).hex()
-            temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
-            try:
-                with os.fdopen(temp_fd, "wb") as stream:
-                    stream.write(baseline_to_save)
-                os.replace(temp, baseline_name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
-            finally:
-                try:
-                    os.unlink(temp, dir_fd=receipt_fd)
-                except FileNotFoundError:
-                    pass
-        temp = ".receipt-" + os.urandom(16).hex()
-        temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
-        try:
-            with os.fdopen(temp_fd, "wb") as stream:
-                stream.write(hashlib.sha256(payload).hexdigest().encode())
-            os.replace(temp, receipt_name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
-        finally:
-            try:
-                os.unlink(temp, dir_fd=receipt_fd)
-            except FileNotFoundError:
-                pass
+        save_metadata(receipt_name, hashlib.sha256(payload).hexdigest().encode())
         return relative
     except (OSError, UnicodeError, NotImplementedError, SourceError) as exc:
         active_error = GraphPublicationError("Publication failed; check Git locks and path conflicts")

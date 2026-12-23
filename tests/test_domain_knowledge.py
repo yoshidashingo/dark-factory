@@ -267,6 +267,14 @@ class DomainKnowledgeTests(unittest.TestCase):
         withdrawn["withdraw_sources"] = list(stored["sources"])
         self.apply({"entries": [], "edges": [withdrawn]})
 
+    def test_oversized_staged_graph_is_rejected_without_reading_it(self):
+        self.apply({"entries": [self.entry()], "edges": []})
+        with patch.object(dk.knowledge, "_MAX_GRAPH_BYTES", 4), \
+             patch.object(sources, "git_run", wraps=sources.git_run) as git, \
+             self.assertRaises(ValueError):
+            dk.current(self.repo)
+        self.assertFalse([call for call in git.call_args_list if call.args[1:3] == ("cat-file", "blob")])
+
     def test_symlink_and_untrusted_graph(self):
         (self.root / "link.md").symlink_to("glossary.md")
         self.git("add", "link.md")

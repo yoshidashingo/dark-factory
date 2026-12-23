@@ -258,6 +258,20 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertTrue(risk.is_verification_control_path("Acceptance", paths))
         self.assertTrue(risk.is_verification_control_path("checks/acceptance check.py", paths))
 
+    def test_dash_prefixed_check_file_requires_the_high_risk_path(self) -> None:
+        for argv in (["./-check.py"], ["/workspace/-check.py"], ["-m", "-check"]):
+            with self.subTest(argv):
+                paths = risk.recipe_check_paths({"checks": [{"argv": ["python3", *argv]}]})
+                self.assertIn("-check.py", paths)
+        paths = risk.recipe_check_paths({"checks": [{"argv": ["pytest", "-q", "--verbose"]}]})
+        self.assertFalse([path for path in paths if path.startswith("-")])
+        self._add_plain_module_with_test()
+        self.write("-check.py", "assert True\n")
+        self.refresh()
+        recipe_paths = risk.recipe_check_paths({"checks": [{"argv": ["python3", "-I", "./-check.py"]}]})
+        report = self._assess_with_recipe_paths([{"path": "-check.py", "content": "pass\n"}], recipe_paths)
+        self.assertEqual(report["band"], "high")
+
     def test_saved_low_or_medium_report_with_verification_edit_is_invalid(self) -> None:
         self._add_plain_module_with_test()
         edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]

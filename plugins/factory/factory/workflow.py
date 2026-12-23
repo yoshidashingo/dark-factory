@@ -3362,6 +3362,10 @@ def _issue_asset_can_replace(old: dict[str, Any], new: dict[str, Any]) -> bool:
         return False
     if old["revision"] != new["revision"]:
         return True  # Publisher independently checks Git ancestry.
+    if old["stage_sha256"]["requirements"] != new["stage_sha256"]["requirements"]:
+        # Newly approved requirements start their own chain of stages, as a
+        # fresh run does. It has reached at least the stage that it replaces.
+        return True
     return all(new["stage_sha256"].get(k) == v for k, v in old["stage_sha256"].items()) and all(
         new.get(k) == v for k, v in old.items() if k not in {"through", "stage_sha256"}
     )
@@ -4224,7 +4228,7 @@ class Factory:
                     blocked = {
                         row["requirement_id"]: row["text"].strip()
                         for row in self.store.requirement_evidence(
-                            run_id, context["attempt"], self_host=state.get("self_host")
+                            run_id, context["attempt"], self_host=self._scope_record()
                         )
                     }
                 except (StateError, OSError, sqlite3.Error):

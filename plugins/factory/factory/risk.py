@@ -227,11 +227,8 @@ def _recipe_token_path(token: str) -> str | None:
         return None
     components = components[1:]
     candidate = "/".join(components)
-    if (
-        not candidate
-        or candidate.startswith("-")
-        or not sources._safe_relative_path(candidate)
-    ):
+    # A name such as ``./-check.py`` is a file here: options returned above.
+    if not candidate or not sources._safe_relative_path(candidate):
         return None
     # Checks run their argv from /workspace, so any token may name a repository
     # file: extensionless scripts (``acceptance``), paths with spaces and long
@@ -260,7 +257,7 @@ def _python_module_paths(module: str) -> list[str]:
     ]
     # Importing a dotted module runs every enclosing package's __init__.py.
     candidates.extend("/".join(parts[:index]) + "/__init__.py" for index in range(1, len(parts) + 1))
-    return [path for item in candidates if (path := _recipe_token_path(item)) is not None]
+    return [path for item in candidates if (path := _recipe_token_path("./" + item)) is not None]
 
 
 def _attached_short_option_paths(token: str) -> list[str]:

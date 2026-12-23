@@ -384,6 +384,21 @@ class BusinessRuleTests(unittest.TestCase):
         self.assertEqual(invalidate_status, 0)
         self.assertEqual(json.loads(output.getvalue())["status"], "invalidated")
 
+    def test_invalidation_retry_publishes_the_catalog_again(self):
+        binding = self.binding()
+        values = {"binding_id": binding["id"], "revision": self.revision,
+                  "reviewer": "machine-operator", "reason": "Superseded."}
+        with patch.object(knowledge, "materialize_knowledge", side_effect=knowledge.KnowledgeError("conflict")):
+            with self.assertRaises(knowledge.KnowledgeError):
+                business_rules.invalidate(self.repo, **values)
+        catalog = self.root / knowledge._catalog_path("payments.refunds")
+        self.assertIsNone(json.loads(catalog.read_text())["machine_rules"][0]["invalidated_at"])
+        saved = business_rules._read_bindings(self.repo)
+        result = business_rules.invalidate(self.repo, **{**values, "reason": "Another reason."})
+        self.assertEqual(result, {"id": binding["id"], "status": "invalidated", "revision": self.revision})
+        self.assertEqual(json.loads(catalog.read_text())["machine_rules"][0]["invalidated_at"], self.revision)
+        self.assertEqual(business_rules._read_bindings(self.repo), saved)
+
     @staticmethod
     def binding_values():
         return {

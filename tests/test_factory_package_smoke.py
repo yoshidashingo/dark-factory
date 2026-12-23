@@ -616,5 +616,16 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 smoke_module.inspect_package(modified, target="codex")
 
 
+class EnvironmentProbeTests(unittest.TestCase):
+    def test_git_from_the_current_directory_is_never_run(self):
+        # On Windows shutil.which returns such a match as a relative path.
+        for found in (".\\git.EXE", "./git", None):
+            with self.subTest(found), mock.patch.object(smoke_module.shutil, "which", return_value=found), \
+                 mock.patch.object(smoke_module.subprocess, "run") as run:
+                self.assertIsNone(smoke_module._environment()["git"])
+                run.assert_not_called()
+        self.assertRegex(smoke_module._environment()["git"], r"^git version ")
+
+
 if __name__ == "__main__":
     unittest.main()

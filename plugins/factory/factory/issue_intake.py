@@ -1866,7 +1866,8 @@ class IssueIntakeStore:
                     "SELECT 1 FROM intake_queue q JOIN intake_dispatch d ON d.queue_id=q.queue_id "
                     "WHERE q.repo_key=? AND q.issue_id=? AND q.base_revision=? "
                     "AND (q.status IN ('queued','claimed') OR "
-                    "(q.status!='done' AND d.run_id IS NOT NULL AND d.reason!='dependency_cycle')) LIMIT 1",
+                    "(q.status!='done' AND d.run_id IS NOT NULL "
+                    "AND d.reason NOT IN ('dependency_cycle','abandoned'))) LIMIT 1",
                     (repo_key, issue_id, base_revision),
                 ).fetchone():
                     raise IssueIntakeError("previous automatic dispatch requires inspection before rerun")

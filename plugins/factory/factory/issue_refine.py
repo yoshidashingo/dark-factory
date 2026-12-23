@@ -26,6 +26,11 @@ def _text(value, limit=4000):
     return value.strip()
 
 
+def _undecided(value):
+    return (value in {"判断を保留する", "保留して根拠を確認する", "未定", "保留", "不明", "後で決める"}
+            or bool(re.fullmatch(r"(?:まだ)?(?:未定|不明|保留)(?:です|とする)?[。.]?", value)))
+
+
 def _request(value):
     if isinstance(value, str):
         return {"title": "", "body": _text(value), "url": ""}
@@ -193,14 +198,17 @@ def _questions(payload, graph, request):
         for q in ready:
             ordered.append(q)
             del pending[q["id"]]
-    # Reuse only a decision with an exact question label, context and option.
+    # Reuse only a decision with an exact question label and context. The context
+    # binds the request and the whole question, so a free-text answer is reusable
+    # too. An answer that would not settle the question is asked again.
     # Its presence is evidence for refinement and never execution approval.
     reused = {}
     for q in ordered:
         scope = _scope(request, q)
         matches = [n for n in nodes.values() if n.get("kind") == "decision"
                    and n.get("label") == q["id"] and n.get("context") == scope
-                   and (n.get("text") in q["options"] or q.get("free_text_required"))]
+                   and not _undecided(n.get("text", ""))
+                   and not (q.get("free_text_required") and n.get("text") in q["options"])]
         if len(matches) > 1:
             raise ValueError("Multiple matching decisions require knowledge review")
         if matches:
@@ -263,8 +271,7 @@ def _decisions(repo, payload, graph, request):
         if not isinstance(answer, dict) or set(answer) != {"question_id", "answer"} or answer["question_id"] != q["id"]:
             raise ValueError("Answer must address the next question")
         value = _text(answer["answer"], 1000)
-        if (value in {"判断を保留する", "保留して根拠を確認する", "未定", "保留", "不明", "後で決める"}
-                or re.fullmatch(r"(?:まだ)?(?:未定|不明|保留)(?:です|とする)?[。.]?", value)):
+        if _undecided(value):
             return finish("blocked", reason="判断が保留されています。根拠を確認してください。")
         if q.get("free_text_required") and value in q["options"]:
             raise ValueError("Provide concrete details for this answer")
@@ -529,9 +536,10 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
     knowledge = []
     for ident in evidence:
         node = nodes[ident]
-        label = _text(node.get("label", ident), 500)
+        # Stored knowledge allows 4000 UTF-8 bytes for each of these fields.
+        label = _text(node.get("label", ident), 4000)
         text = _text(node.get("text", ""), 4000)
-        context = _text(node.get("context", ""), 1000)
+        context = _text(node.get("context", ""), 4000)
         locations = []
         for source in node.get("sources", {}).values():
             if "path" in source:
@@ -617,7 +625,7 @@ def _split(request, decisions, evidence, graph, plan=None, questions_for_split=(
                                                 "対応する元要求が未指定。確認が必要。")))
         body = "\n\n".join(f"## {heading}\n{text}" for heading, text in sections)
         tasks.append({"id": change["id"], "title": change["title"], "body": body,
-                      "depends_on": change["depends_on"], "source_refs": refs, "covers": covers})
+                      "depends_on": change["depends_on"], "source_refs": list(refs), "covers": covers})
     return tasks
 
 

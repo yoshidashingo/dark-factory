@@ -211,9 +211,10 @@ def current(repo: sources.Repository) -> dict:
         mode, oid, stage = metadata.decode("ascii").split()
         if path.decode() != PATH or mode != "100644" or stage != "0":
             raise ValueError()
-        raw = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
-        if len(raw) > knowledge._MAX_GRAPH_BYTES:
+        # Check the size first, so that an oversized blob is never read.
+        if int(sources.git_run(repo.root, "cat-file", "-s", oid).stdout) > knowledge._MAX_GRAPH_BYTES:
             raise ValueError()
+        raw = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
         graph = json.loads(raw, object_pairs_hook=sources._object_without_duplicates)
         if knowledge._history_bytes(graph) != raw:
             raise ValueError()

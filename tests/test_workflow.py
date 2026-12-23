@@ -716,8 +716,12 @@ class WorkflowTests(unittest.TestCase):
                 json.dumps(payload, sort_keys=True, separators=(",", ":")), seq))
             db.commit()
 
-    def _requirements_ready(self, agents):
-        factory = Factory(self.repo, agents, recipe())
+    def _requirements_ready(self, agents, *, scoped=False):
+        if scoped:
+            self.agent = agents
+            factory, _grant = self.scoped_factory()
+        else:
+            factory = Factory(self.repo, agents, recipe())
         run_id = factory.new_run()
         factory.run_stage(run_id, "analyze")
         factory.run_stage(run_id, "graph")
@@ -735,6 +739,12 @@ class WorkflowTests(unittest.TestCase):
         return json.loads(output.getvalue())["status"]
 
     def test_retry_reviewer_sees_a_blocked_requirement_that_was_only_renumbered(self):
+        self._check_renumbered_requirement(scoped=False)
+
+    def test_scoped_retry_reviewer_sees_a_renumbered_requirement(self):
+        self._check_renumbered_requirement(scoped=True)
+
+    def _check_renumbered_requirement(self, *, scoped):
         class SwappedAgents(FixtureAgents):
             workers = 0
             review_data = None
@@ -774,7 +784,7 @@ class WorkflowTests(unittest.TestCase):
                 return response, metadata
 
         agents = SwappedAgents()
-        factory, run_id = self._requirements_ready(agents)
+        factory, run_id = self._requirements_ready(agents, scoped=scoped)
         with self.assertRaises(StateError):
             factory.run_stage(run_id, "requirements")
         self.assertNotIn("prior_block_findings", agents.review_data)
@@ -2302,6 +2312,43 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(asset.read_bytes(), published)
         self.assertIn(".dark-factory/issues/issue-7.json",
                       self.git_text("diff", "--cached", "--name-only").splitlines())
+
+    def test_fresh_run_at_the_same_revision_can_advance_the_issue_checkpoint(self):
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
+        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+
+        def start_run():
+            run = self.factory.new_run()
+            self.run_before_issue(run)
+            with patch("factory.workflow.sources.read_issue", return_value=issue):
+                self.factory.bind_issue(run, "example/project#7")
+            self.triage_bound_issue(self.factory, run)
+            self.factory.run_stage(run, "requirements")
+            return run
+
+        first = start_run()
+        get_artifact = self.factory.store.get_artifact
+        original = json.loads(asset.read_text())
+
+        def fresh_artifact(run, stage):
+            artifact = get_artifact(run, stage)
+            if run != first and stage == "requirements":
+                artifact["summary"] = "Equivalent requirements from a fresh session."
+            return artifact
+
+        with patch.object(self.factory.store, "get_artifact", side_effect=fresh_artifact):
+            second = start_run()
+            self.factory.run_stage(second, "spec")
+        advanced = json.loads(asset.read_text())
+        self.assertEqual((advanced["through"], advanced["revision"]), ("spec", original["revision"]))
+        self.assertNotEqual(advanced["stage_sha256"]["requirements"], original["stage_sha256"]["requirements"])
+        with self.assertRaises(Exception):
+            self.factory.materialize_issue(first, "requirements")
+        # A different digest for a later stage of the same chain is still refused.
+        changed = copy.deepcopy(advanced)
+        changed["stage_sha256"]["spec"] = "0" * 64
+        self.assertFalse(workflow._issue_asset_can_replace(advanced, changed))
 
     def test_issue_checkpoint_waits_for_implementation_risk_approval(self):
         self.git("remote", "add", "origin", "https://github.com/example/project.git")

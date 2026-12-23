@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from factory import domain_knowledge, issue_refine, sources
 
@@ -55,6 +56,59 @@ class RefineTests(unittest.TestCase):
         self.assertNotEqual(result["question"]["id"], q["id"])
         changed = self.call("grill", {"request": "請求を削除する"})
         self.assertEqual(changed["decisions"], [])
+
+    def approve_answer(self, payload, answer):
+        question = self.call("grill", payload)["question"]
+        proposal = self.call("grill", dict(payload, answers=[{"question_id": question["id"], "answer": answer}]))[
+            "knowledge_proposal"]
+        review = domain_knowledge.run(self.repo, "propose", proposal)
+        domain_knowledge.run(self.repo, "apply", proposal, review["approval_digest"], confirm=lambda *_: None)
+        return question
+
+    def test_approved_free_text_answer_to_a_custom_question_is_reused(self):
+        payload = {"request": "変更内容: 税額を計算する\n受け入れ条件: 100円の税は10円", "questions": [{
+            "id": "rounding", "question": "端数をどう丸めますか。", "recommendation": "合計で丸める",
+            "options": ["合計で丸める", "切り上げる"], "depends_on": [], "context": "請求の税額",
+            "tradeoff": "差額が出る。", "change_cost": "計算の修正を要する。"}]}
+        question = self.approve_answer(payload, "明細ごとに丸める")
+        self.assertEqual(question["id"], "rounding")
+        result = self.call("grill", payload)
+        self.assertEqual([(d["question_id"], d["answer"], d["source"]) for d in result["decisions"]],
+                         [("rounding", "明細ごとに丸める", "existing")])
+        changed = dict(payload, questions=[dict(payload["questions"][0], context="見積の税額")])
+        self.assertEqual(self.call("grill", changed)["question"]["id"], "rounding")
+
+    def test_stored_answer_that_settles_nothing_is_asked_again(self):
+        payload = {"request": "請求を改善する"}
+        question = self.call("grill", payload)["question"]
+        scope = issue_refine._scope(issue_refine._request(payload["request"]), question)
+        proposal = {"entries": [{"id": "decision-open", "label": question["id"], "context": scope,
+                                 "kind": "decision", "text": "未定", "evidence": {"user_quote": "未定"}}], "edges": []}
+        review = domain_knowledge.run(self.repo, "propose", proposal)
+        domain_knowledge.run(self.repo, "apply", proposal, review["approval_digest"], confirm=lambda *_: None)
+        self.assertEqual(self.call("grill", payload)["question"]["id"], question["id"])
+
+    def test_drafts_accept_long_knowledge_and_keep_their_own_references(self):
+        proposal = {"entries": [{"id": "invoice", "label": "請求", "context": "x" * 1001,
+                                 "kind": "term", "text": "請求の定義",
+                                 "evidence": {"user_quote": "請求の定義"}}], "edges": []}
+        review = domain_knowledge.run(self.repo, "propose", proposal)
+        domain_knowledge.run(self.repo, "apply", proposal, review["approval_digest"], confirm=lambda *_: None)
+        change = {"title": "請求", "goal": "請求を表示する", "acceptance": ["100円"], "checks": ["入力100円"],
+                  "out_of_scope": [], "depends_on": []}
+        payload = {"request": "請求を改善する", "plan": [dict(change, id="a"), dict(change, id="b")], "questions": []}
+        location = {"path": "billing.py", "line": 1, "revision": "a" * 40}
+        with patch.object(issue_refine, "_repository_evidence", return_value=[location]):
+            result = self.call("split", payload)
+            answers = []
+            while result["status"] == "question":
+                answers.append({"question_id": result["question"]["id"], "answer": "請求額を100円と表示する"})
+                result = self.call("split", dict(payload, answers=answers))
+        drafts = result["issues"]
+        self.assertEqual(len(drafts), 2)
+        for draft in drafts:
+            self.assertEqual(draft["source_refs"].count(f"billing.py:1@{'a' * 40}"), 1)
+            self.assertIn("x" * 1001, draft["body"])
 
     def test_plan_dag_and_draft_context(self):
         def change(i, deps):
