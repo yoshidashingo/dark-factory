@@ -9,6 +9,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 from pathlib import Path
 import time
@@ -179,7 +180,7 @@ def _completed(db, repo, repo_key, base, issue):
     return False
 
 
-def _dependency_cycle(db, repo_key, base, issue):
+def _dependency_cycle(db, repo, repo_key, base, issue):
     rows = db.execute(
         "SELECT q.issue_id,d.config,d.dependencies FROM intake_queue q JOIN intake_dispatch d "
         "ON q.queue_id=d.queue_id WHERE q.repo_key=? AND q.base_revision=? "
@@ -194,6 +195,16 @@ def _dependency_cycle(db, repo_key, base, issue):
     for node, raw, discovered in rows:
         graph.setdefault(node, set()).update(
             set(json.loads(raw)["depends_on"]) | set(json.loads(discovered)))
+    if not _has_cycle(graph, issue):
+        return None
+    # A prerequisite that is already integrated does not block its dependent,
+    # even when a new generation of it is waiting. Check only when needed.
+    done = {dep: _completed(db, repo, repo_key, base, dep) for dep in set().union(*graph.values())}
+    graph = {node: {dep for dep in deps if not done[dep]} for node, deps in graph.items()}
+    return "dependency_cycle" if _has_cycle(graph, issue) else None
+
+
+def _has_cycle(graph, issue):
     visiting, visited = set(), set()
     stack = [(issue, False)]
     while stack:
@@ -202,12 +213,12 @@ def _dependency_cycle(db, repo_key, base, issue):
             visiting.remove(node)
             visited.add(node)
         elif node in visiting:
-            return "dependency_cycle"
+            return True
         elif node not in visited:
             visiting.add(node)
             stack.append((node, True))
             stack.extend((dep, False) for dep in graph.get(node, ()))
-    return None
+    return False
 
 
 def _claim(store, repo, repo_key, width, excluded):
@@ -236,7 +247,7 @@ def _claim(store, repo, repo_key, width, excluded):
                     continue
                 config = json.loads(raw)
                 own_deps = set(config["depends_on"]) | set(json.loads(dependencies))
-                cycle = _dependency_cycle(db, repo_key, base, issue) if own_deps else None
+                cycle = _dependency_cycle(db, repo, repo_key, base, issue) if own_deps else None
                 if cycle:
                     db.execute("UPDATE intake_queue SET status='held' WHERE queue_id=?", (qid,))
                     db.execute("UPDATE intake_dispatch SET reason=? WHERE queue_id=?", (cycle, qid))
@@ -455,12 +466,12 @@ def reconcile(repo, queue_id):
         try:
             store._schema(db)
             row = db.execute(
-                "SELECT q.issue_id,q.base_revision,q.status,d.run_id,d.config,d.owner FROM intake_queue q "
+                "SELECT q.issue_id,q.base_revision,q.status,d.run_id,d.config,d.owner,d.reason FROM intake_queue q "
                 "JOIN intake_dispatch d ON q.queue_id=d.queue_id WHERE q.queue_id=? AND q.repo_key=?",
                 (queue_id, key)).fetchone()
-            if row is None or row[2] != "held" or not row[3] or row[5] is not None:
+            if row is None or row[2] != "held" or not row[3] or row[5] is not None or row[6] == "abandoned":
                 raise intake.IssueIntakeError("queue entry is not a held run")
-            issue, base, _, run_id, raw, _ = row
+            issue, base, _, run_id, raw, _, _ = row
             config = json.loads(raw)
             state_store = Store(repo.state_dir)
             state = state_store.load(run_id)
@@ -509,6 +520,64 @@ def reconcile(repo, queue_id):
     return list_items(repo)
 
 
+def abandon(repo, queue_id, confirm):
+    """Give up a stopped run-bound entry after a person confirms that it stopped.
+
+    The saved run is kept. Only this makes ``add(rerun=True)`` accept new inputs
+    at the same base.
+    """
+    if not isinstance(queue_id, str) or len(queue_id) != 32 or any(c not in "0123456789abcdef" for c in queue_id):
+        raise intake.IssueIntakeError("invalid queue ID")
+    store = intake.IssueIntakeStore(repo.state_dir)
+    key = intake.canonical_repo_key(repo)
+    _reap_interrupted(store, key)
+
+    def read(db):
+        row = db.execute(
+            "SELECT q.issue_id,q.base_revision,q.status,d.run_id,d.reason,d.owner FROM intake_queue q "
+            "JOIN intake_dispatch d ON q.queue_id=d.queue_id WHERE q.queue_id=? AND q.repo_key=?",
+            (queue_id, key)).fetchone()
+        if (row is None or row[2] not in {"held", "failed"} or not row[3]
+                or row[4] == "abandoned" or row[5] is not None):
+            raise intake.IssueIntakeError("queue entry is not a stopped run")
+        return row
+
+    def stages(run_id):
+        """Describe the saved run. A stage with a live lease is executing now."""
+        try:
+            saved = Store(repo.state_dir).load(run_id)["stages"]
+        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+            return "saved state could not be read"
+        for name, record in saved.items():
+            lease = record.get("active_lease")
+            if lease is not None and lease["expires_at_ms"] > time.time() * 1000:
+                raise intake.IssueIntakeError(f"stage {name} of this run is executing; stop it first")
+        return ", ".join(f"{name} {record['status']}" + (
+            f" (process {record['active_lease']['owner_pid']}, lease expired)" if "active_lease" in record else "")
+            for name, record in saved.items() if record["status"] != "pending") or "none started"
+
+    with closing(store._connect()) as db:
+        store._schema(db)
+        seen = read(db)
+    progress = stages(seen[3])
+    confirm(f"abandon queue entry {queue_id}",
+            f"issue: {seen[0]}\nbase: {seen[1]}\nrun: {seen[3]}\nreason: {seen[4]}\nstages: {progress}\n"
+            "Confirm only if you inspected this run and none of its processes is still running.")
+    with closing(store._connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if read(db) != seen or stages(seen[3]) != progress:
+                raise intake.IssueIntakeError("queue entry changed during confirmation")
+            db.execute("UPDATE intake_queue SET status='held',updated_at_ms=? WHERE queue_id=?",
+                       (int(time.time() * 1000), queue_id))
+            db.execute("UPDATE intake_dispatch SET reason='abandoned' WHERE queue_id=?", (queue_id,))
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return list_items(repo)
+
+
 def list_items(repo):
     store = intake.IssueIntakeStore(repo.state_dir)
     key = intake.canonical_repo_key(repo)
@@ -523,6 +592,11 @@ def list_items(repo):
                  next_step=("Wait for the active dispatcher." if row[3] == "claimed" else
                             "Resolve the dependency cycle and enqueue with a new base or corrected scope."
                             if row[7] in {"dependency_cycle", "dependency_limit"} else
+                            "Add the replacement with queue add --rerun."
+                            if row[7] == "abandoned" else
+                            "Inspect the saved run, use queue abandon after confirming it stopped, "
+                            "then queue add --rerun with the intended inputs."
+                            if row[7] == "binding_changed" and row[6] else
                             "Enqueue a new entry against the intended inputs."
                             if row[7] in {"binding_changed", "attempt_limit"} else
                             "Inspect the saved run, use normal Factory gates, then queue reconcile."

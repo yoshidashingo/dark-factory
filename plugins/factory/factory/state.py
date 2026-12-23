@@ -2239,6 +2239,28 @@ class Store:
         return state
 
     @staticmethod
+    def requirements_started_at(state: dict[str, Any], digest: str) -> int | None:
+        """Return when the passed requirements attempt with this artifact started."""
+        times = [entry.get("started_at_ms") for entry in state["stages"]["requirements"]["history"]
+                 if entry.get("status") == "passed" and entry.get("artifact_sha256") == digest]
+        # Attempts of older versions may lack the time, so their order is unknown.
+        return max((value for value in times if value is not None), default=None)
+
+    def find_requirements_started_at(self, digest: str) -> int | None:
+        """Look for that attempt in every local run. Unreadable runs do not count."""
+        times = []
+        try:
+            names = sorted(path.name for path in self.runs_dir.iterdir())
+        except OSError:
+            return None
+        for name in names:
+            try:
+                times.append(self.requirements_started_at(self.load(name), digest))
+            except (StateError, OSError, sqlite3.Error):
+                continue
+        return max((value for value in times if value is not None), default=None)
+
+    @staticmethod
     def pending_graph_recheck(state: dict[str, Any]) -> dict[str, Any] | None:
         """Return the latest durable graph recheck checkpoint, if one is outstanding."""
         if not isinstance(state, dict) or not isinstance(state.get("run_id"), str):

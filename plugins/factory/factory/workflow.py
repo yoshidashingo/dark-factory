@@ -4224,7 +4224,7 @@ class Factory:
                     blocked = {
                         row["requirement_id"]: row["text"].strip()
                         for row in self.store.requirement_evidence(
-                            run_id, context["attempt"], self_host=state.get("self_host")
+                            run_id, context["attempt"], self_host=self._scope_record()
                         )
                     }
                 except (StateError, OSError, sqlite3.Error):
@@ -5058,16 +5058,35 @@ class Factory:
             return revision
         options: dict[str, Any] = {}
         if automatic:
-            stages = STAGES[STAGES.index("requirements"):]
             def skip_checkpoint(old: dict[str, Any], new: dict[str, Any]) -> bool:
                 if stages.index(old["through"]) > stages.index(new["through"]):
                     return True
+                if newer_chain(old, new) is False:
+                    return True  # a resumed older run keeps the newer checkpoint
                 return (old["revision"] == new["revision"] and old["through"] == new["through"]
                     and {k: v for k, v in old.items() if k != "stage_sha256"}
                     == {k: v for k, v in new.items() if k != "stage_sha256"})
             options["skip_if"] = skip_checkpoint
+
+        def newer_chain(old: dict[str, Any], new: dict[str, Any]) -> bool | None:
+            """Tell whether ``new`` rests on later requirements. None when the order is unknown.
+
+            Approved requirements start their own chain of stages, as a fresh
+            run does, so two chains at one revision share no digests.
+            """
+            if (old["revision"] != new["revision"]
+                    or old["stage_sha256"]["requirements"] == new["stage_sha256"]["requirements"]):
+                return None
+            before = self.store.find_requirements_started_at(old["stage_sha256"]["requirements"])
+            after = self.store.requirements_started_at(state, new["stage_sha256"]["requirements"])
+            return None if before is None or after is None else before < after
+
+        def can_replace(old: dict[str, Any], new: dict[str, Any]) -> bool:
+            if stages.index(new["through"]) >= stages.index(old["through"]) and newer_chain(old, new):
+                return True
+            return _issue_asset_can_replace(old, new)
         return knowledge.publish_asset(self.repo.root, relative, asset,
-                                       validate_existing=validate_existing, can_replace=_issue_asset_can_replace,
+                                       validate_existing=validate_existing, can_replace=can_replace,
                                        **options)
 
     def serve(

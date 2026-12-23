@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -672,6 +673,22 @@ class PublicationGuardTests(unittest.TestCase):
         before = (self.root / ".git/index").read_bytes()
         self.publish(value=2)
         self.assertEqual(before, (self.root / ".git/index").read_bytes())
+        self.assertEqual(json.loads((self.root / self.relative).read_text())["value"], 2)
+
+
+    def test_retry_repairs_a_receipt_that_could_not_be_saved(self):
+        real_replace = os.replace
+
+        def fail_metadata(source, target, *args, **kwargs):
+            if str(source).startswith(".metadata-"):
+                raise OSError("synthetic receipt failure")
+            return real_replace(source, target, *args, **kwargs)
+
+        with patch.object(knowledge.os, "replace", fail_metadata), self.assertRaises(knowledge.GraphPublicationError):
+            self.publish()
+        self.assertIn(self.relative, self.git("diff", "--cached", "--name-only"))
+        self.publish()
+        self.publish(value=2)
         self.assertEqual(json.loads((self.root / self.relative).read_text())["value"], 2)
 
 

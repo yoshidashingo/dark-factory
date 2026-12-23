@@ -143,6 +143,12 @@ class ModelProcessStopTests(unittest.TestCase):
                     os.kill(pid, 0)
                 except ProcessLookupError:
                     break
+                try:
+                    # Linux keeps an ended child listed until its new parent collects it.
+                    if ") Z " in Path(f"/proc/{pid}/stat").read_text(encoding="utf-8"):
+                        break
+                except OSError:
+                    pass
                 self.assertLess(time.monotonic(), deadline, f"process {pid} is still running")
                 time.sleep(0.02)
 
@@ -213,6 +219,31 @@ class ModelProcessStopTests(unittest.TestCase):
                 self.assertEqual(stopped.exception.code, 128 + number)
                 self.assertIs(signal.getsignal(number), signal.SIG_DFL)
                 self.assert_stopped(sent[0])
+
+    def test_interrupt_right_after_the_cli_starts_stops_it(self):
+        real_popen = subprocess.Popen
+        for number, expected in ((signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
+            handler = signal.default_int_handler if number == signal.SIGINT else signal.SIG_DFL
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+            signal.signal(number, handler)
+            with self.subTest(signal=number):
+                self.pids_path.unlink(missing_ok=True)
+                started = []
+
+                def popen(*args, **kwargs):
+                    process = real_popen(*args, **kwargs)
+                    started.append(process)
+                    self.pids()
+                    # The caller has no reference to the process yet.
+                    os.kill(os.getpid(), number)
+                    return process
+
+                with patch.object(subprocess, "Popen", popen), self.assertRaises(expected):
+                    self.run_worker(30)
+                for stream in (started[0].stdin, started[0].stdout, started[0].stderr):
+                    stream.close()
+                self.assertIs(signal.getsignal(number), handler)
+                self.assert_stopped(self.pids())
 
     def test_child_that_keeps_the_pipes_open_is_stopped(self):
         script = (

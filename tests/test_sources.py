@@ -164,7 +164,7 @@ class SourcesTests(unittest.TestCase):
         shutil.rmtree(bare)
 
         lost_ref = Path(self.temporary.name) / "lost-ref"
-        subprocess.run(["git", "clone", "-q", str(self.root), str(lost_ref)], check=True, capture_output=True)
+        subprocess.run(["git", "-c", "core.logAllRefUpdates=true", "clone", "-q", str(self.root), str(lost_ref)], check=True, capture_output=True)
         git = lost_ref / ".git"
         self.assertTrue((git / "logs" / "HEAD").stat().st_size)
         shutil.rmtree(git / "refs")
@@ -172,6 +172,18 @@ class SourcesTests(unittest.TestCase):
         (git / "packed-refs").unlink(missing_ok=True)
         with self.assertRaises(UnbornBranchNeedsReview):
             Repository(lost_ref)
+        # Without a usable log, the commit objects still show that there was a history.
+        (git / "logs" / "HEAD").write_bytes(b"")
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
+        shutil.rmtree(git / "logs")
+        with self.assertRaises(UnbornBranchNeedsReview):
+            Repository(lost_ref)
+        # Staged files alone are not a history.
+        (empty / "draft.txt").write_text("draft", encoding="utf-8")
+        subprocess.run(["git", "-C", str(empty), "add", "draft.txt"], check=True)
+        with self.assertRaises(InitialCommitRequired):
+            Repository(empty)
 
         committed = Repository(self.root)
         self.assertEqual(committed.revision, self.repo.revision)

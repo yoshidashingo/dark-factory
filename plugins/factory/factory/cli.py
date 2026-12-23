@@ -680,6 +680,11 @@ def build_parser() -> argparse.ArgumentParser:
     queue_reconcile = queue_actions.add_parser("reconcile", help="check a manually resumed saved run")
     _add_repo(queue_reconcile)
     queue_reconcile.add_argument("--queue-id", required=True)
+    queue_abandon = queue_actions.add_parser(
+        "abandon", help="give up a stopped run so that --rerun can replace it"
+    )
+    _add_repo(queue_abandon)
+    queue_abandon.add_argument("--queue-id", required=True)
 
 
     start = commands.add_parser("start", help="create or resume a run")
@@ -3736,6 +3741,8 @@ def _dispatch(
                 result = queue_dispatch.list_items(repo)
             elif args.queue_action == "reconcile":
                 result = queue_dispatch.reconcile(repo, args.queue_id)
+            elif args.queue_action == "abandon":
+                result = queue_dispatch.abandon(repo, args.queue_id, confirm_human)
             else:
                 result = queue_dispatch.run(repo, allow_model_data=args.allow_model_data,
                                             batch=args.batch, parallel_width=args.parallel_width)

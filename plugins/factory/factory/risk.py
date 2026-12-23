@@ -227,11 +227,8 @@ def _recipe_token_path(token: str) -> str | None:
         return None
     components = components[1:]
     candidate = "/".join(components)
-    if (
-        not candidate
-        or candidate.startswith("-")
-        or not sources._safe_relative_path(candidate)
-    ):
+    # A name such as ``./-check.py`` is a file here: options returned above.
+    if not candidate or not sources._safe_relative_path(candidate):
         return None
     # Checks run their argv from /workspace, so any token may name a repository
     # file: extensionless scripts (``acceptance``), paths with spaces and long
@@ -260,7 +257,7 @@ def _python_module_paths(module: str) -> list[str]:
     ]
     # Importing a dotted module runs every enclosing package's __init__.py.
     candidates.extend("/".join(parts[:index]) + "/__init__.py" for index in range(1, len(parts) + 1))
-    return [path for item in candidates if (path := _recipe_token_path(item)) is not None]
+    return [path for item in candidates if (path := _recipe_token_path("./" + item)) is not None]
 
 
 def _attached_short_option_paths(token: str) -> list[str]:
@@ -295,7 +292,7 @@ def recipe_check_paths(recipe: Any) -> list[str]:
     checks = recipe.get("checks") if isinstance(recipe, dict) else None
     for check in checks if isinstance(checks, list) else []:
         argv = check.get("argv") if isinstance(check, dict) else None
-        expect_module = False
+        expect_module = operands = False
         for token in argv if isinstance(argv, list) else []:
             if not isinstance(token, str) or not token:
                 expect_module = False
@@ -309,9 +306,13 @@ def recipe_check_paths(recipe: Any) -> list[str]:
                     found.update(_python_module_paths(option.group(1)))
                 else:
                     expect_module = True
-            path = _recipe_token_path(token)
-            if path is not None:
-                found.add(path)
+            # After ``--`` a leading dash may belong to a file name or to an
+            # option of a forwarded command, so keep both readings.
+            for value in {token, "./" + token} if operands and token.startswith("-") else (token,):
+                path = _recipe_token_path(value)
+                if path is not None:
+                    found.add(path)
+            operands = operands or token == "--"
             found.update(_attached_short_option_paths(token))
     return sorted(found)
 

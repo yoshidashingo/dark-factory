@@ -2312,18 +2312,8 @@ def publish_asset(
             if not ancestor(old_revision, revision):
                 if skip_if is None or not skip_if(old, candidate):
                     raise GraphPublicationError("Publication revision is older or has diverged")
-        staged = decode(index_blob) if index_blob is not None else None
-        if staged is not None:
-            validate_existing(staged)
-        proven = index_blob is not None and receipt == hashlib.sha256(index_blob).hexdigest().encode()
-        if index_blob != head_blob and index_blob != payload and not proven:
-            raise GraphPublicationError("Publication has unrecognized staged changes")
-        if work_blob != index_blob and not (index_blob == head_blob and work_blob == payload):
-            raise GraphPublicationError("Publication has working changes or was deleted")
-
-        previous = staged if index_blob != head_blob and proven else old
-        if check_baseline is not None:
-            check_baseline(previous, head)
+        # This comes before the staged bytes are judged: a retry in a clone has
+        # to compare them with the merged payload that was staged.
         # A clone has no local receipt. Remember only its committed informational
         # baseline so subsequent publications cannot hide loss of local approvals.
         baseline_name = receipt_name + ".baseline"
@@ -2352,6 +2342,18 @@ def publish_asset(
                 payload = _history_bytes(candidate)
                 if len(payload) > _MAX_GRAPH_BYTES:
                     raise GraphPublicationError("Publication exceeds the size limit")
+        staged = decode(index_blob) if index_blob is not None else None
+        if staged is not None:
+            validate_existing(staged)
+        proven = index_blob is not None and receipt == hashlib.sha256(index_blob).hexdigest().encode()
+        if index_blob != head_blob and index_blob != payload and not proven:
+            raise GraphPublicationError("Publication has unrecognized staged changes")
+        if work_blob != index_blob and not (index_blob == head_blob and work_blob == payload):
+            raise GraphPublicationError("Publication has working changes or was deleted")
+
+        previous = staged if index_blob != head_blob and proven else old
+        if check_baseline is not None:
+            check_baseline(previous, head)
         skip = False
         if previous is not None:
             previous_revision = validate_existing(previous)
@@ -2403,12 +2405,29 @@ def publish_asset(
                 except FileNotFoundError:
                     pass
 
+        def save_metadata(name: str, data: bytes) -> None:
+            temp = ".metadata-" + os.urandom(16).hex()
+            temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
+            try:
+                with os.fdopen(temp_fd, "wb") as stream:
+                    stream.write(data)
+                os.replace(temp, name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=receipt_fd)
+                except FileNotFoundError:
+                    pass
+
         if skip:
             recheck(work_blob)
             return relative
 
         if index_blob == payload and work_blob == payload:
             recheck(payload)
+            if index_blob != head_blob and not proven:
+                # An earlier publication staged these bytes and then failed to
+                # save its receipt. Without it the next update would be refused.
+                save_metadata(receipt_name, hashlib.sha256(payload).hexdigest().encode())
             return relative
 
         oid = git("hash-object", "-w", "--no-filters", "--stdin", input_data=payload).stdout.decode("ascii").strip()
@@ -2422,8 +2441,18 @@ def publish_asset(
         try:
             recheck(payload)
             if index_blob != payload:
-                os.replace(lock_path, index_path)
-                lock_owned = False
+                # Save the committed baseline before the index changes: a retry
+                # could no longer tell it apart from the staged publication.
+                if baseline_to_save is not None:
+                    save_metadata(baseline_name, baseline_to_save)
+                try:
+                    os.replace(lock_path, index_path)
+                    lock_owned = False
+                except BaseException:
+                    # Nothing was published, so nothing may be remembered.
+                    if baseline_to_save is not None and lock_path.exists():
+                        os.unlink(baseline_name, dir_fd=receipt_fd)
+                    raise
         except (OSError, GraphPublicationError):
             if work_blob != payload and read_work() == payload:
                 if work_blob is None:
@@ -2432,29 +2461,7 @@ def publish_asset(
                     write_work(work_blob)
             raise
 
-        if baseline_to_save is not None:
-            temp = ".baseline-" + os.urandom(16).hex()
-            temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
-            try:
-                with os.fdopen(temp_fd, "wb") as stream:
-                    stream.write(baseline_to_save)
-                os.replace(temp, baseline_name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
-            finally:
-                try:
-                    os.unlink(temp, dir_fd=receipt_fd)
-                except FileNotFoundError:
-                    pass
-        temp = ".receipt-" + os.urandom(16).hex()
-        temp_fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=receipt_fd)
-        try:
-            with os.fdopen(temp_fd, "wb") as stream:
-                stream.write(hashlib.sha256(payload).hexdigest().encode())
-            os.replace(temp, receipt_name, src_dir_fd=receipt_fd, dst_dir_fd=receipt_fd)
-        finally:
-            try:
-                os.unlink(temp, dir_fd=receipt_fd)
-            except FileNotFoundError:
-                pass
+        save_metadata(receipt_name, hashlib.sha256(payload).hexdigest().encode())
         return relative
     except (OSError, UnicodeError, NotImplementedError, SourceError) as exc:
         active_error = GraphPublicationError("Publication failed; check Git locks and path conflicts")
