@@ -34,6 +34,7 @@ from .runtime_profile import (
     claude_version_supported,
     is_claude_model,
     make_call_record,
+    project_call_records,
     validate_timeout_overrides,
 )
 
@@ -1559,6 +1560,22 @@ def resolve_agent_runtime(runtime: str | None) -> str:
     if runtime not in AGENT_RUNTIMES:
         raise AgentRuntimeError("Agent runtime must be codex or claude-code")
     return runtime
+
+
+def require_same_agent_runtime(runtime: str | None, state: dict[str, Any]) -> None:
+    """Do not send a run that used Claude Code to the default CLI without a choice."""
+
+    if runtime is not None or os.environ.get(AGENT_RUNTIME_VARIABLE):
+        return
+    if any(
+        record["observed"]["executor"]["kind"] == ClaudeAgents.executor_kind
+        for name, stage in state.get("stages", {}).items()
+        for entry in stage.get("history", [])
+        for record in project_call_records(entry.get("runtime"), stage=name)
+    ):
+        raise AgentRuntimeError(
+            "This run used Claude Code; pass --agent-runtime claude-code or codex to continue it"
+        )
 
 
 def create_agents(

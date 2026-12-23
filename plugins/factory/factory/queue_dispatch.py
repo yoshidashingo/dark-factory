@@ -348,6 +348,14 @@ def _execute(repo, item, store, agent_runtime=None):
     args = SimpleNamespace(allow_model_data=True, agent_timeout=[], agent_runtime=agent_runtime)
     factory = cli._factory(args, repo, recipe, None)
     run_id = item["run_id"]
+    if run_id is not None:
+        from .agents import AgentRuntimeError, require_same_agent_runtime
+
+        try:
+            require_same_agent_runtime(agent_runtime, factory.store.load(run_id))
+        except AgentRuntimeError:
+            _update(store, item, "held", "agent_runtime_choice_required")
+            return
     if run_id is None:
         run_id = factory.new_run()
         _update(store, item, "claimed", "running", run_id=run_id)
@@ -426,8 +434,8 @@ def run(repo, *, allow_model_data=False, batch=1, parallel_width=1, agent_runtim
         raise intake.IssueIntakeError("queue run requires explicit model-data consent")
     from .agents import resolve_agent_runtime
 
-    # Settle the choice before an entry is claimed.
-    agent_runtime = resolve_agent_runtime(agent_runtime)
+    # Refuse an unknown runtime before an entry is claimed.
+    resolve_agent_runtime(agent_runtime)
     if type(batch) is not int or not 1 <= batch <= 64:
         raise intake.IssueIntakeError("queue batch must be from one through sixty-four")
     if type(parallel_width) is not int or not 1 <= parallel_width <= intake.MAX_QUEUE_WIDTH:

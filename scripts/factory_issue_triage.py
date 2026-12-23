@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     sys.path.insert(0, str(PLUGIN_ROOT))
     from factory import issue_intake
-    from factory.agents import create_agents
+    from factory.agents import create_agents, require_same_agent_runtime
     from factory.sources import Repository, SourceError, read_issue
     from factory.state import StateError, Store
 
@@ -190,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if not args.allow_model_data:
                     raise issue_intake.IssueIntakeError("--allow-model-data is required for triage")
+                if args.run is not None:
+                    require_same_agent_runtime(args.agent_runtime, state)
                 agents = create_agents(True, runtime=args.agent_runtime)
                 if args.run is None:
                     result = issue_intake.triage_issue(

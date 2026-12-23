@@ -13,7 +13,7 @@ import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, cli, issue_intake, workflow
+from factory import agents, cli, issue_intake, queue_dispatch, workflow
 from factory.agents import AgentError, ClaudeAgents, CodexAgents
 from factory.sources import Repository
 from factory.state import Store
@@ -1322,25 +1322,31 @@ class ClaudeAgentsTests(unittest.TestCase):
     def test_a_claude_run_does_not_continue_on_codex_without_a_choice(self):
         _response, metadata = self.respond()
 
-        class Saved:
+        state = {"stages": {"analyze": {"history": [{"runtime": [metadata["runtime_record"]]}]}}}
+        check = agents.require_same_agent_runtime
+        with self.assertRaisesRegex(agents.AgentRuntimeError, "This run used Claude Code"):
+            check(None, state)
+        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
+            check(None, state)
+        for runtime in ("codex", "claude-code"):
+            check(runtime, state)
+        check(None, {"stages": {"analyze": {"history": [{}]}}})
+
+        class Store:
             def load(self, _run_id):
-                return {"stages": {"analyze": {"history": [{"runtime": [metadata["runtime_record"]]}]}}}
+                return state
 
         class Fixture:
-            store = Saved()
+            store = Store()
 
-        parser = cli.build_parser()
-        run_id = "a" * 32
-        base = ["start", "--repo", ".", "--allow-model-data"]
-        check = cli._require_same_agent_runtime
-        args = parser.parse_args([*base, "--run", run_id])
-        with self.assertRaisesRegex(agents.AgentRuntimeError, "This run used Claude Code"):
-            check(args, Fixture(), run_id)
-        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
-            check(args, Fixture(), run_id)
-        check(parser.parse_args(base), Fixture(), None)
-        for runtime in ("codex", "claude-code"):
-            check(parser.parse_args([*base, "--run", run_id, "--agent-runtime", runtime]), Fixture(), run_id)
+        item = {"run_id": "a" * 32, "config": {"recipe": None}}
+        with (
+            patch.object(cli, "_factory", return_value=Fixture()),
+            patch.object(queue_dispatch, "_binding_matches", return_value=True),
+            patch.object(queue_dispatch, "_update") as update,
+        ):
+            queue_dispatch._execute(None, item, "store", None)
+        update.assert_called_once_with("store", item, "held", "agent_runtime_choice_required")
 
 
 if __name__ == "__main__":
