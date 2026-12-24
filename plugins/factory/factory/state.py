@@ -3103,6 +3103,7 @@ class Store:
         event_sink: Callable[[dict[str, Any]], Any] | None = None,
         retry_reason: str | None = None,
         stage_retry: _StageRetry | None = None,
+        codekb_use: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Run one gated stage with a durable attempt record and fenced ownership."""
         if stage not in STAGES:
@@ -3120,6 +3121,8 @@ class Store:
                 raise StateError("stage_retry must be a per-call retry context")
             if stage_retry.finalized_timeout_attempt is not None:
                 raise StateError("stage_retry must be fresh for each call")
+        if codekb_use is not None and not codekb_draft.valid_stage_use(codekb_use, stage):
+            raise StateError("CodeKB use record is invalid")
 
         index = STAGES.index(stage)
         lock_path = self.run_dir(run_id) / "stage.lock"
@@ -3200,6 +3203,7 @@ class Store:
                         token,
                         token_digest,
                         prerequisites,
+                        codekb_use,
                     )
                     self._write_state(db, state)
                     db.commit()
@@ -3435,6 +3439,7 @@ class Store:
         token: str,
         token_digest: str,
         prerequisites: dict[str, str],
+        codekb_use: dict[str, str] | None = None,
     ) -> int:
         record = state["stages"][stage]
         attempt = record["attempts"] + 1
@@ -3450,6 +3455,10 @@ class Store:
         prior_block = self._latest_block_feedback(state, stage)
         if prior_block is not None:
             entry["prior_block"] = prior_block
+        if codekb_use is not None:
+            # Kept beside the artifact, not in it: other reference material does
+            # not turn an artifact that was blocked into a new one.
+            entry["codekb_use"] = dict(codekb_use)
         history.append(entry)
         state["checks"].pop(stage, None)
         state["reviews"].pop(stage, None)
@@ -4404,6 +4413,10 @@ class Store:
                     )
                 if _REQUIREMENT_REPAIR_HISTORY_FIELD in entry:
                     allowed_history_keys.add(_REQUIREMENT_REPAIR_HISTORY_FIELD)
+                if "codekb_use" in entry:
+                    if not codekb_draft.valid_stage_use(entry["codekb_use"], stage):
+                        raise StateError(f"Invalid CodeKB use record for stage {stage}")
+                    allowed_history_keys.add("codekb_use")
                 if "prior_block" in entry:
                     self._validate_prior_block(state, stage, number, entry["prior_block"])
                     allowed_history_keys.add("prior_block")

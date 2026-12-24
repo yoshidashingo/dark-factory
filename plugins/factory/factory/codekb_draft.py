@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import stat
+import unicodedata
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -21,6 +22,7 @@ from typing import Any
 from . import codekb, sources
 from .agents import AgentError, AgentRuntimeError, _matches_schema
 from .codekb import CodeKBError
+from .domain_knowledge import _BLANK
 
 STAGE = "codekb"
 MAX_ATTEMPTS = 3
@@ -328,7 +330,8 @@ _WRITE = (
     "that the diagram shows. architecture.md components and interactions need at least one diagram when they have items. "
     "Merge duplicates, keep important details, and write no heading or list markup. When problems is not null, change "
     "previous_documents so that every listed problem is solved and return all documents again. Write text, note and "
-    "diagram labels in the requested language. "
+    "diagram labels in the requested language, without invisible or private-use characters or emoji variation "
+    "selectors. "
 )
 _REVIEW = (
     "Independently review documents that explain a repository against its source. "
@@ -391,6 +394,36 @@ def _survey(calls: _Calls, source: _Source, language: str) -> tuple[list[dict[st
     return findings, dropped
 
 
+def _plain_spaces(text: str | None) -> str | None:
+    """Turn every kind of space, such as U+3000, into the one that a terminal shows as it is."""
+    return text and "".join(" " if unicodedata.category(c) == "Zs" else c for c in text)
+
+
+def _hidden(character: str) -> bool:
+    """Tell whether a terminal would show nothing, or something else, for a character."""
+    return character != "\n" and (not character.isprintable() or _BLANK.match(character) is not None)
+
+
+def _written(value: Any, change: Callable[[Any, str], Any], where: str = "documents") -> Any:
+    """Apply ``change`` to all text that the model wrote. Paths and quotes belong to the source."""
+    if isinstance(value, dict):
+        return {key: item if key in ("evidence", "searched") else _written(item, change, f"{where}.{key}")
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_written(item, change, f"{where}[{index}]") for index, item in enumerate(value)]
+    return change(value, where)
+
+
+def _build(repo: sources.Repository, candidate: dict[str, Any], created_at: str) -> dict[str, bytes]:
+    """Render a candidate, but refuse text that the approving person could not see."""
+    def visible(value: Any, where: str) -> None:
+        if isinstance(value, str) and any(map(_hidden, value)):
+            raise CodeKBError("invisible_character", where)
+
+    _written(candidate["documents"], visible)
+    return codekb.build(repo, candidate, created_at=created_at)
+
+
 def _candidate(response: dict[str, Any], revision: str, language: str, coverage: dict[str, Any]) -> dict[str, Any]:
     """Turn the strict answer into a candidate. Everything but the documents is ours."""
     documents = {
@@ -400,6 +433,8 @@ def _candidate(response: dict[str, Any], revision: str, language: str, coverage:
             for section, value in sections.items()}
         for name, sections in response["documents"].items()
     }
+    # Done before anything is reviewed or hashed, so all later steps see the same text.
+    documents = _written(documents, lambda value, where: _plain_spaces(value))
     return {"schema_version": codekb.SCHEMA_VERSION, "revision": revision, "language": language,
             "coverage": coverage, "documents": documents}
 
@@ -496,7 +531,7 @@ def draft(repo: sources.Repository, agents: Any, *, language: str, allow_model_d
         previous = response["documents"]
         candidate = _candidate(response, before["revision"], language, source.coverage)
         try:
-            documents = codekb.build(repo, candidate, created_at=created_at)
+            documents = _build(repo, candidate, created_at)
         except CodeKBError as exc:
             failure = exc
             # Problems that a reviewer raised before still have to be solved.
@@ -547,7 +582,7 @@ def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict
         if (_digest(record) != digest or record["id"] != draft_id or record["schema_version"] != 1
                 or record["review"]["verdict"] != ("BLOCK" if record["review"]["problems"] else "PASS")):
             raise ValueError
-        documents = codekb.build(repo, record["candidate"], created_at=record["created_at"])
+        documents = _build(repo, record["candidate"], record["created_at"])
         if {name: codekb._sha256(data) for name, data in documents.items()} != record["documents"]:
             raise ValueError
     except (ValueError, TypeError, KeyError):  # a CodeKBError is a ValueError
@@ -560,6 +595,11 @@ def show(repo: sources.Repository, draft_id: str) -> dict[str, Any]:
     record, documents = _load(repo, draft_id)
     return {**_summary(repo, record, documents),
             "documents": {name: documents[name].decode("utf-8") for name in codekb.DOCUMENTS}}
+
+
+def _shown(text: str) -> str:
+    """Name the characters that a terminal cannot show. Only file names can still hold some."""
+    return "".join(f"<U+{ord(c):04X}>" if _hidden(c) else c for c in text)
 
 
 def _pieces(text: str) -> list[str]:
@@ -590,7 +630,7 @@ def save(
     for key, reason in (("source_fingerprint", "source_changed"), ("store", "store_changed")):
         if now[key] != record["before"][key]:
             raise CodeKBError(reason)
-    parts = [(name, piece) for name in codekb.DOCUMENTS for piece in _pieces(documents[name].decode("utf-8"))]
+    parts = [(name, piece) for name in codekb.DOCUMENTS for piece in _pieces(_shown(documents[name].decode("utf-8")))]
     coverage = codekb._parse(documents)["coverage"]["kind"]
     for number, (name, piece) in enumerate(parts, 1):
         confirm(f"save CodeKB draft {draft_id}, part {number} of {len(parts)}",
@@ -729,6 +769,10 @@ def valid_reference_record(value: Any, status: str = "available") -> bool:
         return value["status"] == "not_used" and isinstance(value["reason"], str) and value["reason"] in _NOTICES
     return (set(value) == {"status", "sha256"} and value["status"] == status
             and isinstance(value["sha256"], str) and codekb._SHA256_RE.fullmatch(value["sha256"]) is not None)
+
+
+def valid_stage_use(value: Any, stage: str) -> bool:
+    return stage in REFERENCE_STAGES and valid_reference_record(value, "used")
 
 
 def reference_status(value: Any) -> dict[str, Any]:
