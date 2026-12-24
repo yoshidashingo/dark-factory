@@ -57,6 +57,13 @@ class _Inconclusive(Exception):
         self.reason, self.leftover, self.exit_code = reason, leftover, exit_code
 
 
+def _document(raw: bytes) -> Any:
+    try:
+        return _decode_json(raw)
+    except RecursionError as exc:
+        raise EvaluationError("The input JSON is nested too deeply") from exc
+
+
 def _identifier(value: Any, label: str) -> str:
     if not isinstance(value, str) or not _CASE_ID_RE.fullmatch(value):
         raise EvaluationError(f"{label} must be a lowercase identifier")
@@ -120,7 +127,7 @@ def _steps(spec: dict[str, Any], recipe: dict[str, Any]) -> list[tuple[str, dict
 def _load_recipe(path: Path, repo: Repository) -> dict[str, Any]:
     try:
         return preview.load_recipe(path, repo.root)
-    except preview.PreviewError as exc:
+    except (preview.PreviewError, RecursionError) as exc:
         raise EvaluationError("The recipe is not usable; see factory_recipe_check.py") from exc
 
 
@@ -351,6 +358,9 @@ def run(repo: Repository, comparisons: list[tuple[dict[str, Any], str, Path]], *
         termination.restore()
         preview._TERMINATION.reset(termination_token)
         STOP_REQUESTED.reset(stop_token)
+    if termination.number is not None:
+        # The signal may arrive during the last cleanup, after every result is known.
+        code = 128 + termination.number
     return {
         "schema_version": 1, "kind": "mutation_comparison_result", "affects_gates": False,
         "assertion_exit_code": ASSERTION_EXIT_CODE,
@@ -379,13 +389,13 @@ def main(argv: list[str] | None = None) -> int:
         except SourceError as exc:
             raise EvaluationError("The repository is not usable") from exc
         if args.action == "pin":
-            report = pin(repo, validate_spec(_decode_json(_read_json_bytes(args.comparison))), args.recipe)
+            report = pin(repo, validate_spec(_document(_read_json_bytes(args.comparison))), args.recipe)
         else:
             _count(args.max_seconds, "time limit", minimum=1, maximum=MAX_SECONDS)
             comparisons = []
             for plan_path, recipe_path in args.plan:
                 raw = _read_json_bytes(plan_path)
-                comparisons.append((validate_plan(_decode_json(raw)), hashlib.sha256(raw).hexdigest(), recipe_path))
+                comparisons.append((validate_plan(_document(raw)), hashlib.sha256(raw).hexdigest(), recipe_path))
             report, code = run(repo, comparisons, max_seconds=args.max_seconds)
         sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     except (EvaluationError, OSError) as exc:
