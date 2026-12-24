@@ -3222,8 +3222,6 @@ class Store:
                         db.rollback()
                     raise
 
-            if retry_reason is not None:
-                interventions.note_retry(self, state, stage, retry_reason)
             self._emit_event(event_sink, run_id, stage, attempt, "started")
             with _LeaseHeartbeat(self, run_id, stage, token):
                 artifact: dict[str, Any] | None = None
@@ -3231,6 +3229,9 @@ class Store:
                 stable_digest: str | None = None
                 regeneration: dict[str, Any] | None = None
                 try:
+                    if retry_reason is not None:
+                        # Before any model call, and where an interrupt still ends the attempt.
+                        interventions.note_retry(self, state, stage, retry_reason)
                     artifact = self._artifact(produce(_copy_json(callback_state)))
                     artifact_digest = _digest(artifact)
                     stable_digest = _stable_artifact_digest(artifact)
