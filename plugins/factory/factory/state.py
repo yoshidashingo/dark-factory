@@ -1394,6 +1394,7 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
         "agent",
         "created_at",
         "docker_context",
+        "duration_seconds",
         "elapsed_ms",
         "observed_url",
         "preview_auth",
@@ -1407,20 +1408,29 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
 )
 
 
-def _stable_artifact_digest(value: Any) -> str:
+# Runs saved before check durations were excluded hold digests that include them.
+_LEGACY_VOLATILE_ARTIFACT_KEYS = _VOLATILE_ARTIFACT_KEYS - {"duration_seconds"}
+
+
+def _stable_artifact_digest(value: Any, volatile: frozenset[str] = _VOLATILE_ARTIFACT_KEYS) -> str:
     """Hash artifact substance while excluding known execution metadata."""
-    return _digest(_stable_artifact_value(value))
+    return _digest(_stable_artifact_value(value, volatile))
 
 
-def _stable_artifact_value(value: Any) -> Any:
+def _accepted_stable_digests(value: Any) -> set[str]:
+    """Return the current stable digest and the one that an older version saved."""
+    return {_stable_artifact_digest(value), _stable_artifact_digest(value, _LEGACY_VOLATILE_ARTIFACT_KEYS)}
+
+
+def _stable_artifact_value(value: Any, volatile: frozenset[str]) -> Any:
     if isinstance(value, dict):
         return {
-            key: _stable_artifact_value(item)
+            key: _stable_artifact_value(item, volatile)
             for key, item in value.items()
-            if key not in _VOLATILE_ARTIFACT_KEYS
+            if key not in volatile
         }
     if isinstance(value, list):
-        return [_stable_artifact_value(item) for item in value]
+        return [_stable_artifact_value(item, volatile) for item in value]
     return value
 
 
@@ -3238,8 +3248,9 @@ class Store:
                     blocked_artifacts = self._blocked_artifacts(callback_state, stage)
                     prior_block = blocked_artifacts[-1] if blocked_artifacts else None
                     if prior_block is not None:
+                        accepted_digests = _accepted_stable_digests(artifact)
                         if any(
-                            item.get("artifact_stable_sha256") == stable_digest
+                            item.get("artifact_stable_sha256") in accepted_digests
                             or (
                                 item.get("artifact_stable_sha256") is None
                                 and item.get("artifact_sha256") == artifact_digest
@@ -4714,7 +4725,7 @@ class Store:
             raise StateError(f"Passed attempt history is inconsistent for stage {stage}")
         if latest.get("artifact_stable_sha256") is not None and latest.get(
             "artifact_stable_sha256"
-        ) != _stable_artifact_digest(artifact):
+        ) not in _accepted_stable_digests(artifact):
             raise StateError(f"Stable artifact digest is invalid for stage {stage}")
         if enforce_approval:
             approval_status = self.operator_approval_status(state, stage)
