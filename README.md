@@ -13,7 +13,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 
 Use [the domain workflow](docs/domain-workflow.md) to propose evidence-backed knowledge, approve its digest, and refine requests into dependent issues. The commands work locally and do not create remote issues.
 
-[The CodeKB guide](docs/codekb.md) describes how to check evidence-backed documents about a repository. Generating and saving them is not available yet.
+[The CodeKB guide](docs/codekb.md) describes how to generate, review, save and check evidence-backed documents about a repository. Saving them requires your own approval.
 
 ## Install and try it
 
@@ -244,3 +244,5 @@ Keep operator recipes outside the application repository. Use the same recipe fo
 | [Business rules](docs/business-rules.md) | [Self-host migration](docs/self-host-migration.md) | [Lean model boundary](docs/lean.md) |
 | [Evidence prefetch](docs/evidence-learning.md) | [Delivery records](docs/delivery.md) | [Packaging](docs/packaging.md) |
 | [Change risk and gates](docs/change-risk.md) | [Local CI contract](docs/local-ci-contract.md) | [Release versioning](docs/release-versioning.md) |
+| [Acceptance evidence](docs/acceptance-evidence.md) | [Traceability queries](docs/traceability.md) | [Run review and improvements](docs/run-review.md) |
+| [CodeKB](docs/codekb.md) | [Entry points](docs/entry-points.md) | [Compatibility results](docs/compatibility.md) |
