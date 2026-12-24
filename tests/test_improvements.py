@@ -57,14 +57,12 @@ class ImprovementTests(unittest.TestCase):
         identifier, _created = retrospective.save(self.store, retrospective.build(self.store, run_id))
         return {"run_id": run_id, "stage": "spec", "attempt": 1, "retrospective_id": identifier}
 
-    def test_payload(self, source=None, **changes):
+    def addition_payload(self, source=None, **changes):
         return {"kind": "test_addition", "source": source or self.source,
                 "target": {"paths": ["README.md"], "change_paths": ["index.html"]},
                 "change": "Add the exact deadline to the pinned cases.",
                 "reproduction": "Submit one application at the deadline.",
                 "expected_result": "The application is refused.", **changes}
-
-    test_payload.__test__ = False
 
     def propose(self, payload):
         return improvements.propose(self.repo, self.store, payload)["candidate_id"]
@@ -103,7 +101,7 @@ class ImprovementTests(unittest.TestCase):
         self.knowledge("Open on weekdays.", 1)
         self.commit("hours.md", "Material for the corrected scope.\n")
         self.source = self.blocked_run()
-        return self.test_payload(kind="knowledge_correction",
+        return self.addition_payload(kind="knowledge_correction",
                                  target={"knowledge_id": "hours", "source_paths": ["rules.md"]},
                                  change="Limit the rule to the shop.",
                                  reproduction="Ask for the online shop on a Sunday.",
@@ -112,7 +110,7 @@ class ImprovementTests(unittest.TestCase):
     def test_each_kind_shows_its_evidence_scope_version_and_decision(self):
         payload = self.knowledge_candidate()
         attempt = self.store.load(self.source["run_id"])["stages"]["spec"]["history"][0]
-        for payload in (payload, self.test_payload()):
+        for payload in (payload, self.addition_payload()):
             with self.subTest(payload["kind"]):
                 code, saved, stderr = self.cli("propose", payload=payload)
                 self.assertEqual((code, saved["state"]), (0, "proposed"), stderr)
@@ -148,8 +146,8 @@ class ImprovementTests(unittest.TestCase):
             ({**self.source, "retrospective_id": "f" * 64}, "evidence_not_found"),
         ):
             with self.subTest(reason):
-                self.assertEqual(self.refused(self.propose, {**self.test_payload(), "source": source}), reason)
-        identifier = self.propose(self.test_payload())
+                self.assertEqual(self.refused(self.propose, {**self.addition_payload(), "source": source}), reason)
+        identifier = self.propose(self.addition_payload())
         self.decide(identifier, "adopt")
         (self.store.state_dir / "retrospectives.sqlite3").unlink()
         self.assertEqual(self.view(identifier)["state"], "adopted_but_out_of_date")
@@ -159,7 +157,7 @@ class ImprovementTests(unittest.TestCase):
 
     def test_changed_evidence_holds_an_old_adoption(self):
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         self.decide(identifier, "adopt")
         with closing(self.store._connect(self.source["run_id"])) as db, db:
             state = json.loads(db.execute("SELECT payload FROM state").fetchone()[0])
@@ -195,7 +193,7 @@ class ImprovementTests(unittest.TestCase):
         shutil.rmtree(self.base.root / "persistent-snapshots")
         shutil.copytree(saved, root, symlinks=True)
         for number, decision in enumerate((None, "hold", "reject", "adopt")):
-            identifier = self.propose(self.test_payload(change=f"CANDIDATE-MARKER {number}"))
+            identifier = self.propose(self.addition_payload(change=f"CANDIDATE-MARKER {number}"))
             if decision:
                 self.decide(identifier, decision)
         after = observe()
@@ -223,13 +221,13 @@ class ImprovementTests(unittest.TestCase):
 
     def test_same_content_is_one_candidate_and_any_change_needs_a_new_decision(self):
         self.source = self.blocked_run()
-        payload = self.test_payload()
+        payload = self.addition_payload()
         identifier = self.propose(payload)
         self.decide(identifier, "adopt")
         again = improvements.propose(self.repo, self.store, payload)
         self.assertEqual((again["candidate_id"], again["created"], again["state"]), (identifier, False, "adopted"))
-        others = [self.test_payload(change="Add another case."),
-                  self.test_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]})]
+        others = [self.addition_payload(change="Add another case."),
+                  self.addition_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]})]
         ids = [self.propose(item) for item in others]
         self.commit("index.html", "<h1>New base</h1>\n")
         ids.append(self.propose(payload))
@@ -238,7 +236,7 @@ class ImprovementTests(unittest.TestCase):
 
     def test_decision_does_not_carry_over_to_another_repository(self):
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         self.decide(identifier, "adopt")
         self.git("config", "remote.origin.url", "https://github.com/example/other.git")
         reason = "candidate_belongs_to_another_repository"
@@ -248,7 +246,7 @@ class ImprovementTests(unittest.TestCase):
 
     def test_target_change_holds_an_old_adoption(self):
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         self.decide(identifier, "adopt")
         self.commit("README.md", "The covered behavior changed.\n")
         value = self.view(identifier)
@@ -262,7 +260,7 @@ class ImprovementTests(unittest.TestCase):
 
     def test_test_addition_is_applied_only_with_a_verified_run_in_head(self):
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         _factory, early = self.run_until("report")
         self.assertEqual(self.refused(self.apply, identifier, run_id=early), "candidate_is_not_adopted")
         for decision in ("hold", "reject"):
@@ -296,7 +294,7 @@ class ImprovementTests(unittest.TestCase):
                          "candidate_changed_during_confirmation")
         code, value, stderr = self.cli("applied", "--candidate", identifier, "--run", run_id,
                                        confirm=lambda *args: shown.append(args[1]))
-        for part in (self.test_payload()["change"], run_id, self.git("rev-parse", f"factory/{run_id}"),
+        for part in (self.addition_payload()["change"], run_id, self.git("rev-parse", f"factory/{run_id}"),
                      "did not compare the change with the proposal"):
             self.assertIn(part, shown[0])
         self.assertEqual(value["history"][-1]["match_with_proposal"], "confirmed_by_person")
@@ -313,8 +311,8 @@ class ImprovementTests(unittest.TestCase):
 
     def test_applied_run_must_change_the_proposed_file_and_leave_the_rest(self):
         self.source = self.blocked_run()
-        other = self.propose(self.test_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]}))
-        wanted = self.propose(self.test_payload())
+        other = self.propose(self.addition_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]}))
+        wanted = self.propose(self.addition_payload())
         for identifier in (other, wanted):
             self.decide(identifier, "adopt")
         _factory, run_id = self.run_until("report")
@@ -352,7 +350,7 @@ class ImprovementTests(unittest.TestCase):
         self.commit("rules.md", "Open on weekdays.\nThe shop is open.\nThe shop is open on weekdays.\n")
         self.knowledge("Open on weekdays.", 1)
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload(
+        identifier = self.propose(self.addition_payload(
             kind="knowledge_correction", target={"knowledge_id": "hours", "source_paths": ["rules.md"]}))
         self.decide(identifier, "adopt")
         for line, text in ((2, "The shop is open."), (3, "The shop is open on weekdays.")):
@@ -371,7 +369,7 @@ class ImprovementTests(unittest.TestCase):
 
     def test_a_person_decides_and_a_refusal_saves_nothing(self):
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         args = ("--candidate", identifier, "--decision", "adopt", "--reason", "Reviewed.")
         code, _value, stderr = self.cli("decide", *args, confirm=refuse)
         self.assertEqual((code, json.loads(stderr)["reason_code"]), (1, "human_confirmation_required"))
@@ -387,17 +385,17 @@ class ImprovementTests(unittest.TestCase):
     def test_secrets_and_private_run_text_are_refused_and_not_echoed(self):
         self.source = self.blocked_run()
         secret = "ghp_" + "a1B2" * 9
-        code, _value, stderr = self.cli("propose", payload=self.test_payload(reproduction=f"Use {secret} here."))
+        code, _value, stderr = self.cli("propose", payload=self.addition_payload(reproduction=f"Use {secret} here."))
         self.assertEqual((code, json.loads(stderr)["reason_code"]), (1, "text_invalid_or_sensitive"))
         self.assertNotIn(secret, stderr)
         body = self.store.load(self.source["run_id"])["issue"]["body"]
-        self.assertEqual(self.refused(self.propose, self.test_payload(change="Note: " + body)),
+        self.assertEqual(self.refused(self.propose, self.addition_payload(change="Note: " + body)),
                          "text_copies_private_evidence")
         self.assertFalse((self.store.state_dir / "improvements.sqlite3").exists())
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         self.assertEqual(self.refused(self.decide, identifier, "hold", "Because: " + body),
                          "text_copies_private_evidence")
-        self.assertEqual(self.refused(self.propose, self.test_payload(
+        self.assertEqual(self.refused(self.propose, self.addition_payload(
             target={"paths": ["../outside"], "change_paths": ["index.html"]})), "target_paths_invalid")
 
     def test_copies_of_every_private_text_that_the_run_stores_are_refused(self):
@@ -412,11 +410,11 @@ class ImprovementTests(unittest.TestCase):
         self.source = {"run_id": run_id, "stage": "requirements", "attempt": 1}
         state = self.store.load(run_id)
         blocked, passed = agents.candidate_texts
-        identifier = self.propose(self.test_payload())
-        self.assertEqual(self.refused(self.propose, self.test_payload(change=blocked)), "text_copies_private_evidence")
+        identifier = self.propose(self.addition_payload())
+        self.assertEqual(self.refused(self.propose, self.addition_payload(change=blocked)), "text_copies_private_evidence")
         factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
         for text in (blocked, passed):
-            self.assertEqual(self.refused(self.propose, self.test_payload(change=text)), "text_copies_private_evidence")
+            self.assertEqual(self.refused(self.propose, self.addition_payload(change=text)), "text_copies_private_evidence")
 
         text = "Synthetic Person confirmed this limit by phone on Monday."
         empty = {name: {"history": []} for name in state["stages"]}
@@ -437,7 +435,7 @@ class ImprovementTests(unittest.TestCase):
         self.assertFalse(improvements._copies_private_text(self.store, named, ["Change " + path]))
         with closing(self.store._connect(run_id)) as db, db:
             db.execute("DELETE FROM requirement_candidate_evidence")
-        self.assertEqual(self.refused(self.propose, self.test_payload(change="New words.")),
+        self.assertEqual(self.refused(self.propose, self.addition_payload(change="New words.")),
                          "private_text_cannot_be_checked")
         self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
         for decision, result in (("hold", "held"), ("reject", "rejected")):
@@ -453,7 +451,7 @@ class ImprovementTests(unittest.TestCase):
         self.git("checkout", "-b", "side")
         early = self.knowledge("The shop is open on weekdays.", 2, withdraw=node["sources"])
         self.git("checkout", main)
-        identifier = self.propose(self.test_payload(
+        identifier = self.propose(self.addition_payload(
             kind="knowledge_correction", target={"knowledge_id": "hours", "source_paths": ["rules.md"]}))
         event = self.decide(identifier, "adopt")["history"][-1]
         self.assertEqual(event["other_known_approvals"], [early])
@@ -477,7 +475,7 @@ class ImprovementTests(unittest.TestCase):
 
     def test_changed_records_are_refused(self):
         self.source = self.blocked_run()
-        identifier = self.propose(self.test_payload())
+        identifier = self.propose(self.addition_payload())
         self.decide(identifier, "reject")
         with closing(sqlite3.connect(self.store.state_dir / "improvements.sqlite3")) as db, db:
             db.execute("UPDATE events SET payload=replace(payload, 'reject', 'adopt')")

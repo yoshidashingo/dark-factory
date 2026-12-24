@@ -51,7 +51,7 @@ macOSとWSLを確認していないのは、0.15.0の検証環境がLinuxのコ�
 |---|---|
 | `start`（分析とグラフ生成。Issueがないので `requirements` の前で停止） | 終了コード0 |
 | `status` | 終了コード0 |
-| `graph query` | 終了コード0。`src/請求 書.py` から `total` への参照も見つかった |
+| `graph query` | 終了コード0。`src/請求 書.py` から `src/orders.py` への参照も見つかった |
 | 作業ツリーの変化 | `.dark-factory/graphs/graph.json` のステージだけ |
 
 ### スキルの呼び出し
