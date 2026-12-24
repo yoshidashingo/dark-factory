@@ -974,7 +974,8 @@ def save(
     """Replace all nine documents and stage them, or leave everything as it was.
 
     This is not an approval. The caller must have an independent review and the
-    person's approval of exactly this candidate. No command reaches this yet.
+    person's approval of exactly this candidate; ``codekb_draft.save`` obtains
+    that terminal confirmation before calling this function.
     """
     documents = build(repo, candidate, created_at=created_at)
     manifest = _parse(documents)

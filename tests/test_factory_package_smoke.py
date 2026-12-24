@@ -101,6 +101,7 @@ def write_test_zip(
         "plugins/factory/factory/clarification.py": (b"VALUE = 'clarification'\n", "100644"),
         "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
         "plugins/factory/factory/codekb.py": (b"VALUE = 'codekb'\n", "100644"),
+        "plugins/factory/factory/codekb_draft.py": (b"VALUE = 'codekb-draft'\n", "100644"),
         "plugins/factory/factory/domain_knowledge.py": (b"VALUE = 'domain'\n", "100644"),
         "plugins/factory/factory/issue_refine.py": (b"VALUE = 'refine'\n", "100644"),
         "plugins/factory/factory/queue_dispatch.py": (b"VALUE = 'queue'\n", "100644"),

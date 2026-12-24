@@ -85,6 +85,7 @@ def create_fixture_repository(
         "plugins/factory/factory/business_rules.py": "VALUE = 'business-rules'\n",
         "plugins/factory/factory/clarification.py": "VALUE = 'clarification'\n",
         "plugins/factory/factory/codekb.py": "VALUE = 'codekb'\n",
+        "plugins/factory/factory/codekb_draft.py": "VALUE = 'codekb-draft'\n",
         "plugins/factory/factory/domain_knowledge.py": "VALUE = 'domain'\n",
         "plugins/factory/factory/issue_refine.py": "VALUE = 'refine'\n",
         "plugins/factory/factory/queue_dispatch.py": "VALUE = 'queue'\n",

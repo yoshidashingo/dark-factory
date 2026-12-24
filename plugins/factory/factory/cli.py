@@ -21,7 +21,7 @@ from .agents import (
     create_agents,
     require_same_agent_runtime,
 )
-from . import clarification, codekb, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from . import clarification, codekb, codekb_draft, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
@@ -806,10 +806,32 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "apply":
             operation.add_argument("--approve", required=True, help="exact proposal digest")
 
-    codekb_parser = commands.add_parser("codekb", help="check the documents that explain this repository")
+    codekb_parser = commands.add_parser("codekb", help="draft, review, and save the documents that explain this repository")
     codekb_actions = codekb_parser.add_subparsers(dest="codekb_action", required=True)
     _add_repo(codekb_actions.add_parser("status", help="tell whether the saved documents describe HEAD"))
     _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
+    codekb_draft_parser = codekb_actions.add_parser(
+        "draft", help="draft the documents with a worker and an independent reviewer"
+    )
+    _add_repo(codekb_draft_parser)
+    codekb_draft_parser.add_argument("--language", required=True, choices=codekb.LANGUAGES)
+    codekb_draft_parser.add_argument(
+        "--allow-model-data",
+        action="store_true",
+        help="explicitly permit sending bounded pinned source and draft data to the configured model",
+    )
+    _add_agent_runtime(codekb_draft_parser)
+    codekb_show = codekb_actions.add_parser(
+        "show", help="show a saved draft's documents, review, coverage, and digest without changing anything"
+    )
+    _add_repo(codekb_show)
+    codekb_show.add_argument("--draft", required=True, help="32-character draft ID")
+    codekb_save = codekb_actions.add_parser(
+        "save", help="confirm in a terminal and save the exact approved draft"
+    )
+    _add_repo(codekb_save)
+    codekb_save.add_argument("--draft", required=True, help="32-character draft ID")
+    codekb_save.add_argument("--approve", required=True, help="exact digest of the reviewed draft")
 
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
@@ -3749,8 +3771,21 @@ def _dispatch(
             if args.codekb_action == "check":
                 candidate = _domain_payload(_MAX_CODEKB_INPUT_BYTES)
                 _emit(codekb.check(Repository(args.repo), candidate))
-            else:
+            elif args.codekb_action == "status":
                 _emit(codekb.status(Repository(args.repo)))
+            elif args.codekb_action == "draft":
+                if not getattr(args, "allow_model_data", False):
+                    raise codekb.CodeKBError("model_data_consent_required")
+                agents = create_agents(True, runtime=getattr(args, "agent_runtime", None))
+                _emit(codekb_draft.draft(Repository(args.repo), language=args.language, agents=agents))
+            elif args.codekb_action == "show":
+                _emit(codekb_draft.show(Repository(args.repo), args.draft))
+            elif args.codekb_action == "save":
+                _emit(codekb_draft.save(
+                    Repository(args.repo), args.draft, args.approve, confirm=confirm_human,
+                ))
+            else:
+                raise ValueError("Unsupported codekb action")
             return 0
         if args.command == "assets" and args.assets_command == "show":
             _emit(_show_committed_asset(args))
@@ -4328,9 +4363,14 @@ def _dispatch(
             }, sys.stderr)
             return 1
         if args.command == "codekb":
+            reason_code = (
+                "confirmation_too_long" if isinstance(exc, ConfirmationTooLongError)
+                else "human_confirmation_required" if isinstance(exc, HumanConfirmationError)
+                else getattr(exc, "reason_code", "invalid_input_or_repository")
+            )
             _emit({
                 "error": "codekb_operation_failed",
-                "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
+                "reason_code": reason_code,
                 "where": getattr(exc, "where", ""),
                 "message": "Nothing was saved. Check the candidate against the CodeKB guide.",
                 "error_type": type(exc).__name__,

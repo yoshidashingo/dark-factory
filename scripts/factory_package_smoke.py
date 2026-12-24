@@ -318,6 +318,7 @@ def inspect_package(
         *FORMAL_TEST_SUPPORT_PATHS,
         "plugins/factory/factory/clarification.py",
         "plugins/factory/factory/codekb.py",
+        "plugins/factory/factory/codekb_draft.py",
         "plugins/factory/factory/domain_knowledge.py",
         "plugins/factory/factory/issue_refine.py",
         "plugins/factory/factory/queue_dispatch.py",
