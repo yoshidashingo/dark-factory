@@ -393,6 +393,72 @@ class IndependentExpectationTests(ExpectationCase):
                 check = self.shown_status(factory, run_id)["checks"][0]
                 self.assertEqual((check["state"], check["independent"]), ("insufficient", "unavailable"))
 
+    def assert_assumption_stated(self, value, stated=False):
+        """Every `confirmed` must sit inside a record that names its assumption."""
+        if isinstance(value, dict):
+            stated = stated or value.get("confirmed_assumes") == "candidate_does_not_tamper_with_check"
+            for item in value.values():
+                self.assert_assumption_stated(item, stated)
+        elif isinstance(value, list):
+            for item in value:
+                self.assert_assumption_stated(item, stated)
+        elif value == "confirmed":
+            self.assertTrue(stated)
+
+    def test_every_output_that_says_confirmed_names_its_assumption(self):
+        factory, run_id = self.approved_run()
+        self.run_through(factory, "report", run_id)
+        digest = factory._holdout_scenario["sha256"]
+        receipt = delivery.create_receipt(self.repo, factory.store, run_id, scenario_sha256=digest)
+        path = self.root / "receipt.json"
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        code, output, _error = self.cli(
+            factory, "delivery", "verify", "--repo", str(self.repo.root), "--run", run_id,
+            "--receipt", str(path), "--holdout-scenario", str(self.scenario_path),
+        )
+        verified = json.loads(output)
+        self.assertEqual((code, verified["independent_expectations"]), (0, "confirmed"))
+        status = cli._safe_status(factory.status(run_id))
+        for name, value in {
+            "receipt": receipt, "verify": verified, "status": status, "state": factory.store.load(run_id),
+        }.items():
+            with self.subTest(name=name):
+                self.assertIn('"confirmed"', json.dumps(value))
+                self.assert_assumption_stated(value)
+        for changed in (None, "nothing"):
+            with self.subTest(changed=changed):
+                forged = copy.deepcopy(receipt)
+                forged["independent_expectations"]["confirmed_assumes"] = changed
+                if changed is None:
+                    forged["independent_expectations"].pop("confirmed_assumes")
+                forged.pop("receipt_sha256")
+                forged["receipt_sha256"] = delivery.canonical_sha256(forged)
+                with self.assertRaisesRegex(delivery.DeliveryError, "independent expectation"):
+                    delivery.verify_receipt(forged)
+
+    def test_approval_warns_when_an_earlier_candidate_already_rules_out_confirmation(self):
+        scenario = self.write_scenario(self.fitted)
+        factory = self.factory_for(RESPONSE_ONLY_ORDERS, scenario)
+        run_id = self.run_through(factory, "spec")
+        code, output, _error = self.approve(factory, run_id)
+        self.assertEqual((code, json.loads(output)["cannot_be_confirmed"]), (0, None))
+        self.assertNotIn("WARNING", self.shown[-1][1])
+
+        self.forget_edit_digest(*self.blocked_implementation())
+        run_id = self.run_through(factory, "spec")
+        code, output, _error = self.approve(factory, run_id)
+        self.assertEqual(
+            (code, json.loads(output)["cannot_be_confirmed"]), (0, "earlier_candidate_not_comparable")
+        )
+        self.assertIn("WARNING: this run cannot be confirmed", self.shown[-1][1])
+        self.assertIn(_BASIS, self.shown[-1][1])
+        self.run_through(factory, "implement", run_id)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "preview")
+        self.assertEqual(
+            self.shown_status(factory, run_id)["checks"][0]["reason"], "earlier_candidate_not_comparable"
+        )
+
     def test_receipt_uses_the_verification_evidence(self):
         factory, run_id = self.approved_run()
         self.run_through(factory, "verify", run_id)

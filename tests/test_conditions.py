@@ -418,6 +418,7 @@ class ConditionContractTests(unittest.TestCase):
             [],
             [REJECT, REJECT],
             [{**REJECT, "id": "Bad ID"}],
+            *([{**REJECT, "id": name}] for name in ("duration_seconds", "timestamp", "runtime", "agent")),
             [{key: value for key, value in REJECT.items() if key != "observe"}],
             [{**REJECT, "extra": "x"}],
             [{**REJECT, "then": "line\nbreak"}],

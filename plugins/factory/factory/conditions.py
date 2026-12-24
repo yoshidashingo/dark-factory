@@ -59,6 +59,8 @@ def _digest(value: Any) -> str:
 
 def normalize(value: Any, label: str, text: Callable[..., str]) -> list[dict[str, str]]:
     """Validate the conditions of one public acceptance contract."""
+    from .state import _VOLATILE_ARTIFACT_KEYS  # Imported late: state modules load this one.
+
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_CONDITIONS_PER_CHECK:
         raise ConditionError(f"{label} must contain 1 to {MAX_CONDITIONS_PER_CHECK} conditions")
     result: list[dict[str, str]] = []
@@ -68,6 +70,9 @@ def normalize(value: Any, label: str, text: Callable[..., str]) -> list[dict[str
         identifier = text(item["id"], f"{label}[{index}].id", max_length=64)
         if not _ID_RE.fullmatch(identifier) or any(row["id"] == identifier for row in result):
             raise ConditionError(f"{label}[{index}].id must be a unique stable condition ID")
+        if identifier in _VOLATILE_ARTIFACT_KEYS:
+            # Observations are saved by condition ID; the stable digest would skip this one.
+            raise ConditionError(f"{label}[{index}].id is reserved")
         result.append(
             {
                 "id": identifier,

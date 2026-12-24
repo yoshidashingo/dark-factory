@@ -23,7 +23,7 @@
 }
 ```
 
-条件の文章は公開契約です。モデルへの入力とレポートに入るので、非公開の入力値やコマンドを書かないでください。条件は一つの検査に16件、recipe全体で40件までです。
+条件の文章は公開契約です。モデルへの入力とレポートに入るので、非公開の入力値やコマンドを書かないでください。条件は一つの検査に16件、recipe全体で40件までです。`duration_seconds`、`timestamp`、`runtime` など、Factoryが実行ごとに変わる値の名前に使う語は、条件IDにできません。
 
 `spec` では、各受け入れ基準がどの条件に対応するかを仕様に書き、独立レビューで確認します。検査は、観測した条件だけを標準出力に一行ずつ報告します。
 
@@ -53,7 +53,7 @@ Factoryが読むのは、宣言済みの条件IDと `match` / `mismatch` だけ�
 | `output_unusable` | 出力が長すぎるか読み取れない、または形式の違う報告行がある |
 | `condition_version_mismatch` / `run_mismatch` / `candidate_version_mismatch` / `recipe_version_mismatch` | 条件、run、候補、recipeの版が合わない |
 
-この表示は合否を変えません。検査が合格していても `mismatch` や `unverified` は表示され、検査の失敗と独立レビューのBLOCKは従来どおり効きます。`mismatch` で止めたい場合は、検査を0以外の終了コードで終わらせてください。
+この表示は合否を変えません。検査が合格していても `mismatch` や `unverified` は表示され、検査の失敗と独立レビューのBLOCKは従来どおり効きます。`mismatch` で止めたい場合は、検査を0以外の終了コードで終わらせてください。BLOCKになった `preview` や `verify` は、結果が変わらなければ同じrunで再審査できません。検査の所要時間だけの違いは、変更とみなしません。同じ候補をもう一度審査する場合は、新しいrunを作ってください。
 
 条件を宣言していないrunのレポートには、この節を追加しません。状態は `factory status` で確認できます。
 
@@ -110,9 +110,12 @@ Factoryが期待値と比べ、`match`、`mismatch`、`unavailable` だけを保
 
 同じ候補が、承認より前に別のrunで実装されていた場合も `confirmed` にしません（`candidate_predates_expectation`）。編集内容が同じか、`preview` を通った結果のtreeまたはsnapshotが同じなら、元のコミット、要約、レビュー結果が違っても同じ候補とみなします。以前のrunが同じ期待値を実装前に承認していた場合は除きます。
 
-以前の版は、`implement` を通らなかった候補の編集内容のdigestを保存していません。同じIssueにそのような候補が残っていると比較できないので、`confirmed` にしません（`earlier_candidate_not_comparable`）。新しいrunを作っても解消しません。
+以前の版は、`implement` を通らなかった候補の編集内容のdigestを保存していません。同じIssueにそのような候補が残っていると比較できないので、`confirmed` にしません（`earlier_candidate_not_comparable`）。`factory expectations approve` は、承認の前にこのことを端末に表示し、出力の `cannot_be_confirmed` にも理由を示します。同じIssueで新しいrunを作っても解消しません。進めるには、次のどちらかを選びます。
 
-`preview`、`verify`、`serve`、レシートの作成は、すべての対象検査が `confirmed` でなければ通りません。結果は `factory status` の `independent_expectations` で確認できます。`insufficient` は根拠不足、`mismatch` は不一致で、`response` と `independent` のどちらが合わなかったかも分かります。レシートには検査ID、要件ID、digest、状態だけを載せ、レポートには件数だけを載せます（対象の検査がないrunのレポートには、この節を追加しません）。期待値、根拠、観測方法、観測した値は、モデル、レポート、レシート、エラーに出しません。
+- 新しいIssueを作り、そのIssueで新しいrunを始める。
+- シナリオから `independent_expectation` を外し、新しいrunを始める。検査は従来どおり動き、独立確認は `unverified` と表示されます。
+
+`preview`、`verify`、`serve`、レシートの作成は、すべての対象検査が `confirmed` でなければ通りません。結果は `factory status` の `independent_expectations` で確認できます。`insufficient` は根拠不足、`mismatch` は不一致で、`response` と `independent` のどちらが合わなかったかも分かります。レシートには検査ID、要件ID、digest、状態と、`confirmed` の前提を示す `confirmed_assumes` だけを載せ（`factory delivery verify` も表示します）、レポートには件数だけを載せます（対象の検査がないrunのレポートには、この節を追加しません）。期待値、根拠、観測方法、観測した値は、モデル、レポート、レシート、エラーに出しません。
 
 ### 限界
 
