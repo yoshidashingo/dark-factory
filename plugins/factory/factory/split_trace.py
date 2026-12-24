@@ -134,12 +134,18 @@ class _Decisions:
             for line in text.splitlines())
 
 
-def _definitions(recipe: Any) -> dict[str, str]:
-    """Digest what each check runs, so that a renamed copy is still the same check."""
+def _definitions(recipe: Any) -> dict[str, tuple[str, str]]:
+    """Digest each check twice: as evidence, and as a bare command.
+
+    A result replaces another only when everything that can change it is equal,
+    so the first digest leaves out names and reporting fields alone. A copied
+    check is found by its command, whatever its category, time limit, metadata
+    or preview settings are.
+    """
     recipe = preview.normalize_recipe(recipe)
     server = {k: recipe[k] for k in ("image", "argv", "port", "health_path")}
-    return {c["id"]: _DIGEST([server, {k: v for k, v in c.items()
-                                      if k not in {"id", "description", "baseline_mode", "regression_paths"}}])
+    reporting = {"id", "description", "category", "diagnostic_ids", "baseline_mode", "regression_paths"}
+    return {c["id"]: (_DIGEST([server, {k: v for k, v in c.items() if k not in reporting}]), _DIGEST(c["argv"]))
             for c in recipe["checks"]}
 
 
@@ -570,7 +576,7 @@ def _approved(decisions: _Decisions, ident: Any, words: tuple[str, ...], names: 
 
 
 def _joint(value: dict, covering: set[str], entries: dict[str, dict], verifications: list[dict],
-           definition: str | None) -> dict:
+           definition: tuple[str, str] | None) -> dict:
     """Judge one declared joint check by the results that belong to the children it joins."""
     repositories = {entries[i]["repository"] for i in covering if i in entries}
     found, reason = [], "no_result_for_integration"
@@ -634,7 +640,7 @@ def run(repo: sources.Repository, payload: Any) -> dict:
             known_here = child["definitions"] or recipes.get(child["recipe_sha256"], {})
             for check in child["check_ids"]:
                 other = known_here.get(check)
-                if (other == definition) if other and definition else (check == value["id"]):
+                if (other[1] == definition[1]) if other and definition else (check == value["id"]):
                     owners.add(child["child"])
         joint.append(dict(_joint(value, covering, entries, verifications, definition), belongs_to=sorted(owners)))
     alone: dict[str, dict] = {}

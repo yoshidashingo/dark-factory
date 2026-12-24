@@ -765,6 +765,41 @@ class SplitTraceTests(unittest.TestCase):
         other, _ = self.execute(92, "notice.html", "sent thrice\n", needs, own, copied, revision=head)
         ask(head, same, other, [other])
 
+    def test_other_metadata_or_time_limit_does_not_hide_a_copied_check(self):
+        self.split = {"request": "- 取り消しを通知する", "issues": [{"id": "notice", "covers": [self.c]}]}
+        self.extra = {}
+        target = self.merge(*self.children("notice").values())
+        plain = check("copy", "notice.html", "sent", compare=True)
+        copies = [check("copy-red", "notice.html", "sent", category="red_team", compare=True),
+                  check("copy-static", "notice.html", "sent", category="static", compare=True),
+                  dict(plain, id="copy-time", timeout_seconds=7),
+                  dict(plain, id="copy-diagnostic", diagnostic_ids=["format_mismatch"]),
+                  dict(plain, id="copy-contract", acceptance_contract={
+                      "path": "notice.html", "expected_format": "text", "properties": ["sent-shown"]})]
+        real = check("flow", "ship.html", "base", category="red_team", compare=True)
+        verified = self.verify_at(target, *copies, real, only={"notice-sent"})
+        digest = self.factory.store.get_artifact(verified, "preview")["recipe_digest"]
+        for item in [*copies, real]:
+            with self.subTest(check=item["id"]):
+                result = self.query(target, [verified], joint_checks=[
+                    {"id": item["id"], "recipe_sha256": digest, "requirements": [self.c]}])
+                joint, = result["joint_checks"]
+                self.assertEqual((joint["integration"], joint["belongs_to"], result["status"]),
+                                 ("passed", [], "complete") if item is real else ("passed", ["notice"], "incomplete"))
+        # A copy that starts the preview in another way is still the same command.
+        with patch.object(self, "recipe", lambda *checks: dict(type(self).recipe(*checks), health_path="/other")):
+            moved = self.verify_at(target, plain, number=91, only={"notice-sent"})
+        digest = self.factory.store.get_artifact(moved, "preview")["recipe_digest"]
+        result = self.query(target, [verified, moved], joint_checks=[
+            {"id": "copy", "recipe_sha256": digest, "requirements": [self.c]}])
+        self.assertEqual((result["joint_checks"][0]["belongs_to"], result["status"]), (["notice"], "incomplete"))
+        # The category only labels a result, so it does not make the child's own check another one.
+        labelled = self.verify_at(target, check("notice-sent", "notice.html", "sent", category="red_team", compare=True),
+                                  number=92, only=set())
+        self.assertEqual(self.query(target, [labelled])["status"], "complete")
+        # A result with another time limit or start command does not stand in for the child's own check.
+        self.assertEqual(self.states(self.query(target, [moved])), ["reverification_pending"])
+
     def test_a_child_outside_every_requirement_still_blocks_completion(self):
         self.only_notice()
         target = self.git("rev-parse", "HEAD")
