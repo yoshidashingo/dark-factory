@@ -26,6 +26,8 @@ _LIMITS = [
     "Python definitions and one step of static references are analysed.",
     "A confirmed definition contains approved evidence. Nobody has approved that it enforces the rule.",
     "Attribute calls, dynamic calls and other languages are not resolved.",
+    "Callers that reach a definition through a wrapper function, a container, a class attribute, a local name "
+    "or a module passed as a value are neither followed nor listed, even when scope_complete is true.",
 ]
 
 
@@ -73,12 +75,6 @@ class _Source:
         self.text = {f["path"]: f["excerpt"] for f in analysis["files"]}
         self.gaps = {item["path"]: item["reason"] for item in index["omissions"]["details"]}
         self.references = index["references"]
-        # The index does not keep what an import statement renames.
-        self.imports = [
-            {"path": path, "line": node.lineno, "name": alias.name, "local": alias.asname or alias.name}
-            for path in sorted(self.text) if path.endswith((".py", ".pyi")) and path not in self.gaps
-            for node in sources.parse_python_ast(self.text[path], path)[1] or []
-            if isinstance(node, ast.ImportFrom) for alias in node.names]
         self.definitions: dict[str, list[dict]] = {}
         for item in index["definitions"]:
             if item["kind"] in {"class", "function", "variable"}:
@@ -99,7 +95,29 @@ class _Source:
             "python_omitted_paths": sorted(self.gaps)[:MAX_UNRESOLVED],
             "other_languages": dict(sorted(others.items())), "dynamic_calls": dynamic,
         }
-        self.resolved = {(r["path"], r["name"]) for r in self.references if r["target_symbol"] in self.by_id}
+        # The index does not keep what an import or an assignment renames.
+        self.renames: list[dict] = []
+        renamed = set()
+        for path in sorted(self.text):
+            if not path.endswith((".py", ".pyi")) or path in self.gaps:
+                continue
+            top = {(d["line"], d["name"]): d["id"] for d in self.definitions.get(path, [])
+                   if d["kind"] == "variable" and not d["scope"]}
+            for node in sources.parse_python_ast(self.text[path], path)[1] or []:
+                if isinstance(node, ast.ImportFrom):
+                    self.renames += [{"path": path, "line": node.lineno, "name": a.name, "import": True,
+                                      "local": a.asname or a.name} for a in node.names]
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    name = getattr(node.value, "id", getattr(node.value, "attr", None))
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        ident = top.get((target.lineno, getattr(target, "id", None)))
+                        if name and ident:
+                            self.renames.append({"path": path, "line": node.lineno, "name": name,
+                                                 "import": False, "local": target.id})
+                            renamed.add(ident)
+        # A reference is settled only when it does not end at another name for something else.
+        self.settled = self.by_id.keys() - renamed
+        self.resolved = {(r["path"], r["name"]) for r in self.references if r["target_symbol"] in self.settled}
         self._old: dict[tuple[str, str], list[dict]] = {}
 
     def path_state(self, path: str) -> str:
@@ -112,11 +130,11 @@ class _Source:
         return self.gaps.get(path, "analyzed")
 
     def names_of(self, name: str) -> set[str]:
-        """Return the name and every other name that imports give it, over several modules."""
+        """Return the name and every other name that imports and module-level assignments give it, over several modules."""
         names, before = {name}, 0
         while len(names) != before:
             before = len(names)
-            names |= {i["local"] for i in self.imports if i["name"] in names}
+            names |= {i["local"] for i in self.renames if i["name"] in names}
         return names
 
     def old_symbol(self, evidence: dict) -> str | None:
@@ -241,14 +259,16 @@ class _Tracer:
                 if item["target_symbol"] == link["symbol_id"]:
                     self._add(node, "referenced_by", "inferred", "python-static-reference",
                               location=where, symbol=item["scope"] or None, via=link["id"])
-                elif item["name"] in names and item["target_symbol"] not in source.by_id:
-                    # Unresolved, or resolved only to a name that another module imports again.
+                elif item["name"] in names and item["target_symbol"] not in source.settled:
+                    # Unresolved, or resolved only to an import or an assigned name.
                     self._unknown("unresolved_reference", path=item["path"], line=item["line"], symbol=name)
-            for item in source.imports:
+            direct = {(r["path"], r["name"]) for r in source.references if r["target_symbol"] == link["symbol_id"]}
+            for item in source.renames:
                 # An import that this file does not use may pass the name on to others.
-                if item["name"] in names and (item["path"], item["local"]) not in source.resolved:
+                if item["import"] and item["name"] in names and (
+                        item["path"], item["local"]) not in source.resolved | direct:
                     self._unknown("import_not_followed", path=item["path"], line=item["line"], symbol=name)
-            attribute = re.compile(r"\.(?:" + "|".join(map(re.escape, sorted(names))) + r")\b")
+            attribute = re.compile(r"\.\s*(?:" + "|".join(map(re.escape, sorted(names))) + r")\b")
             for path in sorted(source.definitions.keys() | {r["path"] for r in source.references}):
                 for number, line in enumerate(source.text[path].splitlines(), 1):
                     if attribute.search(line):

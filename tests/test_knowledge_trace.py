@@ -248,6 +248,36 @@ class KnowledgeTraceTests(TraceFixture):
         for path in ("shop.py", "front.py", "api.py", "view.py"):
             self.assertEqual((path, self.trace(paths=[path])["status"]), (path, "unknown"))
 
+    def test_an_assigned_name_is_reported_and_a_wrapper_is_a_stated_limit(self):
+        use = "from shop import settle\n\n\ndef f(order):\n    return settle(order)\n"
+        for source in ("from orders import confirm\nsettle = confirm\n", "import orders\nsettle = orders.confirm\n",
+                       "from orders import confirm\nsettle: object = confirm\n"):
+            with self.subTest(source=source):
+                self.commit({"orders.py": ORDERS, "shop.py": source, "api.py": use})
+                if not (self.root / domain_knowledge.PATH).exists():
+                    self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+                self.assertEqual(self.trace(paths=["api.py"])["status"], "unknown")
+                gaps = {(u["reason"], u.get("path")) for u in self.trace(id="rule")["unresolved"]}
+                self.assertIn(("unresolved_reference", "api.py"), gaps)
+                self.assertNotIn(("import_not_followed", "shop.py"), gaps)
+        self.commit({"api.py": "import orders\n\n\ndef f(order):\n    return orders. confirm(order)\n"})
+        self.assertEqual(self.trace(paths=["api.py"])["status"], "unknown")
+        # Assignments that rename something else leave no gap.
+        self.commit({"shop.py": "LIMIT = 3\nsettle = LIMIT\n", "api.py": use})
+        self.assertEqual(self.trace(paths=["api.py"])["status"], "none_in_analyzed_scope")
+        self.commit({"shop.py": "from orders import confirm\n\n\ndef settle(order):\n    return confirm(order)\n"})
+        result = self.trace(paths=["api.py"])
+        self.assertEqual(result["status"], "none_in_analyzed_scope")
+        self.assertTrue(any("wrapper" in limit for limit in result["limits"]))
+
+    def test_an_assigned_name_with_its_own_evidence_is_linked(self):
+        self.commit({"orders.py": "BASE = 3\nLIMIT = BASE\n",
+                     "api.py": "from orders import LIMIT\n\n\ndef f():\n    return LIMIT\n"})
+        self.approve([self.entry("rule", "上限", "受注", self.lines("orders.py", 2, 2), "rule")])
+        result = self.trace(id="rule")
+        self.assertEqual({r["symbol"] for r in self.pick(result, relation="referenced_by")}, {"f"})
+        self.assertEqual((result["unresolved"], result["scope_complete"]), ([], True))
+
     def test_an_import_of_another_definition_with_the_same_name_is_not_a_gap(self):
         self.commit({"orders.py": ORDERS, "billing.py": BILLING, "api.py": API.replace("orders", "billing")})
         self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
