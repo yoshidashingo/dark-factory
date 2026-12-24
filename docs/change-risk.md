@@ -102,8 +102,11 @@ rollback承認は、運用者が明示的に許可した後にだけ実行して
 
 ```sh
 cat /private/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
-  --repo /path/to/application --run RUN_ID --stage implement --rollback-plan -
+  --repo /path/to/application --run RUN_ID --stage implement \
+  --recipe /absolute/path/recipe.json --rollback-plan -
 ```
+
+`--recipe`には、specの承認時と同じrecipeを指定します。省略すると、recipeに結び付いたrunの承認は失敗します。
 
 rollback planには、戻す対象と操作、復旧後に確かめるhealth/acceptance条件、失敗時の連絡と停止手順を書きます。
 CLIは空欄や短すぎる文、復旧と確認の手順が分かれていない文を拒否しますが、計画の実効性までは判定しません。
