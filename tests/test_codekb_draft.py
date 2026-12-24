@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import unittest
@@ -783,9 +784,14 @@ class ResumeTests(DraftCase):
                 self.assertIn(f"stopped; {call - 1} finished answers are kept", self.lines[-1])
                 with patch.object(codekb, "_now", return_value="2026-02-02T00:00:00Z"):
                     result = self.run_draft(fake)
-                self.assertEqual(fake.calls, whole.calls)  # nothing was asked twice
+                # Nothing was asked twice, and saved answers are passed on in the same form.
+                self.assertEqual(json.dumps(fake.calls), json.dumps(whole.calls))
                 self.assertEqual(sum("started" in line for line in self.lines), total - call + 1)
-                self.assertIn(f"{call - 1} answers of an earlier run reused", self.lines)
+                self.assertEqual([line for line in self.lines if "of an earlier run" in line],
+                                 [f"{call - 1} answers of an earlier run reused"])
+                counts = {"answers": total, "reused_answers": call - 1, "earlier_runs": 1}
+                for reading in (result["reading"], codekb_draft.show(self.repo, result["draft"])["reading"]):
+                    self.assertEqual({key: reading[key] for key in counts}, counts)
                 self.assertEqual(codekb_draft.show(self.repo, result["draft"])["documents"], documents)
                 self.assertEqual(result["review"], expected["review"])
                 self.assertEqual(self.saved(), [])
@@ -793,8 +799,10 @@ class ResumeTests(DraftCase):
         # What was saved after a resume passes the same human confirmation.
         self.refused("approval_mismatch", lambda: self.save(result, self.fail, approval="0" * 64))
         asked = []
-        self.save(result, lambda action, details: asked.append(action))
+        self.save(result, lambda action, details: asked.append(details))
         self.assertGreaterEqual(len(asked), 9)
+        self.assertTrue(all(f"\nmodel answers: {total}, {total - 1} reused from 1 earlier runs\n" in details
+                            for details in asked))
 
     def test_a_restart_does_not_add_attempts(self):
         def block(answer, data, attempt):
@@ -816,6 +824,7 @@ class ResumeTests(DraftCase):
             runs += 1
             self.assertLess(runs, 60)
         self.assertEqual(runs, len(fake.calls))
+        self.assertEqual((result["reading"]["reused_answers"], result["reading"]["earlier_runs"]), (runs - 1, runs - 1))
         self.assertEqual((result["status"], result["review"]["attempt"], fake.attempt), ("blocked", 3, 3))
         self.assertEqual(len(fake.calls), 4 * result["reading"]["batches"] + 3)
         self.assertEqual(self.saved(), [])
@@ -940,6 +949,8 @@ class ResumeTests(DraftCase):
                 calls = len(fake.calls)
                 self.assertNotIn("private\"", str(self.refused(reason, self.run_draft, fake)))
                 self.assertEqual(len(fake.calls), calls)
+                self.assertIn("--restart", self.lines[-1])
+                self.assertNotIn("same command", self.lines[-1])
                 for folder in self.answers.iterdir():
                     folder.chmod(0o700)
                 self.run_draft(FakeAgents(self.candidate()), restart=True)
@@ -983,29 +994,166 @@ class ResumeTests(DraftCase):
         fake.review = lambda answer, data, attempt: answer
         self.assertEqual(self.run_draft(fake)["status"], "ready_for_approval")
 
-    def test_answers_with_credentials_or_over_the_limit_are_not_kept(self):
-        secret = "password = 'hunter2-hunter2-hunter2'"
-        fake = FakeAgents(self.candidate())
-        original = fake.respond
+    def unkept(self, cause, *, extra=lambda: None):
+        """Return an agent whose first review blocks, and the patch that keeps this answer from being saved."""
+        batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
+        place = batches + 2
 
-        def respond(stage, role, instructions, data, schema):
-            answer, session = original(stage, role, instructions, data, schema)
-            if len(fake.calls) == 2:
-                answer["findings"].append({**json.loads(json.dumps(answer["findings"] or [{
-                    "topic": "business-overview.md/domain", "name": None, "classification": "fact",
-                    "evidence": store_tests.cite("README.md", 1, "x")[0]}]))[0], "text": secret})
-            if len(fake.calls) == 4:
+        def review(answer, data, attempt):
+            if len(fake.calls) == place:
+                answer["claims"][0].update(verdict="unsupported", reason=(
+                    "password = 'hunter2-hunter2-hunter2'" if cause == "secret" else "x" * 400))
+                extra()
+            return answer
+
+        fake = FakeAgents(self.candidate(), review=review)
+        write = codekb_draft._write_record
+
+        def failing(repo, kind, name, value):
+            if cause == "disk" and name == f"{place:02d}":
+                raise OSError("disk full")
+            write(repo, kind, name, value)
+
+        fits = codekb_draft._Answers.keep
+
+        def keep(answers, number, *args):
+            with patch.object(codekb_draft, "MAX_ANSWER_BYTES", 10 if cause == "size" and number == place else 1 << 22):
+                return fits(answers, number, *args)
+
+        limits = contextlib.ExitStack()
+        limits.enter_context(patch.object(codekb_draft, "_write_record", failing))
+        limits.enter_context(patch.object(codekb_draft._Answers, "keep", keep))
+        return fake, place, limits
+
+    def test_an_answer_that_cannot_be_kept_ends_the_whole_draft(self):
+        for cause in ("secret", "size", "disk"):
+            for when in ("next call", "in the answer"):
+                with self.subTest(cause=cause, when=when):
+                    stop = [False]
+
+                    def interrupt():
+                        if when == "in the answer":
+                            stop[0] = True
+
+                    fake, place, limits = self.unkept(cause, extra=interrupt)
+                    real = codekb_draft._defer_interrupts
+
+                    @contextlib.contextmanager
+                    def defer():
+                        with real():
+                            if stop[0]:  # after the answer, before anything is deleted
+                                stop[0] = False
+                                os.kill(os.getpid(), signal.SIGINT)
+                            yield
+
+                    with limits, patch.object(codekb_draft, "_defer_interrupts", defer):
+                        self.assertIsInstance(self.stop_at(fake, place + 1), KeyboardInterrupt)
+                    self.assertEqual(self.saved(), [])
+                    shown = [line for line in self.lines if f"model call {place} answered" in line]
+                    self.assertEqual(len(shown), 1 if when == "next call" else 0)
+                    self.assertIn("begins a new draft", self.lines[-1])
+                    self.assertNotIn("hunter2", "".join(self.lines))
+                    again = FakeAgents(self.candidate())
+                    result = self.run_draft(again)
+                    # A new survey and a new candidate, not only another review.
+                    self.assertEqual((result["reading"]["reused_answers"], len(again.calls)),
+                                     (0, 2 * result["reading"]["batches"] + 1))
+
+    def test_a_draft_stops_when_it_cannot_delete_the_answers(self):
+        fake, place, limits = self.unkept("secret")
+        unlink = os.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == "start.json":
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+
+        with limits, patch.object(codekb_draft.os, "unlink", refuse):
+            self.refused("saved_answers_not_deleted", self.run_draft, fake)
+        self.assertEqual(len(fake.calls), place)
+        # The person learns nothing about the answer that a repeat would replace.
+        self.assertFalse([line for line in self.lines if "answered" in line and f"call {place} " in line])
+        self.assertFalse([line for line in self.lines if "open problems" in line or "not kept" in line])
+        self.assertIn("--restart", self.lines[-1])
+
+        self.refused("saved_answer_changed", self.run_draft, fake)  # a repeat does not use them either
+        self.assertEqual(len(fake.calls), place)
+
+        # Other files that stay behind do not count without start.json.
+        fake, place, limits = self.unkept("secret")
+
+        def only_start(path, *args, **kwargs):
+            if path != "start.json":
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+
+        self.run_draft(FakeAgents(self.candidate()), restart=True)
+        with limits, patch.object(codekb_draft.os, "unlink", only_start):
+            self.stop_at(fake, place + 1)
+        self.assertIn("01.json", self.saved())
+        self.assertNotIn("start.json", self.saved())
+        self.assertEqual(self.run_draft(FakeAgents(self.candidate()))["reading"]["reused_answers"], 0)
+
+    def test_an_interrupted_restart_leaves_no_usable_answer(self):
+        self.stop_at(FakeAgents(self.candidate()), 5)
+        unlink, done = os.unlink, []
+
+        def once(path, *args, **kwargs):
+            if done:
                 raise KeyboardInterrupt
-            return answer, session
+            done.append(path)
+            return unlink(path, *args, **kwargs)
 
-        with patch.object(fake, "respond", respond), self.assertRaises(KeyboardInterrupt):
+        with patch.object(codekb_draft.os, "unlink", once), self.assertRaises(KeyboardInterrupt):
+            self.run_draft(FakeAgents(self.candidate()), restart=True)
+        self.assertEqual(done, ["start.json"])
+        self.assertEqual(self.run_draft(FakeAgents(self.candidate()))["reading"]["reused_answers"], 0)
+
+    def test_an_answer_is_saved_although_a_signal_arrives(self):
+        write = codekb_draft._write_record
+
+        def signalled(repo, kind, name, value):
+            if name == "03":
+                os.kill(os.getpid(), signal.SIGINT)
+            write(repo, kind, name, value)
+
+        fake = FakeAgents(self.candidate())
+        with patch.object(codekb_draft, "_write_record", signalled), self.assertRaises(KeyboardInterrupt):
             self.run_draft(fake)
-        self.assertEqual(self.saved(), ["01.json", "start.json"])
-        self.assertTrue(any(line.endswith("answer 2 is not kept for a later run") for line in self.lines))
-        for limit in ("MAX_ANSWER_BYTES", "MAX_ANSWERS_BYTES"):
-            with patch.object(codekb_draft, limit, 10):
-                self.stop_at(FakeAgents(self.candidate()), 4, restart=True)
-            self.assertEqual(self.saved(), ["start.json"])
+        self.assertEqual(self.saved(), ["01.json", "02.json", "03.json", "start.json"])
+        self.assertIn("3 finished answers are kept", self.lines[-1])
+
+    def test_a_reused_answer_is_checked_again(self):
+        batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
+        for change in (lambda record: record["response"]["claims"].pop(),
+                       lambda record: record.update(run="private"),
+                       lambda record: record.update(session=codekb_draft.hashlib.sha256(b"session-1").hexdigest())):
+            fake = FakeAgents(self.candidate())
+            self.stop_at(fake, batches + 3, restart=True)
+            self.reseal(f"{batches + 2:02d}", change)
+            calls = len(fake.calls)
+            with self.subTest():
+                self.refused("saved_answer_changed", self.run_draft, fake)
+                self.assertEqual(len(fake.calls), calls)
+                self.assertIn("--restart", self.lines[-1])
+                self.assertNotIn("same command", self.lines[-1])
+
+    def test_the_locked_folder_is_still_the_one_in_use(self):
+        import fcntl
+        self.stop_at(FakeAgents(self.candidate()), 3)
+        flock = fcntl.flock
+
+        def replaced(handle, operation):
+            flock(handle, operation)
+            folder = next(self.answers.iterdir())
+            folder.rename(self.root.parent / f"{self.root.name}-moved")
+            folder.mkdir(0o700)
+
+        self.addCleanup(shutil.rmtree, self.root.parent / f"{self.root.name}-moved", True)
+        with patch.object(fcntl, "flock", replaced):
+            with self.assertRaises(codekb.CodeKBError) as caught:
+                codekb_draft._Answers(self.repo, next(self.answers.iterdir()).name, False)
+        self.assertEqual(caught.exception.reason_code, "draft_already_running")
 
     def test_the_number_of_unfinished_drafts_is_bounded(self):
         for number in range(codekb_draft.MAX_UNFINISHED_DRAFTS + 2):
