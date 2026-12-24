@@ -15,7 +15,7 @@ from pathlib import Path
 import time
 import uuid
 
-from . import issue_intake as intake
+from . import interventions, issue_intake as intake
 from .state import STAGES, StateError, Store
 
 
@@ -554,10 +554,14 @@ def abandon(repo, queue_id, confirm):
             raise intake.IssueIntakeError("queue entry is not a stopped run")
         return row
 
+    last_state = None
+
     def stages(run_id):
         """Describe the saved run. A stage with a live lease is executing now."""
+        nonlocal last_state
         try:
-            saved = Store(repo.state_dir).load(run_id)["stages"]
+            last_state = Store(repo.state_dir).load(run_id)
+            saved = last_state["stages"]
         except (ValueError, OSError, RuntimeError, sqlite3.Error):
             return "saved state could not be read"
         for name, record in saved.items():
@@ -591,6 +595,9 @@ def abandon(repo, queue_id, confirm):
                 raise
     except StateError as exc:
         raise intake.IssueIntakeError("a stage of this run is starting; stop it first") from exc
+    if last_state is not None:
+        # Without a record, the abandoned entry stays visible as unmeasured.
+        interventions.note(Store(repo.state_dir), last_state, "queue_abandon", {"queue_id": queue_id})
     return list_items(repo)
 
 
