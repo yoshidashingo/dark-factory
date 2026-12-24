@@ -375,7 +375,7 @@ def _local_failures(repo: sources.Repository, store: Store, target: str, given: 
         if name in given:
             continue
         result = _verification(repo, store, target, {"children": [], "run_id": name})
-        unreadable += result["status"] == "damaged"
+        unreadable += result["status"] in {"damaged", "unavailable"}
         failures = {i: False for i, passed in result["results"].items() if not passed}
         if failures:
             found.append(dict(result, results=failures, omitted=True, used=set()))
@@ -698,7 +698,8 @@ def run(repo: sources.Repository, payload: Any) -> dict:
                 and all(c["status"] == "met" for c in children.values()))
     summary = [f"{'complete' if complete else 'incomplete'} at {target}: {counts['met']} met, "
                f"{counts['excluded']} excluded, {counts['open']} open" + _tags(
-                   {label for r in requirements for label in r.get("evidence_labels", [])})]
+                   {label for r in requirements for label in r.get("evidence_labels", [])})
+               + (f" [{len(local)} unlisted local failure{'s' if len(local) > 1 else ''}]" if local else "")]
     for row in requirements:
         parts = ", ".join(f"{i}={s}" for i, s in row.get("children", {}).items())
         summary.append(f"{row['id']}: {row['status']}" + (f" ({parts})" if parts else "")
@@ -707,7 +708,7 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         for c in row.get("joint_checks", []):
             summary.append(f"{row['id']}: joint check {c['id']} " + (
                 f"is refused ({c['refused']}). It is an own check of {', '.join(c['belongs_to'])}." if c["refused"]
-                else f"is accepted ({c['integration']}). This tool cannot judge what it covers."))
+                else f"is {'declared' if c['integration'] == 'pending' else 'accepted'} ({c['integration']}). This tool cannot judge what it covers."))
         missing = (row.get("not_covered_by_checks") or {}).get("reason")
         if missing in {"decision_missing", "decision_does_not_name_children", "reason_missing"}:
             summary.append(f"{row['id']}: the statement that no joint check is needed is refused ({missing}).")
@@ -721,6 +722,10 @@ def run(repo: sources.Repository, payload: Any) -> dict:
     summary += [f"Check {f['check_id']} failed at this commit in local run {f['run_id']}, which the query does not "
                 "name." + ("" if f["same_check"] else " No listed requirement uses it, so it is only shown.")
                 for f in local[:MAX_LOCAL_FAILURES]]
+    if len(local) > MAX_LOCAL_FAILURES:
+        summary.append(f"{len(local) - MAX_LOCAL_FAILURES} more local failures are not shown.")
+    if unreadable:
+        summary.append(f"{unreadable} local runs could not be read. They may hold failures.")
     return {
         "status": "complete" if complete else "incomplete", "integration_commit": target,
         # Assets and decisions come from this commit, private runs from local state.

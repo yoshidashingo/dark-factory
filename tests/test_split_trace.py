@@ -258,6 +258,7 @@ class SplitTraceTests(unittest.TestCase):
         self.assertEqual(second["status"], "incomplete")
         renamed = self.query(broken, [joint], joint_checks=[dict(declared[0], recipe_sha256="0" * 64)])
         self.assertEqual(renamed["joint_checks"][0]["integration"], "pending")
+        self.assertIn("joint check flow is declared (pending)", " ".join(renamed["summary"]))
         # The query may leave out the run that failed. The local store still knows it.
         passing = self.verify_at(broken, number=91)
         hidden = self.query(broken, [passing], joint_checks=declared)
@@ -279,7 +280,7 @@ class SplitTraceTests(unittest.TestCase):
         third = self.query(fixed, [again], joint_checks=declared)
         self.assertEqual(self.states(third), ["met", "met", "met", "excluded"])
         self.assertEqual((third["status"], third["counts"]), ("complete", {"met": 3, "excluded": 1, "open": 0}))
-        self.assertIn("3 met, 1 excluded, 0 open", third["summary"][0])
+        self.assertTrue(third["summary"][0].endswith("3 met, 1 excluded, 0 open"))
         self.assertIn(f"{self.b}: joint check flow is accepted (passed). This tool cannot judge what it covers.",
                       third["summary"])
         self.assertIn("cannot judge what a check covers", third["limits"][0])
@@ -695,6 +696,19 @@ class SplitTraceTests(unittest.TestCase):
             {"run_id": other, "check_id": ident, "bound_as": "baseline", "same_check": False}
             for ident in ("api-cancel", "flow")])
         self.assertIn(other, result["summary"][-1])
+        self.assertTrue(result["summary"][0].endswith(" [2 unlisted local failures]"))
+        with patch.object(split_trace, "MAX_LOCAL_FAILURES", 1):
+            cut, _joint = ask("flow")
+        self.assertEqual((len(cut["local_failures"]), cut["omitted_local_failures"], cut["summary"][-1]),
+                         (1, 1, "1 more local failures are not shown."))
+        # A run without a database and a linked one cannot be read.
+        runs = self.factory.store.runs_dir
+        (runs / ("0" * 32)).mkdir()
+        (runs / ("1" * 32)).symlink_to(runs / good, target_is_directory=True)
+        partial, _joint = ask("flow")
+        self.assertEqual((result["unreadable_local_runs"], partial["unreadable_local_runs"]), (0, 2))
+        self.assertNotIn("could not be read", " ".join(result["summary"]))
+        self.assertIn("2 local runs could not be read", partial["summary"][-1])
         original = Store.load
 
         def failing(run_id, ident):
