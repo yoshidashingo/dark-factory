@@ -587,8 +587,8 @@ _REVIEW = (
     + _DATA_RULE + _SOURCE_RULE +
     "Answer for every entry of claims exactly once, using its id. Return supported only when the cited lines show the "
     "whole statement, including its name, version, dependencies and diagram, and the diagram says the same as the text. "
-    "cited names the lines by path, start and end. Each of them is in source_files or in cited_files, which holds lines "
-    "of other files in the same form. Return misclassified when fact and inferred are confused, and unsupported "
+    "cited names the lines by path, start and end. Each of them is in source_files or in cited_files, which holds, in "
+    "the same form, the cited lines that source_files does not show. Return misclassified when fact and inferred are confused, and unsupported "
     "otherwise. A claim with not_found is supported when nothing in source_files contradicts it. "
     "In omissions, list what a reader must know from source_files and the documents do not say; other_claims shows the "
     "statements that other reviews check. Give exact evidence for each omission. Answer every entry of prior exactly "
