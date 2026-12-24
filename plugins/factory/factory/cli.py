@@ -40,7 +40,7 @@ from . import (
 )
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
-from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
+from .preview import RecipeError, load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .runtime_profile import project_call_records
 from .sources import Repository
 from .state import (
@@ -4589,7 +4589,23 @@ def _dispatch(
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
         if args.command in {"start", "stage"}:
             diagnostic.update(_sensitive_source_files(exc))
-        if args.command == "start" and not run_initialized and not isinstance(exc, AgentRuntimeError):
+        if isinstance(exc, RecipeError):
+            # The text is fixed apart from field names, positions and limits; see RecipeError.
+            diagnostic.update(
+                {
+                    "reason_code": "recipe_invalid",
+                    "message": "The preview recipe was refused.",
+                    "recipe_error": f"{exc}.",
+                    "next_action": "Correct the recipe file or its path, then run the same command again.",
+                }
+            )
+        resuming_with_bad_recipe = isinstance(exc, RecipeError) and getattr(args, "run", None)
+        if (
+            args.command == "start"
+            and not run_initialized
+            and not isinstance(exc, AgentRuntimeError)
+            and not resuming_with_bad_recipe
+        ):
             diagnostic.update(
                 {
                     "reason_code": "run_not_created",
@@ -4597,7 +4613,11 @@ def _dispatch(
                         "Run creation stopped before a run ID was available. Correct the repository or input, "
                         "then retry factory start; no run status exists."
                     ),
-                    "next_action": "correct_repository_or_input_then_retry_start",
+                    "next_action": (
+                        "correct_recipe_then_retry_start"
+                        if isinstance(exc, RecipeError)
+                        else "correct_repository_or_input_then_retry_start"
+                    ),
                 }
             )
         if run_id is not None and not (args.command == "start" and not run_initialized):

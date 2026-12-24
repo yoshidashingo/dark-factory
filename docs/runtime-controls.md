@@ -14,6 +14,8 @@ factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
 
 The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, or the XDG configuration directory on Linux. Windows is not supported for preview and verify, because Factory cannot check there that only the operator can read the key. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
 
+When a recipe is refused on loading, the error has `recipe_error`, for example `checks[1].argv[3] must not contain control characters.` Positions start at 0. The text names only fields, positions, and limits, never a value from the recipe. `start` still reports `run_not_created` with `next_action: correct_recipe_then_retry_start`; other commands, and `start --run`, report `reason_code: recipe_invalid`.
+
 ## Files that stop source analysis
 
 `analyze` stops before any model call when a committed file looks like it holds a credential. The failure class is `sensitive_path`. The error of `start` and `stage analyze` lists the files under `sensitive_files`, each with one reason:
