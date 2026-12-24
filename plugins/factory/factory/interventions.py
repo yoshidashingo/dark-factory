@@ -455,7 +455,8 @@ def declare(store: Any, run_id: str, operation: str, confirm: Callable[[str, str
         state = store.load(run_id)
         if has_live_lease(state):
             raise InterventionError("stage_is_running")
-        if all(record["status"] == "passed" for record in state["stages"].values()):
+        if all(record["status"] == "passed" for record in state["stages"].values()) \
+                and not store.waits_for_approval(state):
             raise InterventionError("run_is_complete")
         return state
 

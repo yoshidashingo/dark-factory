@@ -2965,6 +2965,18 @@ class Store:
         return "approved"
 
     @staticmethod
+    def waits_for_approval(state: dict[str, Any]) -> bool:
+        """Tell whether the run goes on, or ends, only after a person approves something."""
+        if any(state["stages"][name]["status"] == "passed"
+               and Store.operator_approval_status(state, name) != "approved"
+               for name in state.get("approval_requirements", [])):
+            return True
+        if any(record["status"] not in {"passed", "pending"} for record in state["stages"].values()):
+            return False  # The current stage stopped or runs, so its own result comes first.
+        return (Store.risk_approval_status(state) in {"pending", "stale"}
+                or expectations.waits_for_approval(state))
+
+    @staticmethod
     def require_current_change_risk_approval(state: dict[str, Any]) -> str:
         """Fail closed for consumers that require an assessed, current implementation."""
         status = Store.risk_approval_status(state)

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import test_clarification
 import test_risk_approval
 import test_workflow
-from factory import cli, interventions, issue_intake, queue_dispatch, state as state_module
+from factory import cli, interventions, issue_intake, queue_dispatch, retrospective, state as state_module
 from factory.agents import AgentTimeoutError
 from factory.state import StateError, Store
 
@@ -445,6 +445,54 @@ class InterventionTests(unittest.TestCase):
             attempt()
         self.assertEqual(reasons, ["stage_is_running", "run_changed_during_confirmation", "run_is_complete"])
         self.assertEqual(self.show(run_id)["records"], [])
+
+    def test_finished_run_can_be_stopped_while_an_approval_is_open(self):
+        run_id = self.approved_spec(test_workflow.FixtureAgents())
+        factory = self.base.factory
+        self.assertEqual(self.cli("approval", "approve", "--run", run_id, "--stage", "spec")[0], 0)
+        for stage in ("implement", "preview", "verify", "report"):
+            factory.run_stage(run_id, stage)
+
+        def refusal(command, action):
+            code, _value, stderr = self.cli(command, action, "--run", run_id)
+            return code, json.loads(stderr)["reason_code"]
+
+        self.assertEqual(refusal("interventions", "stop"), (1, "run_is_complete"))
+        factory.require_operator_approval(run_id, "report")
+        self.assertEqual(refusal("retrospective", "create"), (1, "run_waits_for_approval"))
+        for action in ("stop", "take-over"):
+            code, value, stderr = self.cli("interventions", action, "--run", run_id)
+            self.assertEqual((code, value and value["created"]), (0, True), stderr)
+        value = self.cli("retrospective", "create", "--run", run_id)[1]
+        self.assertEqual(value["retrospective"]["end_point"]["outcome"], "stopped_by_person")
+        # The person can still change their mind and approve the result.
+        self.assertEqual(self.cli("approval", "approve", "--run", run_id, "--stage", "report")[0], 0)
+        self.assertEqual(refusal("interventions", "stop"), (1, "run_is_complete"))
+        value = self.cli("retrospective", "create", "--run", run_id)[1]
+        self.assertEqual(value["retrospective"]["end_point"]["outcome"], "completed")
+
+    def test_open_change_risk_approval_is_not_a_complete_run(self):
+        base = fixture(self, test_risk_approval.RiskApprovalTests)
+        run_id, _report = base._build_run()
+
+        def outcomes():
+            """Ask both users of the shared rule about the run, and about the same run with every stage passed."""
+            passed = base.store.load(run_id)
+            for record in passed["stages"].values():
+                record["status"] = "passed"
+            with self.assertRaises(retrospective.RetrospectiveError) as caught:
+                retrospective.build(base.store, run_id)
+            with patch.object(base.store, "load", return_value=passed), \
+                    self.assertRaises(interventions.InterventionError) as refused:
+                interventions.declare(base.store, run_id, "run_stop", refuse_with_code)
+            return caught.exception.reason_code, refused.exception.reason_code
+
+        def refuse_with_code(*_args):
+            raise interventions.InterventionError("person_was_asked")
+
+        self.assertEqual(outcomes(), ("run_waits_for_approval", "person_was_asked"))
+        base.store.approve_stage(run_id, "implement", rollback_plan=test_risk_approval.ROLLBACK_PLAN)
+        self.assertEqual(outcomes(), ("run_has_not_ended", "run_is_complete"))
 
     def test_abandoned_queue_entry_is_a_stop_and_a_lost_record_is_visible(self):
         entry = queue_dispatch.add(self.base.repo, "example/repo#1")
