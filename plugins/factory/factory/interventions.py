@@ -89,8 +89,13 @@ def current_stage(state: dict[str, Any]) -> str:
 
 def position_sha256(state: dict[str, Any]) -> str:
     """Identify how far the saved run has come. Any further progress changes it."""
-    clarification = state.get("clarification")
+    clarification, expectation = state.get("clarification"), state.get("expectation_approval")
+    # Added only when present, so that the position of every other run keeps its ID.
+    # Approving the same expectations again changes only the time, which is no progress.
+    added = {} if expectation is None else {
+        "expectation_approval": {key: value for key, value in expectation.items() if key != "approved_at_ms"}}
     return digest({
+        **added,
         "run_id": state["run_id"],
         "revision": state["revision"],
         "issue_sha256": state["issue_sha256"],

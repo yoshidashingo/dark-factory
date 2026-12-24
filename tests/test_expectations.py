@@ -274,6 +274,26 @@ class IndependentExpectationTests(ExpectationCase):
         self.assertEqual((value["categories"]["planned_approval"], value["invalid_records"]),
                          ({"count": 1, "measured": "partial"}, 1))
 
+    def test_approval_after_a_stop_moves_the_end_point(self):
+        factory, run_id = self.waiting_run()
+        self.assertEqual(self.review(factory, "interventions", "stop", run_id)[0], 0)
+        self.assertEqual(self.review(factory, "retrospective", "create", run_id)[0], 0)
+
+        def current():
+            listed = self.review(factory, "retrospective", "show", run_id)[1]["retrospectives"]
+            return [item["is_current_end_point"] for item in listed]
+
+        self.assertEqual(current(), [True])
+        self.assertEqual(self.approve(factory, run_id)[0], 0)
+        self.assertEqual(current(), [False])
+        code, value = self.review(factory, "retrospective", "create", run_id)
+        self.assertEqual((code, value["reason_code"]), (1, "run_has_not_ended"))
+        # Approving the same expectations again is no further progress.
+        state = factory.store.load(run_id)
+        position = interventions.position_sha256(state)
+        state["expectation_approval"]["approved_at_ms"] += 1
+        self.assertEqual(interventions.position_sha256(state), position)
+
     def test_approval_needs_the_terminal_confirmation_and_shows_the_full_record(self):
         factory = self.factory_for(scenario=self.write_scenario(scenario_value(expectation())))
         run_id = self.run_through(factory, "spec")

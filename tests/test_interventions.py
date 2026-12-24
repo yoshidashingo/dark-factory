@@ -563,6 +563,13 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual(found, recorded | set(not_observed))
         self.assertLessEqual(set(not_observed.values()), set(self.show(self.base.factory.new_run())["not_observed"]))
 
+    def test_position_of_a_run_without_expectations_keeps_its_id(self):
+        state = {"run_id": "1" * 32, "revision": "2" * 40, "issue_sha256": None,
+                 "stages": {"analyze": {"status": "pending", "history": []}}}
+        # Saved stops and retrospectives refer to this ID.
+        self.assertEqual(interventions.position_sha256(state),
+                         "52bfffee29726e894d378716b6032b3d0f80c282a8f661cc49f079853c35e9c6")
+
     def test_no_gate_reads_the_record(self):
         source = Path(state_module.__file__).read_text(encoding="utf-8")
         calls = {line.split("interventions.")[1].split("(")[0] for line in source.splitlines() if "interventions." in line}
