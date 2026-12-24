@@ -212,6 +212,13 @@ class InterventionTests(unittest.TestCase):
                 self.assertEqual((value["categories"]["correction"], value["unmeasured"]),
                                  ({"count": 0, "measured": "full"}, []))
 
+    def test_interrupt_while_the_retry_reason_is_written_ends_the_attempt(self):
+        with patch.object(interventions, "_save", side_effect=KeyboardInterrupt()):
+            run_id = self.blocked_then(lambda _: self.fail("the model must not be called"))
+        stage = self.store.load(run_id)["stages"]["analyze"]
+        self.assertEqual((stage["status"], stage["attempts"]), ("interrupted", 2))
+        self.assertEqual(self.show(run_id)["categories"]["correction"], {"count": None, "measured": "partial"})
+
     def test_retry_reason_that_was_not_recorded_is_a_gap(self):
         with patch.object(interventions, "_save", side_effect=sqlite3.OperationalError("disk full")):
             failed_write = self.blocked_then(Mock(side_effect=AgentTimeoutError("t")))
