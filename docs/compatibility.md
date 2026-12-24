@@ -78,4 +78,7 @@ macOSまたはWSLで確かめるときは、同じコミットから作った配
 1. `scripts/factory_package_smoke.py` で導入を、`--upgrade-from` で旧版からの更新を確かめる。
 2. 日本語と空白を含むパスのGitリポジトリで、`start`、`status`、`graph query` を実行する。
 3. 端末で `approval approve` を実行し、確認コードが表示されることと、誤ったコードでは承認されないことを確かめる。
-4. 工程の実行中にCtrl-Cで止め、同じrunを再開する。`docker ps --all` に `dark-factory-preview-` で始まるコンテナが残っていないことを確かめる。
+4. プレビューの起動後に止める。
+   - `preview` または `verify` の工程を実行し、別の端末の `docker ps` に `dark-factory-preview-` で始まるコンテナが表示されるまで待つ。表示される前に止めた場合は、この確認をしたことにならないので、やり直す。
+   - 表示されている間にCtrl-Cで止め、同じ名前のコンテナが `docker ps --all` から消えたことを確かめる。
+   - 同じrunを再開できることを確かめる。
