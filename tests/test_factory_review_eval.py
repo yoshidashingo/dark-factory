@@ -225,7 +225,7 @@ class ReviewEvaluationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.json"
             for text, message in (('{"a": ' + "1" * 5_000 + "}", "Evaluation input is not valid UTF-8 JSON"),
-                                  ("[" * 100_000 + "]" * 100_000, "The input JSON is nested too deeply"),
+                                  ("[" * 1_000_000 + "]" * 1_000_000, "The input JSON is nested too deeply"),
                                   ('{"a": 1, "a": 2}', "JSON contains a duplicate object key"),
                                   ("[NaN]", "JSON contains a non-finite number")):
                 path.write_text(text, encoding="utf-8")
