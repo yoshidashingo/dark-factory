@@ -800,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     domain = commands.add_parser("domain", help="manage reviewed domain knowledge and issue refinement")
     domain_actions = domain.add_subparsers(dest="domain_action", required=True)
-    for action in ("propose", "apply", "show", "grill", "split"):
+    for action in ("propose", "apply", "show", "grill", "split", "trace", "integration"):
         operation = domain_actions.add_parser(action)
         _add_repo(operation)
         if action == "apply":
@@ -3657,23 +3657,9 @@ def _show_committed_asset(args: argparse.Namespace) -> dict[str, Any]:
     else:
         kind, path = "graph", knowledge._GRAPH_PATH
     repo = Repository(args.repo)
-    tree = sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z",
-                           repo.revision, "--", path).stdout
-    records = tree.split(b"\0")
-    if len(records) != 2 or records[1] or not records[0]:
-        raise ValueError("Committed asset is missing or ambiguous")
-    metadata, separator, name = records[0].partition(b"\t")
-    fields = metadata.decode("ascii", "strict").split()
-    if (not separator or name != path.encode("ascii") or len(fields) != 3
-        or fields[:2] != ["100644", "blob"] or not _OBJECT_ID_RE.fullmatch(fields[2])):
-        raise ValueError("Committed asset is not a regular file")
-    oid = fields[2]
-    size = int(sources.git_run(repo.root, "cat-file", "-s", oid).stdout)
-    if not 0 < size <= knowledge._MAX_GRAPH_BYTES:
-        raise ValueError("Committed asset exceeds the size limit")
-    data = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
-    if len(data) != size:
-        raise ValueError("Committed asset size changed")
+    data = knowledge.read_committed_asset(repo, path)
+    if data is None:
+        raise ValueError("Committed asset is missing")
     value = json.loads(data)
     if not isinstance(value, dict) or knowledge._history_bytes(value) != data:
         raise ValueError("Committed asset is not canonical JSON")
@@ -3734,10 +3720,20 @@ def _dispatch(
     run_initialized = False
     try:
         if args.command == "domain":
-            payload = {} if args.domain_action == "show" else _domain_payload()
+            # Receipts and saved split drafts are larger than a proposal.
+            limit = _MAX_CODEKB_INPUT_BYTES if args.domain_action == "integration" else _MAX_DOMAIN_INPUT_BYTES
+            payload = {} if args.domain_action == "show" else _domain_payload(limit)
             repo = Repository(args.repo)
             if args.domain_action in ("grill", "split"):
                 result = issue_refine.run(repo, args.domain_action, payload)
+            elif args.domain_action == "trace":
+                from . import knowledge_trace
+
+                result = knowledge_trace.run(repo, payload)
+            elif args.domain_action == "integration":
+                from . import split_trace
+
+                result = split_trace.run(repo, payload)
             else:
                 result = domain_knowledge.run(
                     repo, args.domain_action, payload, getattr(args, "approve", None),

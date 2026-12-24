@@ -205,6 +205,14 @@ def _validate_graph(repo: sources.Repository, graph: dict) -> str:
     return graph["revision"]
 
 
+def _parse(repo: sources.Repository, raw: bytes) -> dict:
+    graph = json.loads(raw, object_pairs_hook=sources._object_without_duplicates)
+    if knowledge._history_bytes(graph) != raw:
+        raise ValueError("Domain knowledge is not canonical JSON")
+    _validate_graph(repo, graph)
+    return graph
+
+
 def current(repo: sources.Repository) -> dict:
     """Read the staged or committed informational graph, including staged updates."""
     if not isinstance(repo, sources.Repository):
@@ -220,14 +228,20 @@ def current(repo: sources.Repository) -> dict:
         # Check the size first, so that an oversized blob is never read.
         if int(sources.git_run(repo.root, "cat-file", "-s", oid).stdout) > knowledge._MAX_GRAPH_BYTES:
             raise ValueError()
-        raw = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
-        graph = json.loads(raw, object_pairs_hook=sources._object_without_duplicates)
-        if knowledge._history_bytes(graph) != raw:
-            raise ValueError()
-        _validate_graph(repo, graph)
-        return graph
+        return _parse(repo, sources.git_run(repo.root, "cat-file", "blob", oid).stdout)
     except (ValueError, TypeError, KeyError, UnicodeError) as exc:
         raise ValueError("Invalid staged domain knowledge") from exc
+
+
+def committed(repo: sources.Repository) -> dict:
+    """Read the graph in the pinned commit. Staged updates do not count."""
+    raw = knowledge.read_committed_asset(repo, PATH)
+    if raw is None:
+        return _empty(repo.revision)
+    try:
+        return _parse(repo, raw)
+    except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+        raise ValueError("Invalid committed domain knowledge") from exc
 
 
 def extract(repo: sources.Repository, paths: list[str]) -> dict:
