@@ -307,7 +307,9 @@ def _terminal_safe(text: str) -> str:
 
 
 def _codekb_progress(line: str) -> None:
-    # A closed stderr must not stop work that already cost model calls.
+    # A closed stderr must not stop work that already cost model calls. Without a stderr, print writes to stdout.
+    if sys.stderr is None:
+        return
     with contextlib.suppress(OSError, ValueError):
         print(f"codekb draft: {line}", file=sys.stderr, flush=True)
 
