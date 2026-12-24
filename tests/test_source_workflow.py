@@ -508,7 +508,7 @@ class SourceWorkflowTests(unittest.TestCase):
     def test_sensitive_source_stop_names_files_and_reasons_but_no_content(self):
         secret_value = "AbC123" + "-_secret_value"
         self.write("src/settings_fixture.py", "# neighbour line\nAPI_" + 'KEY = "' + secret_value + '"\n')
-        self.write("config/service.env", "MODE=private-setting\n")
+        self.write("config/service.env", "DB_PASS" + "WORD=private-setting\n")
         self.write("README.md", "Ordinary safe text.\n")
         self.commit("two sensitive files")
         expected = [
@@ -520,7 +520,13 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertEqual(error["reason_code"], "sensitive_path")
         self.assertEqual(error["sensitive_files"], expected)
         self.assertEqual(error["sensitive_files_not_shown"], 0)
-        self.assertIn("split a synthetic value", error["next_action"])
+        advice = error["next_action"]
+        self.assertLess(advice.index("remove the file or the value from Git"), advice.index("ename"))
+        self.assertIn("replace the credential at its issuer", advice)
+        self.assertIn("Never rename a file or split a value to get a real credential past", advice)
+        self.assertIn("only after you have opened it and confirmed that it holds no credential", advice)
+        self.assertIn("its content can then be sent to the model", advice)
+        self.assertIn("only if the value is synthetic", advice)
         self.assertIn("start a new run", error["next_action"])
 
         # The same list is available again by running the stage, not from status.
@@ -530,13 +536,50 @@ class SourceWorkflowTests(unittest.TestCase):
             self.assertNotIn(text, started + again)
         self.assert_not_saved(error["run_id"], "settings_fixture", "service.env", secret_value)
 
-        # The advice works: fix both files, commit, start a new run.
+        # The advice works and keeps the real value out: remove that file, split only the synthetic value.
         self.write("src/settings_fixture.py", 'VALUE = "AbC" + "123"\n')
-        self.git("mv", "config/service.env", "config/service.txt")
+        self.git("rm", "--cached", "config/service.env")
+        self.write(".gitignore", "*.env\n")
         self.commit("follow the advice")
         analysis = sources.analyze(Repository(self.root), "HEAD")
         self.assertNotIn("sensitive_name", analysis["summary"]["omissions"])
         self.assertNotIn("obvious_secret_content", analysis["summary"]["omissions"])
+        self.assertNotIn("private-setting", json.dumps(analysis))
+
+    def test_paths_with_a_credential_anywhere_in_the_name_are_withheld(self):
+        random = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+        aws = "AK" + "IA" + "Q3EGXAMPLE7T2B9Z"
+        for path in (
+            f"backup_ghp_{random}.pem",
+            f"old/x_github_pat_{random}/a.pem",
+            f"sk-live_{aws}.pem",
+            f"my_{aws}.pem",
+            f"key_sk_live_{random[:24]}.pem",
+            f"copy_AIza{random[:35]}.pem",
+            f"copy_xoxb-{random}.pem",
+            f"copy_eyJ{random}.eyJ{random}.{random}.pem",
+            "password=hunter2hunter2.pem",
+            "DB_PASS" + "WORD=hunter2.env",
+            "api-key:hunter2/x.pem",
+            "https:user:hunter2@host.pem",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    cli._sensitive_file_path(path), "(path withheld: the name itself looks like a credential)"
+                )
+        for path in (
+            "config/service.env", "certs/server.pem", "app/password_reset.py", "docs/task-management-guide-2024/token.txt",
+            "sk-learn-model-tokens/token.json", "src/api_key/secrets.yaml", "日本/鍵.pem",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(cli._sensitive_file_path(path), path)
+
+    def test_blank_characters_in_a_name_are_shown_as_escapes(self):
+        for code in (0x3164, 0x115F, 0x1160, 0xFFA0, 0x2800, 0x034F, 0xFE0F, 0x200B, 0x00A0, 0xE0100):
+            with self.subTest(code=hex(code)):
+                shown = cli._sensitive_file_path(f"a{chr(code)}.pem")
+                self.assertEqual(shown, "a" + chr(code).encode("unicode_escape").decode() + ".pem")
+                self.assertTrue(shown.isascii())
 
     def test_sensitive_file_list_is_bounded_in_number_and_length(self):
         long_path = "/".join(["d" * 100] * 3) + "/last.pem"

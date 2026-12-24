@@ -146,10 +146,26 @@ _VERIFICATION_RECOVERY_ACTIONS = {
 _MAX_SENSITIVE_FILES = 20
 _MAX_SENSITIVE_PATH_CHARS = 200
 _SENSITIVE_SOURCE_ACTION = (
-    "For obvious_secret_content, move the value out of the file, or split a synthetic value so that the file does "
-    "not contain it whole. For sensitive_name, rename the file or stop tracking it in Git. Commit the change, then "
-    "start a new run; this run stays on its original commit. Replace a real credential at its issuer, because Git "
-    "history keeps it."
+    "Open each listed file first. If it holds or may hold a real credential, remove the file or the value from Git, "
+    "keep the value outside the repository, and replace the credential at its issuer, because Git history keeps it. "
+    "Never rename a file or split a value to get a real credential past this check. Rename a sensitive_name file only "
+    "after you have opened it and confirmed that it holds no credential; its content can then be sent to the model. "
+    "Split a value in an obvious_secret_content file only if the value is synthetic. Commit the change, then start a "
+    "new run; this run stays on its original commit."
+)
+# Wider than the gate's own patterns: a name is withheld even when the credential follows other text.
+_CREDENTIAL_IN_PATH_RES = (
+    re.compile(r"github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"AIza[A-Za-z0-9_-]{20,}|A[KS]IA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{16,}"),
+    # The lookbehind and the digit keep names such as task-management and sk-learn-model-tokens readable.
+    re.compile(r"(?<![A-Za-z])sk[-_](?:[A-Za-z0-9_-]{30,}|(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{16,})"),
+    re.compile(r"(?i)(?:key|token|secret|password|passwd|pwd|credentials?|authorization|cookie)[\"']?\s*[:=]\s*[^\s/]"),
+    re.compile(r"[^/\s:]+:[^/\s@]+@"),
+)
+# Characters that str.isprintable accepts but a terminal shows as nothing or as a blank.
+_BLANK_CHARACTER_RE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
 )
 _STATUS_STOP_ACTIONS = {
     "spec_review_blocked": (
@@ -3261,10 +3277,14 @@ def _safe_query(value: Any) -> dict[str, Any]:
 
 def _sensitive_file_path(path: str) -> str:
     """Show one repository path on a single line, without control characters or credentials."""
-    if sources._contains_obvious_secret(path):
+    if sources._contains_obvious_secret(path) or any(pattern.search(path) for pattern in _CREDENTIAL_IN_PATH_RES):
         return "(path withheld: the name itself looks like a credential)"
     # Repository paths with a backslash are never analyzed, so an escape is unambiguous.
-    parts = [char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in path]
+    parts = [
+        char if char.isprintable() and not _BLANK_CHARACTER_RE.match(char)
+        else char.encode("unicode_escape").decode("ascii")
+        for char in path
+    ]
     if sum(map(len, parts)) <= _MAX_SENSITIVE_PATH_CHARS:
         return "".join(parts)
     kept: list[str] = []
