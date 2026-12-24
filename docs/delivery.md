@@ -36,10 +36,12 @@ plan digest when high or unknown risk required human approval. The rollback
 plan text is not included. Supply it when approving the implementation stage:
 
 ```sh
-factory approval approve --repo . --run RUN_ID --stage implement --rollback-plan -
+factory approval approve --repo . --run RUN_ID --stage implement \
+  --recipe PATH --rollback-plan -
 ```
 
-The `-` value reads bounded plan text from standard input. A version 1 receipt
+Use the recipe that the specification was approved with. The `-` value reads
+bounded plan text from standard input. A version 1 receipt
 remains readable for its own schema and digest, but cannot verify or serve as
 proof for a current run; current-run verification requires a version 2 receipt
 bound to the current risk assessment and regression evidence.

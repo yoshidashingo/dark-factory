@@ -3253,7 +3253,9 @@ def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
             "Rollback approval is a human gate: the user runs this in their own interactive terminal and types "
             "the confirmation code shown there; an agent cannot approve it. Pass a concrete rollback plan on stdin: "
             "cat <rollback-plan-file> | factory approval approve --repo <PATH> --run "
-            f"{safe_run_id} --stage implement --rollback-plan -"
+            f"{safe_run_id} --stage implement --recipe <RECIPE_PATH> --rollback-plan - "
+            "(give the recipe that the specification was approved with, or leave out --recipe if it had none; "
+            "a self-host run also needs its --self-host-grant)"
         )
     if reason in _CHANGE_RISK_NEXT_ACTIONS:
         return _CHANGE_RISK_NEXT_ACTIONS[reason]

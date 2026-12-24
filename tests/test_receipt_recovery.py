@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -550,6 +551,16 @@ class ReceiptRecoveryTests(unittest.TestCase):
             receipt = self.ok(*self.receipt_command(run))
             self.assertEqual(receipt["verification"]["change_risk"]["approval"], "approved")
             self.assertTrue(self.ok(*self.check_command(run, receipt))["valid"])
+
+    def test_risk_approval_command_printed_by_status_works(self):
+        with self.stricter_rules():
+            run, action = self.run_waiting_for_risk_approval()
+            command = action.partition("| factory ")[2].partition(" (")[0]
+            for placeholder, value in (("<PATH>", str(self.repo_root)), ("<RECIPE_PATH>", self.recipe)):
+                self.assertIn(placeholder, command)
+                command = command.replace(placeholder, value)
+            self.approve_and_finish(run, *shlex.split(command))
+            self.assertTrue(self.ok(*self.check_command(run, self.ok(*self.receipt_command(run))))["valid"])
 
     def test_plan_without_an_approval_names_the_approval_only(self):
         code, stdout, stderr = self.start(CORRECTED_PAGE)
