@@ -943,6 +943,97 @@ class SplitTraceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ask(bad, "renamed", failure_confirmations=[broken])
 
+    def test_a_failure_before_a_passing_retry_of_the_same_run_still_counts(self):
+        self.only_notice()
+        plain = SnapshotDeployment._run_checks
+
+        def broken(deployment, checks):
+            return [dict(row, passed=False, exit_code=1) if row["id"] == "notice-sent" else row
+                    for row in plain(deployment, checks)]
+
+        own = self.checks()["notice-sent"]
+        with patch.object(SnapshotDeployment, "_run_checks", broken):
+            run_id, commit = self.execute(14, "notice.html", "sent\n", {"REQ-001": ["notice-sent"]}, own)
+        self.runs["notice"] = (run_id, commit)
+        self.factory.run_stage(run_id, "verify", retry_reason="environment_recovered")
+        state = self.factory.store.load(run_id)
+        self.assertEqual([h["status"] for h in state["stages"]["verify"]["history"]], ["blocked", "passed"])
+
+        entry = {"run_id": run_id, "check_id": "notice-sent", "confirmation": "reviewed"}
+        for runs in ((), (run_id,)):
+            result = self.query(commit, runs)
+            self.assertEqual((result["status"], self.states(result)), ("incomplete", ["integration_check_failed"]))
+            self.assertEqual(self.advised(result, "failure_confirmations"), f"failure reviewed: {run_id} notice-sent")
+            self.assertEqual(result["unrecorded_attempts"], [])
+        self.decide("reviewed", f"failure reviewed: {run_id} notice-sent")
+        for runs in ((), (run_id,)):
+            result = self.query(commit, runs, failure_confirmations=[entry])
+            self.assertEqual((result["status"], result["reviewed_failures"], result["local_failures"]),
+                             ("complete", [entry], []))
+
+        original = Store.load
+
+        def ask(change, *runs):
+            def load(store, name):
+                state = original(store, name)
+                if name == run_id:
+                    change(state["stages"]["verify"]["history"], state)
+                return state
+            with patch.object(Store, "load", load):
+                return self.query(commit, runs)
+
+        def interrupted(history, state):
+            """The retry stopped before it saved a result."""
+            history[-1] = {"attempt": 2, "status": "interrupted", "prerequisites": history[-1]["prerequisites"]}
+            state["stages"]["verify"]["status"] = "interrupted"
+            state["checks"].pop("verify")
+        result = ask(interrupted, run_id)
+        self.assertEqual((result["unexplained_failures"], result["unrecorded_attempts"]), (
+            [{"run_id": run_id, "check_id": "notice-sent"}], [{"run_id": run_id, "attempts": 1}]))
+
+        # What an attempt did not save is said, not guessed.
+        gap = [{"run_id": run_id, "attempts": 1}]
+        cases = {
+            "old record": (lambda h, _s: h[0].pop("failed_check_ids"), gap),
+            "full list": (lambda h, _s: h[0].update(failed_check_ids=[f"runtime-{n}" for n in range(10)]), gap),
+            "other preview of the same code": (lambda h, _s: h[0]["prerequisites"].update(preview="0" * 64), gap),
+            "other code": (lambda h, _s: h[0]["prerequisites"].update(preview="0" * 64, implement="0" * 64), []),
+            "other check": (lambda h, _s: h[0].update(failed_check_ids=["runtime"]), [])}
+        for name, (change, expected) in cases.items():
+            with self.subTest(case=name):
+                result = ask(change)
+                self.assertEqual((result["status"], result["unrecorded_attempts"]), ("complete", expected))
+                self.assertEqual("did not save every check result" in " ".join(result["summary"]), bool(expected))
+
+    def test_a_retried_run_does_not_know_its_earlier_results_on_the_base_commit(self):
+        target = self.only_notice()
+        plain = SnapshotDeployment._run_checks
+
+        def broken(deployment, checks):
+            return [dict(row, passed=False, exit_code=1) if row["id"] in {"report-page", "notice-sent"} else row
+                    for row in plain(deployment, checks)]
+
+        with patch.object(SnapshotDeployment, "_run_checks", broken):
+            retried = self.verify_at(target, only=self.used)
+        self.factory.run_stage(retried, "verify", retry_reason="environment_recovered")
+        good = self.verify_at(target, number=91, only=self.used)
+        # Its failure on the base commit was not saved. Named or not, the query says so.
+        for runs in ((retried,), (good,)):
+            result = self.query(target, runs)
+            self.assertEqual((result["status"], result["unrecorded_attempts"]),
+                             ("complete", [{"run_id": retried, "attempts": 1}]))
+            self.assertIn(retried, " ".join(result["summary"]))
+
+        # On its own candidate both failures are known. After the review, the pass of the retry counts.
+        candidate = Store(Repository(self.root).state_dir).get_artifact(retried, "preview")["commit"]
+        result = self.query(candidate, [retried])
+        self.assertEqual((result["status"], self.states(result)), ("incomplete", ["integration_check_failed"]))
+        self.assertEqual(result["unexplained_failures"], [{"run_id": retried, "check_id": "report-page"}])
+        self.decide("reviewed", f"failure reviewed: {retried} notice-sent\nfailure reviewed: {retried} report-page")
+        entries = [{"run_id": retried, "check_id": i, "confirmation": "reviewed"} for i in ("notice-sent", "report-page")]
+        self.assertEqual(self.query(candidate, [retried], failure_confirmations=entries[1:])["status"], "incomplete")
+        self.assertEqual(self.query(candidate, [retried], failure_confirmations=entries)["status"], "complete")
+
     def test_evidence_without_an_image_is_never_taken_for_the_same_check(self):
         image = SnapshotDeployment.image
         target = self.only_notice()

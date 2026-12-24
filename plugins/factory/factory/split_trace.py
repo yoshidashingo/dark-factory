@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any
 
 from . import delivery, domain_knowledge, issue_intake, issue_refine, knowledge, preview, sources
-from .state import STAGES, StateError, Store
+from .state import _MAX_REVIEW_IDS, STAGES, StateError, Store
 
 _DIGEST = issue_refine._digest
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -48,6 +48,8 @@ _RESULT = {"passed": "met", "failed": "integration_check_failed", "pending": "re
 LIMITS = [
     "This tool cannot judge what a check covers. Review that a joint check exercises the children together.",
     "Failures are searched only in the runs stored on this computer.",
+    "An earlier attempt of a run keeps only the IDs of the checks that failed on its own candidate, "
+    "and no results on its base commit.",
 ]
 MAX_LOCAL_FAILURES = 100
 # Evidence that no run on this computer supports. Anyone can write such a file.
@@ -198,6 +200,28 @@ def _run_checks(state: dict) -> dict[str, dict]:
     return result
 
 
+def _earlier_attempts(state: dict, usable: bool, bound: str) -> tuple[set[str], int]:
+    """Return the checks that failed in the other attempts, and how many of them saved too little to tell.
+
+    A retry replaces the check records. The history keeps a bounded list of
+    failed IDs, for the candidate only, and names the preview they belong to.
+    """
+    history = state["stages"]["verify"].get("history") or []
+    current = {s: state["stages"][s].get("artifact_sha256") for s in ("implement", "preview")}
+    failed, unrecorded = set(), 0
+    for entry in history[:-1] if usable else history:
+        before = entry.get("prerequisites") or {}
+        if bound == "candidate" and before.get("implement", current["implement"]) != current["implement"]:
+            continue  # other code, so another commit
+        ids = entry.get("failed_check_ids")
+        if bound == "candidate" and ids is not None and before.get("preview") == current["preview"]:
+            failed |= {i.partition(":")[2] for i in ids if i.startswith(("test:", "regression:"))}
+            unrecorded += len(ids) >= _MAX_REVIEW_IDS
+        else:
+            unrecorded += 1
+    return failed, unrecorded
+
+
 def _only_checks_failed(state: dict) -> bool:
     """Tell whether nothing but configured checks blocked an otherwise accepted verification."""
     failed = [c.get("id") for c in state["checks"].get("verify", []) if c.get("passed") is not True]
@@ -320,7 +344,7 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
         raise ValueError("Verification needs either a run or a receipt")
     result = {"children": children, "source": "local_run", "run_id": item.get("run_id"), "issue": None,
               "repository": None, "status": "read", "bound_as": None, "recipe_sha256": None,
-              "definitions": None, "image_id": None, "results": {}}
+              "definitions": None, "image_id": None, "results": {}, "last": {}, "unrecorded": 0}
     if "receipt" in item:
         result["source"] = "receipt"
         try:
@@ -359,7 +383,7 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
         result["image_id"] = pinned and _image(pinned)
     except _UNREADABLE:
         return dict(result, status="damaged")
-    if pinned is None or not checks:
+    if pinned is None:
         return dict(result, status="not_verified")
     if pinned["commit"] == target:
         bound, values = "candidate", {i: c["passed"] for i, c in checks.items()}
@@ -368,7 +392,7 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
         bound = "baseline"
         values = {i: c.get("baseline_passed") for i, c in checks.items()}
     else:
-        return dict(result, status="other_commit")
+        return dict(result, status="other_commit" if checks else "not_verified")
     values = {i: v for i, v in values.items() if type(v) is bool}
     if _artifact(store, state["run_id"], "verify") is None:
         if _only_checks_failed(state):
@@ -377,26 +401,30 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
         else:
             # A failure counts from any finished run, a success only after approval.
             values = {i: v for i, v in values.items() if v is False}
-            result["status"] = "not_approved"
-    return dict(result, bound_as=bound, recipe_sha256=pinned["recipe_digest"], results=values)
+            result["status"] = "not_approved" if checks else "not_verified"
+    # A retry that passed does not clear the failure before it.
+    earlier, result["unrecorded"] = _earlier_attempts(state, bool(checks), bound)
+    return dict(result, bound_as=bound, recipe_sha256=pinned["recipe_digest"], last=values,
+                results=values | dict.fromkeys(earlier, False))
 
 
-def _local_failures(repo: sources.Repository, store: Store, target: str, given: set) -> tuple[list[dict], int]:
+def _local_failures(repo: sources.Repository, store: Store, target: str, given: set) -> tuple[list[dict], int, list[dict]]:
     """Find failures at the integration commit in local runs that the caller did not name."""
     try:
         names = sorted(p.name for p in store.runs_dir.iterdir() if re.fullmatch(r"[0-9a-f]{32}", p.name))
     except FileNotFoundError:
-        return [], 0
-    found, unreadable = [], 0
+        return [], 0, []
+    found, unreadable, partial = [], 0, []
     for name in names:
         if name in given:
             continue
         result = _verification(repo, store, target, {"children": [], "run_id": name})
         unreadable += result["status"] in {"damaged", "unavailable"}
+        partial += [result] if result["unrecorded"] else []
         failures = {i: False for i, passed in result["results"].items() if not passed}
         if failures:
-            found.append(dict(result, results=failures, omitted=True, used=set()))
-    return found, unreadable
+            found.append(dict(result, results=failures, last={}, omitted=True, used=set()))
+    return found, unreadable, partial
 
 
 def _same_check(evidence: dict, other: dict, check: str) -> str | None:
@@ -660,8 +688,9 @@ def _joint(value: dict, covering: set[str], entries: dict[str, dict], verificati
 def _review_failures(raw: Any, verifications: list[dict], decisions: _Decisions) -> list[dict]:
     """Take out the failures that an approved decision explains, and return them.
 
-    The check still needs a success of its own. A later success alone settles
-    nothing, because repeating a check until it passes does not explain a failure.
+    The check still needs a success of its own, which the last attempt of the
+    same run can give. A later success alone settles nothing, because repeating
+    a check until it passes does not explain a failure.
     """
     reviewed = []
     for value in _items(raw, MAX_LOCAL_FAILURES):
@@ -671,10 +700,12 @@ def _review_failures(raw: Any, verifications: list[dict], decisions: _Decisions)
         if not decisions.states(value["confirmation"], ("失敗の確認済み", "failure reviewed"),
                                 value["run_id"], value["check_id"]):
             continue
-        hits = [v["results"] for v in verifications
+        hits = [v for v in verifications
                 if v["run_id"] == value["run_id"] and v["results"].get(value["check_id"]) is False]
-        for results in hits:
-            del results[value["check_id"]]
+        for verification in hits:
+            del verification["results"][value["check_id"]]
+            if verification["last"].get(value["check_id"]):
+                verification["results"][value["check_id"]] = True
         if hits:
             reviewed.append(value)
     return reviewed
@@ -694,7 +725,7 @@ def run(repo: sources.Repository, payload: Any) -> dict:
     store = Store(repo.state_dir)
     given = [dict(_verification(repo, store, target, v), used=set(), omitted=False)
              for v in _items(query.get("verifications", []))]
-    omitted, unreadable = _local_failures(
+    omitted, unreadable, partial = _local_failures(
         repo, store, target, {v["run_id"] for v in given if v["source"] == "local_run"})
     verifications = given + omitted
     decisions = _Decisions(repo)
@@ -790,6 +821,7 @@ def run(repo: sources.Repository, payload: Any) -> dict:
                      if not passed and (check in v["used"] or not v["omitted"]))
     # A failure of a check that this query uses comes first, and is never cut off.
     local.sort(key=lambda f: not f["same_check"])
+    unrecorded = {v["run_id"]: v["unrecorded"] for v in [*given, *partial] if v["unrecorded"]}
     counts = {name: sum(r["status"] == name for r in requirements) for name in ("met", "excluded")}
     counts["open"] = len(requirements) - counts["met"] - counts["excluded"]
     complete = (counts["met"] > 0 and not counts["open"] and not unknown and not unexplained
@@ -845,6 +877,11 @@ def run(repo: sources.Repository, payload: Any) -> dict:
                 f"({r['confirmation']}), so it does not count." for r in reviewed]
     if len(local) > MAX_LOCAL_FAILURES:
         summary.append(f"{len(local) - MAX_LOCAL_FAILURES} more local failures are not shown.")
+    if unrecorded:
+        shown = sorted(unrecorded)[:MAX_EVIDENCE]
+        summary.append(f"{sum(unrecorded.values())} other verification attempts at this commit did not save every check "
+                       f"result. They may hold failures. Runs: {', '.join(shown)}"
+                       + (f" and {len(unrecorded) - len(shown)} more." if len(unrecorded) > len(shown) else "."))
     if unreadable:
         summary.append(f"{unreadable} local runs could not be read. They may hold failures.")
     return {
@@ -857,6 +894,8 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         # Failures that the caller did not mention. Those of a used check count against it.
         "local_failures": local[:MAX_LOCAL_FAILURES],
         "omitted_local_failures": max(0, len(local) - MAX_LOCAL_FAILURES), "unreadable_local_runs": unreadable,
+        # Attempts before a retry, whose failures at this commit nobody can look up any more.
+        "unrecorded_attempts": [{"run_id": i, "attempts": unrecorded[i]} for i in sorted(unrecorded)],
         "verifications": [{k: v[k] for k in ("children", "source", "run_id", "issue", "status", "bound_as",
                                              "recipe_sha256", "image_id")} for v in given],
         "summary": summary, "limits": LIMITS,

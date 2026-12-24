@@ -322,8 +322,8 @@ class _Tracer:
         for path in self.stale_code.get(ident, []):
             self._unknown("knowledge_needs_recheck", knowledge=ident, path=path)
 
-    def follow(self, node: dict) -> None:
-        """Add the static references to each confirmed definition, and gaps."""
+    def follow(self, node: dict, paths: list[str] | None = None) -> None:
+        """Add the static references to each confirmed definition, and the gaps that touch these files."""
         source = self.source
         for evidence in node["sources"].values():
             path = evidence.get("path")
@@ -332,7 +332,7 @@ class _Tracer:
             state = source.path_state(path)
             if path.endswith((".py", ".pyi")) and state not in {"analyzed", "not_in_commit"}:
                 self._unknown(state, path=path)
-        self.recheck(node["id"])
+        self.recheck(node["id"], paths)
         links = self.confirmed.get(node["id"], [])
         if not links:
             self._unknown("no_confirmed_definition", knowledge=node["id"])
@@ -437,7 +437,7 @@ def _reverse(tracer: _Tracer, query: dict) -> tuple[list[dict], int, list[dict]]
     for ident in sorted(tracer.nodes):
         tracer.recheck(ident, paths)
         if tracer.confirmed.get(ident):
-            tracer.follow(tracer.nodes[ident])
+            tracer.follow(tracer.nodes[ident], paths)
         other_area += tracer.candidates(tracer.nodes[ident], paths)
 
     def inside(relation: dict) -> bool:
