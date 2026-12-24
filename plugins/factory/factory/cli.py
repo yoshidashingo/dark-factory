@@ -146,7 +146,8 @@ _VERIFICATION_RECOVERY_ACTIONS = {
 _MAX_SENSITIVE_FILES = 20
 _MAX_SENSITIVE_PATH_CHARS = 200
 _SENSITIVE_SOURCE_ACTION = (
-    "Open each listed file first. If it holds or may hold a real credential, remove the file or the value from Git, "
+    "Open the committed version of each listed file first; the working copy may differ. "
+    "If it holds or may hold a real credential, remove the file or the value from Git, "
     "keep the value outside the repository, and replace the credential at its issuer, because Git history keeps it. "
     "Never rename a file or split a value to get a real credential past this check. Rename a sensitive_name file only "
     "after you have opened it and confirmed that it holds no credential; its content can then be sent to the model. "
