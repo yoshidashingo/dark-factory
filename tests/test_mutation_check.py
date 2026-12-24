@@ -58,7 +58,7 @@ SLOW = ("return \"allow\" if amount <= LIMIT", "return __import__(\"time\").slee
 # Stands in for the Docker CLI, as in tests/test_preview.py. It evaluates the
 # mounted application, so each result follows from the exported version.
 FAKE_DOCKER = r'''
-import hashlib, json, pathlib, subprocess, sys, time
+import hashlib, json, os, pathlib, signal, subprocess, sys, time
 state = pathlib.Path(__file__).resolve().parent
 args = sys.argv[3:]
 containers = state / "containers"
@@ -78,13 +78,16 @@ def container(key):
             return path, record
     return None, None
 if kind == "image":
-    print("{}" if "json" in args[-1] else (state / "image").read_text())
+    tag = (state / "image").read_text()
+    print("{}" if "json" in args[-1] else args[2] if args[2].startswith("sha256:") else tag)
 elif kind == "run":
     name = next(a for a in args if a.startswith("--name="))[7:]
     source = next(a for a in args if a.startswith("type=bind")).split("src=")[1].split(",")[0]
     record = {"name": name, "id": hashlib.sha256(name.encode()).hexdigest(), "source": source,
               "idle": "http.server" in args}
     (containers / name).write_text(json.dumps(record))
+    if (state / "move-tag").exists():
+        (state / "image").write_text("sha256:" + "b" * 64)
     print(record["id"])
 elif kind == "health":
     record = container(args[1])[1]
@@ -101,6 +104,10 @@ elif kind == "check":
     print("raw-log-text")
     sys.exit(0 if answer == command[5] else 10)
 elif kind in ("stop", "rm"):
+    if kind == "stop" and (state / "signal").exists():
+        pid, position = json.loads((state / "signal").read_text())
+        if sum(line.startswith('["stop"') for line in (state / "log").read_text().splitlines()) == position:
+            os.kill(pid, signal.SIGTERM)
     path, _record = container(args[-1])
     if path is None:
         sys.exit(1)
@@ -287,10 +294,17 @@ class MutationCheckTests(Fixture):
                 "argv": ["python3", "-I", "-c", CHECK, "99", "allow"], "timeout_seconds": 3}), STRONG,
                 "mutant", "witness", "check_timed_out"),
             "check crashes": (self.spec((MUTATION[0], "undefined_name")), STRONG, "mutant", "witness", "check_error"),
+            "build times out": (self.spec(build=["python3", "-I", "-c", (
+                "import time; time.sleep(30 if 'amount < LIMIT' in open('/workspace/app.py').read() else 0)")]),
+                STRONG, "mutant", "build", "check_timed_out"),
+            # This witness fails on both versions, so it does not show the mutation.
+            "witness fails on the base": (self.spec(witness={
+                "argv": ["python3", "-I", "-c", CHECK, "99", "deny"], "timeout_seconds": 10}), STRONG,
+                "base", "witness", "mutation_not_shown"),
             "nothing changes": (self.spec((MUTATION[0], "amount < LIMIT + 1")), STRONG,
                                 "mutant", "witness", "mutation_not_shown"),
         }
-        with patch("factory.preview.HEALTH_TIMEOUT", 1.0):
+        with patch("factory.preview.HEALTH_TIMEOUT", 1.0), patch("factory.preview.DEFAULT_CHECK_TIMEOUT", 3.0):
             for name, (spec, checks, version, step, reason) in cases.items():
                 with self.subTest(name):
                     result, report = self.compare(spec, checks, code=1)
@@ -300,6 +314,27 @@ class MutationCheckTests(Fixture):
                     self.only_the_foreign_container_remains()
                     if name == "base check fails":
                         self.assertEqual(result["failed_checks"], ["accept-99"])
+
+    def test_a_tag_that_moves_during_the_run_does_not_change_the_image(self):
+        plan = self.pinned(self.spec())
+        (self.docker / "move-tag").touch()
+        self.assertEqual(self.run_plans(plan)["comparisons"][0]["outcome"], "detected")
+        self.assertEqual((self.docker / "image").read_text(), "sha256:" + "b" * 64)
+        used = [value for row in self.log("run") for value in row if value.startswith("sha256:")]
+        self.assertEqual(used, ["sha256:" + "a" * 64] * 6)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_a_signal_during_the_last_cleanup_keeps_the_results_and_the_exit_code(self):
+        first, second = self.pinned(self.spec()), self.pinned(self.spec())
+        (self.docker / "signal").write_text(json.dumps([os.getpid(), 6]))
+        report = self.run_plans(first, code=143)
+        self.assertEqual(report["totals"], {"detected": 1, "missed": 0, "inconclusive": 0})
+        self.assertEqual(report["not_run"], [])
+        (self.docker / "log").unlink()
+        report = self.run_plans(first, second, code=143)
+        self.assertEqual([item["reason"] for item in report["comparisons"]], ["target_assertion_failed", "interrupted"])
+        self.assertEqual(len(self.log("run")), 6)
+        self.only_the_foreign_container_remains()
 
     def test_a_timed_out_or_crashed_check_outweighs_a_failed_target(self):
         for after, status in (
@@ -312,6 +347,9 @@ class MutationCheckTests(Fixture):
                 self.assertEqual([row["status"] for row in result["checks"]["mutant"]],
                                  [status, "assertion_failed", "passed"])
                 self.assertEqual(result["reason"], f"check_{status}")
+                # Only a timed-out check makes the preview replace its container.
+                self.assertEqual(len(self.log("run")), 7 if status == "timed_out" else 6)
+                (self.docker / "log").unlink()
                 self.assertEqual(result["stopped_at"], {"version": "mutant", "step": "checks"})
                 self.assertEqual(report["totals"], {"detected": 0, "missed": 0, "inconclusive": 1})
 
@@ -453,6 +491,13 @@ class MutationCheckTests(Fixture):
         for name, field, value in (("kind", "kind", "preview"), ("image", "image_id", "python:3.12-slim"),
                                    ("digest", "recipe_sha256", "x"), ("version", "schema_version", 2)):
             plans[name] = {**copy.deepcopy(document), field: value}
+        deep = self.root / "deep.json"
+        deep.write_text("[" * 30_000 + "]" * 30_000, encoding="utf-8")  # below the recipe size limit
+        for arguments in (("pin", "--comparison", deep, "--recipe", recipe), ("run", "--plan", deep, recipe),
+                          ("pin", "--comparison", self.write("comparison.json", self.spec()), "--recipe", deep)):
+            code, stdout, stderr = self.cli(*arguments, "--repo", self.repo)
+            self.assertEqual((code, stdout, stderr.count("\n")), (2, "", 1))
+        self.assertEqual(self.run_plans((plan, deep), code=1)["comparisons"][0]["reason"], "recipe_unavailable")
         for name, value in plans.items():
             with self.subTest(name):
                 code, stdout, _stderr = self.cli(
