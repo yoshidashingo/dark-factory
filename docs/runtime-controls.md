@@ -121,6 +121,12 @@ The report is generated from the saved run, so it normally cannot change after a
 factory stage report --repo . --run <RUN_ID> --recipe <RECIPE> --retry-reason review_feedback_applied --allow-model-data
 ```
 
+Before you run it, look at `stages.report` in the output of `factory status`, and find the last `blocked` entry in its `history`. A retry with the wrong reason uses one of the stage's three attempts.
+
+- `feedback_ids` or `failed_check_ids` of that entry names at least one ID: use `review_feedback_applied`, as above.
+- Both lists are empty or missing: use `--retry-reason independent_evidence_added` instead.
+- `attempts` of `stages.report` is already 3: this run cannot continue. Start a new run.
+
 The report is reviewed again and can still be blocked, for example when the summary claims a result that the checks do not show.
 
 Use `--events` to write content-free JSONL lifecycle events to stderr while the final command result remains one JSON object on stdout.
