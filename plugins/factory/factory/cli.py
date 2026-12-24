@@ -3945,8 +3945,13 @@ def _dispatch(
                     "valid": True,
                     "trust": "local_integrity_only",
                     "receipt_sha256": verified_receipt["receipt_sha256"],
-                    "independent_expectations": (
-                        "confirmed" if "independent_expectations" in verified_receipt else "unverified"
+                    **(
+                        {
+                            "independent_expectations": "confirmed",
+                            "confirmed_assumes": verified_receipt["independent_expectations"]["confirmed_assumes"],
+                        }
+                        if "independent_expectations" in verified_receipt
+                        else {"independent_expectations": "unverified"}
                     ),
                 })
                 return 0
@@ -4311,11 +4316,18 @@ def _dispatch(
         if args.command == "expectations":
             if expectations.plan(holdout_scenario) is None:
                 raise expectations.ExpectationError("Operator scenario has no independent expectations")
+            blocker = expectations.known_blocker(factory.store, factory.store.load(run_id))
             confirm_human(
                 f"fix independent expectations for run {run_id}",
-                expectations.confirmation_text(holdout_scenario),
+                expectations.confirmation_text(holdout_scenario, blocker),
             )
-            _emit({"run_id": run_id, "independent_expectations": factory.approve_expectations(run_id)})
+            _emit(
+                {
+                    "run_id": run_id,
+                    "independent_expectations": factory.approve_expectations(run_id),
+                    "cannot_be_confirmed": blocker,
+                }
+            )
             return 0
 
         if args.command == "graph" and args.graph_command == "query":

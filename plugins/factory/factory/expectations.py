@@ -10,6 +10,10 @@ run has no implementation attempt.
 The mounted check reports raw observed values. Factory compares them here and
 keeps only match, mismatch, or unavailable. A missing independent observation is
 never replaced by the candidate's response.
+
+The check and the candidate run in one container as one user, so this evidence
+assumes that the candidate does not tamper with the check. Strict parsing stops
+accidents and simple injection, not a hostile candidate.
 """
 
 from __future__ import annotations
@@ -20,9 +24,10 @@ import re
 import sqlite3
 import time
 import unicodedata
-from typing import Any
+from typing import Any, Iterator
 
 MARKER_PREFIX = "factory-observed:"
+CONFIRMED_ASSUMES = "candidate_does_not_tamper_with_check"
 MAX_VALUE = 256
 MAX_TEXT = 1_000
 
@@ -39,6 +44,7 @@ _REASONS = frozenset(
         "approval_missing",
         "evidence_mismatch",
         "candidate_predates_expectation",
+        "earlier_candidate_not_comparable",
         "independent_observation_unavailable",
         "response_unavailable",
         "check_failed",
@@ -130,9 +136,17 @@ def require_known_requirements(scenario: Any, requirements: list[dict[str, Any]]
         raise ExpectationError("Operator scenario expectation names a requirement that is not approved")
 
 
-def confirmation_text(scenario: dict[str, Any]) -> str:
+def confirmation_text(scenario: dict[str, Any], blocker: str | None = None) -> str:
     """Show the person everything that the approval fixes. This goes to the terminal only."""
     lines = [f"scenario sha256: {scenario['sha256']}"]
+    if blocker is not None:
+        lines = [
+            f"WARNING: this run cannot be confirmed ({blocker}).",
+            "An earlier candidate for the same issue was saved without the digest needed to compare it.",
+            "Use a new issue, or remove independent_expectation and start a new run (shown as unverified).",
+            "",
+            *lines,
+        ]
     for item in _marked(scenario):
         value = item["independent_expectation"]
         lines.extend(
@@ -153,8 +167,9 @@ def confirmation_text(scenario: dict[str, Any]) -> str:
 def judge(stdout: str | None, expected: dict[str, str]) -> dict[str, str]:
     """Compare the values reported by the mounted check and keep only fixed results."""
     unavailable = dict.fromkeys(_CHANNELS, "unavailable")
-    lines = [line for line in (stdout or "").split("\n") if line.startswith(MARKER_PREFIX)]
-    if len(lines) != 1:
+    # A marker anywhere else, such as after an unterminated line, makes the output ambiguous.
+    lines = [line for line in (stdout or "").split("\n") if MARKER_PREFIX in line]
+    if len(lines) != 1 or not lines[0].startswith(MARKER_PREFIX):
         return unavailable
     try:
         # A repeated key is ambiguous, so it must not select the last value.
@@ -268,18 +283,8 @@ def require_approval(state: dict[str, Any]) -> None:
         raise ExpectationError("Independent expectations need a current approval made before implementation")
 
 
-def candidate_predates_approval(store: Any, state: dict[str, Any]) -> bool:
-    """Tell whether another local run built this same candidate before the approval.
-
-    A person could otherwise read a finished candidate, write matching
-    expectations, and replay the candidate in a new run. An earlier run that had
-    already approved the same expectations is not a problem. Unreadable runs
-    cannot be compared and do not count.
-    """
-    implementation = state["stages"]["implement"]["artifact"]
-    identity = (implementation["base_revision"], implementation["edit_digest"])
-    stable = {item.get("artifact_stable_sha256") for item in state["stages"]["implement"]["history"]} - {None}
-    approval = state["expectation_approval"]
+def _earlier_runs(store: Any, state: dict[str, Any], plan_sha256: str) -> Iterator[dict[str, Any]]:
+    """Yield the other readable local runs that had not approved the same expectations."""
     try:
         names = sorted(path.name for path in store.runs_dir.iterdir())
     except OSError as exc:
@@ -291,36 +296,88 @@ def candidate_predates_approval(store: Any, state: dict[str, Any]) -> bool:
             other = store.load(name)
         except (ValueError, OSError, sqlite3.Error):
             continue
-        record = other["stages"]["implement"]
-        artifact = record.get("artifact") or {}
-        same = (artifact.get("base_revision"), artifact.get("edit_digest")) == identity or any(
-            item.get("artifact_stable_sha256") in stable for item in record["history"]
-        )
-        if not same:
-            continue
         if (
-            approval_status(other) == "approved"
-            and other["expectation_approval"]["plan_sha256"] == approval["plan_sha256"]
+            approval_status(other) != "approved"
+            or other["expectation_approval"]["plan_sha256"] != plan_sha256
         ):
-            continue
-        started = [item.get("started_at_ms") for item in record["history"]]
-        # An attempt without a recorded time has an unknown order.
-        if any(item is None or item < approval["approved_at_ms"] for item in started):
-            return True
-    return False
+            yield other
+
+
+def _saved_edits(record: dict[str, Any], index: int) -> str | None:
+    """Return the edit digest of one implement attempt. Older versions kept it only when it passed."""
+    saved = record["history"][index].get("candidate_edit_sha256")
+    latest = index == len(record["history"]) - 1
+    return saved or ((record.get("artifact") or {}).get("edit_digest") if latest else None)
+
+
+def _not_comparable(state: dict[str, Any], other: dict[str, Any], index: int) -> bool:
+    record = other["stages"]["implement"]
+    entry = record["history"][index]
+    return (
+        _saved_edits(record, index) is None
+        and ("artifact_sha256" in entry or "candidate_artifact_sha256" in entry)
+        and other["issue"]["url"].casefold() == state["issue"]["url"].casefold()
+    )
+
+
+def known_blocker(store: Any, state: dict[str, Any]) -> str | None:
+    """Return the reason that already rules out confirmation, before a person approves."""
+    pinned = _spec_plan(state)
+    if not isinstance(pinned, dict):
+        return None
+    for other in _earlier_runs(store, state, pinned["sha256"]):
+        if any(_not_comparable(state, other, i) for i in range(len(other["stages"]["implement"]["history"]))):
+            return "earlier_candidate_not_comparable"
+    return None
+
+
+def earlier_candidate(store: Any, state: dict[str, Any], *, tree: str, snapshot_digest: str) -> str | None:
+    """Return a reason when another local run may have built this candidate before the approval.
+
+    A person could otherwise read a finished candidate, write matching
+    expectations, and replay the candidate in a new run. The base revision is
+    ignored, because moving it does not make a new candidate. An earlier run that
+    had already approved the same expectations is not a problem. Unreadable runs
+    cannot be compared and do not count.
+    """
+    record = state["stages"]["implement"]
+    edits = record["artifact"]["edit_digest"]
+    stable = {item.get("artifact_stable_sha256") for item in record["history"]} - {None}
+    approval = state["expectation_approval"]
+    reason = None
+    for other in _earlier_runs(store, state, approval["plan_sha256"]):
+        record = other["stages"]["implement"]
+        pinned = other["stages"]["preview"].get("artifact") or {}
+        same_result = pinned.get("tree") == tree or pinned.get("snapshot_digest") == snapshot_digest
+        for index, item in enumerate(record["history"]):
+            started = item.get("started_at_ms")
+            # An attempt without a recorded time has an unknown order.
+            if started is not None and started >= approval["approved_at_ms"]:
+                continue
+            latest = index == len(record["history"]) - 1
+            if (
+                _saved_edits(record, index) == edits
+                or (latest and same_result)
+                or item.get("artifact_stable_sha256") in stable
+            ):
+                return "candidate_predates_expectation"
+            if _not_comparable(state, other, index):
+                reason = "earlier_candidate_not_comparable"
+    return reason
 
 
 # Evidence of one stage ----------------------------------------------------------
 
 
 def evidence(
-    store: Any, state: dict[str, Any], scenario: Any, results: list[Any], *, commit: str, snapshot_digest: str
+    store: Any, state: dict[str, Any], scenario: Any, results: list[Any],
+    *, commit: str, tree: str, snapshot_digest: str,
 ) -> dict[str, Any] | None:
     """Bind the fixed results of the marked checks to this run, approval, and candidate."""
     if _spec_plan(state) is None:
         return None
     require_approval(state)
-    predates = candidate_predates_approval(store, state)
+    earlier = earlier_candidate(store, state, tree=tree, snapshot_digest=snapshot_digest)
     by_id = {item.get("id"): item for item in results if isinstance(item, dict)}
     rows = []
     for item in _marked(scenario):
@@ -339,8 +396,8 @@ def evidence(
             status, reason = "insufficient", "response_unavailable"
         elif result.get("passed") is not True:
             status, reason = "insufficient", "check_failed"
-        elif predates:
-            status, reason = "insufficient", "candidate_predates_expectation"
+        elif earlier is not None:
+            status, reason = "insufficient", earlier
         else:
             status, reason = "confirmed", None
         rows.append({"check_id": item["id"], **channels, "state": status, "reason": reason})
@@ -350,6 +407,7 @@ def evidence(
         "approval_sha256": _digest(state["expectation_approval"]),
         "candidate_commit": commit,
         "snapshot_digest": snapshot_digest,
+        "confirmed_assumes": CONFIRMED_ASSUMES,
         "checks": rows,
     }
 
@@ -364,6 +422,7 @@ def _bound(value: Any, state: dict[str, Any], commit: Any, snapshot_digest: Any)
         and value.get("candidate_commit") == commit
         and isinstance(snapshot_digest, str)
         and value.get("snapshot_digest") == snapshot_digest
+        and value.get("confirmed_assumes") == CONFIRMED_ASSUMES
         and isinstance(value.get("checks"), list)
         and [item.get("check_id") for item in value["checks"]]
         == [item["check_id"] for item in _spec_plan(state)["checks"]]
@@ -396,6 +455,7 @@ def receipt(state: dict[str, Any], value: Any, *, commit: Any, snapshot_digest: 
         return None
     return {
         "state": "confirmed",
+        "confirmed_assumes": CONFIRMED_ASSUMES,
         "approval_sha256": value["approval_sha256"],
         "plan_sha256": pinned["sha256"],
         "checks": [
@@ -408,8 +468,9 @@ def receipt(state: dict[str, Any], value: Any, *, commit: Any, snapshot_digest: 
 def valid_receipt(value: Any) -> bool:
     return (
         isinstance(value, dict)
-        and set(value) == {"state", "approval_sha256", "plan_sha256", "checks"}
+        and set(value) == {"state", "confirmed_assumes", "approval_sha256", "plan_sha256", "checks"}
         and value["state"] == "confirmed"
+        and value["confirmed_assumes"] == CONFIRMED_ASSUMES
         and all(
             isinstance(value[key], str) and _SHA256_RE.fullmatch(value[key])
             for key in ("approval_sha256", "plan_sha256")
@@ -516,11 +577,17 @@ def public(value: Any) -> dict[str, Any] | None:
         "counts": {name: sum(item["state"] == name for item in checks) for name in _STATES},
         "checks": checks,
         "reason": code(value.get("reason"), _REASONS),
+        "confirmed_assumes": CONFIRMED_ASSUMES,
     }
 
 
 def report_lines(state: dict[str, Any]) -> list[str]:
-    """Write counts only: a model reviews the report and must not see scenario check IDs."""
+    """Write counts only: a model reviews the report and must not see scenario check IDs.
+
+    A run without marked checks gets no section, so its report bytes stay as before.
+    """
+    if _spec_plan(state) is None:
+        return []
     counts = report(state)["counts"]
     return [
         "",
@@ -528,5 +595,7 @@ def report_lines(state: dict[str, Any]) -> list[str]:
         "",
         "- External scenario checks: " + ", ".join(f"{name} {counts[name]}" for name in _STATES),
         "- Confirmed means that a person approved the expected result before implementation began and "
-        "that a separate observation matched it. It does not prove that the expectation itself is right.",
+        "that the check reported matching values. It assumes that the candidate does not tamper with the "
+        "check, because both run in the same container as the same user. It does not prove that the "
+        "expectation itself is right.",
     ]

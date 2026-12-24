@@ -1570,6 +1570,64 @@ class WorkflowTests(unittest.TestCase):
                 self.factory.run_stage(run_id, "verify")
         deployment.assert_not_called()
 
+    def test_blocked_candidate_is_not_reviewed_again_when_only_check_durations_differ(self):
+        for stage in ("preview", "verify"):
+            for legacy in (False, True):
+                with self.subTest(stage=stage, legacy=legacy):
+                    agents = FixtureAgents()
+                    factory = self.factory = Factory(self.repo, agents, recipe())
+                    run_id = factory.new_run()
+                    seconds = iter(range(1, 1_000))
+                    original = getattr(factory, f"_{stage}")
+
+                    def produce(*arguments, **options):
+                        artifact = original(*arguments, **options)
+                        # Real checks never take exactly the same time twice.
+                        artifact["timing"] = [{"duration_seconds": next(seconds)}]
+                        return artifact
+
+                    keys = state_module._LEGACY_VOLATILE_ARTIFACT_KEYS if legacy else None
+                    digest = state_module._stable_artifact_digest
+                    with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+                        with patch.object(factory, f"_{stage}", produce):
+                            agents.block_once.add(stage)
+                            with patch.object(
+                                state_module,
+                                "_stable_artifact_digest",
+                                (lambda value, *_a: digest(value, keys)) if legacy else digest,
+                            ):
+                                with self.assertRaisesRegex(StateError, "blocked by review"):
+                                    self.run_through_preview(run_id)
+                                    factory.run_stage(run_id, "verify")
+                            if legacy:
+                                # The old digest includes the time, so only an equal time can match it.
+                                seconds = iter([1])
+                            with self.assertRaises(state_module.BlockedArtifactReplayError):
+                                factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+
+    def test_run_saved_with_durations_in_its_stable_digests_stays_valid(self):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+            self.factory.run_stage(run_id, "verify")
+            state = self.factory.store.load(run_id)
+            record = state["stages"]["verify"]
+            old = state_module._stable_artifact_digest(
+                record["artifact"], state_module._LEGACY_VOLATILE_ARTIFACT_KEYS
+            )
+            self.assertNotEqual(old, record["history"][-1]["artifact_stable_sha256"])
+            for value, valid in ((old, True), ("0" * 64, False)):
+                record["history"][-1]["artifact_stable_sha256"] = value
+                with closing(self.factory.store._connect(run_id)) as db:
+                    self.factory.store._write_state(db, state)
+                    db.commit()
+                with self.subTest(valid=valid):
+                    if valid:
+                        self.factory.store.get_artifact(run_id, "verify")
+                    else:
+                        with self.assertRaisesRegex(StateError, "Stable artifact digest is invalid"):
+                            self.factory.store.get_artifact(run_id, "verify")
+
     def test_missing_external_recipe_or_auth_key_stops_before_docker(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):

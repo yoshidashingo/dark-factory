@@ -7195,6 +7195,7 @@ class Factory:
                 scenario,
                 scenario_results,
                 commit=branch_result["commit"],
+                tree=branch_result["tree"],
                 snapshot_digest=snapshot_digest,
             )
             if expectation_evidence is not None:
@@ -8020,6 +8021,7 @@ class Factory:
             scenario,
             scenario_results,
             commit=pinned["commit"],
+            tree=pinned["tree"],
             snapshot_digest=pinned["snapshot_digest"],
         )
         if expectation_evidence is not None:

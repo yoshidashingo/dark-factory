@@ -1394,6 +1394,7 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
         "agent",
         "created_at",
         "docker_context",
+        "duration_seconds",
         "elapsed_ms",
         "observed_url",
         "preview_auth",
@@ -1407,20 +1408,29 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
 )
 
 
-def _stable_artifact_digest(value: Any) -> str:
+# Runs saved before check durations were excluded hold digests that include them.
+_LEGACY_VOLATILE_ARTIFACT_KEYS = _VOLATILE_ARTIFACT_KEYS - {"duration_seconds"}
+
+
+def _stable_artifact_digest(value: Any, volatile: frozenset[str] = _VOLATILE_ARTIFACT_KEYS) -> str:
     """Hash artifact substance while excluding known execution metadata."""
-    return _digest(_stable_artifact_value(value))
+    return _digest(_stable_artifact_value(value, volatile))
 
 
-def _stable_artifact_value(value: Any) -> Any:
+def _accepted_stable_digests(value: Any) -> set[str]:
+    """Return the current stable digest and the one that an older version saved."""
+    return {_stable_artifact_digest(value), _stable_artifact_digest(value, _LEGACY_VOLATILE_ARTIFACT_KEYS)}
+
+
+def _stable_artifact_value(value: Any, volatile: frozenset[str]) -> Any:
     if isinstance(value, dict):
         return {
-            key: _stable_artifact_value(item)
+            key: _stable_artifact_value(item, volatile)
             for key, item in value.items()
-            if key not in _VOLATILE_ARTIFACT_KEYS
+            if key not in volatile
         }
     if isinstance(value, list):
-        return [_stable_artifact_value(item) for item in value]
+        return [_stable_artifact_value(item, volatile) for item in value]
     return value
 
 
@@ -3260,16 +3270,19 @@ class Store:
                 artifact: dict[str, Any] | None = None
                 artifact_digest: str | None = None
                 stable_digest: str | None = None
+                edit_digest: str | None = None
                 regeneration: dict[str, Any] | None = None
                 try:
                     artifact = self._artifact(produce(_copy_json(callback_state)))
                     artifact_digest = _digest(artifact)
                     stable_digest = _stable_artifact_digest(artifact)
+                    edit_digest = artifact.get("edit_digest") if stage == "implement" else None
                     blocked_artifacts = self._blocked_artifacts(callback_state, stage)
                     prior_block = blocked_artifacts[-1] if blocked_artifacts else None
                     if prior_block is not None:
+                        accepted_digests = _accepted_stable_digests(artifact)
                         if any(
-                            item.get("artifact_stable_sha256") == stable_digest
+                            item.get("artifact_stable_sha256") in accepted_digests
                             or (
                                 item.get("artifact_stable_sha256") is None
                                 and item.get("artifact_sha256") == artifact_digest
@@ -3303,6 +3316,7 @@ class Store:
                         artifact_digest,
                         stable_digest,
                         regeneration,
+                        edit_digest,
                     )
                     graph_context_token = None
                     if stage == "graph":
@@ -3384,6 +3398,7 @@ class Store:
                         interrupted=interrupted,
                         artifact_digest=artifact_digest,
                         stable_digest=stable_digest,
+                        edit_digest=edit_digest,
                         regeneration=regeneration,
                     )
                     state = self.load(run_id)
@@ -3650,6 +3665,7 @@ class Store:
         artifact_digest: str,
         stable_digest: str,
         regeneration: dict[str, Any] | None,
+        edit_digest: str | None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3659,6 +3675,9 @@ class Store:
                 _record, entry, _lease = self._owned_attempt(state, stage, token)
                 entry["candidate_artifact_sha256"] = artifact_digest
                 entry["candidate_stable_sha256"] = stable_digest
+                if edit_digest is not None:
+                    # Kept for every outcome, so later expectations can be compared with it.
+                    entry["candidate_edit_sha256"] = edit_digest
                 if regeneration is not None:
                     entry["regeneration"] = regeneration
                 self._write_state(db, state)
@@ -3729,6 +3748,7 @@ class Store:
         interrupted: bool,
         artifact_digest: str | None = None,
         stable_digest: str | None = None,
+        edit_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
     ) -> str | None:
         with closing(self._connect(run_id)) as db:
@@ -3771,6 +3791,8 @@ class Store:
                     entry["candidate_artifact_sha256"] = candidate_digest
                 if isinstance(candidate_stable, str) and _SHA256_RE.fullmatch(candidate_stable):
                     entry["candidate_stable_sha256"] = candidate_stable
+                if edit_digest is not None:
+                    entry["candidate_edit_sha256"] = edit_digest
                 if regeneration is not None:
                     entry["regeneration"] = regeneration
                 record.pop("active_lease", None)
@@ -4455,6 +4477,11 @@ class Store:
                 for key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
                     if key in entry:
                         allowed_history_keys.add(key)
+                if "candidate_edit_sha256" in entry:
+                    if stage != "implement":
+                        raise StateError(f"Unexpected edit digest for stage {stage}")
+                    self._validate_digest(entry["candidate_edit_sha256"], stage)
+                    allowed_history_keys.add("candidate_edit_sha256")
                 if "artifact_stable_sha256" in entry:
                     allowed_history_keys.add("artifact_stable_sha256")
                 if "graph_recheck_pending" in entry:
@@ -4757,7 +4784,7 @@ class Store:
             raise StateError(f"Passed attempt history is inconsistent for stage {stage}")
         if latest.get("artifact_stable_sha256") is not None and latest.get(
             "artifact_stable_sha256"
-        ) != _stable_artifact_digest(artifact):
+        ) not in _accepted_stable_digests(artifact):
             raise StateError(f"Stable artifact digest is invalid for stage {stage}")
         if enforce_approval:
             approval_status = self.operator_approval_status(state, stage)

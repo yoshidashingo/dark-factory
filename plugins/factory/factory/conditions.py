@@ -5,7 +5,9 @@ reviewed specification binds them to requirements. A check may only report a
 declared condition ID with one of two fixed states. Everything else it prints is
 discarded, so check output can neither add a condition nor publish text.
 
-This display never changes whether a check or a review passes.
+This display never changes whether a check or a review passes. The check and the
+candidate run in one container as one user, so a confirmed condition assumes that
+the candidate does not tamper with the check.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ MAX_CONDITIONS_PER_CHECK = 16
 MAX_CONDITIONS_PER_RECIPE = 40
 MAX_CONDITION_TEXT = 200
 MARKER_PREFIX = "factory-condition:"
+CONFIRMED_ASSUMES = "candidate_does_not_tamper_with_check"
 
 _TEXT_FIELDS = ("given", "when", "observe", "then")
 _ID_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
@@ -56,6 +59,8 @@ def _digest(value: Any) -> str:
 
 def normalize(value: Any, label: str, text: Callable[..., str]) -> list[dict[str, str]]:
     """Validate the conditions of one public acceptance contract."""
+    from .state import _VOLATILE_ARTIFACT_KEYS  # Imported late: state modules load this one.
+
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_CONDITIONS_PER_CHECK:
         raise ConditionError(f"{label} must contain 1 to {MAX_CONDITIONS_PER_CHECK} conditions")
     result: list[dict[str, str]] = []
@@ -65,6 +70,9 @@ def normalize(value: Any, label: str, text: Callable[..., str]) -> list[dict[str
         identifier = text(item["id"], f"{label}[{index}].id", max_length=64)
         if not _ID_RE.fullmatch(identifier) or any(row["id"] == identifier for row in result):
             raise ConditionError(f"{label}[{index}].id must be a unique stable condition ID")
+        if identifier in _VOLATILE_ARTIFACT_KEYS:
+            # Observations are saved by condition ID; the stable digest would skip this one.
+            raise ConditionError(f"{label}[{index}].id is reserved")
         result.append(
             {
                 "id": identifier,
@@ -109,11 +117,14 @@ def observe(result: dict[str, Any], stdout: str | None, identifiers: list[str]) 
         return dict.fromkeys(identifiers, "output_unusable")
     observed: dict[str, str] = dict.fromkeys(identifiers, "not_observed")
     for line in stdout.split("\n"):
+        if MARKER_PREFIX not in line:
+            continue
         found = _reported(line, identifiers)
-        if found is not None:
-            identifier, state = found
-            previous = observed[identifier]
-            observed[identifier] = state if previous in {"not_observed", state} else "conflicting_observation"
+        if found is None:
+            # Injected or unterminated output can hide a real marker, so nothing here is reliable.
+            return dict.fromkeys(identifiers, "output_unusable")
+        identifier, state = found
+        observed[identifier] = state if observed[identifier] == "not_observed" else "conflicting_observation"
     return observed
 
 
@@ -370,11 +381,18 @@ def public(value: Any) -> dict[str, Any] | None:
             key: value[key] if isinstance(value.get(key), str) and value[key] in _VERDICTS else None
             for key in ("checks_verdict", "reviewer_verdict")
         },
+        "confirmed_assumes": CONFIRMED_ASSUMES,
     }
 
 
 def report_lines(state: dict[str, Any], cell: Callable[[Any], str]) -> list[str]:
-    """Write the report section. It contains only the public contract, IDs, and states."""
+    """Write the report section. It contains only the public contract, IDs, and states.
+
+    A run without declared conditions gets no section, so its report bytes stay as before.
+    """
+    plan = (_artifact(state, "spec") or {}).get("condition_plan")
+    if not _valid_plan(plan):
+        return []
     value = report(state)
     counts = value["counts"]
     lines = [
@@ -383,6 +401,8 @@ def report_lines(state: dict[str, Any], cell: Callable[[Any], str]) -> list[str]
         "",
         f"- Confirmed: {counts['confirmed']}, mismatch: {counts['mismatch']}, unverified: {counts['unverified']}",
         "- A mapped check that passed does not confirm a condition it did not report.",
+        "- Confirmed means that the check reported a match. It assumes that the candidate does not tamper "
+        "with the check, because both run in the same container as the same user.",
         "",
         "| Requirement | Criterion | Condition | Check result | State | Reason |",
         "|---|---|---|---|---|---|",
@@ -401,11 +421,9 @@ def report_lines(state: dict[str, Any], cell: Callable[[Any], str]) -> list[str]
             )
             + " |"
         )
-    plan = (_artifact(state, "spec") or {}).get("condition_plan")
-    if _valid_plan(plan):
-        lines.extend(["", "| Check | Condition | Observed at | Expected |", "|---|---|---|---|"])
-        lines.extend(
-            f"| {cell(item['check_id'])} | {cell(item['id'])} | {cell(item['observe'])} | {cell(item['then'])} |"
-            for item in plan["conditions"]
-        )
+    lines.extend(["", "| Check | Condition | Observed at | Expected |", "|---|---|---|---|"])
+    lines.extend(
+        f"| {cell(item['check_id'])} | {cell(item['id'])} | {cell(item['observe'])} | {cell(item['then'])} |"
+        for item in plan["conditions"]
+    )
     return lines
