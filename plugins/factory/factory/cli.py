@@ -26,6 +26,7 @@ from . import (
     codekb,
     delivery,
     domain_knowledge,
+    improvements,
     interventions,
     issue_intake,
     issue_refine,
@@ -54,7 +55,7 @@ from .state import (
 )
 
 
-_RUN_REVIEW_COMMANDS = frozenset({"interventions", "retrospective"})
+_RUN_REVIEW_COMMANDS = frozenset({"interventions", "retrospective", "improvement"})
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _CLARIFICATION_ID_RE = re.compile(r"q-[0-9a-f]{24}\Z")
 _MAX_CLARIFICATION_INPUT_BYTES = 8_002
@@ -825,6 +826,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     interventions.add_parser(commands, _add_repo, _add_run)
     retrospective.add_parser(commands, _add_repo, _add_run)
+    improvements.add_parser(commands, _add_repo, _add_holdout_scenario)
 
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
@@ -3772,8 +3774,10 @@ def _dispatch(
             store = Store(repo.state_dir)
             if args.command == "interventions":
                 _emit(interventions.run(args, store, confirm_human))
-            else:
+            elif args.command == "retrospective":
                 _emit(retrospective.run(args, store))
+            else:
+                _emit(improvements.run(args, repo, store, confirm_human, _domain_payload))
             return 0
         if args.command == "assets" and args.assets_command == "show":
             _emit(_show_committed_asset(args))
