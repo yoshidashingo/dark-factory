@@ -31,7 +31,8 @@ from .domain_knowledge import _BLANK
 STAGE = "codekb"
 MAX_ATTEMPTS = 3
 # One batch is one survey call and, per attempt, one review call. Together with
-# one writing call per attempt, a draft makes at most 51 model calls.
+# up to eight writing calls per attempt, one for each document, a draft makes at
+# most 72 model calls. One call for all documents took longer than an adapter allows.
 MAX_BATCHES = 12
 MAX_BATCH_BYTES = 160_000
 MAX_BATCH_FACTS = 1_000
@@ -529,10 +530,11 @@ def _section_schema(extras: frozenset[str]) -> dict[str, Any]:
     return {"anyOf": [_object(items=_array(item, MAX_ITEMS, 1)), _object(not_found=missing)]}
 
 
-_DOCUMENTS_SCHEMA = _object(documents=_object(**{
-    name: _object(**{section: _section_schema(extras) for section, (_, extras, _) in layout.items()})
+_DOCUMENT_SCHEMAS = {
+    name: _object(document=_object(**{
+        section: _section_schema(extras) for section, (_, extras, _) in layout.items()}))
     for name, (_, layout) in codekb._LAYOUT.items()
-}))
+}
 _REVIEW_SCHEMA = _object(
     verdict={"type": "string", "enum": ["PASS", "BLOCK"]},
     claims=_array(_object(
@@ -567,18 +569,24 @@ _SURVEY = (
     "without the line prefix. Skip what the shown text does not support. "
 )
 _WRITE = (
-    "Write the eight documents that explain a repository from the findings. "
+    "Write one of the eight documents that explain a repository from the findings: the one that document names. "
+    "The others are written separately. "
     + _DATA_RULE + _CLAIM_RULE +
-    "Use only the findings and, on a retry, the evidence in problems. Copy each evidence entry unchanged from there; "
+    "findings were recorded for this document and other_findings for the others. All writers get the same ones, so use "
+    "the names of components, packages and products exactly as they stand there. Use other_findings where a section of "
+    "this document needs them, and do not repeat what belongs to another document. "
+    "Use only these findings and, on a retry, the evidence in problems. Copy each evidence entry unchanged from there; "
     "never invent a path, line or quote. In every section return either items or not_found. Use not_found when no "
     "finding fits, with a note and the searched paths taken from readable_paths; './' is allowed only when "
     "everything_was_read is true. Components listed in depends_on must be names in the same list, and names there are "
     "unique. A version is null when no finding gives it. A diagram is Mermaid that starts with flowchart, graph or "
     "sequenceDiagram, without links, styles, HTML, '//', '&', '#' or backslashes; text must say in words everything "
-    "that the diagram shows. architecture.md components and interactions need at least one diagram when they have items. "
+    "that the diagram shows. In architecture.md, components and interactions need at least one diagram when they have "
+    "items. "
     "Merge duplicates, keep important details, and write no heading or list markup. When problems is not null, change "
-    "previous_documents so that every listed problem is solved and return all documents again. When its check says "
-    "review_too_large, cite fewer and shorter line ranges and merge statements. Write text, note and "
+    "previous_document so that every listed problem is solved, keep the rest, and return the whole document again. When "
+    "its check says review_too_large, too_much_evidence or document_too_large, the documents are too large: "
+    "cite fewer and shorter line ranges and merge statements. Write text, note and "
     "diagram labels in the requested language, without invisible or private-use characters or emoji variation "
     "selectors. "
 )
@@ -605,18 +613,20 @@ class _Calls:
         self._answers = answers
         self._progress = progress
         self._batches = batches
-        self._maximum = batches + MAX_ATTEMPTS * (1 + batches)
-        progress(f"{batches} batches, {2 * batches + 1} to {self._maximum} model calls, one after another; "
+        written = len(_DOCUMENT_SCHEMAS)
+        self._maximum = batches + MAX_ATTEMPTS * (written + batches)
+        progress(f"{batches} batches, {2 * batches + written} to {self._maximum} model calls, one after another; "
                  f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
         self._count = self._reused = 0
         self._reported = False
         self._seen: set[str] = set()
         self.sessions: dict[str, list[str]] = {"worker": [], "reviewer": []}
 
-    def step(self, phase: str, *, batch: int | None = None, attempt: int | None = None) -> str:
+    def step(self, phase: str, *, batch: int | None = None, attempt: int | None = None, document: str = "") -> str:
         """Name a step with fixed words and numbers only."""
         return ", ".join([phase, *([f"attempt {attempt} of {MAX_ATTEMPTS}"] if attempt else []),
-                          *([f"batch {batch} of {self._batches}"] if batch else [])])
+                          *([f"batch {batch} of {self._batches}"] if batch else []),
+                          *([document] if document else [])])
 
     def ask(
         self, step: str, role: str, instructions: str, data: dict[str, Any], schema: dict[str, Any],
@@ -648,12 +658,12 @@ class _Calls:
         except AgentRuntimeError:
             raise  # a fixed message that tells the person what to install or choose
         except AgentError as exc:
-            raise CodeKBError(getattr(exc, "factory_failure_class", "model_call_failed")) from None
+            raise CodeKBError(getattr(exc, "factory_failure_class", "model_call_failed"), step) from None
         elapsed = time.monotonic() - started
         # Nothing about the answer is shown until it is saved or the saved ones are unusable.
         with _defer_interrupts():
             if not _matches_schema(response, schema):
-                raise CodeKBError("response_contract")
+                raise CodeKBError("response_contract", step)
             session = metadata.get("session_id") if isinstance(metadata, dict) else None
             if not isinstance(session, str) or not session.strip():
                 raise CodeKBError("session_invalid")
@@ -734,14 +744,41 @@ def _build(repo: sources.Repository, candidate: dict[str, Any], created_at: str)
     return codekb.build(repo, candidate, created_at=created_at)
 
 
-def _candidate(response: dict[str, Any], revision: str, language: str, coverage: dict[str, Any]) -> dict[str, Any]:
-    """Turn the strict answer into a candidate. Everything but the documents is ours."""
+def _refused(
+    repo: sources.Repository, candidate: dict[str, Any], created_at: str, error: CodeKBError, readable: str,
+) -> dict[str, dict[str, str]]:
+    """Return what the check says about each document that has to be written again.
+
+    The check stops at the first error. A refused document is replaced by an
+    empty one, only to find the next. An error of the whole candidate is about
+    every document.
+    """
+    refused: dict[str, dict[str, str]] = {}
+    documents = dict(candidate["documents"])
+    while True:
+        check = {"reason_code": error.reason_code, "where": error.where}
+        name = next((name for name in documents if f"{error.where}.".startswith(f"documents.{name}.")), None)
+        if name is None or name in refused or error.reason_code == "too_much_evidence":
+            return {name: refused.get(name, check) for name in documents}
+        refused[name] = check
+        documents[name] = {section: {"not_found": {"note": "-", "searched": [readable]}}
+                           for section in documents[name]}
+        try:
+            _build(repo, {**candidate, "documents": documents}, created_at)
+        except CodeKBError as exc:
+            error = exc
+        else:
+            return refused
+
+
+def _candidate(written: dict[str, Any], revision: str, language: str, coverage: dict[str, Any]) -> dict[str, Any]:
+    """Turn the strict answers into a candidate. Everything but the documents is ours."""
     documents = {
         name: {section: {"items": [
             {key: item for key, item in entry.items() if key != "diagram" or item is not None}
             for entry in value["items"]]} if "items" in value else value
             for section, value in sections.items()}
-        for name, sections in response["documents"].items()
+        for name, sections in written.items()
     }
     # Done before anything is reviewed or hashed, so all later steps see the same text.
     documents = _written(documents, lambda value, where: _plain_spaces(value))
@@ -901,37 +938,49 @@ def _draft(
 ) -> dict[str, Any]:
     created_at = answers.created_at
     findings, dropped = _survey(calls, source, language)
-    previous: dict[str, Any] | None = None
-    problems: dict[str, Any] | None = None
+    written: dict[str, Any] = {}
+    refused: dict[str, dict[str, str]] = {}
     prior: list[dict[str, Any]] = []
     failure: CodeKBError | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        data = {
-            "language": language, "findings": findings, "readable_paths": source.readable,
-            "everything_was_read": source.complete, "previous_documents": previous, "problems": problems,
-        }
-        if _request_bytes(_WRITE, data) > MAX_WRITE_REQUEST_BYTES:
-            answers.discard()  # a repeat would build the same request again
-            raise CodeKBError("write_request_too_large")
-        response = calls.ask(calls.step("write", attempt=attempt), "worker", _WRITE, data, _DOCUMENTS_SCHEMA)
-        previous = response["documents"]
-        candidate = _candidate(response, before["revision"], language, source.coverage)
+        requests = []
+        for name in _DOCUMENT_SCHEMAS:
+            # A problem without a topic can be about any document.
+            own = [item for item in prior if item["topic"] is None or item["topic"].split("/")[0] == name]
+            if attempt > 1 and name not in refused and not own:
+                continue  # it stays as it is, and is reviewed again with the others
+            data = {
+                "language": language, "document": name,
+                "findings": [item for item in findings if item["topic"].split("/")[0] == name],
+                "other_findings": [item for item in findings if item["topic"].split("/")[0] != name],
+                "readable_paths": source.readable, "everything_was_read": source.complete,
+                "previous_document": written.get(name),
+                "problems": {"check": refused.get(name), "review": own} if attempt > 1 else None,
+            }
+            if _request_bytes(_WRITE, data) > MAX_WRITE_REQUEST_BYTES:
+                answers.discard()  # a repeat would build the same request again
+                raise CodeKBError("write_request_too_large", name)
+            requests.append((name, data))
+        for name, data in requests:
+            written[name] = calls.ask(calls.step("write", attempt=attempt, document=name), "worker", _WRITE, data,
+                                      _DOCUMENT_SCHEMAS[name])["document"]
+        candidate = _candidate(written, before["revision"], language, source.coverage)
         progress(calls.step("check", attempt=attempt))
         try:
             documents = _build(repo, candidate, created_at)
-            requests = _review_requests(source, candidate, prior)
+            reviews = _review_requests(source, candidate, prior)
         except CodeKBError as exc:
-            progress(f"{calls.step('check', attempt=attempt)}: refused, {exc.reason_code}")
             failure = exc
             # Problems that a reviewer raised before still have to be solved.
-            problems = {"check": {"reason_code": exc.reason_code, "where": exc.where}, "review": prior}
+            refused = _refused(repo, candidate, created_at, exc, source.readable[0])
+            for name, check in refused.items():
+                progress(f"{calls.step('check', attempt=attempt, document=name)}: refused, {check['reason_code']}")
             continue
-        failure = None
-        prior = _review(calls, source, requests, attempt)
+        failure, refused = None, {}
+        prior = _review(calls, source, reviews, attempt)
         progress(f"{calls.step('review', attempt=attempt)}: {len(prior)} open problems")
         if not prior:
             break
-        problems = {"check": None, "review": prior}
     calls.report()
     if failure is not None:
         answers.discard()  # a repeat would only replay the three refused attempts
