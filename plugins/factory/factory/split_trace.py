@@ -35,13 +35,19 @@ NEXT_CHECK = {
     "not_integrated": "Integrate the child's verified commit.",
     "reverification_pending": "Run the same checks on the integration commit.",
     "result_unconfirmed": "Ask where the run is stored, or run the checks here on the integration commit.",
-    "joint_check_missing": "Declare a joint check, or give a reason and an approved decision that none is needed.",
+    "joint_check_missing": ("Declare a joint check that is no child's own check, or give an approved decision "
+                            "that names the requirement and every covering issue."),
     "met": "None.",
     "excluded": "None. Not counted as met.",
 }
 _ORDER = list(NEXT_CHECK)
 _RESULT = {"passed": "met", "failed": "integration_check_failed", "pending": "reverification_pending",
            "unconfirmed": "result_unconfirmed"}
+LIMITS = [
+    "This tool cannot judge what a check covers. Review that a joint check exercises the children together.",
+    "Failures are searched only in the runs stored on this computer.",
+]
+MAX_LOCAL_FAILURES = 100
 # Evidence that no run on this computer supports. Anyone can write such a file.
 UNSIGNED = {"receipt": "integrity_only", "committed_asset": "unsigned_asset"}
 
@@ -129,11 +135,11 @@ class _Decisions:
 
 
 def _definitions(recipe: Any) -> dict[str, str]:
-    """Digest what each check runs. An ID alone does not identify a check."""
+    """Digest what each check runs, so that a renamed copy is still the same check."""
     recipe = preview.normalize_recipe(recipe)
     server = {k: recipe[k] for k in ("image", "argv", "port", "health_path")}
     return {c["id"]: _DIGEST([server, {k: v for k, v in c.items()
-                                      if k not in {"description", "baseline_mode", "regression_paths"}}])
+                                      if k not in {"id", "description", "baseline_mode", "regression_paths"}}])
             for c in recipe["checks"]}
 
 
@@ -310,11 +316,12 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
         result.update(run_id=identity["run_id"], repository=identity["repository"].casefold())
         if receipt["schema_version"] != delivery.RECEIPT_VERSION:
             return dict(result, status="unsupported_version")
-        _state, readable = _load_run(store, identity["run_id"])
+        state, readable = _load_run(store, identity["run_id"])
         if readable != "unavailable":
             try:
                 delivery.verify_receipt_against_run(
                     receipt, repo, store, scenario_sha256=identity["operator_scenario_sha256"])
+                result["definitions"] = _definitions(_artifact(store, state["run_id"], "preview")["recipe"])
             except _UNREADABLE:
                 return dict(result, status="differs_from_run")
         else:
@@ -357,6 +364,24 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
     return dict(result, bound_as=bound, recipe_sha256=pinned["recipe_digest"], results=values)
 
 
+def _local_failures(repo: sources.Repository, store: Store, target: str, given: set) -> tuple[list[dict], int]:
+    """Find failures at the integration commit in local runs that the caller did not name."""
+    try:
+        names = sorted(p.name for p in store.runs_dir.iterdir() if re.fullmatch(r"[0-9a-f]{32}", p.name))
+    except FileNotFoundError:
+        return [], 0
+    found, unreadable = [], 0
+    for name in names:
+        if name in given:
+            continue
+        result = _verification(repo, store, target, {"children": [], "run_id": name})
+        unreadable += result["status"] == "damaged"
+        failures = {i: False for i, passed in result["results"].items() if not passed}
+        if failures:
+            found.append(dict(result, results=failures, omitted=True, used=set()))
+    return found, unreadable
+
+
 def _same_check(evidence: dict, other: dict, check: str) -> str | None:
     """Return None when both sides run the same check, otherwise why not."""
     if evidence["recipe_sha256"] == other["recipe_sha256"]:
@@ -386,6 +411,11 @@ def _recheck(check: str, child: dict, evidence: dict, target: str, verifications
         found.append(("passed", "verified_at_this_commit") if evidence["source"] == "local_run"
                      else ("unconfirmed", UNSIGNED[evidence["source"]]))
     for other in verifications:
+        if other["omitted"]:
+            if check in other["results"] and _same_check(evidence, other, check) is None:
+                other["used"].add(check)
+                found.append(("failed", "local_run_not_named_in_query"))
+            continue
         if child["id"] not in other["children"] or check not in other["results"]:
             continue
         if other["repository"] != child["repository"]:
@@ -401,8 +431,8 @@ def _recheck(check: str, child: dict, evidence: dict, target: str, verifications
 
 
 def _child(repo: sources.Repository, store: Store, target: str, draft: dict, entry: dict | None,
-           decisions: _Decisions, verifications: list[dict]) -> dict:
-    """Judge one draft. ``requirements`` holds a status for each of its own requirement IDs."""
+           decisions: _Decisions, verifications: list[dict], own: list[dict]) -> dict:
+    """Judge one draft, and add the checks of its criteria to ``own``. ``requirements`` holds a status for each of its own requirement IDs."""
     report: dict[str, Any] = {"id": draft["id"], "draft_sha256": _DIGEST(draft), "status": "unassigned",
                               "reason": None, "repository": None, "issue_number": None, "commit": None,
                               "through": None, "integration": None, "evidence": None, "requirements": []}
@@ -432,6 +462,9 @@ def _child(repo: sources.Repository, store: Store, target: str, draft: dict, ent
     if evidence is None:
         return dict(report, reason="no_usable_evidence")
     report.update(through=evidence["through"], commit=evidence["commit"])
+    own.append({"child": draft["id"], "recipe_sha256": evidence["recipe_sha256"],
+                "definitions": evidence["definitions"],
+                "check_ids": {i for c in evidence["criteria"] for i in c["check_ids"]}})
     if evidence["failed"]:
         return dict(report, status="check_failed", reason="child_verification_failed",
                     failed_checks=evidence["failed"])
@@ -509,17 +542,46 @@ def _part(child: dict, entry: dict | None, requirement: str) -> str:
     return _worst(own.get(ident, "evidence_missing") for ident in links)
 
 
+def _tags(labels: Any) -> str:
+    return f" [{', '.join(sorted(labels))}]" if labels else ""
+
+
 def _labels(child: dict, entry: dict | None, requirement: str) -> set[str]:
     links = (entry or {}).get("links", {}).get(requirement)
     return {label for r in child["requirements"] if links is None or r["id"] in links
             for label in r["evidence_labels"]}
 
 
-def _joint(value: dict, covering: set[str], entries: dict[str, dict], verifications: list[dict]) -> dict:
+def _names(covered_by: list[str], entries: dict[str, dict]) -> list[str] | None:
+    """Name the issues that cover a requirement, or None while one is unknown."""
+    if any(i not in entries for i in covered_by):
+        return None
+    return [f"{entries[i]['repository']}#{entries[i]['issue_number']}" for i in covered_by]
+
+
+def _approved(decisions: _Decisions, ident: Any, words: tuple[str, ...], names: list[str] | None,
+              *values: str) -> str | None:
+    """Return None when one line of a decision states this and names every issue, otherwise why not."""
+    if not decisions.states(ident, words, *values):
+        return "decision_missing"
+    if names is None or not decisions.states(ident, words, *values, *names):
+        return "decision_does_not_name_children"
+    return None
+
+
+def _joint(value: dict, covering: set[str], entries: dict[str, dict], verifications: list[dict],
+           definition: str | None) -> dict:
     """Judge one declared joint check by the results that belong to the children it joins."""
     repositories = {entries[i]["repository"] for i in covering if i in entries}
     found, reason = [], "no_result_for_integration"
     for other in verifications:
+        if other["omitted"]:
+            if value["id"] in other["results"] and (
+                    other["recipe_sha256"] == value["recipe_sha256"]
+                    or definition is not None and other["definitions"].get(value["id"]) == definition):
+                other["used"].add(value["id"])
+                found.append(("failed", "local_run_not_named_in_query"))
+            continue
         # The recipe digest identifies the check, because its name alone does not.
         if other["recipe_sha256"] != value["recipe_sha256"] or value["id"] not in other["results"]:
             continue
@@ -545,17 +607,36 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         if set(entry.get("links", {})) - set(drafts[ident].get("covers", [])):
             raise ValueError("A link names a requirement that the draft does not cover")
     store = Store(repo.state_dir)
-    verifications = [dict(_verification(repo, store, target, v), used=set())
-                     for v in _items(query.get("verifications", []))]
+    given = [dict(_verification(repo, store, target, v), used=set(), omitted=False)
+             for v in _items(query.get("verifications", []))]
+    omitted, unreadable = _local_failures(
+        repo, store, target, {v["run_id"] for v in given if v["source"] == "local_run"})
+    verifications = given + omitted
+    decisions = _Decisions(repo)
+    own: list[dict] = []
+    children = {ident: _child(repo, store, target, draft, entries.get(ident), decisions, verifications, own)
+                for ident, draft in drafts.items()}
+    # Neither an asset nor a declaration says what a check runs. A recipe with the same digest does.
+    recipes = {v["recipe_sha256"]: v["definitions"] for v in [*verifications, *own] if v["definitions"]}
     joint = []
     for value in _items(query.get("joint_checks", [])):
-        _object(value, {"id", "recipe_sha256", "requirements"})
+        _object(value, {"id", "recipe_sha256", "requirements"}, {"confirmation"})
         if (not isinstance(value["id"], str) or not delivery._CHECK_ID_RE.fullmatch(value["id"])
                 or not isinstance(value["recipe_sha256"], str) or not _SHA.fullmatch(value["recipe_sha256"])
                 or not _strings(value["requirements"]) or set(value["requirements"]) - known):
             raise ValueError("Invalid joint check")
         covering = {i for r in coverage if r["id"] in value["requirements"] for i in r["covered_by"]}
-        joint.append(_joint(value, covering, entries, verifications))
+        definition = recipes.get(value["recipe_sha256"], {}).get(value["id"])
+        # A child's own check says nothing about how the children work together, whatever its name.
+        # When one side is unknown, the same ID is taken for the same check.
+        owners = set()
+        for child in own:
+            known_here = child["definitions"] or recipes.get(child["recipe_sha256"], {})
+            for check in child["check_ids"]:
+                other = known_here.get(check)
+                if (other == definition) if other and definition else (check == value["id"]):
+                    owners.add(child["child"])
+        joint.append(dict(_joint(value, covering, entries, verifications, definition), belongs_to=sorted(owners)))
     alone: dict[str, dict] = {}
     for value in _items(query.get("joint_checks_not_needed", [])):
         _object(value, {"requirement"}, {"reason", "confirmation"})
@@ -564,9 +645,6 @@ def run(repo: sources.Repository, payload: Any) -> dict:
                 or not isinstance(value.get("reason", ""), str)):
             raise ValueError("Invalid joint check exemption")
         alone[ident] = value
-    decisions = _Decisions(repo)
-    children = {ident: _child(repo, store, target, draft, entries.get(ident), decisions, verifications)
-                for ident, draft in drafts.items()}
     requirements = []
     for item in coverage:
         row = {"id": item["id"], "kind": item["kind"], "text": item["text"]}
@@ -580,37 +658,59 @@ def run(repo: sources.Repository, payload: Any) -> dict:
             row["status"] = "unassigned"
         else:
             parts = {i: _part(children[i], entries.get(i), item["id"]) for i in item["covered_by"]}
-            checks = [{k: j[k] for k in ("id", "integration", "reason")} for j in joint
-                      if item["id"] in j["requirements"]]
+            names = _names(item["covered_by"], entries)
+            checks = []
+            for j in joint:
+                if item["id"] not in j["requirements"]:
+                    continue
+                refusal = j["belongs_to"] and _approved(
+                    decisions, j.get("confirmation"), ("結合検査", "joint check"), names,
+                    item["id"], j["id"], j["recipe_sha256"])
+                checks.append({k: j[k] for k in ("id", "integration", "reason", "belongs_to")}
+                              | {"refused": refusal or None})
             labels = {c["reason"] for c in checks if c["integration"] == "unconfirmed"}
             labels = labels.union(*(_labels(children[i], entries.get(i), item["id"]) for i in parts))
-            statuses = [*parts.values(), *(_RESULT[c["integration"]] for c in checks)]
+            statuses = [*parts.values(), *(_RESULT[c["integration"]] for c in checks),
+                        *("joint_check_missing" for c in checks if c["refused"])]
             if len(parts) > 1 and not checks:
                 # The children's own checks say nothing about how they work together.
                 value = alone.get(item["id"], {})
-                confirmed = bool(value.get("reason", "").strip()) and decisions.states(
-                    value.get("confirmation"), ("結合検査不要", "no joint check"), item["id"])
+                refusal = "no_joint_check_declared" if not value else "reason_missing" if (
+                    not value.get("reason", "").strip()) else _approved(
+                    decisions, value.get("confirmation"), ("結合検査不要", "no joint check"), names, item["id"])
                 row["not_covered_by_checks"] = {
-                    "reason": "joint_check_not_needed" if confirmed else "no_joint_check_declared",
-                    "explanation": value.get("reason"), "confirmation": value["confirmation"] if confirmed else None}
-                if not confirmed:
+                    "reason": refusal or "joint_check_not_needed", "explanation": value.get("reason"),
+                    "confirmation": None if refusal else value["confirmation"]}
+                if refusal:
                     statuses.append("joint_check_missing")
             row.update(children=parts, joint_checks=checks, evidence_labels=sorted(labels), status=_worst(statuses))
         row["next_check"] = NEXT_CHECK[row["status"]]
         requirements.append(row)
-    unexplained = [{"run_id": v["run_id"], "check_id": check} for v in verifications
+    unexplained = [{"run_id": v["run_id"], "check_id": check} for v in given
                    for check, passed in sorted(v["results"].items()) if not passed and check not in v["used"]]
+    local = [{"run_id": v["run_id"], "check_id": check, "bound_as": v["bound_as"], "same_check": check in v["used"]}
+             for v in omitted for check in sorted(v["results"])]
+    # A failure of a check that this query uses comes first, and is never cut off.
+    local.sort(key=lambda f: not f["same_check"])
     counts = {name: sum(r["status"] == name for r in requirements) for name in ("met", "excluded")}
     counts["open"] = len(requirements) - counts["met"] - counts["excluded"]
     complete = (counts["met"] > 0 and not counts["open"] and not unknown and not unexplained
                 and all(c["status"] == "met" for c in children.values()))
     summary = [f"{'complete' if complete else 'incomplete'} at {target}: {counts['met']} met, "
-               f"{counts['excluded']} excluded, {counts['open']} open"]
+               f"{counts['excluded']} excluded, {counts['open']} open" + _tags(
+                   {label for r in requirements for label in r.get("evidence_labels", [])})]
     for row in requirements:
         parts = ", ".join(f"{i}={s}" for i, s in row.get("children", {}).items())
         summary.append(f"{row['id']}: {row['status']}" + (f" ({parts})" if parts else "")
-                       + (f" [{', '.join(row['evidence_labels'])}]" if row.get("evidence_labels") else "")
+                       + _tags(row.get("evidence_labels", []))
                        + f". {row['next_check']}")
+        for c in row.get("joint_checks", []):
+            summary.append(f"{row['id']}: joint check {c['id']} " + (
+                f"is refused ({c['refused']}). It is an own check of {', '.join(c['belongs_to'])}." if c["refused"]
+                else f"is accepted ({c['integration']}). This tool cannot judge what it covers."))
+        missing = (row.get("not_covered_by_checks") or {}).get("reason")
+        if missing in {"decision_missing", "decision_does_not_name_children", "reason_missing"}:
+            summary.append(f"{row['id']}: the statement that no joint check is needed is refused ({missing}).")
         if (row.get("not_covered_by_checks") or {}).get("confirmation"):
             summary.append(f"{row['id']}: a person decided that no joint check is needed.")
     summary += [f"{c['id']}: {c['status']}. {NEXT_CHECK[c['status']]}" for c in children.values()
@@ -618,6 +718,9 @@ def run(repo: sources.Repository, payload: Any) -> dict:
     summary += [f"{ident}: this mapping has no draft in the current split. Review it." for ident in unknown]
     summary += [f"Check {u['check_id']} failed at this commit and belongs to no listed requirement."
                 for u in unexplained]
+    summary += [f"Check {f['check_id']} failed at this commit in local run {f['run_id']}, which the query does not "
+                "name." + ("" if f["same_check"] else " No listed requirement uses it, so it is only shown.")
+                for f in local[:MAX_LOCAL_FAILURES]]
     return {
         "status": "complete" if complete else "incomplete", "integration_commit": target,
         # Assets and decisions come from this commit, private runs from local state.
@@ -625,7 +728,10 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         "split_sha256": split_sha256,
         "counts": counts, "requirements": requirements, "children": list(children.values()),
         "unknown_children": unknown, "joint_checks": joint, "unexplained_failures": unexplained,
+        # Failures that the caller did not mention. Those of a used check count against it.
+        "local_failures": local[:MAX_LOCAL_FAILURES],
+        "omitted_local_failures": max(0, len(local) - MAX_LOCAL_FAILURES), "unreadable_local_runs": unreadable,
         "verifications": [{k: v[k] for k in ("children", "source", "run_id", "issue", "status", "bound_as",
-                                             "recipe_sha256")} for v in verifications],
-        "summary": summary,
+                                             "recipe_sha256")} for v in given],
+        "summary": summary, "limits": LIMITS,
     }

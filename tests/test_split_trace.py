@@ -225,7 +225,7 @@ class SplitTraceTests(unittest.TestCase):
 
     def test_only_the_repaired_row_changes_until_everything_is_met(self):
         self.decide("skip-report", f"対象外: {self.d}")
-        self.decide("no-joint", f"結合検査不要: {self.a}")
+        self.decide("no-joint", f"結合検査不要: {self.a} (example/shop#11, example/shop#12)")
         commits = self.children()
         flow = check("flow", "ship.html", "stop", "joined", compare=True)
         api_only = self.merge(commits["api"])
@@ -253,12 +253,19 @@ class SplitTraceTests(unittest.TestCase):
         second = self.query(broken, [joint], joint_checks=declared)
         self.assertEqual(self.states(second), ["met", "integration_check_failed", "met", "excluded"])
         self.assertEqual(second["requirements"][1]["joint_checks"],
-                         [{"id": "flow", "integration": "failed", "reason": "baseline"}])
+                         [{"id": "flow", "integration": "failed", "reason": "baseline",
+                           "belongs_to": [], "refused": None}])
         self.assertEqual(second["status"], "incomplete")
         renamed = self.query(broken, [joint], joint_checks=[dict(declared[0], recipe_sha256="0" * 64)])
         self.assertEqual(renamed["joint_checks"][0]["integration"], "pending")
+        # The query may leave out the run that failed. The local store still knows it.
+        passing = self.verify_at(broken, number=91)
+        hidden = self.query(broken, [passing], joint_checks=declared)
+        self.assertEqual((hidden["status"], hidden["requirements"][1]["joint_checks"][0]["reason"]),
+                         ("incomplete", "local_run_not_named_in_query"))
         undeclared = self.query(broken, [joint])
         self.assertEqual(undeclared["unexplained_failures"], [{"run_id": joint, "check_id": "flow"}])
+        self.assertEqual(undeclared["local_failures"], [])
         self.assertEqual((undeclared["status"], self.states(undeclared)[1]), ("incomplete", "joint_check_missing"))
 
         (self.root / "ship.html").write_text("stop joined\n", encoding="utf-8")
@@ -273,6 +280,9 @@ class SplitTraceTests(unittest.TestCase):
         self.assertEqual(self.states(third), ["met", "met", "met", "excluded"])
         self.assertEqual((third["status"], third["counts"]), ("complete", {"met": 3, "excluded": 1, "open": 0}))
         self.assertIn("3 met, 1 excluded, 0 open", third["summary"][0])
+        self.assertIn(f"{self.b}: joint check flow is accepted (passed). This tool cannot judge what it covers.",
+                      third["summary"])
+        self.assertIn("cannot judge what a check covers", third["limits"][0])
         # Each commit keeps its own result, whatever is asked in between.
         self.assertEqual(self.states(self.query(broken, [joint], joint_checks=declared)), self.states(second))
         self.assertNotIn("Private", json.dumps(third))
@@ -308,7 +318,7 @@ class SplitTraceTests(unittest.TestCase):
                  "draft_sha256": issue_refine._digest(d)} for n, d in zip(self.runs, self.split["issues"])] + list(more),
                 "verifications": verifications, **self.extra})
 
-        self.decide("no-joint", f"結合検査不要: {self.a}")
+        self.decide("no-joint", f"結合検査不要: {self.a} example/shop#11 example/shop#12")
         page = check("report-page", "report.html")
         run_one, _ = self.execute(90, "report.html", "one\n", {"REQ-001": ["report-page"]}, page, one, revision=target)
         run_two, _ = self.execute(91, "report.html", "two\n", {"REQ-001": ["report-page"]}, page, two, revision=target)
@@ -459,7 +469,8 @@ class SplitTraceTests(unittest.TestCase):
                          ("unavailable", "read", "result_unconfirmed"))
         # Anyone who can commit can write an asset, so its own claim completes nothing.
         self.assertEqual(at_commit["requirements"][2]["evidence_labels"], ["unsigned_asset"])
-        self.assertIn("[unsigned_asset]", at_commit["summary"][3])
+        self.assertIn("[unsigned_asset]", next(l for l in at_commit["summary"] if l.startswith(self.c)))
+        self.assertTrue(at_commit["summary"][0].endswith("[unsigned_asset]"))
         later = self.query(head)
         self.assertEqual((self.states(later)[2], later["requirements"][2]["evidence_labels"]),
                          ("reverification_pending", ["unsigned_asset"]))
@@ -475,6 +486,10 @@ class SplitTraceTests(unittest.TestCase):
             return self.query(head, [{"children": ["notice"], "receipt": value}])
 
         self.assertEqual(ask(receipt)["verifications"][0]["status"], "other_commit")
+        # Nothing here tells what the check runs, so its ID is enough to refuse it.
+        own = self.query(head, joint_checks=[{"id": "notice-sent", "recipe_sha256": "1" * 64, "requirements": [self.c]}])
+        self.assertEqual((own["joint_checks"][0]["belongs_to"], own["requirements"][2]["joint_checks"][0]["refused"]),
+                         (["notice"], "decision_missing"))
         accepted = ask(bound_to(head))
         self.assertEqual((self.states(accepted)[2], accepted["verifications"][0]["status"]),
                          ("result_unconfirmed", "integrity_only"))
@@ -556,12 +571,16 @@ class SplitTraceTests(unittest.TestCase):
         target = self.only_notice()
         verified = self.verify_at(target, only=self.used)
         self.assertEqual(self.query(target, [verified])["status"], "complete")
+        digests = {delivery.create_receipt(self.factory.repo, self.factory.store, self.runs["notice"][0])[
+            "identity"]["recipe_sha256"], self.factory.store.get_artifact(verified, "preview")["recipe_digest"]}
+        self.decide("joint", "\n".join(
+            f"結合検査: {self.c} notice-sent {digest} example/shop#14" for digest in digests))
 
         def ask(children=("notice",), **identity):
             receipt = self.forge(target, "notice", **identity)
             result = self.query(target, [verified, {"children": list(children), "receipt": receipt}], joint_checks=[
                 {"id": "notice-sent", "recipe_sha256": receipt["identity"]["recipe_sha256"],
-                 "requirements": [self.c]}])
+                 "requirements": [self.c], "confirmation": "joint"}])
             joint, = result["joint_checks"]
             self.assertEqual(result["requirements"][0]["evidence_labels"],
                              ["integrity_only"] if joint["integration"] == "unconfirmed" else [])
@@ -573,7 +592,7 @@ class SplitTraceTests(unittest.TestCase):
                          ("pending", "not_attributed_to_children", "incomplete", "reverification_pending"))
         self.assertEqual(ask(), ("unconfirmed", "integrity_only", "incomplete", "result_unconfirmed"))
         digest = self.factory.store.get_artifact(verified, "preview")["recipe_digest"]
-        genuine = [{"id": "notice-sent", "recipe_sha256": digest, "requirements": [self.c]}]
+        genuine = [{"id": "notice-sent", "recipe_sha256": digest, "requirements": [self.c], "confirmation": "joint"}]
         self.assertEqual(self.query(target, [verified], joint_checks=genuine)["status"], "complete")
 
     def test_children_that_share_a_requirement_need_a_joint_check_or_a_decision(self):
@@ -597,7 +616,16 @@ class SplitTraceTests(unittest.TestCase):
         # An exclusion decision for the same requirement is a different statement.
         self.decide("no-joint", f"対象外: {self.a}")
         self.assertEqual(self.states(ask(waiver)), ["joint_check_missing"])
-        self.decide("approved", f"結合検査不要: {self.a}")
+        reason = lambda result: result["requirements"][0]["not_covered_by_checks"]["reason"]
+        self.assertEqual(reason(ask(waiver)), "decision_missing")
+        for ident, line in (("nobody", ""), ("one", " example/shop#11"), ("wrong", " example/shop#11 example/shop#120"),
+                            ("two-lines", f" example/shop#11\n結合検査不要: {self.a} example/shop#12")):
+            self.decide(ident, f"結合検査不要: {self.a}{line}")
+            result = ask(dict(waiver, confirmation=ident))
+            self.assertEqual((self.states(result), reason(result)),
+                             (["joint_check_missing"], "decision_does_not_name_children"))
+        self.assertIn("(decision_does_not_name_children)", result["summary"][2])
+        self.decide("approved", f"結合検査不要: {self.a} example/shop#11 example/shop#12")
         waiver["confirmation"] = "approved"
         self.assertEqual(self.states(ask(dict(waiver, reason=" "))), ["joint_check_missing"])
         result = ask(waiver)
@@ -606,6 +634,120 @@ class SplitTraceTests(unittest.TestCase):
         for bad in ([waiver, waiver], [dict(waiver, requirement="req-000000000000")]):
             with self.assertRaises(ValueError):
                 ask(*bad)
+
+        # The decision was about two children. A third one needs a new decision.
+        two = dict(self.runs)
+        self.git("checkout", "-q", "main")
+        third = self.children("ship")["ship"]
+        self.runs = two | self.runs
+        self.split["issues"].append({"id": "ship", "covers": [self.a]})
+        target = self.merge(third)
+        self.used |= {"ship-stop"}
+        verified = self.verify_at(target, only=self.used)
+        result = ask(waiver)
+        self.assertEqual((result["status"], self.states(result), reason(result)),
+                         ("incomplete", ["joint_check_missing"], "decision_does_not_name_children"))
+        self.assertEqual(set(result["requirements"][0]["children"].values()), {"met"})
+
+    def test_an_own_check_of_a_child_is_no_joint_check(self):
+        self.split = {"request": "- 注文を取り消せるようにする", "issues": [
+            {"id": "api", "covers": [self.a]}, {"id": "screen", "covers": [self.a]}, {"id": "notice", "covers": []}]}
+        self.extra = {}
+        target = self.merge(*self.children("api", "screen", "notice").values())
+        copied = check("journey", "screen.html", "cancel", compare=True)
+        flow = check("flow", "screen.html", "base", compare=True)
+        self.assertNotIn("base", self.git("show", target + ":screen.html"))
+        real = check("flow", "ship.html", "base", compare=True)
+        used = {"api-cancel", "api-stop", "screen-cancel", "notice-sent"}
+        good = self.verify_at(target, copied, real, only=used)
+        digest = self.factory.store.get_artifact(good, "preview")["recipe_digest"]
+
+        def ask(ident, **fields):
+            result = self.query(target, [good], joint_checks=[
+                {"id": ident, "recipe_sha256": digest, "requirements": [self.a], **fields}])
+            return result, result["requirements"][0]["joint_checks"][0]
+
+        # One child's own check, a check of a child that does not cover this, and a renamed copy.
+        for ident, owner in (("api-cancel", "api"), ("notice-sent", "notice"), ("journey", "screen")):
+            result, joint = ask(ident)
+            self.assertEqual((result["status"], self.states(result), joint["belongs_to"], joint["refused"]),
+                             ("incomplete", ["joint_check_missing"], [owner], "decision_missing"))
+            self.assertIn(f"joint check {ident} is refused", result["summary"][2])
+        line = f"結合検査: {self.a} journey {digest}"
+        self.decide("partly", line + " example/shop#11")
+        self.assertEqual(ask("journey", confirmation="partly")[1]["refused"], "decision_does_not_name_children")
+        self.decide("waiver", f"結合検査不要: {self.a} journey {digest} example/shop#11 example/shop#12")
+        self.assertEqual(ask("journey", confirmation="waiver")[1]["refused"], "decision_missing")
+        self.decide("whole", line + " example/shop#11 example/shop#12")
+        self.assertEqual(ask("api-cancel", confirmation="whole")[1]["refused"], "decision_missing")
+        for ident, fields in (("journey", {"confirmation": "whole"}), ("flow", {})):
+            result, joint = ask(ident, **fields)
+            self.assertEqual((result["status"], joint["refused"]), ("complete", None))
+            self.assertIn(f"joint check {ident} is accepted (passed)", result["summary"][2])
+
+        # Failures that the query leaves out. The first two only share a name with a used check.
+        renamed = check("api-cancel", "orders.html", "never", compare=True)
+        other = self.verify_at(target, flow, renamed, number=91, only=used - {"api-cancel"})
+        again = self.verify_at(target, real, number=92, only=used)
+        result, joint = ask("flow")
+        self.assertEqual((result["status"], joint["integration"]), ("complete", "passed"))
+        self.assertEqual(result["local_failures"], [
+            {"run_id": other, "check_id": ident, "bound_as": "baseline", "same_check": False}
+            for ident in ("api-cancel", "flow")])
+        self.assertIn(other, result["summary"][-1])
+        original = Store.load
+
+        def failing(run_id, ident):
+            def load(store, name):
+                state = original(store, name)
+                for row in state["checks"].get("verify", []) if name == run_id else ():
+                    if row["id"] == "test:" + ident:
+                        row["baseline_passed"] = False
+                return state
+            with patch.object(Store, "load", load):
+                return ask("flow")
+
+        result, _joint = failing(other, "screen-cancel")
+        self.assertEqual((result["status"], self.states(result)), ("incomplete", ["integration_check_failed"]))
+        self.assertEqual(self.of(result, "screen")["requirements"][0]["criteria"][0]["checks"][0]["reason"],
+                         "local_run_not_named_in_query")
+        self.assertEqual([(f["check_id"], f["same_check"]) for f in result["local_failures"]],
+                         [("screen-cancel", True), ("api-cancel", False), ("flow", False)])
+        # Another recipe with the same joint check counts as well.
+        result, joint = failing(again, "flow")
+        self.assertEqual((result["status"], joint["integration"], joint["reason"]),
+                         ("incomplete", "failed", "local_run_not_named_in_query"))
+
+    def test_a_renamed_own_check_is_found_through_receipts_and_assets(self):
+        self.split = {"request": "- 取り消しを通知する", "issues": [{"id": "notice", "covers": [self.c]}]}
+        self.extra = {}
+        own = check("notice-sent", "notice.html", "sent", compare=True)
+        copied = check("copy", "notice.html", "sent", compare=True)
+        needs = {"REQ-001": ["notice-sent"]}
+        self.runs = {"notice": self.execute(14, "notice.html", "sent\n", needs, own)}
+        run_id, commit = self.runs["notice"]
+        self.git("merge", "-q", "--ff-only", commit)
+        self.factory.materialize_issue(run_id)
+        self.git("commit", "-qm", "asset")
+        head = self.git("rev-parse", "HEAD")
+
+        def ask(target, verified, run, given):
+            digest = self.factory.store.get_artifact(run, "preview")["recipe_digest"]
+            self.query(target, [verified] + given, joint_checks=[
+                {"id": "copy", "recipe_sha256": digest, "requirements": [self.c]}])
+            if given:
+                del self.payload["children"][0]["run_id"]  # leaves the unsigned asset, which names no definition
+            result = split_trace.run(Repository(self.root), self.payload)
+            self.assertEqual(self.of(result, "notice")["status"], "met")
+            self.assertEqual((result["status"], result["joint_checks"][0]["integration"],
+                              result["joint_checks"][0]["belongs_to"]), ("incomplete", "passed", ["notice"]))
+
+        last, target = self.execute(90, "notice.html", "sent again\n", needs, own, copied, revision=head)
+        receipt = delivery.create_receipt(self.factory.repo, self.factory.store, last)
+        ask(target, {"children": ["notice"], "receipt": receipt}, last, [])
+        same, _ = self.execute(91, "notice.html", "sent twice\n", needs, own, revision=head)
+        other, _ = self.execute(92, "notice.html", "sent thrice\n", needs, own, copied, revision=head)
+        ask(head, same, other, [other])
 
     def test_a_child_outside_every_requirement_still_blocks_completion(self):
         self.only_notice()

@@ -23,7 +23,7 @@
      "run_id": "…", "links": {"req-…": ["REQ-001"]}}
   ],
   "verifications": [{"children": ["issue-1"], "run_id": "…"}],
-  "joint_checks": [{"id": "order-flow", "recipe_sha256": "…", "requirements": ["req-…"]}],
+  "joint_checks": [{"id": "order-flow", "recipe_sha256": "…", "requirements": ["req-…"], "confirmation": "知識ID"}],
   "joint_checks_not_needed": [{"requirement": "req-…", "reason": "…", "confirmation": "知識ID"}]
 }
 ```
@@ -53,7 +53,22 @@
 
 `joint_checks` には、子をまたぐ結合検査と、それを必要とする元要求を書きます。使うのは、レシピの digest が一致し、リポジトリが担当する子と同じで、`verifications` の `children` に担当する子がすべて入っている結果だけです。
 
-複数の子が担当する要求に結合検査の指定がないと、`joint_check_missing` になり、全体は `complete` になりません。確認したのは子ごとの検査までで、組み合わせた動作は未確認だからです。結合検査が不要なら、`joint_checks_not_needed` に理由と承認済みの決定を指定します。決定の本文には `結合検査不要: req-…` で始まる行が必要です。担当する子が変わったときは、この決定も見直してください。
+このツールは、検査が何を確かめるかまでは判断できません。結合検査として受け入れた検査は `summary` に出るので、子を組み合わせた動作を本当に確かめる検査か、人が確認してください。次の検査は、子ごとの検査と区別できないため、結合検査として受け付けません。
+
+- どれかの子が自分の基準に使う検査。元要求を担当しない子の検査も含みます。
+- 名前だけを変え、実行内容が同じ検査。
+
+それでも結合検査として使うなら、`confirmation` に承認済みの決定を指定します。決定の本文には `結合検査: req-… <検査ID> <recipe_sha256> owner/repo#12 owner/repo#13` のような行が必要です。
+
+複数の子が担当する要求に結合検査の指定がないか、受け付けられないと、`joint_check_missing` になり、全体は `complete` になりません。結合検査が不要なら、`joint_checks_not_needed` に理由と承認済みの決定を指定します。決定の本文には `結合検査不要: req-… owner/repo#12 owner/repo#13` のような行が必要です。
+
+どちらの決定も、その要求を担当する Issue を一行にすべて書いてください。担当する子が増えるか、別の Issue に変わると、`decision_does_not_name_children` となり、新しい決定が必要です。
+
+### 照会に書かなかった失敗
+
+手元の run に統合コミットでの失敗があれば、`verifications` に書かれていなくても `local_failures` と `summary` に示します。判定に使う検査と同じ検査の失敗（`same_check` が `true`）なら、その要求は `integration_check_failed` になります。同じコミットで後から合格しても、失敗は消えません。それ以外の検査の失敗は表示だけです。別の変更のために追加した検査は、変更前の基点で失敗するのが普通だからです。
+
+探すのは、この環境に保存された run だけです。別の環境での失敗と、読めない run（`unreadable_local_runs` に件数を表示）の中身は分かりません。
 
 ### 判定
 
@@ -70,7 +85,7 @@
 | `not_integrated` / `integration_unconfirmed` | 未統合 / 統合を確認できない |
 | `reverification_pending` | 統合コミットで使える結果がない |
 | `result_unconfirmed` | 合格の根拠が、手元に run のないレシートか Issue 資産だけ |
-| `joint_check_missing` | 複数の子が担当するのに、結合検査も不要とする決定もない |
+| `joint_check_missing` | 複数の子が担当するのに、使える結合検査も不要とする決定もない。または指定した結合検査を受け付けられない |
 | `integration_check_failed` | 単独では合格した検査か結合検査が、統合コミットで失敗 |
 
 対象外の決定は `domain apply` で承認し、コミットします。本文には `対象外: req-…` で始まる行が必要です。一行に複数の ID を書けます。背景や見出しのように変更か判断できない文も元要求の一覧に入るので、案に対応付けるか、対象外にしてください。
@@ -113,6 +128,10 @@ printf '%s' '{"paths":["src/orders.py"]}' | "$FACTORY" domain trace --repo "$APP
 
 `none_in_analyzed_scope` は、解析した範囲に関係がなかったことを示します。影響がないという保証ではありません。除外したファイル、解析できない Python、他の言語、動的な呼び出しなどがあれば `unknown` になります。関係が見つかっていても、`scope_complete` が `false` なら続きがあるかもしれません。
 
-欠けた範囲は `analysis` と `unresolved` で確認できます。`orders.confirm()` のような属性呼び出しと、別モジュールで再公開した名前は、別名を付けた場合も含めて解決せず、`unresolved` に場所を示します。ソースグラフと同じ上限を使うため、4,000 文字を超える Python ファイルは解析しません。
+欠けた範囲は `analysis` と `unresolved` で確認できます。`orders.confirm()` のような属性呼び出しと、`import` 文で別モジュールから再公開した名前（別名を含む）、モジュール直下の代入で付けた別名（`settle = confirm`）は解決せず、`unresolved` に場所を示します。
+
+ラッパー関数、辞書などの入れ物、クラス属性、関数内の別名、値として渡したモジュールを通した呼び出し元は、たどらず、`unresolved` にも出しません。`scope_complete` が `true` でも、こうした呼び出し元は残っているかもしれません。
+
+ソースグラフと同じ上限を使うため、4,000 文字を超える Python ファイルは解析しません。
 
 存在しないパスは `not_in_commit`、解析対象から外れたファイルは `not_analyzed`、未登録の知識は `knowledge_not_found`、知識のないリポジトリは `knowledge_not_configured` と区別します。ステージしただけの知識は使わず、`knowledge_uncommitted` で知らせます。
