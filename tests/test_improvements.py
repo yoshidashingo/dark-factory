@@ -309,6 +309,88 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(self.refused(self.decide, identifier, "reject"), "already_applied")
         self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "already_applied")
 
+    def test_an_implementation_attempt_before_the_adoption_is_not_its_result(self):
+        class ChangedAgents(test_workflow.FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "implement" and role == "worker" and "implement" in self.blocked:
+                    response["edits"][0]["content"] = "<h1>Checkout review, changed</h1>\n"
+                return response, metadata
+
+        self.source = self.blocked_run()
+        identifier = self.propose(self.addition_payload())
+        factory, early = self.run_until("spec", ChangedAgents(block_once={"implement"}))
+        with self.assertRaises(StateError):
+            factory.run_stage(early, "implement")
+        self.decide(identifier, "adopt")
+        factory.run_stage(early, "implement", retry_reason="review_feedback_applied")
+        for stage in ("preview", "verify", "report"):
+            factory.run_stage(early, stage)
+        self.assertEqual(self.refused(self.apply, identifier, run_id=early), "change_began_before_adoption")
+
+        def recovered_from(source):
+            digest = "sha256:" + "a" * 64
+            return self.store.create(self.repo.revision, recovery={
+                "from_run": source, "classification": "candidate_revision_required",
+                "reason_code": "candidate_regression", "candidate_commit": "a" * 40, "image_id": digest,
+                **{key: "a" * 64 for key in ("verify_artifact_sha256", "verify_review_sha256",
+                                             "snapshot_digest", "recipe_digest")}})
+
+        # The source run of the first case never reached its implementation; the last one cannot be read.
+        for source, reason in ((self.source["run_id"], "change_is_not_in_head"),
+                               (early, "change_began_before_adoption"),
+                               (recovered_from(early), "change_began_before_adoption"),
+                               ("f" * 32, "implementation_start_unknown")):
+            with self.subTest(source), patch.object(test_workflow.Factory, "new_run",
+                                                    lambda _factory, source=source: recovered_from(source)):
+                _factory, run_id = self.run_until("report")
+                self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), reason)
+
+    def test_implementation_attempt_without_a_time_leaves_the_start_unknown(self):
+        self.source = self.blocked_run()
+        identifier = self.propose(self.addition_payload())
+        self.decide(identifier, "adopt")
+        factory, run_id = self.run_until("spec")
+        factory.require_operator_approval(run_id, "spec")
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        self.store.approve_stage(run_id, "spec")
+        for stage in ("implement", "preview", "verify", "report"):
+            factory.run_stage(run_id, stage)
+        # Factory 0.11.0 saved the same fields for a worker that failed midway.
+        refused = self.store.load(run_id)["stages"]["implement"]["history"][0]
+        self.assertFalse({"started_at_ms", "prerequisites"} & set(refused))
+        self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "implementation_start_unknown")
+        # A new run after the adoption, without such an attempt, can be linked.
+        _factory, second = self.run_until("report")
+        self.git("merge", "--no-edit", f"factory/{second}")
+        self.assertEqual(self.apply(identifier, run_id=second)["state"], "applied")
+
+    def test_start_is_unknown_for_a_missing_time_and_a_recovery_cycle(self):
+        def run(name, *history, source=None):
+            return {"run_id": name, "stages": {"implement": {"history": list(history)}},
+                    **({"recovery": {"from_run": source}} if source else {})}
+
+        timed = {"started_at_ms": 5, "prerequisites": {}}
+        for name, runs in (
+            ("no time", [run("a", {"prerequisites": {}}, timed)]),
+            ("neither", [run("a", {}, timed)]),
+            ("neither in the source", [run("a", timed, source="b"), run("b", {})]),
+            ("own source", [run("a", timed, source="a")]),
+            ("cycle", [run("a", timed, source="b"), run("b", timed, source="a")]),
+        ):
+            loads = iter(["loaded"] * 5)  # An endless walk fails here instead of hanging.
+
+            def load(run_id, runs=runs, loads=loads):
+                next(loads)
+                return next(item for item in runs if item["run_id"] == run_id)
+
+            with self.subTest(name):
+                self.assertEqual(self.refused(improvements._implementation_started_at, SimpleNamespace(load=load), runs[0]),
+                                 "implementation_start_unknown")
+        self.assertEqual(improvements._implementation_started_at(
+            SimpleNamespace(load=lambda _run_id: run("b", {**timed, "started_at_ms": 3})), run("a", timed, source="b")), 3)
+
     def test_applied_run_must_change_the_proposed_file_and_leave_the_rest(self):
         self.source = self.blocked_run()
         other = self.propose(self.addition_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]}))
@@ -442,6 +524,48 @@ class ImprovementTests(unittest.TestCase):
             self.assertEqual(self.decide(identifier, decision)["state"], result)
         # What is still stored is still compared.
         self.assertEqual(self.refused(self.decide, identifier, "hold", passed), "text_copies_private_evidence")
+
+    def test_one_unreadable_candidate_text_does_not_hide_the_others(self):
+        agents = test_workflow.RequirementRepairAgents()
+        factory = self.base.factory = test_workflow.Factory(self.repo, agents, test_workflow.recipe())
+        run_id = factory.new_run()
+        self.base.run_before_issue(run_id)
+        factory.bind_issue(run_id, "example/project#7", self.base.fixture)
+        self.base.triage_bound_issue(factory, run_id)
+        for retry_reason in (None, "review_feedback_applied"):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "requirements", retry_reason=retry_reason)
+        self.source = {"run_id": run_id, "stage": "requirements", "attempt": 1}
+        identifier = self.propose(self.addition_payload())
+        damaged = {"text": "damaged", "blob": b'{"requirements": "\xff"}', "too deep to parse": "[" * 200_000,
+                   "too deep to walk": '{"requirements": ' + "[" * 3_000 + "]" * 3_000 + "}",
+                   "long number": '{"requirements": ' + "1" * 5_000 + "}"}
+        for name, payload in damaged.items():
+            with closing(self.store._connect(run_id)) as db, db:
+                db.execute("UPDATE requirement_candidate_evidence SET payload=? WHERE attempt=1", (payload,))
+            for decision, result in (("hold", "held"), ("reject", "rejected")):
+                with self.subTest(name, decision=decision):
+                    self.assertEqual(self.refused(self.decide, identifier, decision,
+                                                  "Because: " + agents.candidate_texts[1]),
+                                     "text_copies_private_evidence")
+                    self.assertEqual(self.decide(identifier, decision)["state"], result)
+            with self.subTest(name, decision="adopt"):
+                self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
+
+    def test_reason_is_compared_with_the_run_when_its_retrospective_is_gone(self):
+        self.source = self.blocked_run()
+        identifier = self.propose(self.addition_payload())
+        body = self.store.load(self.source["run_id"])["issue"]["body"]
+        with patch("factory.retrospective.load", return_value={}):
+            for decision, result in (("hold", "held"), ("reject", "rejected")):
+                with self.subTest(decision):
+                    self.assertEqual(self.refused(self.decide, identifier, decision, "Because: " + body),
+                                     "text_copies_private_evidence")
+                    self.assertEqual(self.decide(identifier, decision)["state"], result)
+            self.assertEqual(self.refused(self.decide, identifier, "adopt"), "evidence_not_found")
+        # Without the run itself nothing is left to compare, and the candidate can still be closed.
+        with patch.object(self.store, "load", side_effect=StateError("gone")):
+            self.assertEqual(self.decide(identifier, "reject")["state"], "rejected")
 
     def test_knowledge_approved_before_adoption_is_not_its_result(self):
         self.commit("rules.md", "Open on weekdays.\nThe shop is open on weekdays.\n")

@@ -255,6 +255,28 @@ class IndependentExpectationTests(ExpectationCase):
             self.assertEqual(value["categories"]["planned_approval"], {"count": None, "measured": "partial"})
             self.assertEqual(value["unmeasured"], [missing])
 
+    def test_repeated_approval_keeps_the_first_one_until_it_is_stale(self):
+        factory, run_id = self.waiting_run()
+        self.assertEqual(self.approve(factory, run_id)[0], 0)
+        state = factory.store.load(run_id)
+        first = state["expectation_approval"]
+        later = first["approved_at_ms"] / 1_000 + 60
+        with patch("factory.expectations.time.time", return_value=later):
+            code, output, error = self.approve(factory, run_id)
+            self.assertEqual((code, json.loads(output)["independent_expectations"]["approval"]), (0, "approved"), error)
+            self.assertEqual(factory.store.load(run_id), state)
+            # A new review of the specification makes the approval stale, and a new one replaces it.
+            state["stages"]["spec"]["review_sha256"] = "a" * 64
+            self.assertEqual(expectations.approval_status(state), "stale")
+            expectations.approve(state, first["scenario_sha256"])
+        self.assertEqual(state["expectation_approval"], {
+            **first, "spec_review_sha256": "a" * 64, "approved_at_ms": int(later * 1_000)})
+        self.run_through(factory, "implement", run_id)
+        code, _output, error = self.approve(factory, run_id)
+        self.assertEqual(code, 1)
+        self.assertIn("Implementation already started", error)
+        self.assertEqual(factory.store.load(run_id)["expectation_approval"], first)
+
     def test_failed_record_does_not_change_the_approval(self):
         factory, run_id = self.waiting_run()
         with patch("factory.interventions._save", side_effect=OSError("disk full")):

@@ -2746,19 +2746,21 @@ class Store:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
                 self._verify_passed_stage(state, "spec")
-                expectations.approve(state, scenario_sha256)
-                self._validate_state(state, run_id)
-                self._write_state(db, state)
+                newly_approved = expectations.approve(state, scenario_sha256)
+                if newly_approved:
+                    self._validate_state(state, run_id)
+                    self._write_state(db, state)
                 db.commit()
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
-        approval = state["expectation_approval"]
-        interventions.note(
-            self, state, "expectation_approval",
-            {key: approval[key] for key in ("spec_review_sha256", "plan_sha256")}, "spec",
-        )
+        if newly_approved:
+            approval = state["expectation_approval"]
+            interventions.note(
+                self, state, "expectation_approval",
+                {key: approval[key] for key in ("spec_review_sha256", "plan_sha256")}, "spec",
+            )
         return state
 
     @staticmethod
@@ -2961,6 +2963,18 @@ class Store:
         if any(approval.get(key) != value for key, value in expected.items()):
             return "stale"
         return "approved"
+
+    @staticmethod
+    def waits_for_approval(state: dict[str, Any]) -> bool:
+        """Tell whether the run goes on, or ends, only after a person approves something."""
+        if any(state["stages"][name]["status"] == "passed"
+               and Store.operator_approval_status(state, name) != "approved"
+               for name in state.get("approval_requirements", [])):
+            return True
+        if any(record["status"] not in {"passed", "pending"} for record in state["stages"].values()):
+            return False  # The current stage stopped or runs, so its own result comes first.
+        return (Store.risk_approval_status(state) in {"pending", "stale"}
+                or expectations.waits_for_approval(state))
 
     @staticmethod
     def require_current_change_risk_approval(state: dict[str, Any]) -> str:

@@ -70,20 +70,29 @@ def _prose(value: Any) -> Iterator[str]:
 def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[str]:
     """Collect the private text that this run still stores, only to compare with it.
 
+    ``partial`` skips each stored candidate text that cannot be read, and keeps the others.
     The run keeps digests of the reviewers' prose, so that text cannot be checked.
     """
     issue, requirements = state.get("issue") or {}, state["stages"]["requirements"]
     saved = [issue.get("title"), issue.get("body"), state.get("clarification"),
              requirements.get("artifact"), state["stages"]["spec"].get("artifact")]
+    candidates: list[str] = []
+    # A damaged row can also hold bytes that are no text, a number that is too long, or nesting that is too deep.
+    unreadable = (StateError, sqlite3.Error, OSError, TypeError, KeyError, ValueError, RecursionError)
     try:
         with closing(store._connect(state["run_id"], read_only=True)) as db:
             for entry in requirements["history"]:
                 if (requirement_repair_context(entry) or {}).get("available"):
-                    saved.append(store._read_requirement_evidence_record(db, entry["attempt"])["requirements"])
-    except (StateError, sqlite3.Error, OSError, TypeError, KeyError) as exc:
+                    try:
+                        record = store._read_requirement_evidence_record(db, entry["attempt"])
+                        candidates.extend(_prose(record["requirements"]))
+                    except unreadable:
+                        if not partial:
+                            raise
+    except unreadable as exc:
         if not partial:
             raise ImprovementError("private_text_cannot_be_checked") from exc
-    return list(_prose(saved))
+    return [*_prose(saved), *candidates]
 
 
 def _copies_private_text(store: Any, state: dict[str, Any], texts: list[str], *, partial: bool = False) -> bool:
@@ -346,9 +355,12 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
     with _database(store) as db:
         candidate, seen = check(repo, db)
     try:
-        _reference, source_state = _source(store, candidate["source"], stored=True)
-    except ImprovementError:
-        source_state = None  # A candidate whose evidence is gone can still be held or rejected.
+        # Not through _source: the run can still be compared when only its retrospective is gone.
+        source_state = store.load(candidate["source"]["run_id"])
+    except (StateError, sqlite3.Error, OSError) as exc:
+        if decision == "adopt":
+            raise ImprovementError("evidence_not_found") from exc
+        source_state = None  # A candidate whose run is gone can still be held or rejected.
     if source_state is not None and _copies_private_text(
             store, source_state, [reason], partial=decision != "adopt"):
         raise ImprovementError("text_copies_private_evidence")
@@ -369,6 +381,30 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
     return _view(repo, store, identifier)
 
 
+def _implementation_started_at(store: Any, state: dict[str, Any]) -> int:
+    """Return when the first implementation attempt started, also in the runs that this one recovers.
+
+    An attempt without a time makes the start unknown. It can be a harmless refusal before the
+    work began, but Factory 0.11.0 saved a worker that failed midway in the same way.
+    """
+    first, seen = None, set()
+    while True:
+        seen.add(state["run_id"])
+        for entry in state["stages"]["implement"]["history"]:
+            if "started_at_ms" not in entry:
+                raise ImprovementError("implementation_start_unknown")
+            first = entry["started_at_ms"] if first is None else min(first, entry["started_at_ms"])
+        source = (state.get("recovery") or {}).get("from_run")
+        if source is None:
+            return first or 0
+        try:
+            if source in seen:
+                raise StateError("Recovery refers to itself")
+            state = store.load(source)
+        except (StateError, sqlite3.Error, OSError) as exc:
+            raise ImprovementError("implementation_start_unknown") from exc
+
+
 def _applied_test(repo: sources.Repository, store: Any, candidate: dict[str, Any], decision: dict[str, Any],
                   run_id: str, scenario_sha256: str | None) -> dict[str, Any]:
     """Check that an approved, verified run made this change and that HEAD contains it."""
@@ -379,8 +415,7 @@ def _applied_test(repo: sources.Repository, store: Any, candidate: dict[str, Any
         state = store.load(run_id)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise ImprovementError("run_is_not_verified_and_approved") from exc
-    implementation = state["stages"]["implement"]["history"][-1]
-    if implementation.get("started_at_ms", 0) < decision["decided_at_ms"]:
+    if _implementation_started_at(store, state) < decision["decided_at_ms"]:
         raise ImprovementError("change_began_before_adoption")
     target, commit = candidate["target"], receipt["identity"]["candidate_sha"]
     expected = {**target["paths"], **target["change_paths"]}
