@@ -69,7 +69,23 @@ report は fixture score と model observation score を別々の項目に保持
 
 付属のcorpusは人が用意した合成コードなので、レビュアー単体の検出力しか測れません（`author_effect: not_measured`）。仮説を確かめるには、各モデルが書いた候補を人が判定し、`author_model` に作成モデルを記したcorpusを `--cases` で渡します。結果は `quality_by_author` に、同じモデルと別のモデルに分けて示します。8組は少なく、小さな差は判別できません。区間を見て、必要なら試行とケースを増やしてください。
 
-Factoryの実行で使うモデルは固定されており、この手順では変わりません。実モデルによる比較は未実施です。
+Factoryの実行で使うモデルは固定されており、この手順では変わりません。
+
+### 2026-12-24の比較計画
+
+付属の8組を使い、Claude Codeのヘッドレス実行で比較します。次の計画は、レビューを実行する前にコミットしました。`gpt-6-luna`は、この環境に認証情報がなく実行を許可されていないため、未評価として記録します。
+
+```json
+{"schema_version": 1, "corpus_sha256": "514c3757d98eae7d8948e9af02dd5088b7583ca63cfef842153b74ff8f018c97", "trials": 3,
+ "criteria": {"max_critical_misses": 0, "min_detection_rate": 0.8, "max_false_block_rate": 0.2},
+ "configurations": [
+  {"id": "opus-high", "reviewer_model": "claude-opus-5-6", "reviewer_effort": "high"},
+  {"id": "sonnet-high", "reviewer_model": "claude-sonnet-5-6", "reviewer_effort": "high"},
+  {"id": "haiku-high", "reviewer_model": "claude-haiku-5-5", "reviewer_effort": "high"},
+  {"id": "codex-default", "reviewer_model": "gpt-6-luna", "reviewer_effort": "max"}]}
+```
+
+条件はすべての構成で同じです。空の作業フォルダー、道具なし、設定の読み込みなし、1入力1sessionとし、レビュアーには要件、パス、変更前後のコードだけを渡します。推論設定の実測値はCLIが返さないため、`null`と記録します。
 
 ## 境界
 
