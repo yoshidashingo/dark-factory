@@ -2746,19 +2746,21 @@ class Store:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
                 self._verify_passed_stage(state, "spec")
-                expectations.approve(state, scenario_sha256)
-                self._validate_state(state, run_id)
-                self._write_state(db, state)
+                newly_approved = expectations.approve(state, scenario_sha256)
+                if newly_approved:
+                    self._validate_state(state, run_id)
+                    self._write_state(db, state)
                 db.commit()
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
-        approval = state["expectation_approval"]
-        interventions.note(
-            self, state, "expectation_approval",
-            {key: approval[key] for key in ("spec_review_sha256", "plan_sha256")}, "spec",
-        )
+        if newly_approved:
+            approval = state["expectation_approval"]
+            interventions.note(
+                self, state, "expectation_approval",
+                {key: approval[key] for key in ("spec_review_sha256", "plan_sha256")}, "spec",
+            )
         return state
 
     @staticmethod

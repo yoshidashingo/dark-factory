@@ -214,8 +214,11 @@ class ExpectationApprovalRequired(ExpectationError):
     """Implementation has not started, so a person can still approve the expectations."""
 
 
-def approve(state: dict[str, Any], scenario_sha256: str) -> None:
-    """Add the approval to a run state. The caller holds the run's write transaction."""
+def approve(state: dict[str, Any], scenario_sha256: str) -> bool:
+    """Add the approval to a run state. The caller holds the run's write transaction.
+
+    A current approval stays as it is, with its time; the result is then False.
+    """
     spec = _spec(state)
     pinned = _spec_plan(state)
     if spec.get("status") != "passed" or not isinstance(pinned, dict):
@@ -224,6 +227,8 @@ def approve(state: dict[str, Any], scenario_sha256: str) -> None:
         raise ExpectationError("Operator scenario differs from the approved specification")
     if _implementation_started(state):
         raise ExpectationError("Implementation already started; independent expectations need a new run")
+    if approval_status(state) == "approved":
+        return False
     state["expectation_approval"] = {
         "schema_version": 1,
         "run_id": state["run_id"],
@@ -234,6 +239,7 @@ def approve(state: dict[str, Any], scenario_sha256: str) -> None:
         "implementation_attempts": 0,
         "approved_at_ms": int(time.time() * 1_000),
     }
+    return True
 
 
 def _implementation_started(state: dict[str, Any]) -> bool:
