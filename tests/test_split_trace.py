@@ -701,14 +701,16 @@ class SplitTraceTests(unittest.TestCase):
             cut, _joint = ask("flow")
         self.assertEqual((len(cut["local_failures"]), cut["omitted_local_failures"], cut["summary"][-1]),
                          (1, 1, "1 more local failures are not shown."))
-        # A run without a database and a linked one cannot be read.
+        # A run without a database, a linked one and a damaged one cannot be read.
         runs = self.factory.store.runs_dir
         (runs / ("0" * 32)).mkdir()
         (runs / ("1" * 32)).symlink_to(runs / good, target_is_directory=True)
+        (runs / ("2" * 32)).mkdir()
+        (runs / ("2" * 32) / "state.sqlite3").write_bytes(b"not a database")
         partial, _joint = ask("flow")
-        self.assertEqual((result["unreadable_local_runs"], partial["unreadable_local_runs"]), (0, 2))
+        self.assertEqual((result["unreadable_local_runs"], partial["unreadable_local_runs"]), (0, 3))
         self.assertNotIn("could not be read", " ".join(result["summary"]))
-        self.assertIn("2 local runs could not be read", partial["summary"][-1])
+        self.assertIn("3 local runs could not be read", partial["summary"][-1])
         original = Store.load
 
         def failing(run_id, ident):
