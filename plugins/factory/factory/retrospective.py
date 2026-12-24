@@ -16,7 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
-from . import interventions
+from . import expectations, interventions
 from .state import STAGES, StateError, Store, spec_acceptance_mapping_projection, spec_repair_context
 
 
@@ -190,7 +190,7 @@ def _end_point(state: dict[str, Any], people: dict[str, Any] | None) -> dict[str
     if record["status"] == "pending":
         raise RetrospectiveError(
             "run_waits_for_approval" if Store.risk_approval_status(state) in {"pending", "stale"}
-            else "run_has_not_ended"
+            or stage == "implement" and expectations.waits_for_approval(state) else "run_has_not_ended"
         )
     return {**result, "outcome": "stopped"}
 

@@ -93,6 +93,7 @@ _STOP_REASONS = {
     "requirements are waiting for operator clarification": "clarification_required",
     "clarification_required": "clarification_required",
     "operator_approval_required": "operator_approval_required",
+    "expectation_approval_required": "expectation_approval_required",
     "a validated change-risk assessment is required before preview": "change_risk_assessment_required",
     "the change-risk assessment is invalid": "change_risk_assessment_invalid",
     "two independent change-risk reviews are required before approval": "change_risk_review_required",
@@ -3307,6 +3308,17 @@ def _safe_status_path(value: Any) -> bool:
     )
 
 
+def _expectation_approval_action(run_id: Any) -> str:
+    safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
+    return (
+        "Approving the independent expectations is a human gate: before implementation starts, the user runs this in "
+        "their own interactive terminal and types the confirmation code shown there; an agent cannot approve it. "
+        f"factory expectations approve --repo <PATH> --run {safe_run_id} --holdout-scenario <SCENARIO_PATH> "
+        "(give the scenario and any --recipe that the specification was approved with; "
+        "a self-host run also needs its --self-host-grant)"
+    )
+
+
 def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
     if reason == "change_risk_approval_required":
         safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
@@ -3335,6 +3347,8 @@ def _stop_gate_next_action(
     }.get(reason)
     if recovery_class is not None:
         return _VERIFICATION_RECOVERY_ACTIONS[recovery_class]
+    if reason == "expectation_approval_required":
+        return _expectation_approval_action(run_id)
     change_risk_action = _change_risk_next_action(reason, run_id)
     if change_risk_action is not None:
         return change_risk_action
@@ -4510,6 +4524,8 @@ def _dispatch(
         if isinstance(exc, expectations.ExpectationError):
             # These messages are fixed text without scenario content.
             diagnostic.update({"error": "independent_expectations_blocked", "message": f"{exc}."})
+            if isinstance(exc, expectations.ExpectationApprovalRequired):
+                diagnostic["next_action"] = _expectation_approval_action(run_id)
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":

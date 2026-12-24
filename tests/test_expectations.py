@@ -294,6 +294,27 @@ class IndependentExpectationTests(ExpectationCase):
         state["expectation_approval"]["approved_at_ms"] += 1
         self.assertEqual(interventions.position_sha256(state), position)
 
+    def test_pending_approval_is_named_with_its_command(self):
+        factory, run_id = self.waiting_run()
+        command = f"factory expectations approve --repo <PATH> --run {run_id} --holdout-scenario"
+        for recipe in (factory.recipe, None):  # Plain status needs no recipe.
+            with patch.object(factory, "recipe", recipe):
+                gate = cli._safe_status(factory.status(run_id))["stop_gate"]
+            self.assertEqual((gate["stage"], gate["reason"]), ("implement", "expectation_approval_required"))
+            self.assertIn(command, gate["next_action"])
+        target = ("--repo", str(self.repo.root), "--run", run_id, "--allow-model-data")
+        for arguments in (("stage", "implement", *target), ("start", *target, "--through", "implement")):
+            with self.subTest(arguments[0]):
+                code, _output, error = self.cli(factory, *arguments)
+                value = json.loads(error.strip().splitlines()[-1])
+                self.assertEqual((code, value["error"]), (1, "independent_expectations_blocked"))
+                self.assertIn(command, value["next_action"])
+        code, value = self.review(factory, "retrospective", "create", run_id)
+        self.assertEqual((code, value["reason_code"]), (1, "run_waits_for_approval"))
+
+        self.assertEqual(self.approve(factory, run_id)[0], 0)
+        self.assertEqual(cli._safe_status(factory.status(run_id))["stop_gate"]["reason"], "stage_pending")
+
     def test_approval_needs_the_terminal_confirmation_and_shows_the_full_record(self):
         factory = self.factory_for(scenario=self.write_scenario(scenario_value(expectation())))
         run_id = self.run_through(factory, "spec")

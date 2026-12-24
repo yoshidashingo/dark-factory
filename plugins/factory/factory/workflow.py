@@ -4637,6 +4637,12 @@ class Factory:
                     if prior_approval_required
                     else "stage_pending"
                 )
+            elif (
+                stage == "implement"
+                and expectations.waits_for_approval(state)
+                and (self.recipe is None or not self._spec_recipe_approval_error(state))
+            ):
+                reason = "expectation_approval_required"
             elif stage in {"implement", "preview"} and self._spec_recipe_approval_error(state):
                 reason = (
                     "operator-authored preview recipe is required"

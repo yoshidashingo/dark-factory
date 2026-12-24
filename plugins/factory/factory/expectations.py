@@ -210,6 +210,10 @@ def _spec_plan(state: dict[str, Any]) -> Any:
     return artifact.get("expectation_plan") if isinstance(artifact, dict) else None
 
 
+class ExpectationApprovalRequired(ExpectationError):
+    """Implementation has not started, so a person can still approve the expectations."""
+
+
 def approve(state: dict[str, Any], scenario_sha256: str) -> None:
     """Add the approval to a run state. The caller holds the run's write transaction."""
     spec = _spec(state)
@@ -278,9 +282,15 @@ def approval_status(state: dict[str, Any]) -> str:
     return "approved" if current else "stale"
 
 
+def waits_for_approval(state: dict[str, Any]) -> bool:
+    """Tell whether only the approval of the expectations is still open before implementation."""
+    return approval_status(state) in {"pending", "stale"} and not _implementation_started(state)
+
+
 def require_approval(state: dict[str, Any]) -> None:
     if approval_status(state) not in {"not_required", "approved"}:
-        raise ExpectationError("Independent expectations need a current approval made before implementation")
+        error = ExpectationError if _implementation_started(state) else ExpectationApprovalRequired
+        raise error("Independent expectations need a current approval made before implementation")
 
 
 def _earlier_runs(store: Any, state: dict[str, Any], plan_sha256: str) -> Iterator[dict[str, Any]]:
