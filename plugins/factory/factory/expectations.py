@@ -600,7 +600,7 @@ def public(value: Any) -> dict[str, Any] | None:
 def report_lines(state: dict[str, Any]) -> list[str]:
     """Write counts only: a model reviews the report and must not see scenario check IDs.
 
-    A run without marked checks gets no section, so its report bytes stay as before.
+    A run without marked checks gets no section, so this feature leaves its report as it was.
     """
     if _spec_plan(state) is None:
         return []

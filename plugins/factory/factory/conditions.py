@@ -388,7 +388,7 @@ def public(value: Any) -> dict[str, Any] | None:
 def report_lines(state: dict[str, Any], cell: Callable[[Any], str]) -> list[str]:
     """Write the report section. It contains only the public contract, IDs, and states.
 
-    A run without declared conditions gets no section, so its report bytes stay as before.
+    A run without declared conditions gets no section, so this feature leaves its report as it was.
     """
     plan = (_artifact(state, "spec") or {}).get("condition_plan")
     if not _valid_plan(plan):
