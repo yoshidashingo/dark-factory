@@ -87,12 +87,16 @@ def _observation(run_id: str, stage: str, entry: dict[str, Any]) -> dict[str, An
             result[key] = entry[key]
     if entry["status"] == "interrupted":
         result["interruption_reason"] = entry["cause_code"]
+    if "reason_code" in result:
+        result["reason_code_source"] = {"none": "none", "deterministic_only": "deterministic_checks"}.get(
+            entry.get("stop_source"), "reviewer_statement")
     # Only IDs that the host itself issued. Others are reviewer text.
     if entry.get("feedback_status") == "identified":
         result["feedback_ids"] = entry["feedback_ids"]
     findings = _findings(stage, entry)
     if findings:
-        result["findings"] = findings
+        # What the reviewer claims about the candidate. Factory did not confirm it.
+        result["reviewer_statements"] = findings
     return result
 
 
@@ -105,6 +109,44 @@ def _findings(stage: str, entry: dict[str, Any]) -> list[dict[str, str]]:
     keys = ("requirement_id", "criterion_id", "evidence_id", "gap_kind")
     return [{key: item[key] for key in keys if isinstance(item.get(key), str)}
             for item in (context["findings"] if isinstance(context, dict) else [])]
+
+
+def _certainly_before(left: tuple[str, dict[str, Any]], right: tuple[str, dict[str, Any]]) -> bool:
+    """Compare two attempts by number in one stage, or by recorded end time across stages.
+
+    The order of the stages says nothing about time: a later stage can be tried, and fail, first.
+    """
+    if left[0] == right[0]:
+        return left[1]["attempt"] < right[1]["attempt"]
+    ended = left[1].get("finished_at_ms")
+    # An attempt without an end was still running after its start.
+    other = right[1].get("finished_at_ms", right[1].get("started_at_ms"))
+    return ended is not None and other is not None and ended < other
+
+
+def _first_divergence(
+    entries: list[tuple[str, dict[str, Any]]]
+) -> tuple[tuple[str, dict[str, Any]] | None, list[dict[str, Any]], str]:
+    """Return the first attempt that is known to have diverged, what may precede it, and how sure that is."""
+    diverged = [item for item in entries if item[1]["status"] != "passed" and _reason_is_saved(item[1])]
+    earliest = [item for item in diverged if not any(_certainly_before(other, item) for other in diverged)] or diverged
+    # Prefer an attempt that has a time. ``min`` keeps the saved order otherwise.
+    first = min(earliest, key=lambda item: item[1].get("finished_at_ms", float("inf")), default=None)
+    unknown = []
+    for item in entries:
+        stage, entry = item
+        if item is first or first is not None and _certainly_before(first, item):
+            continue
+        if not _reason_is_saved(entry):
+            missing = "review_record" if entry["status"] in {"passed", "blocked"} else "failure_reason"
+        elif entry["status"] != "passed":
+            missing = "attempt_time"
+        else:
+            continue
+        unknown.append({"stage": stage, "attempt": entry["attempt"], "status": entry["status"], "missing": missing})
+    if first is not None:
+        return first, unknown, "first_that_can_be_confirmed" if unknown else "confirmed"
+    return None, unknown, "undetermined" if unknown else "none"
 
 
 def _end_point(state: dict[str, Any], people: dict[str, Any] | None) -> dict[str, Any]:
@@ -252,21 +294,7 @@ def build(store: Any, run_id: str) -> dict[str, Any]:
                     "reference": attempt_reference(run_id, stage, entry),
                 })
 
-    unknown = []
-    first = None
-    for stage, entry in entries:
-        if not _reason_is_saved(entry):
-            unknown.append({"stage": stage, "attempt": entry["attempt"], "status": entry["status"],
-                            "missing": "review_record" if entry["status"] in {"passed", "blocked"}
-                            else "failure_reason"})
-        elif entry["status"] != "passed":
-            first = (stage, entry)
-            break
-    divergences = [item for item in entries if item[1]["status"] != "passed"]
-    if first is not None:
-        first_status = "confirmed" if not unknown else "first_that_can_be_confirmed"
-    else:
-        first_status = "undetermined" if divergences or unknown else "none"
+    first, unknown, first_status = _first_divergence(entries)
     divergence: dict[str, Any] = {"status": first_status, "unknown_before": unknown}
     if first is not None:
         stage, entry = first
