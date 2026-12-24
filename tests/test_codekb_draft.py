@@ -434,6 +434,40 @@ class DraftTests(DraftCase):
             self.refused("too_much_evidence", self.draft, fake)
         self.assertEqual([data["document"] for data in fake.repairs()], [*codekb._LAYOUT] * 2)
 
+    def test_an_own_refusal_is_kept_beside_one_of_the_whole_candidate(self):
+        def documents(value, attempt):
+            if attempt == 1:
+                value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "private words"
+            return value
+
+        fake = FakeAgents(self.candidate(), documents=documents)
+        with patch.object(codekb, "MAX_EVIDENCE", 1):
+            self.refused("too_much_evidence", self.draft, fake)
+        second = fake.repairs()[:WRITTEN]
+        self.assertEqual([(data["document"], data["problems"]["check"]["reason_code"]) for data in second],
+                         [(name, "evidence_quote_not_found" if name == "business-overview.md" else "too_much_evidence")
+                          for name in codekb._LAYOUT])
+        self.assertTrue(second[0]["problems"]["check"]["where"].startswith("documents.business-overview.md.domain."))
+
+    def test_an_answer_of_the_wrong_form_is_named_but_not_shown(self):
+        def documents(value, attempt):
+            value["dependencies.md"] = {"private-marker": "private-marker"}
+            return value
+
+        def review(answer, data, attempt):
+            return {**answer, "private-marker": "private-marker"}
+
+        for changes, step in (({"documents": documents}, "write, attempt 1 of 3, dependencies.md"),
+                              ({"review": review}, "review, attempt 1 of 3, batch 1 of 1")):
+            with self.subTest(step=step):
+                lines = []
+                error = self.refused("response_contract", lambda: codekb_draft.draft(
+                    self.repo, FakeAgents(self.candidate(), **changes), language="ja", allow_model_data=True,
+                    progress=lines.append, restart=True))
+                self.assertEqual((error.where, str(error)), (step, f"{step}: response_contract"))
+                self.assertIn(f"{step}: model call", "\n".join(lines))
+                self.assertNotIn("private-marker", "\n".join([*lines, str(error), repr(error)]))
+
     def heavy(self, lines=1_500):
         """Return a candidate within all limits that cites the same lines again and again."""
         self.write("big/lines.txt", "".join(f"line {number} {'w' * 70}\n" for number in range(lines)))
