@@ -1072,7 +1072,7 @@ class ResumeTests(DraftCase):
         def review(answer, data, attempt):
             if len(fake.calls) == place:
                 answer["claims"][0].update(verdict="unsupported", reason=(
-                    "password = 'hunter2-hunter2-hunter2'" if cause == "secret" else "x" * 400))
+                    "pass" "word = 'hunter2-hunter2-hunter2'" if cause == "secret" else "x" * 400))
                 extra()
             return answer
 
