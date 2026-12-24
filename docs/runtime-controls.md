@@ -84,6 +84,8 @@ FACTORY_TEST_SOAK_SECONDS=240 PYTHONPATH=plugins/factory python3 -m pytest -s \
 
 It prints one JSON line with the elapsed time, the number of renewals and failed renewals, and the smallest time that was left on the lease at a renewal. Report the two kinds of result separately: a skipped real-time check is not a pass, and a result covers only the duration and the computer it ran on.
 
+Measured on 2026-12-24 on one Linux x86_64 container with Python 3.13.18, at commit `433d12f`: a worker of 1800 seconds outlived its initial lease of 180 seconds with 59 renewals, no failed renewal, and at least 150 seconds left at each renewal. The worker was synthetic; no real model call of that length was run.
+
 Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
 
 A prior `BLOCK` cannot be cleared by reviewing the same stable artifact again. A changed artifact needs a fixed retry reason:
