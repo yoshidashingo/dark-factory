@@ -40,7 +40,7 @@ from . import (
 )
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
-from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
+from .preview import RecipeError, load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .runtime_profile import project_call_records
 from .sources import Repository
 from .state import (
@@ -143,6 +143,30 @@ _VERIFICATION_RECOVERY_ACTIONS = {
         "retry or a fresh run only after understanding what remains uncertain."
     ),
 }
+_MAX_SENSITIVE_FILES = 20
+_MAX_SENSITIVE_PATH_CHARS = 200
+_SENSITIVE_SOURCE_ACTION = (
+    "Open each listed file first. If it holds or may hold a real credential, remove the file or the value from Git, "
+    "keep the value outside the repository, and replace the credential at its issuer, because Git history keeps it. "
+    "Never rename a file or split a value to get a real credential past this check. Rename a sensitive_name file only "
+    "after you have opened it and confirmed that it holds no credential; its content can then be sent to the model. "
+    "Split a value in an obvious_secret_content file only if the value is synthetic. Commit the change, then start a "
+    "new run; this run stays on its original commit."
+)
+# Wider than the gate's own patterns: a name is withheld even when the credential follows other text.
+_CREDENTIAL_IN_PATH_RES = (
+    re.compile(r"github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"AIza[A-Za-z0-9_-]{20,}|A[KS]IA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{16,}"),
+    # The lookbehind and the digit keep names such as task-management and sk-learn-model-tokens readable.
+    re.compile(r"(?<![A-Za-z])sk[-_](?:[A-Za-z0-9_-]{30,}|(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{16,})"),
+    re.compile(r"(?i)(?:key|token|secret|password|passwd|pwd|credentials?|authorization|cookie)[\"']?\s*[:=]\s*[^\s/]"),
+    re.compile(r"[^/\s:]+:[^/\s@]+@"),
+)
+# Characters that str.isprintable accepts but a terminal shows as nothing or as a blank.
+_BLANK_CHARACTER_RE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+)
 _STATUS_STOP_ACTIONS = {
     "spec_review_blocked": (
         "Review the validated REQ to AC coverage, failed checks, and configured acceptance mapping. Correct only "
@@ -3251,6 +3275,53 @@ def _safe_query(value: Any) -> dict[str, Any]:
 
 
 
+def _sensitive_file_path(path: str) -> str:
+    """Show one repository path on a single line, without control characters or credentials."""
+    if sources._contains_obvious_secret(path) or any(pattern.search(path) for pattern in _CREDENTIAL_IN_PATH_RES):
+        return "(path withheld: the name itself looks like a credential)"
+    # Repository paths with a backslash are never analyzed, so an escape is unambiguous.
+    parts = [
+        char if char.isprintable() and not _BLANK_CHARACTER_RE.match(char)
+        else char.encode("unicode_escape").decode("ascii")
+        for char in path
+    ]
+    if sum(map(len, parts)) <= _MAX_SENSITIVE_PATH_CHARS:
+        return "".join(parts)
+    kept: list[str] = []
+    room = _MAX_SENSITIVE_PATH_CHARS - 3
+    for part in reversed(parts):
+        room -= len(part)
+        if room < 0:
+            break
+        kept.append(part)
+    return "..." + "".join(reversed(kept))
+
+
+def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
+    """Name the files that stopped source analysis, for the operator's terminal only."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        files = getattr(current, "sensitive_files", None)
+        if isinstance(files, list) and files:
+            return {
+                "reason_code": "sensitive_path",
+                "message": (
+                    "Source analysis found files that look like they hold credentials. No model was called. "
+                    "Matched text is never shown."
+                ),
+                "sensitive_files": [
+                    {"path": _sensitive_file_path(path), "reason": reason}
+                    for path, reason in files[:_MAX_SENSITIVE_FILES]
+                ],
+                "sensitive_files_not_shown": max(0, len(files) - _MAX_SENSITIVE_FILES),
+                "next_action": _SENSITIVE_SOURCE_ACTION,
+            }
+        current = current.__cause__ or current.__context__
+    return {}
+
+
 def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
     """Find the preview container that a failed operation may have left behind."""
     seen: set[int] = set()
@@ -4536,7 +4607,25 @@ def _dispatch(
             else:
                 diagnostic["error"] = "asset_publication_failed"
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
-        if args.command == "start" and not run_initialized and not isinstance(exc, AgentRuntimeError):
+        if args.command in {"start", "stage"}:
+            diagnostic.update(_sensitive_source_files(exc))
+        if isinstance(exc, RecipeError):
+            # The text is fixed apart from field names, positions and limits; see RecipeError.
+            diagnostic.update(
+                {
+                    "reason_code": "recipe_invalid",
+                    "message": "The preview recipe was refused.",
+                    "recipe_error": f"{exc}.",
+                    "next_action": "Correct the recipe file or its path, then run the same command again.",
+                }
+            )
+        resuming_with_bad_recipe = isinstance(exc, RecipeError) and getattr(args, "run", None)
+        if (
+            args.command == "start"
+            and not run_initialized
+            and not isinstance(exc, AgentRuntimeError)
+            and not resuming_with_bad_recipe
+        ):
             diagnostic.update(
                 {
                     "reason_code": "run_not_created",
@@ -4544,7 +4633,11 @@ def _dispatch(
                         "Run creation stopped before a run ID was available. Correct the repository or input, "
                         "then retry factory start; no run status exists."
                     ),
-                    "next_action": "correct_repository_or_input_then_retry_start",
+                    "next_action": (
+                        "correct_recipe_then_retry_start"
+                        if isinstance(exc, RecipeError)
+                        else "correct_repository_or_input_then_retry_start"
+                    ),
                 }
             )
         if run_id is not None and not (args.command == "start" and not run_initialized):

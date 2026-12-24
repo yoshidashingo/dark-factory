@@ -374,6 +374,11 @@ class SensitiveSourcePreflightError(WorkflowError):
 
     factory_failure_class = "sensitive_path"
 
+    def __init__(self, message: str, sensitive_files: list[tuple[str, str]] | None = None) -> None:
+        # The message is saved in the run; the paths are only for the operator's terminal.
+        super().__init__(message)
+        self.sensitive_files = sensitive_files or []
+
 
 class RequirementEvidencePathMismatchError(WorkflowError):
     """A requirement cites a path outside the approved pinned source context."""
@@ -5444,7 +5449,8 @@ class Factory:
             issue_binding = self._approved_issue_binding(run_id, state)
         if stage == "analyze":
             revision = state["revision"]
-            artifact = sources.analyze(self.repo, revision)
+            sensitive_files: list[tuple[str, str]] = []
+            artifact = sources.analyze(self.repo, revision, sensitive_paths=sensitive_files)
             if artifact.get("revision") != revision:
                 raise WorkflowError("Analysis did not use the persisted pinned revision")
             omissions = artifact.get("summary", {}).get("omissions", {})
@@ -5459,7 +5465,8 @@ class Factory:
                 for reason in ("sensitive_name", "obvious_secret_content")
             ):
                 raise SensitiveSourcePreflightError(
-                    "Analysis found sensitive source omissions; no model payload was sent"
+                    "Analysis found sensitive source omissions; no model payload was sent",
+                    sensitive_files,
                 )
             artifact.update(
                 {

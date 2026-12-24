@@ -1,3 +1,4 @@
+import ast
 import http.client
 import json
 import math
@@ -15,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from factory import cli
+from factory import cli, conditions, preview
 from factory.agents import STOP_REQUESTED
 from factory.preview import (
     PreviewDeployment,
@@ -103,6 +104,58 @@ class PreviewRecipeTests(unittest.TestCase):
         self.recipe_path.symlink_to(inside)
         with self.assertRaisesRegex(PreviewError, "symlink"):
             load_recipe(self.recipe_path, self.root)
+
+    def test_recipe_errors_are_built_only_from_field_names_positions_and_limits(self):
+        # The CLI prints these messages, so no code path may format a recipe value into one.
+        functions = {
+            node.name: node
+            for module in (preview, conditions)
+            for node in ast.parse(Path(module.__file__).read_text(encoding="utf-8")).body
+            if isinstance(node, ast.FunctionDef)
+        }
+        reached, pending = set(), ["_load_recipe", "normalize"]
+        while pending:
+            name = pending.pop()
+            if name in reached:
+                continue
+            reached.add(name)
+            pending += [
+                node.id for node in ast.walk(functions[name]) if isinstance(node, ast.Name) and node.id in functions
+            ]
+        self.assertLessEqual(
+            {"normalize_recipe", "_argv", "_safe_text", "_acceptance_contract", "_regression_paths"}, reached
+        )
+        raised = 0
+        for name in reached:
+            for node in ast.walk(functions[name]):
+                if isinstance(node, ast.FormattedValue):
+                    text = ast.unparse(node.value)
+                    self.assertRegex(text, r"\A(label|index|field|max_length|MAX_[A-Z_]+)\Z", name)
+                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                    raised += 1
+                    (argument,) = node.exc.args
+                    if ast.unparse(argument) == "str(exc)":
+                        self.assertEqual(name, "_acceptance_contract")  # A ConditionError, checked here too.
+                    else:
+                        self.assertIsInstance(argument, (ast.Constant, ast.JoinedStr), name)
+                if isinstance(node, (ast.For, ast.comprehension)) and "index" in ast.unparse(node.target):
+                    self.assertTrue(ast.unparse(node.iter).startswith("enumerate("), name)
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in {
+                    "_safe_text", "_argv", "_contract_text", "_acceptance_contract", "_regression_paths",
+                    "conditions.normalize", "text",
+                }:
+                    label = node.args[1]
+                    self.assertTrue(
+                        isinstance(label, (ast.Constant, ast.JoinedStr)) or ast.unparse(label) == "label", name
+                    )
+        self.assertGreater(raised, 40)
+
+    def test_unparseable_recipes_are_refused_as_recipe_errors(self):
+        for text in ("[" * 60_000, '{"version": ' + "9" * 5_000 + "}", "{"):
+            with self.subTest(length=len(text)):
+                self.recipe_path.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(preview.RecipeError, "valid UTF-8 JSON"):
+                    load_recipe(self.recipe_path, self.root)
 
     def test_recipe_rejects_bad_schema_and_untrusted_command_data(self):
         invalid = []

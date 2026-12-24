@@ -14,6 +14,27 @@ factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
 
 The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, or the XDG configuration directory on Linux. Windows is not supported for preview and verify, because Factory cannot check there that only the operator can read the key. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
 
+When a recipe is refused on loading, the error has `recipe_error`, for example `checks[1].argv[3] must not contain control characters.` Positions start at 0. The text names only fields, positions, and limits, never a value from the recipe. `start` still reports `run_not_created` with `next_action: correct_recipe_then_retry_start`; other commands, and `start --run`, report `reason_code: recipe_invalid`.
+
+## Files that stop source analysis
+
+`analyze` stops before any model call when a committed file looks like it holds a credential. The failure class is `sensitive_path`. The error of `start` and `stage analyze` lists the files under `sensitive_files`, each with one reason:
+
+- `sensitive_name`: the file or directory name is a typical credential name, such as `.env` or `*.pem`. The content was not checked.
+- `obvious_secret_content`: the content matches a known credential form.
+
+Open each listed file before you change anything.
+
+- **It holds, or may hold, a real credential.** Remove the file or the value from Git (for a whole file, `git rm --cached <FILE>` and an entry in `.gitignore`), and keep the value outside the repository. Replace the credential at its issuer, because Git history keeps the old value. Never rename the file or split the value to get past this check: the check knows only a few forms, so a renamed file with an ordinary `DB_PASSWORD=...` line passes and its value can be sent to the model.
+- **You opened a `sensitive_name` file and confirmed that it holds no credential.** You may rename it. Its content can then be sent to the model.
+- **The value in an `obvious_secret_content` file is synthetic**, for example in a test. Split it so that the file does not contain it whole. The rest of the file can then be sent to the model.
+
+Commit the change and start a new run, because a run stays on its original commit.
+
+The error shows at most 20 files and the last 200 characters of a long path; `sensitive_files_not_shown` counts the rest. It never shows the matched text or its line. Control, invisible, and blank characters in names appear as escapes. A path is withheld when it contains a known token form, anywhere in the name, or an assignment such as `password=...`; other secrets in a name cannot be recognized and are shown. To find a withheld file, list the tracked names yourself with `git ls-files`.
+
+The list goes to stderr of that command. Factory does not save it in the run or send it to a model, so `status` shows only the failure class. A coding agent that runs Factory for you reads stderr, so it does see the listed paths. To see the list again, rerun `factory stage analyze --run <RUN_ID> --allow-model-data`, which uses one of the three attempts, or start a new run. The check covers known forms only and is not a complete secret scan.
+
 ## Platforms
 
 Run the stages on macOS or Linux, including WSL. Saving a graph, an issue record, or domain knowledge to the repository needs directory handles and locks that native Windows does not offer. On native Windows, `graph` and later stages, issue triage, and `domain apply` stop with `error: unsupported_platform` before they call a model, start a container, or ask a person to confirm. Read-only commands such as `assets show` and `domain show` are not blocked, but no part of Factory has been verified on a native Windows computer.

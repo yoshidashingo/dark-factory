@@ -435,14 +435,17 @@ def is_generated_asset_path(path: str) -> bool:
     )
 
 
-def analyze(repo: Repository, revision: str) -> dict[str, Any]:
+def analyze(
+    repo: Repository, revision: str, *, sensitive_paths: list[tuple[str, str]] | None = None
+) -> dict[str, Any]:
     """Return bounded text excerpts for regular files in a committed tree.
 
     Git tree entries, blob sizes, and blob objects are used directly. Symlinks,
     submodules, binary or non-UTF-8 blobs, credential-named paths, files with
     obvious secret patterns, and files beyond the caps are omitted and counted
     in ``summary``. The content checks are narrow best-effort filters, not a
-    complete secret scan.
+    complete secret scan. ``sensitive_paths`` receives every path omitted for a
+    credential name or pattern, even when ``omission_details`` is already full.
     """
 
     if not isinstance(repo, Repository):
@@ -467,6 +470,7 @@ def analyze(repo: Repository, revision: str) -> dict[str, Any]:
     files: list[dict[str, Any]] = []
     omissions: dict[str, int] = {}
     omission_details: list[dict[str, Any]] = []
+    sensitive = [] if sensitive_paths is None else sensitive_paths
     seen_paths: set[str] = set()
     scanned_bytes = 0
     included_bytes = 0
@@ -516,6 +520,7 @@ def analyze(repo: Repository, revision: str) -> dict[str, Any]:
             continue
         if _is_sensitive_path(path):
             omit("sensitive_name", path)
+            sensitive.append((path, "sensitive_name"))
             continue
         if not _GIT_OBJECT_RE.fullmatch(object_id):
             raise SourceError("Git returned an invalid blob identifier")
@@ -550,6 +555,7 @@ def analyze(repo: Repository, revision: str) -> dict[str, Any]:
             continue
         if _contains_obvious_secret(text):
             omit("obvious_secret_content", path, size=size)
+            sensitive.append((path, "obvious_secret_content"))
             continue
         excerpt = text[:MAX_EXCERPT_CHARS]
         excerpt_truncated = len(text) > MAX_EXCERPT_CHARS

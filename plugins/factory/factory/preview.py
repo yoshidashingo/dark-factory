@@ -155,6 +155,14 @@ class PreviewError(ValueError):
     """Raised when a recipe, snapshot, or local preview cannot be handled safely."""
 
 
+class RecipeError(PreviewError):
+    """Raised when an operator recipe is refused on loading.
+
+    The CLI prints this text, so it may name fields, positions and limits but
+    must never contain a value or an unknown key from the recipe.
+    """
+
+
 class PreviewStoppedError(PreviewError):
     """Raised when a command ends early because its stage lost the run."""
 
@@ -693,6 +701,13 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
 def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
     """Load operator-authored UTF-8 JSON from outside the target repository."""
     try:
+        return _load_recipe(path, repo_root)
+    except PreviewError as exc:
+        raise RecipeError(str(exc)) from exc
+
+
+def _load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
+    try:
         recipe_path = Path(path).expanduser()
         if recipe_path.is_symlink():
             raise PreviewError("recipe path must not be a symlink")
@@ -719,7 +734,7 @@ def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
         raise PreviewError("recipe file exceeds the size limit")
     try:
         parsed = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_pairs_no_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateRecipeKey) as exc:
+    except (ValueError, RecursionError) as exc:  # Also integers too long and nesting too deep to parse.
         raise PreviewError("recipe must be valid UTF-8 JSON with no duplicate keys") from exc
     return normalize_recipe(parsed)
 
