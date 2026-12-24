@@ -23,7 +23,7 @@ When a recipe is refused on loading, the error has `recipe_error`, for example `
 - `sensitive_name`: the file or directory name is a typical credential name, such as `.env` or `*.pem`. The content was not checked.
 - `obvious_secret_content`: the content matches a known credential form.
 
-Open each listed file before you change anything. Read the committed version with `git show <REVISION>:<FILE>`, where `<REVISION>` is `revision` in the output of `factory status`. The check reads that version, and your working copy may differ.
+Open each listed file before you change anything. Read the committed version with `git -C <PATH> show <REVISION>:<FILE>`, where `<PATH>` is the repository that you gave to `--repo`, `<FILE>` is the path as listed, and `<REVISION>` is `revision` in the output of `factory status`. The check reads that version, and your working copy may differ.
 
 - **It holds, or may hold, a real credential.** Remove the file or the value from Git (for a whole file, `git rm --cached <FILE>` and an entry in `.gitignore`), and keep the value outside the repository. Replace the credential at its issuer, because Git history keeps the old value. Never rename the file or split the value to get past this check: the check knows only a few forms, so a renamed file with an ordinary `DB_PASSWORD=...` line passes and its value can be sent to the model.
 - **You opened a `sensitive_name` file and confirmed that it holds no credential.** You may rename it. Its content can then be sent to the model.

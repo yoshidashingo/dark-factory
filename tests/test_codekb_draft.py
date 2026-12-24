@@ -1084,6 +1084,29 @@ class ResumeTests(DraftCase):
         self.assertEqual((fake.attempt, self.saved()), (3, []))
         self.assertNotIn("kept", self.lines[-1])
 
+    def test_a_record_that_could_not_be_read_again_is_not_written(self):
+        first = self.run_draft(FakeAgents(self.candidate()))
+        size = self.record_path(first).stat().st_size
+        drafts = self.record_path(first).parent
+        with patch.object(codekb_draft, "MAX_RECORD_BYTES", size):  # the reader takes this size as well
+            second = self.run_draft(FakeAgents(self.candidate()))
+            self.assertEqual(self.record_path(second).stat().st_size, size)
+            codekb_draft.show(self.repo, second["draft"])
+        kept = sorted(drafts.iterdir())
+        with patch.object(codekb_draft, "MAX_RECORD_BYTES", size - 1):
+            error = self.refused("record_too_large", self.run_draft, FakeAgents(self.candidate()))
+            self.assertEqual(str(error), "record_too_large")
+            self.refused("record_changed", codekb_draft.show, self.repo, first["draft"])
+        self.assertEqual((sorted(drafts.iterdir()), self.saved()), (kept, []))
+        self.assertIn("so it was not saved. The same command begins a new draft", self.lines[-1])
+        # A repeat makes a new draft, not the same record again.
+        self.assertEqual(self.run_draft(FakeAgents(self.candidate()))["reading"]["reused_answers"], 0)
+        with patch.object(codekb_draft, "MAX_RECORD_BYTES", 10):
+            self.refused("record_too_large", codekb_draft._write_record, self.repo, "new", "x", {"a": "b" * 10})
+        self.assertFalse((drafts.parent / "new").exists())
+        # Every answer that is kept fits into a record.
+        self.assertLess(codekb_draft.MAX_ANSWER_BYTES * 2, codekb_draft.MAX_RECORD_BYTES)
+
     def test_other_inputs_do_not_reuse_an_answer(self):
         def fresh(**changes):
             fake = FakeAgents(self.candidate(), sessions=lambda number, role: f"other-{number}")

@@ -98,13 +98,16 @@ def _open_private(repo: sources.Repository, name: str, *, create: bool = False) 
 
 
 def _write_record(repo: sources.Repository, kind: str, name: str, value: dict[str, Any]) -> None:
+    data = _json(value)
+    if len(data) > MAX_RECORD_BYTES:  # _read_record would refuse it later
+        raise CodeKBError("record_too_large")
     directory = _open_private(repo, kind, create=True)
     temporary = f".{uuid.uuid4().hex}"
     try:
         handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         try:
             with os.fdopen(handle, "wb") as stream:
-                stream.write(_json(value))
+                stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, f"{name}.json", src_dir_fd=directory, dst_dir_fd=directory)
@@ -919,6 +922,9 @@ def draft(
 def _advice(exc: BaseException, answers: _Answers | None) -> str:
     """Say what helps after a draft stopped."""
     reason = getattr(exc, "reason_code", "")
+    if reason == "record_too_large":
+        return (f"the finished draft is larger than the {MAX_RECORD_BYTES // 1024 ** 2} MiB that can be stored, "
+                "so it was not saved. The same command begins a new draft")
     if reason == "saved_answer_changed":
         return "a saved answer was changed. Add --restart to discard the saved answers and begin again"
     if reason == "private_storage_unsafe" or answers is not None and answers.stuck:
@@ -994,7 +1000,12 @@ def _draft(
                     **calls.counts()},
     }
     record["digest"] = _digest(record)
-    _write_record(repo, "drafts", record["id"], record)
+    try:
+        _write_record(repo, "drafts", record["id"], record)
+    except CodeKBError as exc:
+        if exc.reason_code == "record_too_large":
+            answers.discard()  # a repeat would build the same record again
+        raise
     if not answers.discard():
         progress("the answers of this draft could not be deleted")
     return _summary(repo, record, documents)
