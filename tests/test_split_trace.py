@@ -48,6 +48,12 @@ class ChildAgents(FixtureAgents):
 class SnapshotDeployment(FakeDeployment):
     """A check passes when its file holds every word of its command."""
 
+    image = "sha256:" + "a" * 64  # what the image tag of the recipe resolves to now
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.health["image_id"] = self.image
+
     def _run_checks(self, checks):
         rows = super()._run_checks(checks)
         for row in rows:
@@ -626,6 +632,8 @@ class SplitTraceTests(unittest.TestCase):
             self.assertEqual((self.states(result), reason(result)),
                              (["joint_check_missing"], "decision_does_not_name_children"))
         self.assertIn("(decision_does_not_name_children)", result["summary"][2])
+        self.assertEqual(self.advised(result, "joint_checks_not_needed"),
+                         f"no joint check: {self.a} example/shop#11 example/shop#12")
         self.decide("approved", f"結合検査不要: {self.a} example/shop#11 example/shop#12")
         waiver["confirmation"] = "approved"
         self.assertEqual(self.states(ask(dict(waiver, reason=" "))), ["joint_check_missing"])
@@ -679,7 +687,9 @@ class SplitTraceTests(unittest.TestCase):
         self.assertEqual(ask("journey", confirmation="partly")[1]["refused"], "decision_does_not_name_children")
         self.decide("waiver", f"結合検査不要: {self.a} journey {digest} example/shop#11 example/shop#12")
         self.assertEqual(ask("journey", confirmation="waiver")[1]["refused"], "decision_missing")
-        self.decide("whole", line + " example/shop#11 example/shop#12")
+        advised = self.advised(ask("journey")[0], "name in confirmation of this joint_checks entry")
+        self.assertEqual(advised, f"joint check: {self.a} journey {digest} example/shop#11 example/shop#12")
+        self.decide("whole", advised)
         self.assertEqual(ask("api-cancel", confirmation="whole")[1]["refused"], "decision_missing")
         for ident, fields in (("journey", {"confirmation": "whole"}), ("flow", {})):
             result, joint = ask(ident, **fields)
@@ -754,7 +764,8 @@ class SplitTraceTests(unittest.TestCase):
             if given:
                 del self.payload["children"][0]["run_id"]  # leaves the unsigned asset, which names no definition
             result = split_trace.run(Repository(self.root), self.payload)
-            self.assertEqual(self.of(result, "notice")["status"], "met")
+            # An asset records no image, so a run alone does not show that the same check ran.
+            self.assertEqual(self.of(result, "notice")["status"], "result_unconfirmed" if given else "met")
             self.assertEqual((result["status"], result["joint_checks"][0]["integration"],
                               result["joint_checks"][0]["belongs_to"]), ("incomplete", "passed", ["notice"]))
 
@@ -764,6 +775,210 @@ class SplitTraceTests(unittest.TestCase):
         same, _ = self.execute(91, "notice.html", "sent twice\n", needs, own, revision=head)
         other, _ = self.execute(92, "notice.html", "sent thrice\n", needs, own, copied, revision=head)
         ask(head, same, other, [other])
+
+        # An asset alone does not tell the command, so a failure under the same ID counts.
+        def failing(store, name, _load=Store.load):
+            state = _load(store, name)
+            for row in state["checks"].get("verify", []) if name == other else ():
+                if row["id"] == "test:notice-sent":
+                    row["baseline_passed"] = False
+            return state
+        self.query(head)
+        del self.payload["children"][0]["run_id"]
+        with patch.object(Store, "load", failing):
+            result = split_trace.run(Repository(self.root), self.payload)
+        self.assertEqual((self.states(result), result["local_failures"][0]["same_check"]),
+                         (["integration_check_failed"], True))
+
+    def test_other_metadata_or_time_limit_does_not_hide_a_copied_check(self):
+        self.split = {"request": "- 取り消しを通知する", "issues": [{"id": "notice", "covers": [self.c]}]}
+        self.extra = {}
+        target = self.merge(*self.children("notice").values())
+        plain = check("copy", "notice.html", "sent", compare=True)
+        copies = [check("copy-red", "notice.html", "sent", category="red_team", compare=True),
+                  check("copy-static", "notice.html", "sent", category="static", compare=True),
+                  dict(plain, id="copy-time", timeout_seconds=7),
+                  dict(plain, id="copy-diagnostic", diagnostic_ids=["format_mismatch"]),
+                  dict(plain, id="copy-contract", acceptance_contract={
+                      "path": "notice.html", "expected_format": "text", "properties": ["sent-shown"]})]
+        real = check("flow", "ship.html", "base", category="red_team", compare=True)
+        verified = self.verify_at(target, *copies, real, only={"notice-sent"})
+        digest = self.factory.store.get_artifact(verified, "preview")["recipe_digest"]
+        for item in [*copies, real]:
+            with self.subTest(check=item["id"]):
+                result = self.query(target, [verified], joint_checks=[
+                    {"id": item["id"], "recipe_sha256": digest, "requirements": [self.c]}])
+                joint, = result["joint_checks"]
+                self.assertEqual((joint["integration"], joint["belongs_to"], result["status"]),
+                                 ("passed", [], "complete") if item is real else ("passed", ["notice"], "incomplete"))
+        # A copy that starts the preview in another way is still the same command.
+        with patch.object(self, "recipe", lambda *checks: dict(type(self).recipe(*checks), health_path="/other")):
+            moved = self.verify_at(target, plain, number=91, only={"notice-sent"})
+        digest = self.factory.store.get_artifact(moved, "preview")["recipe_digest"]
+        result = self.query(target, [verified, moved], joint_checks=[
+            {"id": "copy", "recipe_sha256": digest, "requirements": [self.c]}])
+        self.assertEqual((result["joint_checks"][0]["belongs_to"], result["status"]), (["notice"], "incomplete"))
+        # The category only labels a result, so it does not make the child's own check another one.
+        labelled = self.verify_at(target, check("notice-sent", "notice.html", "sent", category="red_team", compare=True),
+                                  number=92, only=set())
+        self.assertEqual(self.query(target, [labelled])["status"], "complete")
+        # A result with another time limit or start command does not stand in for the child's own check.
+        self.assertEqual(self.states(self.query(target, [moved])), ["reverification_pending"])
+
+    def test_a_rebuilt_image_needs_a_new_check_or_a_decision(self):
+        old, new = SnapshotDeployment.image, "sha256:" + "b" * 64
+        target = self.only_notice()
+        same = self.verify_at(target, only=self.used)
+        with patch.object(SnapshotDeployment, "image", new):
+            rebuilt = self.verify_at(target, number=91, only=self.used)
+        digests = {self.factory.store.get_artifact(r, "preview")["recipe_digest"] for r in (same, rebuilt)}
+        self.assertEqual(len(digests), 1)
+
+        def ask(*runs, **fields):
+            self.query(target, list(runs))
+            self.payload["children"][0].update(fields)
+            result = split_trace.run(Repository(self.root), self.payload)
+            row = self.of(result, "notice")["requirements"][0]["criteria"][0]["checks"][0]
+            return result, (result["status"], self.states(result)[0], row["integration"], row["reason"])
+
+        blocked = ("incomplete", "result_unconfirmed", "unconfirmed", "image_differs")
+        result, seen = ask(rebuilt)
+        self.assertEqual(seen, blocked)
+        self.assertTrue(result["summary"][0].endswith("[image_differs]"))
+        self.assertEqual(self.of(result, "notice")["image_differences"], [
+            {"run_id": rebuilt, "child": old, "integration": new, "approved": False}])
+        self.assertEqual(result["verifications"][0]["image_id"], new)
+        line, = [text for text in result["summary"] if old in text]
+        for part in (new, "image_confirmation", f"example/shop#14 {old} {new}"):
+            self.assertIn(part, line)
+        # One result in the child's own image is enough, in either order.
+        for runs in ((rebuilt, same), (same, rebuilt)):
+            result, seen = ask(*runs)
+            self.assertEqual(seen, ("complete", "met", "passed", "baseline"))
+            self.assertEqual(self.of(result, "notice")["image_differences"], [])
+        # An honest rebuild goes on with a decision that names the issue and both images.
+        for ident, text in (("other-issue", f"イメージ更新: example/shop#1 {old} {new}"),
+                            ("other-image", f"イメージ更新: example/shop#14 {old} sha256:{'c' * 64}"),
+                            ("other-child", f"イメージ更新: example/shop#14 sha256:{'c' * 64} {new}"),
+                            ("no-word", f"example/shop#14 {old} {new}")):
+            self.decide(ident, text)
+            self.assertEqual(ask(rebuilt, image_confirmation=ident)[1], blocked)
+        self.decide("rebuild", f"イメージ更新: example/shop#14 {old} {new}")
+        result, seen = ask(rebuilt, image_confirmation="rebuild")
+        self.assertEqual(seen, ("complete", "met", "passed", "image_change_approved"))
+        self.assertTrue(result["summary"][0].endswith("[image_change_approved]"))
+        # A failure counts in any image, given or not.
+        original = Store.load
+
+        def load(store, name):
+            state = original(store, name)
+            for row in state["checks"].get("verify", []) if name == rebuilt else ():
+                if row["id"] == "test:notice-sent":
+                    row["baseline_passed"] = False
+            return state
+        with patch.object(Store, "load", load):
+            for runs in ((same,), (same, rebuilt)):
+                self.assertEqual(ask(*runs)[1][:3], ("incomplete", "integration_check_failed", "failed"))
+
+    @staticmethod
+    def advised(result, field):
+        """Return the decision line that the summary prints for a field."""
+        line, = {text.split('with the line "')[1].split('"')[0] for text in result["summary"]
+                 if field in text and 'with the line "' in text}
+        return line
+
+    def test_a_failure_of_the_same_command_counts_until_a_person_explains_it(self):
+        target = self.only_notice()
+        good = self.verify_at(target, only=self.used)
+        own = self.checks(compare=True)["notice-sent"]
+        original, plain = Store.load, type(self).recipe
+
+        def ask(bad, ident, *runs, **extra):
+            def load(store, name):
+                state = original(store, name)
+                for row in state["checks"].get("verify", []) if name == bad else ():
+                    if row["id"] == "test:" + ident:
+                        row["baseline_passed"] = False
+                return state
+            with patch.object(Store, "load", load):
+                return self.query(target, list(runs), **extra)
+
+        variants = {"other image name": (own, {"image": "registry.example/other:1"}),
+                    "other start setting": (own, {"health_path": "/other"}),
+                    "other time limit": (dict(own, timeout_seconds=7), {}),
+                    "other name": (dict(own, id="renamed"), {})}
+        for number, (name, (used, settings)) in enumerate(variants.items(), 93):
+            with self.subTest(variant=name):
+                with patch.object(self, "recipe", lambda *checks: dict(plain(*checks), **settings)):
+                    bad = self.verify_at(target, used, number=number, only=set())
+                self.assertEqual(self.query(target, [good])["status"], "complete")
+                for runs in ((good,), (good, bad), (bad, good)):
+                    result = ask(bad, used["id"], *runs)
+                    self.assertEqual((result["status"], self.states(result), result["unexplained_failures"]),
+                                     ("incomplete", ["integration_check_failed"], []))
+                result = ask(bad, used["id"], good)
+                self.assertEqual(result["local_failures"], [
+                    {"run_id": bad, "check_id": used["id"], "bound_as": "baseline", "same_check": True}])
+                self.assertNotIn("only shown", " ".join(result["summary"]))
+
+        # A decision names the run and the check. The line comes from the summary.
+        line = self.advised(result, "failure_confirmations")
+        self.assertEqual(line, f"failure reviewed: {bad} renamed")
+        entry = {"run_id": bad, "check_id": "renamed", "confirmation": "reviewed"}
+        for ident, text in (("other-run", f"failure reviewed: {good} renamed"),
+                            ("other-check", f"failure reviewed: {bad} notice-sent"), ("no-word", f"{bad} renamed")):
+            self.decide(ident, text)
+            result = ask(bad, "renamed", good, failure_confirmations=[dict(entry, confirmation=ident)])
+            self.assertEqual((result["status"], result["reviewed_failures"]), ("incomplete", []))
+        self.decide("reviewed", line)
+        for runs in ((good,), (good, bad), (good, bad, bad)):
+            result = ask(bad, "renamed", *runs, failure_confirmations=[entry])
+            self.assertEqual((result["status"], result["reviewed_failures"]), ("complete", [entry]))
+            self.assertTrue(result["summary"][0].endswith("[1 reviewed failure]"))
+            self.assertIn("A person reviewed this failure (reviewed)", result["summary"][-1])
+        # The explanation is no success.
+        result = ask(bad, "renamed", failure_confirmations=[entry])
+        self.assertEqual((result["status"], self.states(result)), ("incomplete", ["reverification_pending"]))
+        for broken in ({"run_id": bad}, dict(entry, check_id=3)):
+            with self.assertRaises(ValueError):
+                ask(bad, "renamed", failure_confirmations=[broken])
+
+    def test_evidence_without_an_image_is_never_taken_for_the_same_check(self):
+        image = SnapshotDeployment.image
+        target = self.only_notice()
+        run_id, commit = self.runs["notice"]
+        verified = self.verify_at(target, only=self.used)
+        original = split_trace._artifact
+
+        def ask(*without, **fields):
+            """Read the runs in ``without`` as if they had recorded no image."""
+            def artifact(store, name, stage):
+                value = copy.deepcopy(original(store, name, stage))
+                if stage == "preview" and name in without:
+                    del value["health"]["image_id"]
+                return value
+            self.query(target, [verified])
+            self.payload["children"][0].update(fields)
+            with patch.object(split_trace, "_artifact", artifact):
+                result = split_trace.run(Repository(self.root), self.payload)
+            return result, (result["status"], self.states(result)[0], result["requirements"][0]["evidence_labels"])
+
+        self.assertEqual(ask()[1], ("complete", "met", []))
+        blocked = ("incomplete", "result_unconfirmed", ["image_unknown"])
+        # Where no image is recorded, the child's commit or the run stands for it.
+        for ident, without, text in (("child", (run_id,), f"{commit} {image}"),
+                                     ("check", (verified,), f"{image} {verified}"),
+                                     ("both", (run_id, verified), f"{commit} {verified}")):
+            with self.subTest(without=ident):
+                result, seen = ask(*without)
+                self.assertEqual(seen, blocked)
+                self.assertEqual(self.advised(result, "image_confirmation"), f"image change: example/shop#14 {text}")
+                self.assertIn("records no image", " ".join(result["summary"]))
+                self.assertNotIn("in image not", " ".join(result["summary"]))
+                self.decide(ident, f"イメージ更新: example/shop#14 {text}")
+                result, seen = ask(*without, image_confirmation=ident)
+                self.assertEqual(seen, ("complete", "met", ["image_change_approved"]))
+                self.assertIn("it is not recorded that both used the same image", " ".join(result["summary"]))
 
     def test_a_child_outside_every_requirement_still_blocks_completion(self):
         self.only_notice()

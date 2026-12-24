@@ -9,7 +9,9 @@ never moved to other lines or to a new definition with the same name.
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
 import unicodedata
 from pathlib import PurePosixPath
 from typing import Any
@@ -30,6 +32,8 @@ _LIMITS = [
     "Callers that reach a definition through a wrapper function, partial(...), a decorator, a conditional "
     "expression, a tuple assignment, :=, a container, a class attribute, a local name or a module passed as a "
     "value are neither followed nor listed, even when scope_complete is true.",
+    "Evidence that no single definition holds is linked to none. It keeps the scope incomplete for its own file "
+    "and for files that use a name from it, not for others.",
 ]
 
 
@@ -59,12 +63,61 @@ def _query(payload: Any) -> dict:
     return dict(payload, paths=sorted(set(paths)))
 
 
-def _innermost(definitions: list[dict], start: int, end: int) -> dict | None:
-    """Return the smallest class or function around the lines, or a module variable."""
-    around = [d for d in definitions if d["line"] <= start and end <= d["end_line"]]
+def _mark(definitions: list[dict], text: str, nodes: list[ast.AST] | None) -> list[dict]:
+    """Add the lines that belong to each definition, because the index keeps fewer.
+
+    ``assignment`` is the whole statement of a module variable. ``extent`` also
+    holds the decorators and the comment lines directly above, at the same indent.
+    """
+    if not nodes:
+        return definitions
+    comments = {t.start[0]: t.start[1] for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                if t.type == tokenize.COMMENT and not t.line[:t.start[1]].strip() and not t.string.startswith("#!")}
+
+    def extent(node: ast.AST) -> tuple[int, int]:
+        start = min([node.lineno, *(d.lineno for d in getattr(node, "decorator_list", []))])
+        while comments.get(start - 1) == node.col_offset:
+            start -= 1
+        return start, node.end_lineno
+
+    blocks = {(d["line"], d["name"]): d for d in definitions if d["kind"] in {"class", "function"}}
+    top = {(d["line"], d["name"]): d for d in definitions if d["kind"] == "variable" and not d["scope"]}
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            item = blocks.get((node.lineno, node.name))
+            if item:
+                item["extent"] = extent(node)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                for name in ast.walk(target):
+                    item = top.get((getattr(name, "lineno", None), getattr(name, "id", None)))
+                    if item and isinstance(name.ctx, ast.Store):
+                        item.update(assignment=(node.lineno, node.end_lineno), extent=extent(node))
+    return definitions
+
+
+def _lines(definition: dict) -> tuple[int, int]:
+    return definition.get("assignment") or (definition["line"], definition["end_line"])
+
+
+def _holders(definitions: list[dict], start: int, end: int) -> list[dict]:
+    """Return the smallest class or function that holds the lines, or every module variable that does.
+
+    Several names can share one assignment. Its lines then belong to none of them alone.
+    """
+    def size(item: dict) -> int:
+        first, last = item.get("extent") or _lines(item)
+        return last - first if first <= start and end <= last else -1
+
+    around = [d for d in definitions if size(d) >= 0]
     blocks = [d for d in around if d["kind"] in {"class", "function"}]
-    blocks = blocks or [d for d in around if d["kind"] == "variable" and not d["scope"]]
-    return min(blocks, key=lambda d: (d["end_line"] - d["line"], -d["line"], d["id"]), default=None)
+    if blocks:
+        return [min(blocks, key=lambda d: (size(d), -d["line"], d["id"]))]
+    return [d for d in around if d["kind"] == "variable" and not d["scope"]]
+
+
+def _attribute(names: set[str]) -> re.Pattern:
+    return re.compile(r"\.\s*(?:" + "|".join(map(re.escape, sorted(names))) + r")\b")
 
 
 class _Source:
@@ -103,9 +156,11 @@ class _Source:
         for path in sorted(self.text):
             if not path.endswith((".py", ".pyi")) or path in self.gaps:
                 continue
+            nodes = sources.parse_python_ast(self.text[path], path)[1] or []
+            _mark(self.definitions.get(path, []), self.text[path], nodes)
             top = {(d["line"], d["name"]): d["id"] for d in self.definitions.get(path, [])
                    if d["kind"] == "variable" and not d["scope"]}
-            for node in sources.parse_python_ast(self.text[path], path)[1] or []:
+            for node in nodes:
                 if isinstance(node, ast.ImportFrom):
                     self.renames += [{"path": path, "line": node.lineno, "name": a.name, "import": True,
                                       "local": a.asname or a.name} for a in node.names]
@@ -121,6 +176,7 @@ class _Source:
         self.settled = self.by_id.keys() - renamed
         self.resolved = {(r["path"], r["name"]) for r in self.references if r["target_symbol"] in self.settled}
         self._old: dict[tuple[str, str], list[dict]] = {}
+        self._users: dict[str, set[str]] = {}
 
     def path_state(self, path: str) -> str:
         if path not in self.tracked:
@@ -147,11 +203,32 @@ class _Source:
         if key not in self._old:
             blob = sources.read_pinned_blob(self.repo, *key)
             text = blob["content"][:sources.MAX_EXCERPT_CHARS]
-            self._old[key] = knowledge.build_symbol_index({"revision": key[0], "files": [{
+            self._old[key] = _mark(knowledge.build_symbol_index({"revision": key[0], "files": [{
                 "path": key[1], "blob": blob["blob"], "excerpt": text,
-                "excerpt_truncated": len(text) < len(blob["content"])}]})["definitions"]
-        found = _innermost(self._old[key], evidence["start"], evidence["end"])
-        return found["qualified_name"] if found else None
+                "excerpt_truncated": len(text) < len(blob["content"])}]})["definitions"],
+                text, sources.parse_python_ast(text, key[1])[1])
+        found = _holders(self._old[key], evidence["start"], evidence["end"])
+        return found[0]["qualified_name"] if len(found) == 1 else None
+
+    def users(self, path: str) -> set[str]:
+        """Return the files that may use any definition of this file, and the file itself.
+
+        Evidence can only be linked to a definition of its own file. A file that
+        uses no name from there, resolved or not, cannot be a caller of it.
+        """
+        if path not in self._users:
+            own = [d for d in self.definitions.get(path, []) if d["kind"] != "variable" or not d["scope"]]
+            ids = {d["id"] for d in own}
+            names = set().union(*(self.names_of(d["name"]) for d in own))
+            found = {path} | {r["path"] for r in self.references if r["target_symbol"] in ids
+                              or r["name"] in names and r["target_symbol"] not in self.settled}
+            found |= {i["path"] for i in self.renames if i["import"] and i["name"] in names
+                      and (i["path"], i["local"]) not in self.resolved}
+            if names:
+                attribute = _attribute(names)
+                found |= {p for p in self.text if p.endswith((".py", ".pyi")) and attribute.search(self.text[p])}
+            self._users[path] = found
+        return self._users[path]
 
     def evidence_change(self, evidence: dict) -> str | None:
         """Say how the evidence differs from the pinned commit, or None."""
@@ -181,6 +258,8 @@ class _Tracer:
         self.confirmed: dict[str, list[dict]] = {}
         # Active knowledge whose code link is old. Its callers cannot be followed.
         self.stale_code: dict[str, list[str]] = {}
+        # Active knowledge with current evidence that no single definition holds.
+        self.unlinked: dict[str, list[str]] = {}
         for ident in sorted(self.nodes):
             self._evidence(self.nodes[ident])
 
@@ -198,7 +277,8 @@ class _Tracer:
 
     @staticmethod
     def _place(definition: dict) -> dict:
-        return {"path": definition["path"], "start": definition["line"], "end": definition["end_line"],
+        start, end = _lines(definition)
+        return {"path": definition["path"], "start": start, "end": end,
                 "revision": definition["revision"], "blob": definition["blob"]}
 
     def _evidence(self, node: dict) -> None:
@@ -223,18 +303,22 @@ class _Tracer:
             quote = self._add(node, "quoted_from", "confirmed", "approved_evidence", location=place)
             if not evidence["path"].endswith((".py", ".pyi")):
                 continue
-            definition = _innermost(self.source.definitions.get(evidence["path"], []),
-                                    evidence["start"], evidence["end"])
-            if definition is None:
+            holders = _holders(self.source.definitions.get(evidence["path"], []), evidence["start"], evidence["end"])
+            if len(holders) != 1:
+                self.unlinked.setdefault(node["id"], []).append(evidence["path"])
                 continue
+            definition = holders[0]
             self.owners.setdefault(definition["id"], set()).add(_name(node["context"]))
             link = self._add(node, "evidence_in_definition", "confirmed", "evidence_range",
                              location=self._place(definition), symbol=definition["qualified_name"],
                              via=quote["id"], symbol_id=definition["id"])
             self.confirmed.setdefault(node["id"], []).append(link)
 
-    def recheck(self, ident: str) -> None:
-        """Name knowledge that may still apply somewhere, but whose code link is old."""
+    def recheck(self, ident: str, paths: list[str] | None = None) -> None:
+        """Name knowledge that may apply to these files, but whose code link is old or missing."""
+        for path in self.unlinked.get(ident, []):
+            if not paths or self.source.users(path) & set(paths):
+                self._unknown("evidence_outside_definition", knowledge=ident, path=path)
         for path in self.stale_code.get(ident, []):
             self._unknown("knowledge_needs_recheck", knowledge=ident, path=path)
 
@@ -270,7 +354,7 @@ class _Tracer:
                 if item["import"] and item["name"] in names and (
                         item["path"], item["local"]) not in source.resolved | direct:
                     self._unknown("import_not_followed", path=item["path"], line=item["line"], symbol=name)
-            attribute = re.compile(r"\.\s*(?:" + "|".join(map(re.escape, sorted(names))) + r")\b")
+            attribute = _attribute(names)
             for path in sorted(source.definitions.keys() | {r["path"] for r in source.references}):
                 for number, line in enumerate(source.text[path].splitlines(), 1):
                     if attribute.search(line):
@@ -307,8 +391,7 @@ class _Tracer:
                      if d["kind"] != "variable" and {_name(d["name"]), _name(d["qualified_name"])} & terms}
             for number, line in enumerate(source.text.get(path, "").splitlines(), 1):
                 if any(t in _name(line) for t in terms):
-                    definition = _innermost(definitions, number, number)
-                    if definition:
+                    for definition in _holders(definitions, number, number):
                         found.setdefault(definition["id"], (definition, "text_match"))
             for ident, (definition, basis) in found.items():
                 if ident in linked or (path, definition["qualified_name"]) in old_names:
@@ -352,7 +435,7 @@ def _reverse(tracer: _Tracer, query: dict) -> tuple[list[dict], int, list[dict]]
                         else "not_found_in_analyzed_scope"}]
     other_area = 0
     for ident in sorted(tracer.nodes):
-        tracer.recheck(ident)
+        tracer.recheck(ident, paths)
         if tracer.confirmed.get(ident):
             tracer.follow(tracer.nodes[ident])
         other_area += tracer.candidates(tracer.nodes[ident], paths)
@@ -363,7 +446,7 @@ def _reverse(tracer: _Tracer, query: dict) -> tuple[list[dict], int, list[dict]]
             return False
         # The lines of an old link mean nothing in this commit, so its file is enough.
         return chosen is None or relation["state"] == "needs_recheck" or any(
-            d["path"] == place["path"] and d["line"] <= place["start"] and place["end"] <= d["end_line"]
+            d["path"] == place["path"] and _lines(d)[0] <= place["start"] and place["end"] <= _lines(d)[1]
             for d in chosen)
 
     keep = {r["id"]: r for r in tracer.relations.values() if inside(r)}
@@ -431,8 +514,8 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         # Gaps that name no target are left to the report of the analysed scope.
         unresolved = [u for u in tracer.unresolved.values()
                       if u.get("path") in shown or u.get("symbol") in names
-                      # A caller of old evidence cannot be found, so any target may be one.
-                      or u["reason"] == "knowledge_needs_recheck"]
+                      # These have no link to follow, so the target itself may be a caller.
+                      or u["reason"] in {"knowledge_needs_recheck", "evidence_outside_definition"}]
     relations.sort(key=lambda r: (_STATES.index(r["state"]), r["knowledge"], r["relation"],
                                   (r["location"] or {}).get("path", ""),
                                   (r["location"] or {}).get("start", 0), r["id"]))
