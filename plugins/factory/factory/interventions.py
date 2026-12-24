@@ -87,13 +87,18 @@ def current_stage(state: dict[str, Any]) -> str:
     return next((name for name, record in state["stages"].items() if record["status"] != "passed"), "report")
 
 
+def _untimed(approval: dict[str, Any]) -> dict[str, Any]:
+    """Approving the same content again changes only the time, which is no progress."""
+    return {key: value for key, value in approval.items() if key != "approved_at_ms"}
+
+
 def position_sha256(state: dict[str, Any]) -> str:
     """Identify how far the saved run has come. Any further progress changes it."""
     clarification, expectation = state.get("clarification"), state.get("expectation_approval")
     # Added only when present, so that the position of every other run keeps its ID.
-    # Approving the same expectations again changes only the time, which is no progress.
-    added = {} if expectation is None else {
-        "expectation_approval": {key: value for key, value in expectation.items() if key != "approved_at_ms"}}
+    added = {} if expectation is None else {"expectation_approval": _untimed(expectation)}
+    approvals = [{stage: _untimed(value) for stage, value in state[key].items()} if key in state else None
+                 for key in ("operator_approvals", "risk_approvals")]
     return digest({
         **added,
         "run_id": state["run_id"],
@@ -101,7 +106,7 @@ def position_sha256(state: dict[str, Any]) -> str:
         "issue_sha256": state["issue_sha256"],
         "stages": [[name, record["status"], digest(record["history"])]
                    for name, record in sorted(state["stages"].items())],
-        "approvals": [state.get(key) for key in ("approval_requirements", "operator_approvals", "risk_approvals")],
+        "approvals": [state.get("approval_requirements"), *approvals],
         "clarification": [clarification.get("status"), clarification["question"]["id"]]
         if isinstance(clarification, dict) else None,
     })

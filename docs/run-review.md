@@ -50,7 +50,7 @@ factory retrospective show --repo /path/to/repo --run RUN_ID --id RETROSPECTIVE_
 
 `create` は、完了したrun、BLOCK・失敗・中断で止まったrun、人が `interventions stop` で停止を記録したrunを対象にします。実行中、承認待ち、回答待ち、未着手の工程を残すrunは、理由コードを示して拒否します。runは読み取るだけで、変更しません。
 
-- `end_point` は、保存済みの履歴と承認から計算した終了時点のIDです。再開して進むか、必要な承認や回答を記録すると別のIDになります。`issue-release` はrunの状態を変えないため、IDは変わりません。`show` の一覧は、どれが現在の終了時点かを示します。同じ内容を再び作っても1件です。同じ終了時点でも、後から人の操作が記録されると別の振り返りになります。
+- `end_point` は、保存済みの履歴と承認から計算した終了時点のIDです。再開して進むか、必要な承認や回答を記録すると別のIDになります。同じ内容の承認の繰り返しと、runの状態を変えない `issue-release` では、IDは変わりません。`show` の一覧は、どれが現在の終了時点かを示します。同じ内容を再び作っても1件です。同じ終了時点でも、後から人の操作が記録されると別の振り返りになります。
 - `facts.first_divergence` は、確認できた最初のずれです。当時の期待、観測した結果、根拠のdigestを示します。順序は、同じ工程内の試行番号と、前の工程がすべて合格してから次の工程が始まるという規則で決めます。前の工程が合格する前に拒否された試行は順序が分かりません。それより前の可能性がある試行のうち、理由の記録がないものや順序が分からないものを `unknown_before` に並べ、`first_that_can_be_confirmed` と表示します。記録された時刻がこの順序と矛盾する場合は `clock_contradicts_order` を `true` にし、`confirmed` とは表示しません。どの試行にも理由が残っていなければ `undetermined` です。
 - `reviewer_statements` と、`reason_code_source` が `reviewer_statement` の理由コードは、レビュアーの主張です。Factoryが確かめた事実ではありません。
 - `facts.final_stop` は最後の停止です。最初のずれとの関係は、同じ出来事か、同じ工程の履歴が直接つながる場合だけ示します。それ以外は `not_established` です。

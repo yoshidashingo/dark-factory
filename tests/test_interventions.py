@@ -570,6 +570,34 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual(interventions.position_sha256(state),
                          "52bfffee29726e894d378716b6032b3d0f80c282a8f661cc49f079853c35e9c6")
 
+    def test_repeated_approval_does_not_move_a_recorded_stop(self):
+        run_id = self.approved_spec(test_workflow.FixtureAgents())
+        approve = ("approval", "approve", "--run", run_id, "--stage", "spec")
+        self.assertEqual(self.cli(*approve)[0], 0)
+        self.assertTrue(self.cli("interventions", "stop", "--run", run_id)[1]["created"])
+        first = self.store.load(run_id)
+        later = first["operator_approvals"]["spec"]["approved_at_ms"] / 1_000 + 60
+        with patch("factory.state.time.time", return_value=later):
+            self.assertEqual(self.cli(*approve)[0], 0)
+        self.assertNotEqual(self.store.load(run_id), first)
+        code, value, stderr = self.cli("retrospective", "create", "--run", run_id)
+        self.assertEqual((code, value["retrospective"]["end_point"]["outcome"]), (0, "stopped_by_person"), stderr)
+        self.assertFalse(self.cli("interventions", "stop", "--run", run_id)[1]["created"])
+        self.assertEqual(self.counts(self.show(run_id))["stop"], (1, "full"))
+
+    def test_position_changes_with_every_approval_but_not_with_its_time(self):
+        state = self.store.load(self.base.factory.new_run())
+        approval = {"stage": "implement", "artifact_sha256": "a" * 64, "approved_at_ms": 1}
+        for key in ("operator_approvals", "risk_approvals"):
+            with self.subTest(key):
+                def position(value):
+                    return interventions.position_sha256({**state, key: value})
+
+                self.assertEqual(position({"implement": approval}),
+                                 position({"implement": {**approval, "approved_at_ms": 2}}))
+                self.assertEqual(3, len({position({}), position({"implement": approval}),
+                                         position({"implement": {**approval, "artifact_sha256": "b" * 64}})}))
+
     def test_no_gate_reads_the_record(self):
         source = Path(state_module.__file__).read_text(encoding="utf-8")
         calls = {line.split("interventions.")[1].split("(")[0] for line in source.splitlines() if "interventions." in line}
