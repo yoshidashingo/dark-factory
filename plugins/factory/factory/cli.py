@@ -800,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     domain = commands.add_parser("domain", help="manage reviewed domain knowledge and issue refinement")
     domain_actions = domain.add_subparsers(dest="domain_action", required=True)
-    for action in ("propose", "apply", "show", "grill", "split", "trace"):
+    for action in ("propose", "apply", "show", "grill", "split", "trace", "integration"):
         operation = domain_actions.add_parser(action)
         _add_repo(operation)
         if action == "apply":
@@ -3720,7 +3720,9 @@ def _dispatch(
     run_initialized = False
     try:
         if args.command == "domain":
-            payload = {} if args.domain_action == "show" else _domain_payload()
+            # Receipts and saved split drafts are larger than a proposal.
+            limit = _MAX_CODEKB_INPUT_BYTES if args.domain_action == "integration" else _MAX_DOMAIN_INPUT_BYTES
+            payload = {} if args.domain_action == "show" else _domain_payload(limit)
             repo = Repository(args.repo)
             if args.domain_action in ("grill", "split"):
                 result = issue_refine.run(repo, args.domain_action, payload)
@@ -3728,6 +3730,10 @@ def _dispatch(
                 from . import knowledge_trace
 
                 result = knowledge_trace.run(repo, payload)
+            elif args.domain_action == "integration":
+                from . import split_trace
+
+                result = split_trace.run(repo, payload)
             else:
                 result = domain_knowledge.run(
                     repo, args.domain_action, payload, getattr(args, "approve", None),
