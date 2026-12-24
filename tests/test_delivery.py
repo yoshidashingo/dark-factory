@@ -436,8 +436,9 @@ class DeliveryTests(unittest.TestCase):
                 verify["regression_evidence"]["change_risk_digest"] = digest
                 self.state["stages"]["implement"]["artifact_sha256"] = delivery.canonical_sha256(implement)
                 if version == 1:
-                    with self.assertRaisesRegex(delivery.DeliveryError, "no valid reviewed verification chain"):
+                    with self.assertRaisesRegex(delivery.DeliveryError, "no valid reviewed verification chain") as caught:
                         delivery.create_receipt(self.repo, self.store, RUN_ID)
+                    self.assertEqual(caught.exception.reason_code, "new_run_required")
                 else:
                     delivery.create_receipt(self.repo, self.store, RUN_ID)
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import clarification, retry_policy, self_host as _self_host, sources
+from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources
 from .agents import STOP_REQUESTED
 
 
@@ -1394,6 +1394,7 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
         "agent",
         "created_at",
         "docker_context",
+        "duration_seconds",
         "elapsed_ms",
         "observed_url",
         "preview_auth",
@@ -1407,20 +1408,29 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
 )
 
 
-def _stable_artifact_digest(value: Any) -> str:
+# Runs saved before check durations were excluded hold digests that include them.
+_LEGACY_VOLATILE_ARTIFACT_KEYS = _VOLATILE_ARTIFACT_KEYS - {"duration_seconds"}
+
+
+def _stable_artifact_digest(value: Any, volatile: frozenset[str] = _VOLATILE_ARTIFACT_KEYS) -> str:
     """Hash artifact substance while excluding known execution metadata."""
-    return _digest(_stable_artifact_value(value))
+    return _digest(_stable_artifact_value(value, volatile))
 
 
-def _stable_artifact_value(value: Any) -> Any:
+def _accepted_stable_digests(value: Any) -> set[str]:
+    """Return the current stable digest and the one that an older version saved."""
+    return {_stable_artifact_digest(value), _stable_artifact_digest(value, _LEGACY_VOLATILE_ARTIFACT_KEYS)}
+
+
+def _stable_artifact_value(value: Any, volatile: frozenset[str]) -> Any:
     if isinstance(value, dict):
         return {
-            key: _stable_artifact_value(item)
+            key: _stable_artifact_value(item, volatile)
             for key, item in value.items()
-            if key not in _VOLATILE_ARTIFACT_KEYS
+            if key not in volatile
         }
     if isinstance(value, list):
-        return [_stable_artifact_value(item) for item in value]
+        return [_stable_artifact_value(item, volatile) for item in value]
     return value
 
 
@@ -2152,6 +2162,7 @@ class Store:
         *,
         self_host: dict[str, Any] | None = None,
         recovery: dict[str, Any] | None = None,
+        codekb_reference: dict[str, str] | None = None,
     ) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
@@ -2194,6 +2205,8 @@ class Store:
                 state["self_host_scope"] = scope
             if provenance is not None:
                 state["recovery"] = provenance
+            if codekb_reference is not None:
+                state["codekb_reference"] = codekb_reference
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -2208,6 +2221,7 @@ class Store:
                         f"CREATE TABLE {_REQUIREMENT_EVIDENCE_TABLE} ("
                         "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
                     )
+                    interventions.create_table(db, from_run_start=True)
                     db.execute(
                         "INSERT INTO state (id, payload) VALUES (1, ?)",
                         (_json_text(state, sort_keys=False),),
@@ -2671,6 +2685,9 @@ class Store:
                     self._verify_passed_stage(state, prior_stage)
                 self._verify_passed_stage(state, stage, enforce_approval=False)
                 record = state["stages"][stage]
+                newly_approved = ["change_risk"] if risk_status in {"pending", "stale"} else []
+                if self.operator_approval_status(state, stage) in {"pending", "stale"}:
+                    newly_approved.append("operator")
                 if risk_status in {"pending", "stale"}:
                     plan_digest = _rollback_plan_digest(rollback_plan)
                     assessment = self.change_risk_assessment(state)
@@ -2705,11 +2722,46 @@ class Store:
                     state.setdefault("operator_approvals", {})[stage] = approval
                 self._write_state(db, state)
                 db.commit()
-                return state
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
+        if newly_approved:
+            interventions.note(
+                self, state, "stage_approval",
+                {
+                    "artifact_sha256": record["artifact_sha256"],
+                    "review_sha256": record["review_sha256"],
+                    "gates": newly_approved,
+                },
+                stage,
+            )
+        return state
+
+    def approve_expectations(self, run_id: str, scenario_sha256: str) -> dict[str, Any]:
+        """Save the expectation approval in one transaction, only before implementation."""
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                self._verify_passed_stage(state, "spec")
+                newly_approved = expectations.approve(state, scenario_sha256)
+                if newly_approved:
+                    self._validate_state(state, run_id)
+                    self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+        if newly_approved:
+            approval = state["expectation_approval"]
+            interventions.note(
+                self, state, "expectation_approval",
+                {key: approval[key] for key in ("spec_review_sha256", "plan_sha256")}, "spec",
+            )
+        return state
 
     @staticmethod
     def operator_approval_status(state: dict[str, Any], stage: str) -> str:
@@ -2913,6 +2965,18 @@ class Store:
         return "approved"
 
     @staticmethod
+    def waits_for_approval(state: dict[str, Any]) -> bool:
+        """Tell whether the run goes on, or ends, only after a person approves something."""
+        if any(state["stages"][name]["status"] == "passed"
+               and Store.operator_approval_status(state, name) != "approved"
+               for name in state.get("approval_requirements", [])):
+            return True
+        if any(record["status"] not in {"passed", "pending"} for record in state["stages"].values()):
+            return False  # The current stage stopped or runs, so its own result comes first.
+        return (Store.risk_approval_status(state) in {"pending", "stale"}
+                or expectations.waits_for_approval(state))
+
+    @staticmethod
     def require_current_change_risk_approval(state: dict[str, Any]) -> str:
         """Fail closed for consumers that require an assessed, current implementation."""
         status = Store.risk_approval_status(state)
@@ -2960,6 +3024,10 @@ class Store:
             raise StateError("Clarification prerequisites are stale")
         if record != state.get("clarification"):
             raise StateError("Clarification state is not normalized")
+        if "codekb_uses" in record and not codekb_draft.valid_paused_uses(
+            record["codekb_uses"], "requirements", state.get("codekb_reference")
+        ):
+            raise StateError("Clarification CodeKB record is invalid")
 
     def record_clarification_answer(
         self,
@@ -3004,16 +3072,19 @@ class Store:
                 self._validate_state(state, run_id)
                 self._write_state(db, state)
                 db.commit()
-                return {
-                    "run_id": run_id,
-                    "status": "answered",
-                    "question_id": updated["question"]["id"],
-                    "round": updated["round"],
-                }
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
+        interventions.note(
+            self, state, "clarification_answer", {"question_id": updated["question"]["id"]}, "requirements"
+        )
+        return {
+            "run_id": run_id,
+            "status": "answered",
+            "question_id": updated["question"]["id"],
+            "round": updated["round"],
+        }
 
     @staticmethod
     def _clarification_binding_matches_state(
@@ -3048,7 +3119,7 @@ class Store:
             try:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
-                self._owned_attempt(state, stage, token)
+                _record, entry, _lease = self._owned_attempt(state, stage, token)
                 if not self._clarification_binding_matches_state(
                     {"binding": request.binding}, state
                 ):
@@ -3066,6 +3137,12 @@ class Store:
                     )
                 except clarification.ClarificationError as exc:
                     raise StateError("Clarification request failed host validation") from exc
+                # The attempt is undone below, but the resumed worker gets its candidate.
+                uses = list(existing.get("codekb_uses", [])) if isinstance(existing, dict) else []
+                if "codekb_use" in entry:
+                    uses.append(entry["codekb_use"])
+                if uses:
+                    pending["codekb_uses"] = _copy_json(uses)
 
                 # Undo this unreviewed attempt exactly. A clarification pause
                 # consumes no retry budget and retains prior checks/reviews.
@@ -3100,6 +3177,7 @@ class Store:
         event_sink: Callable[[dict[str, Any]], Any] | None = None,
         retry_reason: str | None = None,
         stage_retry: _StageRetry | None = None,
+        codekb_use: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Run one gated stage with a durable attempt record and fenced ownership."""
         if stage not in STAGES:
@@ -3197,6 +3275,7 @@ class Store:
                         token,
                         token_digest,
                         prerequisites,
+                        codekb_use,
                     )
                     self._write_state(db, state)
                     db.commit()
@@ -3210,16 +3289,22 @@ class Store:
                 artifact: dict[str, Any] | None = None
                 artifact_digest: str | None = None
                 stable_digest: str | None = None
+                edit_digest: str | None = None
                 regeneration: dict[str, Any] | None = None
                 try:
+                    if retry_reason is not None:
+                        # Before any model call, and where an interrupt still ends the attempt.
+                        interventions.note_retry(self, state, stage, retry_reason)
                     artifact = self._artifact(produce(_copy_json(callback_state)))
                     artifact_digest = _digest(artifact)
                     stable_digest = _stable_artifact_digest(artifact)
+                    edit_digest = artifact.get("edit_digest") if stage == "implement" else None
                     blocked_artifacts = self._blocked_artifacts(callback_state, stage)
                     prior_block = blocked_artifacts[-1] if blocked_artifacts else None
                     if prior_block is not None:
+                        accepted_digests = _accepted_stable_digests(artifact)
                         if any(
-                            item.get("artifact_stable_sha256") == stable_digest
+                            item.get("artifact_stable_sha256") in accepted_digests
                             or (
                                 item.get("artifact_stable_sha256") is None
                                 and item.get("artifact_sha256") == artifact_digest
@@ -3253,6 +3338,7 @@ class Store:
                         artifact_digest,
                         stable_digest,
                         regeneration,
+                        edit_digest,
                     )
                     graph_context_token = None
                     if stage == "graph":
@@ -3334,6 +3420,7 @@ class Store:
                         interrupted=interrupted,
                         artifact_digest=artifact_digest,
                         stable_digest=stable_digest,
+                        edit_digest=edit_digest,
                         regeneration=regeneration,
                     )
                     state = self.load(run_id)
@@ -3432,6 +3519,7 @@ class Store:
         token: str,
         token_digest: str,
         prerequisites: dict[str, str],
+        codekb_use: dict[str, str] | None = None,
     ) -> int:
         record = state["stages"][stage]
         attempt = record["attempts"] + 1
@@ -3447,6 +3535,16 @@ class Store:
         prior_block = self._latest_block_feedback(state, stage)
         if prior_block is not None:
             entry["prior_block"] = prior_block
+        if codekb_use is not None:
+            if not codekb_draft.valid_stage_use(codekb_use, stage, state.get("codekb_reference")):
+                raise StateError("CodeKB use record is invalid")
+            # Kept beside the artifact, not in it: other reference material does
+            # not turn an artifact that was blocked into a new one.
+            entry["codekb_use"] = dict(codekb_use)
+        paused = state.get("clarification")
+        if stage == "requirements" and isinstance(paused, dict) and "codekb_uses" in paused:
+            # The clarification record is removed when the stage passes.
+            entry["codekb_paused_uses"] = _copy_json(paused["codekb_uses"])
         history.append(entry)
         state["checks"].pop(stage, None)
         state["reviews"].pop(stage, None)
@@ -3589,6 +3687,7 @@ class Store:
         artifact_digest: str,
         stable_digest: str,
         regeneration: dict[str, Any] | None,
+        edit_digest: str | None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3598,6 +3697,9 @@ class Store:
                 _record, entry, _lease = self._owned_attempt(state, stage, token)
                 entry["candidate_artifact_sha256"] = artifact_digest
                 entry["candidate_stable_sha256"] = stable_digest
+                if edit_digest is not None:
+                    # Kept for every outcome, so later expectations can be compared with it.
+                    entry["candidate_edit_sha256"] = edit_digest
                 if regeneration is not None:
                     entry["regeneration"] = regeneration
                 self._write_state(db, state)
@@ -3668,6 +3770,7 @@ class Store:
         interrupted: bool,
         artifact_digest: str | None = None,
         stable_digest: str | None = None,
+        edit_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
     ) -> str | None:
         with closing(self._connect(run_id)) as db:
@@ -3710,6 +3813,8 @@ class Store:
                     entry["candidate_artifact_sha256"] = candidate_digest
                 if isinstance(candidate_stable, str) and _SHA256_RE.fullmatch(candidate_stable):
                     entry["candidate_stable_sha256"] = candidate_stable
+                if edit_digest is not None:
+                    entry["candidate_edit_sha256"] = edit_digest
                 if regeneration is not None:
                     entry["regeneration"] = regeneration
                 record.pop("active_lease", None)
@@ -4072,11 +4177,21 @@ class Store:
             required.add("self_host_scope")
         if "recovery" in state:
             required.add("recovery")
+        if "codekb_reference" in state:
+            required.add("codekb_reference")
+            if not codekb_draft.valid_reference_record(state["codekb_reference"]):
+                raise StateError("CodeKB reference record is invalid")
         if "clarification" in state:
             required.add("clarification")
             self._validate_clarification_state(state, expected_run_id)
         if "risk_approvals" in state:
             required.add("risk_approvals")
+        if "expectation_approval" in state:
+            required.add("expectation_approval")
+            try:
+                expectations.validate_approval(state)
+            except expectations.ExpectationError as exc:
+                raise StateError(str(exc)) from exc
         approval_keys = {"approval_requirements", "operator_approvals"}
         present_approval_keys = approval_keys.intersection(state)
         if present_approval_keys and present_approval_keys != approval_keys:
@@ -4384,6 +4499,11 @@ class Store:
                 for key in ("candidate_artifact_sha256", "candidate_stable_sha256"):
                     if key in entry:
                         allowed_history_keys.add(key)
+                if "candidate_edit_sha256" in entry:
+                    if stage != "implement":
+                        raise StateError(f"Unexpected edit digest for stage {stage}")
+                    self._validate_digest(entry["candidate_edit_sha256"], stage)
+                    allowed_history_keys.add("candidate_edit_sha256")
                 if "artifact_stable_sha256" in entry:
                     allowed_history_keys.add("artifact_stable_sha256")
                 if "graph_recheck_pending" in entry:
@@ -4397,6 +4517,18 @@ class Store:
                     )
                 if _REQUIREMENT_REPAIR_HISTORY_FIELD in entry:
                     allowed_history_keys.add(_REQUIREMENT_REPAIR_HISTORY_FIELD)
+                if "codekb_use" in entry:
+                    if not codekb_draft.valid_stage_use(
+                        entry["codekb_use"], stage, state.get("codekb_reference")
+                    ):
+                        raise StateError(f"Invalid CodeKB use record for stage {stage}")
+                    allowed_history_keys.add("codekb_use")
+                if "codekb_paused_uses" in entry:
+                    if not codekb_draft.valid_paused_uses(
+                        entry["codekb_paused_uses"], stage, state.get("codekb_reference")
+                    ):
+                        raise StateError(f"Invalid paused CodeKB use record for stage {stage}")
+                    allowed_history_keys.add("codekb_paused_uses")
                 if "prior_block" in entry:
                     self._validate_prior_block(state, stage, number, entry["prior_block"])
                     allowed_history_keys.add("prior_block")
@@ -4674,7 +4806,7 @@ class Store:
             raise StateError(f"Passed attempt history is inconsistent for stage {stage}")
         if latest.get("artifact_stable_sha256") is not None and latest.get(
             "artifact_stable_sha256"
-        ) != _stable_artifact_digest(artifact):
+        ) not in _accepted_stable_digests(artifact):
             raise StateError(f"Stable artifact digest is invalid for stage {stage}")
         if enforce_approval:
             approval_status = self.operator_approval_status(state, stage)

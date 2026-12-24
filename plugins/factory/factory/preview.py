@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from . import sources
+from . import conditions, expectations, sources
 from .agents import STOP_REQUESTED
 
 
@@ -153,6 +153,14 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^/@\s]*@")
 
 class PreviewError(ValueError):
     """Raised when a recipe, snapshot, or local preview cannot be handled safely."""
+
+
+class RecipeError(PreviewError):
+    """Raised when an operator recipe is refused on loading.
+
+    The CLI prints this text, so it may name fields, positions and limits but
+    must never contain a value or an unknown key from the recipe.
+    """
 
 
 class PreviewStoppedError(PreviewError):
@@ -452,7 +460,8 @@ def _contract_text(value: Any, label: str, *, max_length: int) -> str:
 
 
 def _acceptance_contract(value: Any, label: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != {"path", "expected_format", "properties"}:
+    # conditions is optional; contracts without it keep their normalized form and digest.
+    if not isinstance(value, dict) or set(value) - {"conditions"} != {"path", "expected_format", "properties"}:
         raise PreviewError(
             f"{label} must contain exactly path, expected_format, and properties"
         )
@@ -512,11 +521,19 @@ def _acceptance_contract(value: Any, label: str) -> dict[str, Any]:
             )
         seen_properties.add(property_id)
         normalized_properties.append(property_id)
-    return {
+    contract = {
         "path": path,
         "expected_format": expected_format,
         "properties": normalized_properties,
     }
+    if "conditions" in value:
+        try:
+            contract["conditions"] = conditions.normalize(
+                value["conditions"], f"{label}.conditions", _contract_text
+            )
+        except conditions.ConditionError as exc:
+            raise PreviewError(str(exc)) from exc
+    return contract
 
 
 def _regression_paths(value: Any, label: str) -> list[str]:
@@ -669,6 +686,8 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         if regression_paths is not None:
             normalized_check["regression_paths"] = regression_paths
         checks.append(normalized_check)
+    if len(conditions.declared({"checks": checks})) > conditions.MAX_CONDITIONS_PER_RECIPE:
+        raise PreviewError("recipe acceptance conditions exceed the total limit")
     return {
         "version": 1,
         "image": image,
@@ -681,6 +700,13 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
 
 def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
     """Load operator-authored UTF-8 JSON from outside the target repository."""
+    try:
+        return _load_recipe(path, repo_root)
+    except PreviewError as exc:
+        raise RecipeError(str(exc)) from exc
+
+
+def _load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
     try:
         recipe_path = Path(path).expanduser()
         if recipe_path.is_symlink():
@@ -708,7 +734,7 @@ def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
         raise PreviewError("recipe file exceeds the size limit")
     try:
         parsed = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_pairs_no_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateRecipeKey) as exc:
+    except (ValueError, RecursionError) as exc:  # Also integers too long and nesting too deep to parse.
         raise PreviewError("recipe must be valid UTF-8 JSON with no duplicate keys") from exc
     return normalize_recipe(parsed)
 
@@ -1608,6 +1634,15 @@ class PreviewDeployment:
                     }
                 )
             )
+            condition_ids = [item["id"] for item in conditions.of_check(check)]
+            if condition_ids:
+                output = _validated_check_output(result)
+                check_result["condition_observations"] = conditions.observe(
+                    result, None if output is None else output[0], condition_ids
+                )
+                if output is not None:
+                    remaining = conditions.without_observations(output[0], condition_ids)
+                    result = dict(result, stdout=remaining, stdout_bytes=len(remaining.encode("utf-8")))
             if not passed:
                 check_result.update(
                     _failed_check_diagnostic(result, check.get("diagnostic_ids"))
@@ -1709,6 +1744,8 @@ class PreviewDeployment:
         for check in checks:
             if not isinstance(check, dict):
                 raise PreviewError("operator scenario check is malformed")
+            check = dict(check)
+            expected = check.pop("independent_expectation", None)
             try:
                 normalized = normalize_recipe(
                     {**self.recipe, "checks": [check]}
@@ -1775,6 +1812,11 @@ class PreviewDeployment:
                 "category": normalized["category"],
                 "passed": passed,
             }
+            if expected is not None:
+                output = _validated_check_output(result)
+                judged = expectations.judge(None if output is None else output[0], expected)
+                item["independent_expectation"] = judged
+                item["passed"] = passed and expectations.confirmed(judged)
             item.update(safe_check_metadata(result))
             evidence.append(item)
         return evidence

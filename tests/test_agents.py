@@ -943,6 +943,24 @@ class CodexAgentsTests(unittest.TestCase):
         self.assertEqual(metadata["runtime_record"]["requested"]["timeout_seconds"], 600)
         self.assertEqual(metadata["runtime_record"]["effective"]["timeout_seconds"], 600)
 
+    def test_timeout_limits_given_on_the_command_line_reach_the_process(self):
+        command = ["stage", "verify", "--repo", ".", "--allow-model-data", "--agent-runtime", "codex"]
+        for value, expected in ((None, 1_800), (30, 30), (1_800, 1_800)):
+            with self.subTest(value=value):
+                option = [] if value is None else ["--agent-timeout", f"verify:reviewer={value}"]
+                built = []
+                cli._factory(
+                    cli.build_parser().parse_args([*command, *option]), object(), None,
+                    lambda _repo, adapter, _recipe: built.append(adapter),
+                )
+                factory, instances = self.fake_process()
+                with patch.object(agents.subprocess, "Popen", side_effect=factory):
+                    _response, metadata = built[0].respond("verify", "reviewer", "Review.", {}, self.schema)
+                self.assertEqual(instances[0].wait_timeouts, [float(expected)])
+                record = metadata["runtime_record"]
+                self.assertEqual(record["requested"]["timeout_seconds"], expected)
+                self.assertEqual(record["effective"]["timeout_seconds"], expected)
+
     def test_timeout_overrides_reject_unsafe_ranges_and_noninteger_values(self):
         for overrides in (
             {("verify", "reviewer"): 29},
@@ -1250,6 +1268,24 @@ class ClaudeAgentsTests(unittest.TestCase):
         ))
         with self.assertRaisesRegex(agents.AgentResponseContractError, "response schema"):
             self.respond()
+
+    def test_default_and_limit_timeouts_reach_the_process(self):
+        waited = []
+        real_wait = subprocess.Popen.wait
+
+        def wait(process, timeout=None):
+            if "--print" in process.args:
+                waited.append(timeout)
+            return real_wait(process, timeout)
+
+        for overrides, expected in ((None, 1_800), ({("analyze", "worker"): 30}, 30),
+                                    ({("analyze", "worker"): 1_800}, 1_800)):
+            with self.subTest(expected=expected, overrides=overrides):
+                waited.clear()
+                with patch.object(subprocess.Popen, "wait", wait):
+                    _response, metadata = self.respond(ClaudeAgents(True, timeout_overrides=overrides))
+                self.assertEqual(waited[0], float(expected))
+                self.assertEqual(metadata["runtime_record"]["effective"]["timeout_seconds"], expected)
 
     def test_timeout_is_recorded_as_a_model_timeout(self):
         self.put("hang", "")

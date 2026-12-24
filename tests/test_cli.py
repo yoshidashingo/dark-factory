@@ -312,6 +312,51 @@ class CliTests(unittest.TestCase):
             code = cli.main(args, factory_factory=self.factory_builder)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_an_invalid_recipe_is_named_as_the_cause_without_its_values(self):
+        recipe_path = Path(self.temporary.name) / "MARKER-recipe.json"
+
+        def recipe(**changes):
+            check = {"id": "one", "category": "static", "description": "one", "argv": ["x"], **changes}
+            return {
+                "version": 1, "image": "python:3.12-slim", "argv": ["x"], "port": 8000, "health_path": "/",
+                "checks": [{"id": "zero", "category": "static", "description": "zero", "argv": ["x"]}, check],
+            }
+
+        cases = (
+            (
+                recipe(argv=["sh", "-c", "x", "MARKER\nMARKER"]),
+                "checks[1].argv[3] must not contain control characters.",
+            ),
+            (recipe(MARKER="MARKER"), "checks[1] has missing or unexpected keys."),
+            (recipe(category="MARKER"), "checks[1].category must be static, acceptance, or red_team."),
+            (recipe(id="MARKER"), "checks[1].id must be unique lowercase stable text."),
+            ({"MARKER": 1}, "recipe must contain exactly version, image, argv, port, health_path, and checks."),
+        )
+        commands = (
+            ("start", "--allow-model-data"),
+            ("start", "--run", RUN_ID, "--allow-model-data"),
+            ("stage", "preview", "--run", RUN_ID, "--allow-model-data"),
+        )
+        for value, expected in cases:
+            recipe_path.write_text(json.dumps(value), encoding="utf-8")
+            for command in commands:
+                with self.subTest(expected=expected, command=command):
+                    code, stdout, stderr = self.run_cli([*command, "--repo", "/tmp/repo", "--recipe", str(recipe_path)])
+                    error = json.loads(stderr)
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertEqual(error["error_type"], "RecipeError")
+                    self.assertEqual(error["recipe_error"], expected)
+                    self.assertNotIn("MARKER", stderr)
+                    self.assertNotIn("Inspect run status", stderr)
+                    if command == commands[0]:
+                        self.assertEqual(error["reason_code"], "run_not_created")
+                        self.assertEqual(error["next_action"], "correct_recipe_then_retry_start")
+                    else:
+                        self.assertEqual(error["reason_code"], "recipe_invalid")
+                        self.assertNotIn("no run status exists", stderr)
+                        self.assertIn("Correct the recipe file", error["next_action"])
+        self.assertEqual(self.builder_calls, [])
+
     def test_start_reports_bounded_pre_run_repository_diagnostics(self):
         def init_repo(name, *, commit=False):
             root = Path(self.temporary.name) / name

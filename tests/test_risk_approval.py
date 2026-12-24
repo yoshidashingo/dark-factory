@@ -404,6 +404,7 @@ class RiskApprovalTests(unittest.TestCase):
                     self.assertIn("interactive terminal", gate["next_action"])
                     self.assertIn(f"--run {run_id}", gate["next_action"])
                     self.assertIn("--rollback-plan -", gate["next_action"])
+                    self.assertIn("--recipe <RECIPE_PATH>", gate["next_action"])
                 if expected_reason == "change_risk_coverage_unresolved":
                     self.assertIn("cannot waive", gate["next_action"])
                     omissions = payload["status"]["stages"]["implement"]["change_risk"]["omissions"]

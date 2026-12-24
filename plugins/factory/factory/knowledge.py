@@ -2103,6 +2103,31 @@ def _read_history(data: bytes) -> dict[str, Any]:
         raise GraphPublicationError("Existing graph is not a valid factory history projection") from exc
 
 
+def read_committed_asset(repo: Repository, path: str) -> bytes | None:
+    """Return one published asset from the pinned commit, or None when it holds none."""
+    if not sources.is_generated_asset_path(path):
+        raise KnowledgeError("Unsupported asset path")
+    tree = sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z",
+                           repo.revision, "--", path).stdout
+    if not tree:
+        return None
+    records = tree.split(b"\0")
+    if len(records) != 2 or records[1]:
+        raise KnowledgeError("Committed asset is ambiguous")
+    metadata, separator, name = records[0].partition(b"\t")
+    fields = metadata.decode("ascii", "strict").split()
+    if (not separator or name != path.encode("ascii") or len(fields) != 3
+        or fields[:2] != ["100644", "blob"] or not _OBJECT_ID_RE.fullmatch(fields[2])):
+        raise KnowledgeError("Committed asset is not a regular file")
+    size = int(sources.git_run(repo.root, "cat-file", "-s", fields[2]).stdout)
+    if not 0 < size <= _MAX_GRAPH_BYTES:
+        raise KnowledgeError("Committed asset exceeds the size limit")
+    data = sources.git_run(repo.root, "cat-file", "blob", fields[2]).stdout
+    if len(data) != size:
+        raise KnowledgeError("Committed asset size changed")
+    return data
+
+
 def materialize_graph(root: Path, run_id: str, graph: dict[str, Any]) -> str:
     candidate = _history_projection(graph, run_id)
 

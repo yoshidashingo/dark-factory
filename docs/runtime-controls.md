@@ -14,6 +14,27 @@ factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
 
 The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, or the XDG configuration directory on Linux. Windows is not supported for preview and verify, because Factory cannot check there that only the operator can read the key. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
 
+When a recipe is refused on loading, the error has `recipe_error`, for example `checks[1].argv[3] must not contain control characters.` Positions start at 0. The text names only fields, positions, and limits, never a value from the recipe. `start` still reports `run_not_created` with `next_action: correct_recipe_then_retry_start`; other commands, and `start --run`, report `reason_code: recipe_invalid`.
+
+## Files that stop source analysis
+
+`analyze` stops before any model call when a committed file looks like it holds a credential. The failure class is `sensitive_path`. The error of `start` and `stage analyze` lists the files under `sensitive_files`, each with one reason:
+
+- `sensitive_name`: the file or directory name is a typical credential name, such as `.env` or `*.pem`. The content was not checked.
+- `obvious_secret_content`: the content matches a known credential form.
+
+Open each listed file before you change anything. Read the committed version with `git -C <PATH> show <REVISION>:<FILE>`, where `<PATH>` is the repository that you gave to `--repo`, `<FILE>` is the path as listed, and `<REVISION>` is `revision` in the output of `factory status`. The check reads that version, and your working copy may differ.
+
+- **It holds, or may hold, a real credential.** Remove the file or the value from Git (for a whole file, `git rm --cached <FILE>` and an entry in `.gitignore`), and keep the value outside the repository. Replace the credential at its issuer, because Git history keeps the old value. Never rename the file or split the value to get past this check: the check knows only a few forms, so a renamed file with an ordinary `DB_PASSWORD=...` line passes and its value can be sent to the model.
+- **You opened a `sensitive_name` file and confirmed that it holds no credential.** You may rename it. Its content can then be sent to the model.
+- **The value in an `obvious_secret_content` file is synthetic**, for example in a test. Split it so that the file does not contain it whole. The rest of the file can then be sent to the model.
+
+Commit the change and start a new run, because a run stays on its original commit.
+
+The error shows at most 20 files and the last 200 characters of a long path; `sensitive_files_not_shown` counts the rest. It never shows the matched text or its line. Control, invisible, and blank characters in names appear as escapes. A path is withheld when it contains a known token form, anywhere in the name, or an assignment such as `password=...`; other secrets in a name cannot be recognized and are shown. To find a withheld file, list the tracked names yourself with `git ls-files`.
+
+The list goes to stderr of that command. Factory does not save it in the run or send it to a model, so `status` shows only the failure class. A coding agent that runs Factory for you reads stderr, so it does see the listed paths. To see the list again, rerun `factory stage analyze --repo <PATH> --run <RUN_ID> --allow-model-data`, which uses one of the three attempts, or start a new run. The check covers known forms only and is not a complete secret scan.
+
 ## Platforms
 
 Run the stages on macOS or Linux, including WSL. Saving a graph, an issue record, or domain knowledge to the repository needs directory handles and locks that native Windows does not offer. On native Windows, `graph` and later stages, issue triage, and `domain apply` stop with `error: unsupported_platform` before they call a model, start a container, or ask a person to confirm. Read-only commands such as `assets show` and `domain show` are not blocked, but no part of Factory has been verified on a native Windows computer.
@@ -53,11 +74,38 @@ Timeout overrides do not change the model-data consent requirement. One stage ha
 
 While a model call runs, Factory renews the stage lease every 30 seconds. A transient renewal failure is retried at the next interval, and the number of failures is saved with the next successful renewal or at the end of the attempt; `status` shows it as `lease_renewal_failures`. Factory versions without this field refuse to read a run that contains it, so finish or restart such a run before going back to an older version. If the saved lease names another owner, renewal stops, a model call or preview Docker command in progress is stopped with its child processes, the remaining preview checks are skipped, and the attempt cannot start its review or save its result. The lost attempt ends with `StageOwnershipLostError`; it does not write to the history, which belongs to the new owner. The loss is noticed at the next renewal, so a command can still start in the meantime. The preview container of the lost attempt is still stopped and removed. The run lock, not lease expiry, prevents two processes from executing the same stage. When a lease passes its expiry, `status` reports `stage_lease_expired` without changing the run: confirm that the recorded process has stopped, then rerun the stage. The interrupted attempt still counts toward the budget.
 
+### When Factory stops a child process
+
+| Event | Model CLI | Preview Docker command | What is saved |
+| --- | --- | --- | --- |
+| The call reaches its time limit | Stopped with its child processes | Stopped with its process group; the container is replaced or removed | The attempt fails; an automatic retry follows only within the three-attempt budget |
+| The saved lease names another owner | Stopped at the next renewal, so within about 30 seconds | The same, and the container is removed | Nothing; the history belongs to the new owner |
+| Renewal fails for another reason, such as a busy database | Continues | Continues | `lease_renewal_failures` |
+| Ctrl-C, or a default `SIGTERM` or `SIGHUP` to Factory | Stopped with its child processes | Stopped, and the container is removed | The attempt is `interrupted` and counts toward the budget |
+| `SIGKILL` of Factory, or a power loss | Not stopped | Not stopped | The attempt stays `running`; the next run of the stage records it as `interrupted` |
+
+A resumed stage continues the same attempt count and keeps the recorded approvals. An approval that was still missing before the interruption is still required. The two paragraphs below give the limits of this policy.
+
 On a timeout, an oversized response, Ctrl-C, or a default `SIGTERM`/`SIGHUP` to Factory, macOS and Linux stop the model CLI together with its child processes. A child that starts its own session is outside this control. A forced `SIGKILL` of Factory cannot run any cleanup. On Windows only the CLI process itself is stopped.
 
 A preview Docker command that passes its time limit is stopped together with its process group, and Factory waits at most about two more seconds for its output. A child that started its own session keeps running, but no longer holds up the stage. Stopping the Docker CLI does not stop a check inside the container, so after a check passes its limit Factory removes the container and runs the next check in a new one. When `docker run` itself is cut short or ends without an answer from the Docker Engine, Factory looks for the container for about ten more seconds; if it never appears, the cleanup is reported as `unknown`, not as removed. When a stage command fails and a container may be left, its error output names it in `preview_leftover`; `serve` reports it in its result with the status `cleanup_failed` and exits with 1. Remove it with `docker rm --force <container>`.
 
 A default `SIGTERM` or `SIGHUP` to Factory during a preview, `serve` included, stops the running Docker command and removes the container before Factory exits with 128 plus the signal number. Removal usually takes a few seconds, and more than half a minute if Docker does not answer; further `SIGTERM` or `SIGHUP` signals do not cut it short, but Ctrl-C does. If the removal cannot be confirmed, `preview_leftover` on standard error names the container. A forced `SIGKILL` cannot remove or name it, nor can Factory name it when another signal ends it right after the cleanup: check `docker ps --all` for names that start with `dark-factory-preview-`.
+
+### Synthetic and real-time lease checks
+
+The normal tests are synthetic. They move a controlled clock through 1800 seconds, so a stage outlives its initial 180-second lease and renews it 60 times within a moment. This shows that the rules are right. It does not show how a computer behaves over that time, for example under load or during sleep.
+
+The real-time check is skipped unless you ask for it. It runs a local child process that only waits; it calls no model and starts no container. Choose from 181 through 1800 seconds:
+
+```sh
+FACTORY_TEST_SOAK_SECONDS=240 PYTHONPATH=plugins/factory python3 -m pytest -s \
+  tests/test_state.py -k real_time_worker
+```
+
+It prints one JSON line with the elapsed time, the number of renewals and failed renewals, and the smallest time that was left on the lease at a renewal. Report the two kinds of result separately: a skipped real-time check is not a pass, and a result covers only the duration and the computer it ran on.
+
+Measured on 2026-12-24 on one Linux x86_64 container with Python 3.13.18, at commit `433d12f`: a worker of 1800 seconds outlived its initial lease of 180 seconds with 59 renewals, no failed renewal, and at least 150 seconds left at each renewal. The worker was synthetic; no real model call of that length was run.
 
 Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
 
@@ -66,6 +114,20 @@ A prior `BLOCK` cannot be cleared by reviewing the same stable artifact again. A
 ```text
 factory stage requirements --repo . --run <RUN_ID> --retry-reason review_feedback_applied --allow-model-data
 ```
+
+The report is generated from the saved run, so it normally cannot change after a `BLOCK`. Versions up to 0.14 did not say that the implementation worker wrote the change summary before verification. If that summary said that the checks had not run yet, the reviewer could block the report with `report_mismatch` although the checks passed later. The report now states who wrote the text and when, so it differs from the blocked one. Continue such a run with the same recipe and options, and the reason above:
+
+```text
+factory stage report --repo . --run <RUN_ID> --recipe <RECIPE> --retry-reason review_feedback_applied --allow-model-data
+```
+
+Before you run it, look at `stages.report` in the output of `factory status`, and find the last `blocked` entry in its `history`. A retry with the wrong reason uses one of the stage's three attempts.
+
+- `feedback_ids` or `failed_check_ids` of that entry names at least one ID: use `review_feedback_applied`, as above.
+- Both lists are empty or missing: use `--retry-reason independent_evidence_added` instead.
+- `attempts` of `stages.report` is already 3: this run cannot continue. Start a new run.
+
+The report is reviewed again and can still be blocked, for example when the summary claims a result that the checks do not show.
 
 Use `--events` to write content-free JSONL lifecycle events to stderr while the final command result remains one JSON object on stdout.
 

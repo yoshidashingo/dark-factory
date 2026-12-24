@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -21,10 +22,25 @@ from .agents import (
     create_agents,
     require_same_agent_runtime,
 )
-from . import clarification, codekb, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from . import (
+    clarification,
+    codekb,
+    codekb_draft,
+    conditions,
+    delivery,
+    domain_knowledge,
+    expectations,
+    improvements,
+    interventions,
+    issue_intake,
+    issue_refine,
+    knowledge,
+    retrospective,
+    sources,
+)
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
-from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
+from .preview import RecipeError, load_recipe, safe_check_metadata, safe_diagnostic_fields
 from .runtime_profile import project_call_records
 from .sources import Repository
 from .state import (
@@ -43,6 +59,7 @@ from .state import (
 )
 
 
+_RUN_REVIEW_COMMANDS = frozenset({"interventions", "retrospective", "improvement"})
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _CLARIFICATION_ID_RE = re.compile(r"q-[0-9a-f]{24}\Z")
 _MAX_CLARIFICATION_INPUT_BYTES = 8_002
@@ -76,6 +93,7 @@ _STOP_REASONS = {
     "requirements are waiting for operator clarification": "clarification_required",
     "clarification_required": "clarification_required",
     "operator_approval_required": "operator_approval_required",
+    "expectation_approval_required": "expectation_approval_required",
     "a validated change-risk assessment is required before preview": "change_risk_assessment_required",
     "the change-risk assessment is invalid": "change_risk_assessment_invalid",
     "two independent change-risk reviews are required before approval": "change_risk_review_required",
@@ -125,6 +143,31 @@ _VERIFICATION_RECOVERY_ACTIONS = {
         "retry or a fresh run only after understanding what remains uncertain."
     ),
 }
+_MAX_SENSITIVE_FILES = 20
+_MAX_SENSITIVE_PATH_CHARS = 200
+_SENSITIVE_SOURCE_ACTION = (
+    "Open the committed version of each listed file first; the working copy may differ. "
+    "If it holds or may hold a real credential, remove the file or the value from Git, "
+    "keep the value outside the repository, and replace the credential at its issuer, because Git history keeps it. "
+    "Never rename a file or split a value to get a real credential past this check. Rename a sensitive_name file only "
+    "after you have opened it and confirmed that it holds no credential; its content can then be sent to the model. "
+    "Split a value in an obvious_secret_content file only if the value is synthetic. Commit the change, then start a "
+    "new run; this run stays on its original commit."
+)
+# Wider than the gate's own patterns: a name is withheld even when the credential follows other text.
+_CREDENTIAL_IN_PATH_RES = (
+    re.compile(r"github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"AIza[A-Za-z0-9_-]{20,}|A[KS]IA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{16,}"),
+    # The lookbehind and the digit keep names such as task-management and sk-learn-model-tokens readable.
+    re.compile(r"(?<![A-Za-z])sk[-_](?:[A-Za-z0-9_-]{30,}|(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{16,})"),
+    re.compile(r"(?i)(?:key|token|secret|password|passwd|pwd|credentials?|authorization|cookie)[\"']?\s*[:=]\s*[^\s/]"),
+    re.compile(r"[^/\s:]+:[^/\s@]+@"),
+)
+# Characters that str.isprintable accepts but a terminal shows as nothing or as a blank.
+_BLANK_CHARACTER_RE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+)
 _STATUS_STOP_ACTIONS = {
     "spec_review_blocked": (
         "Review the validated REQ to AC coverage, failed checks, and configured acceptance mapping. Correct only "
@@ -303,6 +346,14 @@ def _terminal_safe(text: str) -> str:
         character if character in "\n\t" or (character.isprintable()) else "?"
         for character in text
     )
+
+
+def _codekb_progress(line: str) -> None:
+    # A closed stderr must not stop work that already cost model calls. Without a stderr, print writes to stdout.
+    if sys.stderr is None:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        print(f"codekb draft: {line}", file=sys.stderr, flush=True)
 
 
 def _open_terminal() -> tuple[int, int]:
@@ -664,7 +715,7 @@ def _workflow_definition() -> dict[str, Any]:
             "issue_adoption": "Bind an issue before requirements and obtain an independently reviewed adopt decision before implement.",
             "operator_approval": "Optional per run and stage; when required, approval binds the exact artifact and predecessor chain.",
             "preview_recipe": "A recipe may be bound at spec; if so, later use must match its normalized digest. Preview requires a recipe, and verify requires the matching external recipe and authenticated preview.",
-            "holdout_scenario": "Optional; when configured, the same pinned scenario is required for spec, preview, verify, serve, and delivery commands.",
+            "holdout_scenario": "Optional; when configured, the same pinned scenario is required for spec, preview, verify, serve, and delivery commands. If its checks carry independent expectations, run expectations approve after spec and before implement.",
         },
     }
 
@@ -800,7 +851,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     domain = commands.add_parser("domain", help="manage reviewed domain knowledge and issue refinement")
     domain_actions = domain.add_subparsers(dest="domain_action", required=True)
-    for action in ("propose", "apply", "show", "grill", "split"):
+    for action in ("propose", "apply", "show", "grill", "split", "trace", "integration"):
         operation = domain_actions.add_parser(action)
         _add_repo(operation)
         if action == "apply":
@@ -810,6 +861,23 @@ def build_parser() -> argparse.ArgumentParser:
     codekb_actions = codekb_parser.add_subparsers(dest="codekb_action", required=True)
     _add_repo(codekb_actions.add_parser("status", help="tell whether the saved documents describe HEAD"))
     _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
+    codekb_write = codekb_actions.add_parser("draft", help="write and review a draft without saving it")
+    _add_repo(codekb_write)
+    codekb_write.add_argument("--language", required=True, choices=codekb.LANGUAGES, help="language of the documents")
+    _add_consent(codekb_write)
+    _add_agent_runtime(codekb_write)
+    codekb_write.add_argument("--restart", action="store_true",
+                              help="discard the answers that an interrupted run of this draft kept")
+    for action, text in (("show", "print a whole draft"), ("save", "approve a reviewed draft and save it")):
+        operation = codekb_actions.add_parser(action, help=text)
+        _add_repo(operation)
+        operation.add_argument("--draft", required=True, help="draft ID printed by codekb draft")
+        if action == "save":
+            operation.add_argument("--approve", required=True, help="exact digest printed by codekb draft and show")
+
+    interventions.add_parser(commands, _add_repo, _add_run)
+    retrospective.add_parser(commands, _add_repo, _add_run)
+    improvements.add_parser(commands, _add_repo, _add_holdout_scenario)
 
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
@@ -874,6 +942,19 @@ def build_parser() -> argparse.ArgumentParser:
                 "--rollback-plan",
                 help="bounded operator rollback plan text; use '-' to read from stdin",
             )
+
+    expectation = commands.add_parser(
+        "expectations", help="fix independent expected results before implementation"
+    )
+    expectation_actions = expectation.add_subparsers(dest="expectations_action", required=True)
+    expectation_approve = expectation_actions.add_parser(
+        "approve", help="approve the pinned scenario's expectations on the terminal"
+    )
+    _add_repo(expectation_approve)
+    _add_run(expectation_approve)
+    _add_holdout_scenario(expectation_approve)
+    _add_self_host_grant(expectation_approve)
+    _add_recipe(expectation_approve)
 
     self_host = commands.add_parser("self-host", help="inspect the verified self-host runner")
     self_host_commands = self_host.add_subparsers(dest="self_host_command", required=True)
@@ -2871,10 +2952,18 @@ def _safe_status(value: Any) -> dict[str, Any]:
         acceptance_mapping = _safe_acceptance_mapping(value.get("acceptance_mapping"))
         if acceptance_mapping is not None:
             summary["acceptance_mapping"] = acceptance_mapping
+    condition_evidence = conditions.public(value.get("condition_evidence"))
+    if condition_evidence is not None:
+        summary["condition_evidence"] = condition_evidence
+    independent_expectations = expectations.public(value.get("independent_expectations"))
+    if independent_expectations is not None:
+        summary["independent_expectations"] = independent_expectations
     if "recovery" in value:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
             summary["recovery"] = recovery
+    if "codekb_reference" in value:
+        summary["codekb_reference"] = codekb_draft.reference_status(value["codekb_reference"])
 
     safe_gate = summary.get("stop_gate")
     if isinstance(safe_gate, dict):
@@ -3187,6 +3276,53 @@ def _safe_query(value: Any) -> dict[str, Any]:
 
 
 
+def _sensitive_file_path(path: str) -> str:
+    """Show one repository path on a single line, without control characters or credentials."""
+    if sources._contains_obvious_secret(path) or any(pattern.search(path) for pattern in _CREDENTIAL_IN_PATH_RES):
+        return "(path withheld: the name itself looks like a credential)"
+    # Repository paths with a backslash are never analyzed, so an escape is unambiguous.
+    parts = [
+        char if char.isprintable() and not _BLANK_CHARACTER_RE.match(char)
+        else char.encode("unicode_escape").decode("ascii")
+        for char in path
+    ]
+    if sum(map(len, parts)) <= _MAX_SENSITIVE_PATH_CHARS:
+        return "".join(parts)
+    kept: list[str] = []
+    room = _MAX_SENSITIVE_PATH_CHARS - 3
+    for part in reversed(parts):
+        room -= len(part)
+        if room < 0:
+            break
+        kept.append(part)
+    return "..." + "".join(reversed(kept))
+
+
+def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
+    """Name the files that stopped source analysis, for the operator's terminal only."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        files = getattr(current, "sensitive_files", None)
+        if isinstance(files, list) and files:
+            return {
+                "reason_code": "sensitive_path",
+                "message": (
+                    "Source analysis found files that look like they hold credentials. No model was called. "
+                    "Matched text is never shown."
+                ),
+                "sensitive_files": [
+                    {"path": _sensitive_file_path(path), "reason": reason}
+                    for path, reason in files[:_MAX_SENSITIVE_FILES]
+                ],
+                "sensitive_files_not_shown": max(0, len(files) - _MAX_SENSITIVE_FILES),
+                "next_action": _SENSITIVE_SOURCE_ACTION,
+            }
+        current = current.__cause__ or current.__context__
+    return {}
+
+
 def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
     """Find the preview container that a failed operation may have left behind."""
     seen: set[int] = set()
@@ -3246,6 +3382,17 @@ def _safe_status_path(value: Any) -> bool:
     )
 
 
+def _expectation_approval_action(run_id: Any) -> str:
+    safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
+    return (
+        "Approving the independent expectations is a human gate: before implementation starts, the user runs this in "
+        "their own interactive terminal and types the confirmation code shown there; an agent cannot approve it. "
+        f"factory expectations approve --repo <PATH> --run {safe_run_id} --holdout-scenario <SCENARIO_PATH> "
+        "(give the scenario and any --recipe that the specification was approved with; "
+        "a self-host run also needs its --self-host-grant)"
+    )
+
+
 def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
     if reason == "change_risk_approval_required":
         safe_run_id = run_id if isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) else "<RUN_ID>"
@@ -3253,7 +3400,9 @@ def _change_risk_next_action(reason: Any, run_id: Any) -> str | None:
             "Rollback approval is a human gate: the user runs this in their own interactive terminal and types "
             "the confirmation code shown there; an agent cannot approve it. Pass a concrete rollback plan on stdin: "
             "cat <rollback-plan-file> | factory approval approve --repo <PATH> --run "
-            f"{safe_run_id} --stage implement --rollback-plan -"
+            f"{safe_run_id} --stage implement --recipe <RECIPE_PATH> --rollback-plan - "
+            "(give the recipe that the specification was approved with, or leave out --recipe if it had none; "
+            "a self-host run also needs its --self-host-grant)"
         )
     if reason in _CHANGE_RISK_NEXT_ACTIONS:
         return _CHANGE_RISK_NEXT_ACTIONS[reason]
@@ -3272,6 +3421,8 @@ def _stop_gate_next_action(
     }.get(reason)
     if recovery_class is not None:
         return _VERIFICATION_RECOVERY_ACTIONS[recovery_class]
+    if reason == "expectation_approval_required":
+        return _expectation_approval_action(run_id)
     change_risk_action = _change_risk_next_action(reason, run_id)
     if change_risk_action is not None:
         return change_risk_action
@@ -3657,23 +3808,9 @@ def _show_committed_asset(args: argparse.Namespace) -> dict[str, Any]:
     else:
         kind, path = "graph", knowledge._GRAPH_PATH
     repo = Repository(args.repo)
-    tree = sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z",
-                           repo.revision, "--", path).stdout
-    records = tree.split(b"\0")
-    if len(records) != 2 or records[1] or not records[0]:
-        raise ValueError("Committed asset is missing or ambiguous")
-    metadata, separator, name = records[0].partition(b"\t")
-    fields = metadata.decode("ascii", "strict").split()
-    if (not separator or name != path.encode("ascii") or len(fields) != 3
-        or fields[:2] != ["100644", "blob"] or not _OBJECT_ID_RE.fullmatch(fields[2])):
-        raise ValueError("Committed asset is not a regular file")
-    oid = fields[2]
-    size = int(sources.git_run(repo.root, "cat-file", "-s", oid).stdout)
-    if not 0 < size <= knowledge._MAX_GRAPH_BYTES:
-        raise ValueError("Committed asset exceeds the size limit")
-    data = sources.git_run(repo.root, "cat-file", "blob", oid).stdout
-    if len(data) != size:
-        raise ValueError("Committed asset size changed")
+    data = knowledge.read_committed_asset(repo, path)
+    if data is None:
+        raise ValueError("Committed asset is missing")
     value = json.loads(data)
     if not isinstance(value, dict) or knowledge._history_bytes(value) != data:
         raise ValueError("Committed asset is not canonical JSON")
@@ -3734,10 +3871,20 @@ def _dispatch(
     run_initialized = False
     try:
         if args.command == "domain":
-            payload = {} if args.domain_action == "show" else _domain_payload()
+            # Receipts and saved split drafts are larger than a proposal.
+            limit = _MAX_CODEKB_INPUT_BYTES if args.domain_action == "integration" else _MAX_DOMAIN_INPUT_BYTES
+            payload = {} if args.domain_action == "show" else _domain_payload(limit)
             repo = Repository(args.repo)
             if args.domain_action in ("grill", "split"):
                 result = issue_refine.run(repo, args.domain_action, payload)
+            elif args.domain_action == "trace":
+                from . import knowledge_trace
+
+                result = knowledge_trace.run(repo, payload)
+            elif args.domain_action == "integration":
+                from . import split_trace
+
+                result = split_trace.run(repo, payload)
             else:
                 result = domain_knowledge.run(
                     repo, args.domain_action, payload, getattr(args, "approve", None),
@@ -3749,8 +3896,29 @@ def _dispatch(
             if args.codekb_action == "check":
                 candidate = _domain_payload(_MAX_CODEKB_INPUT_BYTES)
                 _emit(codekb.check(Repository(args.repo), candidate))
+            elif args.codekb_action == "draft":
+                agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
+                result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
+                                            allow_model_data=args.allow_model_data, restart=args.restart,
+                                            progress=_codekb_progress)
+                _emit(result)
+                return 0 if result["status"] == "ready_for_approval" else 1
+            elif args.codekb_action == "show":
+                _emit(codekb_draft.show(Repository(args.repo), args.draft))
+            elif args.codekb_action == "save":
+                _emit(codekb_draft.save(Repository(args.repo), args.draft, args.approve, confirm=confirm_human))
             else:
                 _emit(codekb.status(Repository(args.repo)))
+            return 0
+        if args.command in _RUN_REVIEW_COMMANDS:
+            repo = Repository(args.repo)
+            store = Store(repo.state_dir)
+            if args.command == "interventions":
+                _emit(interventions.run(args, store, confirm_human))
+            elif args.command == "retrospective":
+                _emit(retrospective.run(args, store))
+            else:
+                _emit(improvements.run(args, repo, store, confirm_human, _domain_payload))
             return 0
         if args.command == "assets" and args.assets_command == "show":
             _emit(_show_committed_asset(args))
@@ -3868,6 +4036,14 @@ def _dispatch(
                     "valid": True,
                     "trust": "local_integrity_only",
                     "receipt_sha256": verified_receipt["receipt_sha256"],
+                    **(
+                        {
+                            "independent_expectations": "confirmed",
+                            "confirmed_assumes": verified_receipt["independent_expectations"]["confirmed_assumes"],
+                        }
+                        if "independent_expectations" in verified_receipt
+                        else {"independent_expectations": "unverified"}
+                    ),
                 })
                 return 0
             if args.delivery_action == "pr-plan":
@@ -3941,6 +4117,10 @@ def _dispatch(
                 args.decision_id,
                 args.actor,
                 args.basis,
+            )
+            interventions.note(
+                Store(repo.state_dir), state, "issue_hold_release",
+                {"decision_id": args.decision_id, "release_id": release["release_id"]},
             )
             _emit({"release": release})
             return 0
@@ -4224,6 +4404,23 @@ def _dispatch(
             _emit({"run_id": run_id, "result": result})
             return 0
 
+        if args.command == "expectations":
+            if expectations.plan(holdout_scenario) is None:
+                raise expectations.ExpectationError("Operator scenario has no independent expectations")
+            blocker = expectations.known_blocker(factory.store, factory.store.load(run_id))
+            confirm_human(
+                f"fix independent expectations for run {run_id}",
+                expectations.confirmation_text(holdout_scenario, blocker),
+            )
+            _emit(
+                {
+                    "run_id": run_id,
+                    "independent_expectations": factory.approve_expectations(run_id),
+                    "cannot_be_confirmed": blocker,
+                }
+            )
+            return 0
+
         if args.command == "graph" and args.graph_command == "query":
             _emit({"run_id": run_id, "query": _safe_query(factory.query(run_id, args.term))})
             return 0
@@ -4327,12 +4524,31 @@ def _dispatch(
                 **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
             }, sys.stderr)
             return 1
-        if args.command == "codekb":
+        if args.command == "codekb" and isinstance(exc, HumanConfirmationError):
+            _emit({
+                "error": "human_confirmation_required",
+                "message": (
+                    f"{exc}. Nothing was saved. The person who read the draft must run the same codekb save "
+                    "command in their own interactive terminal and type the code shown for each part."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
+        if args.command == "codekb" and not isinstance(exc, AgentRuntimeError):
             _emit({
                 "error": "codekb_operation_failed",
                 "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
                 "where": getattr(exc, "where", ""),
                 "message": "Nothing was saved. Check the candidate against the CodeKB guide.",
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
+        if args.command in _RUN_REVIEW_COMMANDS:
+            _emit({
+                "error": f"{args.command}_failed",
+                "reason_code": "human_confirmation_required" if isinstance(exc, HumanConfirmationError)
+                else getattr(exc, "reason_code", "input_or_saved_record_invalid"),
+                "message": "The request was not completed. The run, its gates and its results are unchanged.",
                 "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
@@ -4374,6 +4590,17 @@ def _dispatch(
         }
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
+            # The message and the advice are fixed sentences without run data.
+            diagnostic["message"] = f"{exc}."
+            if exc.reason_code is not None:
+                diagnostic["reason_code"] = exc.reason_code
+                diagnostic["next_action"] = delivery.NEXT_ACTIONS[exc.reason_code]
+        if isinstance(exc, expectations.ExpectationError):
+            # These messages are fixed text without scenario content.
+            diagnostic.update({"error": "independent_expectations_blocked", "message": f"{exc}."})
+            if isinstance(exc, expectations.ExpectationApprovalRequired):
+                diagnostic["next_action"] = _expectation_approval_action(run_id)
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":
@@ -4381,7 +4608,25 @@ def _dispatch(
             else:
                 diagnostic["error"] = "asset_publication_failed"
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
-        if args.command == "start" and not run_initialized and not isinstance(exc, AgentRuntimeError):
+        if args.command in {"start", "stage"}:
+            diagnostic.update(_sensitive_source_files(exc))
+        if isinstance(exc, RecipeError):
+            # The text is fixed apart from field names, positions and limits; see RecipeError.
+            diagnostic.update(
+                {
+                    "reason_code": "recipe_invalid",
+                    "message": "The preview recipe was refused.",
+                    "recipe_error": f"{exc}.",
+                    "next_action": "Correct the recipe file or its path, then run the same command again.",
+                }
+            )
+        resuming_with_bad_recipe = isinstance(exc, RecipeError) and getattr(args, "run", None)
+        if (
+            args.command == "start"
+            and not run_initialized
+            and not isinstance(exc, AgentRuntimeError)
+            and not resuming_with_bad_recipe
+        ):
             diagnostic.update(
                 {
                     "reason_code": "run_not_created",
@@ -4389,7 +4634,11 @@ def _dispatch(
                         "Run creation stopped before a run ID was available. Correct the repository or input, "
                         "then retry factory start; no run status exists."
                     ),
-                    "next_action": "correct_repository_or_input_then_retry_start",
+                    "next_action": (
+                        "correct_recipe_then_retry_start"
+                        if isinstance(exc, RecipeError)
+                        else "correct_repository_or_input_then_retry_start"
+                    ),
                 }
             )
         if run_id is not None and not (args.command == "start" and not run_initialized):

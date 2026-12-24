@@ -13,7 +13,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 
 [ドメインワークフロー](docs/domain-workflow.md)で根拠付き知識の提案と承認、依頼の質問・依存関係付き分割を行います。リモートの Issue は作成しません。
 
-リポジトリを説明する文書の検査と、最新かどうかの確認は[CodeKBの説明](docs/codekb.md)を参照してください。文書の作成と保存はまだ使えません。
+リポジトリを説明する文書の検査と、最新かどうかの確認は[CodeKBの説明](docs/codekb.md)を参照してください。作成、独立レビュー、保存もコマンドで行えます。保存には本人の承認が必要です。
 
 ## インストールして試す
 
@@ -257,3 +257,5 @@ Factoryはモデルに要求を送る前に禁止された機能が無効であ�
 | [業務ルール](docs/business-rules.md) | [自己ホスト移行](docs/self-host-migration.md) | [Leanモデルの境界](docs/lean.md) |
 | [根拠情報の事前取得](docs/evidence-learning.md) | [受け渡し記録](docs/delivery.md) | [配布物の作成](docs/packaging.md) |
 | [変更リスクの追加条件](docs/change-risk.md) | [ローカルCIの契約](docs/local-ci-contract.md) | [版管理](docs/release-versioning.md) |
+| [受け入れの根拠](docs/acceptance-evidence.md) | [追跡の照会](docs/traceability.md) | [runの振り返りと改善候補](docs/run-review.md) |
+| [CodeKB](docs/codekb.md) | [入口の分類](docs/entry-points.md) | [互換性の確認結果](docs/compatibility.md) |

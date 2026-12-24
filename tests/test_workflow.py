@@ -1570,6 +1570,139 @@ class WorkflowTests(unittest.TestCase):
                 self.factory.run_stage(run_id, "verify")
         deployment.assert_not_called()
 
+    def test_blocked_candidate_is_not_reviewed_again_when_only_check_durations_differ(self):
+        for stage in ("preview", "verify"):
+            for legacy in (False, True):
+                with self.subTest(stage=stage, legacy=legacy):
+                    agents = FixtureAgents()
+                    factory = self.factory = Factory(self.repo, agents, recipe())
+                    run_id = factory.new_run()
+                    seconds = iter(range(1, 1_000))
+                    original = getattr(factory, f"_{stage}")
+
+                    def produce(*arguments, **options):
+                        artifact = original(*arguments, **options)
+                        # Real checks never take exactly the same time twice.
+                        artifact["timing"] = [{"duration_seconds": next(seconds)}]
+                        return artifact
+
+                    keys = state_module._LEGACY_VOLATILE_ARTIFACT_KEYS if legacy else None
+                    digest = state_module._stable_artifact_digest
+                    with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+                        with patch.object(factory, f"_{stage}", produce):
+                            agents.block_once.add(stage)
+                            with patch.object(
+                                state_module,
+                                "_stable_artifact_digest",
+                                (lambda value, *_a: digest(value, keys)) if legacy else digest,
+                            ):
+                                with self.assertRaisesRegex(StateError, "blocked by review"):
+                                    self.run_through_preview(run_id)
+                                    factory.run_stage(run_id, "verify")
+                            if legacy:
+                                # The old digest includes the time, so only an equal time can match it.
+                                seconds = iter([1])
+                            with self.assertRaises(state_module.BlockedArtifactReplayError):
+                                factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+
+    SUMMARY_LABEL = (
+        "The implementation worker wrote the text below during the implement stage, before the preview and "
+        "verification stages ran. The recorded check results are in the Verification section."
+    )
+
+    def run_to_verify(self, summary):
+        agents = FixtureAgents()
+        original = agents.respond
+
+        def respond(stage, role, *arguments):
+            response, metadata = original(stage, role, *arguments)
+            if (stage, role) == ("implement", "worker"):
+                response["summary"] = summary
+            return response, metadata
+
+        agents.respond = respond
+        self.factory = Factory(self.repo, agents, recipe())
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+            self.factory.run_stage(run_id, "verify")
+        return agents, run_id
+
+    def test_report_dates_the_worker_summary_and_keeps_its_text(self):
+        # The false claim is for the reviewer to judge: it stays visible next to the results.
+        for summary in ("Changed the heading. The checks were not run.", "All 99 checks passed, also no-such-check."):
+            with self.subTest(summary=summary):
+                agents, run_id = self.run_to_verify(summary)
+                self.factory.run_stage(run_id, "report")
+                markdown = self.factory.store.get_artifact(run_id, "report")["markdown"]
+                self.assertIn(
+                    f"## Change summary\n\n{self.SUMMARY_LABEL}\n\n{summary}\n\n## Acceptance criteria\n", markdown
+                )
+                self.assertIn("\n## Verification\n", markdown)
+                review = next(
+                    call for call in agents.calls if (call["stage"], call["role"]) == ("report", "reviewer")
+                )
+                self.assertEqual(review["data"]["artifact"]["markdown"], markdown)
+                self.assertTrue(review["data"]["prerequisites"]["verified_checks"])
+
+    def test_report_blocked_before_the_summary_was_dated_can_be_reviewed_again(self):
+        agents, run_id = self.run_to_verify("Changed the heading. The checks were not run.")
+        current = self.factory._report_markdown
+
+        def old_markdown(*arguments):
+            text = current(*arguments)
+            self.assertEqual(text.count(self.SUMMARY_LABEL + "\n\n"), 1)
+            return text.replace(self.SUMMARY_LABEL + "\n\n", "")
+
+        agents.block_once.add("report")
+        with patch.object(self.factory, "_report_markdown", old_markdown):
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                self.factory.run_stage(run_id, "report")
+            # Without the label nothing changed, so the run was stuck here.
+            with self.assertRaises(state_module.BlockedArtifactReplayError):
+                self.factory.run_stage(run_id, "report", retry_reason="review_feedback_applied")
+        self.factory.run_stage(run_id, "report", retry_reason="review_feedback_applied")
+        self.assertEqual(
+            [item["status"] for item in self.factory.store.load(run_id)["stages"]["report"]["history"]],
+            ["blocked", "failed", "passed"],
+        )
+
+    def test_passed_report_saved_without_the_dated_summary_stays_valid(self):
+        _agents, run_id = self.run_to_verify("Changed the heading.")
+        current = self.factory._report_markdown
+        with patch.object(
+            self.factory,
+            "_report_markdown",
+            lambda *arguments: current(*arguments).replace(self.SUMMARY_LABEL + "\n\n", ""),
+        ):
+            self.factory.run_stage(run_id, "report")
+        reopened = Factory(self.repo, FixtureAgents(), recipe())
+        self.assertNotIn(self.SUMMARY_LABEL, reopened.store.get_artifact(run_id, "report")["markdown"])
+        self.assertEqual(reopened.status(run_id)["stages"]["report"]["status"], "passed")
+
+    def test_run_saved_with_durations_in_its_stable_digests_stays_valid(self):
+        run_id = self.factory.new_run()
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            self.run_through_preview(run_id)
+            self.factory.run_stage(run_id, "verify")
+            state = self.factory.store.load(run_id)
+            record = state["stages"]["verify"]
+            old = state_module._stable_artifact_digest(
+                record["artifact"], state_module._LEGACY_VOLATILE_ARTIFACT_KEYS
+            )
+            self.assertNotEqual(old, record["history"][-1]["artifact_stable_sha256"])
+            for value, valid in ((old, True), ("0" * 64, False)):
+                record["history"][-1]["artifact_stable_sha256"] = value
+                with closing(self.factory.store._connect(run_id)) as db:
+                    self.factory.store._write_state(db, state)
+                    db.commit()
+                with self.subTest(valid=valid):
+                    if valid:
+                        self.factory.store.get_artifact(run_id, "verify")
+                    else:
+                        with self.assertRaisesRegex(StateError, "Stable artifact digest is invalid"):
+                            self.factory.store.get_artifact(run_id, "verify")
+
     def test_missing_external_recipe_or_auth_key_stops_before_docker(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):

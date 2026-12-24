@@ -221,6 +221,22 @@ class ReviewEvaluationTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.tool.main(["score", "--plan", str(plan), "--observations", str(plan)]), 2)
 
+    def test_numbers_and_nesting_beyond_the_json_limits_are_input_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.json"
+            for text, message in (('{"a": ' + "1" * 5_000 + "}", "Evaluation input is not valid UTF-8 JSON"),
+                                  ("[" * 1_000_000 + "]" * 1_000_000, "The input JSON is nested too deeply"),
+                                  ('{"a": 1, "a": 2}', "JSON contains a duplicate object key"),
+                                  ("[NaN]", "JSON contains a non-finite number")):
+                path.write_text(text, encoding="utf-8")
+                for script, arguments in (("factory_review_eval", ["inputs", "--cases"]),
+                                          ("factory_eval", ["--cases"])):
+                    with self.subTest(script=script, message=message):
+                        result = subprocess.run([sys.executable, "-B", str(SCRIPT.with_name(f"{script}.py")),
+                                                 *arguments, str(path)], capture_output=True, text=True)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                         (2, "", f"{script}: {message}\n"))
+
 
 if __name__ == "__main__":
     unittest.main()
