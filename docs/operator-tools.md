@@ -13,6 +13,8 @@ python3 scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to
 
 `factory_recipe_check.py` はrecipeを読み、重複JSONキー、重複check ID、必須カテゴリ、recipeの配置場所、既存のpreview正規化規則を確認します。Dockerもmodelも起動しません。recipeは対象リポジトリの外に置き、`static`、`acceptance`、`red_team` のcheckを含めます。`examples/cli-preview-recipe.json` は3カテゴリを1つずつ含むCLI preview用の例です。
 
+受け入れ検査が意図的な要件違反を見つけるかは、`factory_mutation_check.py` で確かめます。使い方は[受け入れ検査の証拠](acceptance-evidence.md)を参照してください。
+
 ## run一覧と候補メトリクス
 
 ```sh
