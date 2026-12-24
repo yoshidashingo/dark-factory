@@ -67,7 +67,7 @@ def _prose(value: Any) -> Iterator[str]:
         yield " ".join(value.split())
 
 
-def _private_texts(store: Any, state: dict[str, Any]) -> list[str]:
+def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[str]:
     """Collect the private text that this run still stores, only to compare with it.
 
     The run keeps digests of the reviewers' prose, so that text cannot be checked.
@@ -81,13 +81,17 @@ def _private_texts(store: Any, state: dict[str, Any]) -> list[str]:
                 if (requirement_repair_context(entry) or {}).get("available"):
                     saved.append(store._read_requirement_evidence_record(db, entry["attempt"])["requirements"])
     except (StateError, sqlite3.Error, OSError, TypeError, KeyError) as exc:
-        raise ImprovementError("private_text_cannot_be_checked") from exc
+        if not partial:
+            raise ImprovementError("private_text_cannot_be_checked") from exc
     return list(_prose(saved))
 
 
-def _copies_private_text(store: Any, state: dict[str, Any], texts: list[str]) -> bool:
-    """Tell whether a text repeats a passage of the private text that the source run stores."""
-    saved = _private_texts(store, state)
+def _copies_private_text(store: Any, state: dict[str, Any], texts: list[str], *, partial: bool = False) -> bool:
+    """Tell whether a text repeats a passage of the private text that the source run stores.
+
+    ``partial`` compares with what can still be read when a stored text is gone.
+    """
+    saved = _private_texts(store, state, partial=partial)
     for text in (" ".join(item.split()) for item in texts):
         for start in range(max(0, len(text) - _COPY_CHARS + 1)):
             if any(text[start:start + _COPY_CHARS] in item for item in saved):
@@ -345,7 +349,8 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
         _reference, source_state = _source(store, candidate["source"], stored=True)
     except ImprovementError:
         source_state = None  # A candidate whose evidence is gone can still be held or rejected.
-    if source_state is not None and _copies_private_text(store, source_state, [reason]):
+    if source_state is not None and _copies_private_text(
+            store, source_state, [reason], partial=decision != "adopt"):
         raise ImprovementError("text_copies_private_evidence")
     details = domain_knowledge._visible
     confirm(f"{decision} improvement candidate {identifier}", "\n".join(

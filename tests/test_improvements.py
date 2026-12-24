@@ -412,6 +412,7 @@ class ImprovementTests(unittest.TestCase):
         self.source = {"run_id": run_id, "stage": "requirements", "attempt": 1}
         state = self.store.load(run_id)
         blocked, passed = agents.candidate_texts
+        identifier = self.propose(self.test_payload())
         self.assertEqual(self.refused(self.propose, self.test_payload(change=blocked)), "text_copies_private_evidence")
         factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
         for text in (blocked, passed):
@@ -438,6 +439,11 @@ class ImprovementTests(unittest.TestCase):
             db.execute("DELETE FROM requirement_candidate_evidence")
         self.assertEqual(self.refused(self.propose, self.test_payload(change="New words.")),
                          "private_text_cannot_be_checked")
+        self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
+        for decision, result in (("hold", "held"), ("reject", "rejected")):
+            self.assertEqual(self.decide(identifier, decision)["state"], result)
+        # What is still stored is still compared.
+        self.assertEqual(self.refused(self.decide, identifier, "hold", passed), "text_copies_private_evidence")
 
     def test_knowledge_approved_before_adoption_is_not_its_result(self):
         self.commit("rules.md", "Open on weekdays.\nThe shop is open on weekdays.\n")
