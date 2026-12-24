@@ -802,7 +802,11 @@ def validate_record(value: Any, expected_run_id: str) -> dict[str, Any]:
     expected_keys = {
         "version", "status", "round", "binding", "evidence", "candidate", "question", "answers"
     }
-    if not isinstance(value, dict) or set(value) != expected_keys or value.get("version") != 1:
+    if (
+        not isinstance(value, dict)
+        or set(value) - {"codekb_uses"} != expected_keys
+        or value.get("version") != 1
+    ):
         raise ClarificationError("Clarification state schema is invalid")
     status = value.get("status")
     if status not in {"pending", "answered"}:
@@ -813,6 +817,17 @@ def validate_record(value: Any, expected_run_id: str) -> dict[str, Any]:
     round_number = value.get("round")
     if type(round_number) is not int or not 1 <= round_number <= MAX_QUESTIONS:
         raise ClarificationError("Clarification round is invalid")
+    extra: dict[str, Any] = {}
+    if "codekb_uses" in value:
+        # One record per paused attempt. The run store compares them with the run.
+        uses = value["codekb_uses"]
+        if (
+            not isinstance(uses, list)
+            or not 1 <= len(uses) <= round_number
+            or not all(isinstance(item, dict) for item in uses)
+        ):
+            raise ClarificationError("Clarification CodeKB record is invalid")
+        extra["codekb_uses"] = [dict(item) for item in uses]
     question_value = value.get("question")
     if not isinstance(question_value, dict) or set(question_value) != {
         "id", "kind", "question", "options", "recommended_option_id", "why", "evidence_ids", "conflict_claims"
@@ -894,6 +909,7 @@ def validate_record(value: Any, expected_run_id: str) -> dict[str, Any]:
         "candidate": candidate,
         "question": {"id": identifier, **question},
         "answers": normalized_answers,
+        **extra,
     }
 
 

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
-from . import sources
+from . import codekb_draft, sources
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -1768,7 +1768,9 @@ class IssueIntakeStore:
                 raise IssueIntakeError("old run revision does not match the comparison input")
             if old_state.get("self_host_scope") is not None:
                 raise IssueIntakeError("a fresh self-host run requires a new explicit grant")
-            fresh_run_id = new_store.create(target_revision)
+            fresh_run_id = new_store.create(
+                target_revision, codekb_reference=codekb_draft.pin_reference(repo, target_revision)
+            )
             self.record_revalidation(
                 run_id,
                 fresh_run_id,

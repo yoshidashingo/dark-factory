@@ -4094,6 +4094,8 @@ class Factory:
         )
         record = self._scope_record()
         run_stage_kwargs = {"self_host": record} if record is not None else {}
+        if codekb_use is not None:
+            run_stage_kwargs["codekb_use"] = codekb_use
         runtime_records: list[dict[str, Any]] = []
         collector_token = self._runtime_call_records.set(runtime_records)
         effective_provider = runtime_provider or (lambda: list(runtime_records))
@@ -4108,12 +4110,9 @@ class Factory:
                 raise WorkflowError(
                     "An approved issue input binding is required before stage production"
                 )
-            produced = self._produce(
+            return self._produce(
                 run_id, stage, current_state, issue_binding=issue_binding
             )
-            if codekb_use is not None:
-                produced["codekb_reference"] = codekb_use
-            return produced
 
         def review_stage(
             candidate: dict[str, Any], current_state: dict[str, Any]
@@ -4759,12 +4758,7 @@ class Factory:
         if "codekb_reference" in state:
             result["codekb_reference"] = {
                 "start": state["codekb_reference"],
-                "stages": {
-                    stage: artifact["codekb_reference"]
-                    for stage in codekb_draft.REFERENCE_STAGES
-                    if isinstance(artifact := state["stages"][stage].get("artifact"), dict)
-                    and "codekb_reference" in artifact
-                },
+                "stages": codekb_draft.stage_uses(state),
             }
         return result
 

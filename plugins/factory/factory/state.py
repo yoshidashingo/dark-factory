@@ -2995,6 +2995,10 @@ class Store:
             raise StateError("Clarification prerequisites are stale")
         if record != state.get("clarification"):
             raise StateError("Clarification state is not normalized")
+        if "codekb_uses" in record and not codekb_draft.valid_paused_uses(
+            record["codekb_uses"], "requirements", state.get("codekb_reference")
+        ):
+            raise StateError("Clarification CodeKB record is invalid")
 
     def record_clarification_answer(
         self,
@@ -3086,7 +3090,7 @@ class Store:
             try:
                 state = self._read_state(db, run_id)
                 self._validate_state(state, run_id)
-                self._owned_attempt(state, stage, token)
+                _record, entry, _lease = self._owned_attempt(state, stage, token)
                 if not self._clarification_binding_matches_state(
                     {"binding": request.binding}, state
                 ):
@@ -3104,6 +3108,12 @@ class Store:
                     )
                 except clarification.ClarificationError as exc:
                     raise StateError("Clarification request failed host validation") from exc
+                # The attempt is undone below, but the resumed worker gets its candidate.
+                uses = list(existing.get("codekb_uses", [])) if isinstance(existing, dict) else []
+                if "codekb_use" in entry:
+                    uses.append(entry["codekb_use"])
+                if uses:
+                    pending["codekb_uses"] = _copy_json(uses)
 
                 # Undo this unreviewed attempt exactly. A clarification pause
                 # consumes no retry budget and retains prior checks/reviews.
@@ -3138,6 +3148,7 @@ class Store:
         event_sink: Callable[[dict[str, Any]], Any] | None = None,
         retry_reason: str | None = None,
         stage_retry: _StageRetry | None = None,
+        codekb_use: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Run one gated stage with a durable attempt record and fenced ownership."""
         if stage not in STAGES:
@@ -3235,6 +3246,7 @@ class Store:
                         token,
                         token_digest,
                         prerequisites,
+                        codekb_use,
                     )
                     self._write_state(db, state)
                     db.commit()
@@ -3470,6 +3482,7 @@ class Store:
         token: str,
         token_digest: str,
         prerequisites: dict[str, str],
+        codekb_use: dict[str, str] | None = None,
     ) -> int:
         record = state["stages"][stage]
         attempt = record["attempts"] + 1
@@ -3485,6 +3498,16 @@ class Store:
         prior_block = self._latest_block_feedback(state, stage)
         if prior_block is not None:
             entry["prior_block"] = prior_block
+        if codekb_use is not None:
+            if not codekb_draft.valid_stage_use(codekb_use, stage, state.get("codekb_reference")):
+                raise StateError("CodeKB use record is invalid")
+            # Kept beside the artifact, not in it: other reference material does
+            # not turn an artifact that was blocked into a new one.
+            entry["codekb_use"] = dict(codekb_use)
+        paused = state.get("clarification")
+        if stage == "requirements" and isinstance(paused, dict) and "codekb_uses" in paused:
+            # The clarification record is removed when the stage passes.
+            entry["codekb_paused_uses"] = _copy_json(paused["codekb_uses"])
         history.append(entry)
         state["checks"].pop(stage, None)
         state["reviews"].pop(stage, None)
@@ -4445,6 +4468,18 @@ class Store:
                     )
                 if _REQUIREMENT_REPAIR_HISTORY_FIELD in entry:
                     allowed_history_keys.add(_REQUIREMENT_REPAIR_HISTORY_FIELD)
+                if "codekb_use" in entry:
+                    if not codekb_draft.valid_stage_use(
+                        entry["codekb_use"], stage, state.get("codekb_reference")
+                    ):
+                        raise StateError(f"Invalid CodeKB use record for stage {stage}")
+                    allowed_history_keys.add("codekb_use")
+                if "codekb_paused_uses" in entry:
+                    if not codekb_draft.valid_paused_uses(
+                        entry["codekb_paused_uses"], stage, state.get("codekb_reference")
+                    ):
+                        raise StateError(f"Invalid paused CodeKB use record for stage {stage}")
+                    allowed_history_keys.add("codekb_paused_uses")
                 if "prior_block" in entry:
                     self._validate_prior_block(state, stage, number, entry["prior_block"])
                     allowed_history_keys.add("prior_block")

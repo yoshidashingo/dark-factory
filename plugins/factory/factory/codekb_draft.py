@@ -14,13 +14,16 @@ import os
 import re
 import shlex
 import stat
+import time
+import unicodedata
 import uuid
 from collections.abc import Callable
 from typing import Any
 
-from . import codekb, sources
-from .agents import AgentError, AgentRuntimeError, _matches_schema
+from . import clarification, codekb, sources
+from .agents import DEFAULT_TIMEOUT, AgentError, AgentRuntimeError, _matches_schema
 from .codekb import CodeKBError
+from .domain_knowledge import _BLANK
 
 STAGE = "codekb"
 MAX_ATTEMPTS = 3
@@ -328,7 +331,8 @@ _WRITE = (
     "that the diagram shows. architecture.md components and interactions need at least one diagram when they have items. "
     "Merge duplicates, keep important details, and write no heading or list markup. When problems is not null, change "
     "previous_documents so that every listed problem is solved and return all documents again. Write text, note and "
-    "diagram labels in the requested language. "
+    "diagram labels in the requested language, without invisible or private-use characters or emoji variation "
+    "selectors. "
 )
 _REVIEW = (
     "Independently review documents that explain a repository against its source. "
@@ -347,18 +351,35 @@ _REVIEW = (
 class _Calls:
     """Ask models, and refuse a session that answers twice."""
 
-    def __init__(self, agents: Any):
+    def __init__(self, agents: Any, progress: Callable[[str], None], batches: int):
         self._agents = agents
+        self._progress = progress
+        self._batches = batches
+        self._maximum = batches + MAX_ATTEMPTS * (1 + batches)
+        progress(f"{batches} batches, {2 * batches + 1} to {self._maximum} model calls, one after another; "
+                 f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
+        self._count = 0
         self._seen: set[str] = set()
         self.sessions: dict[str, list[str]] = {"worker": [], "reviewer": []}
 
-    def ask(self, role: str, instructions: str, data: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    def step(self, phase: str, *, batch: int | None = None, attempt: int | None = None) -> str:
+        """Name a step with fixed words and numbers only."""
+        return ", ".join([phase, *([f"attempt {attempt} of {MAX_ATTEMPTS}"] if attempt else []),
+                          *([f"batch {batch} of {self._batches}"] if batch else [])])
+
+    def ask(
+        self, step: str, role: str, instructions: str, data: dict[str, Any], schema: dict[str, Any],
+    ) -> dict[str, Any]:
+        self._count += 1
+        self._progress(f"{step}: model call {self._count} started")
+        started = time.monotonic()
         try:
             response, metadata = self._agents.respond(STAGE, role, instructions, data, schema)
         except AgentRuntimeError:
             raise  # a fixed message that tells the person what to install or choose
         except AgentError as exc:
             raise CodeKBError(getattr(exc, "factory_failure_class", "model_call_failed")) from None
+        self._progress(f"{step}: model call {self._count} answered after {time.monotonic() - started:.0f} s")
         if not _matches_schema(response, schema):
             raise CodeKBError("response_contract")
         session = metadata.get("session_id") if isinstance(metadata, dict) else None
@@ -377,7 +398,8 @@ def _survey(calls: _Calls, source: _Source, language: str) -> tuple[list[dict[st
     findings, dropped = [], 0
     for index, batch in enumerate(source.batches):
         shown = {part["path"] for part in batch}
-        response = calls.ask("worker", _SURVEY, {"language": language, **source.batch_data(index)}, _FINDINGS_SCHEMA)
+        response = calls.ask(calls.step("survey", batch=index + 1), "worker", _SURVEY,
+                             {"language": language, **source.batch_data(index)}, _FINDINGS_SCHEMA)
         for raw in response["findings"]:
             try:
                 codekb._safe_text(raw["text"], 500, "finding")
@@ -391,6 +413,36 @@ def _survey(calls: _Calls, source: _Source, language: str) -> tuple[list[dict[st
     return findings, dropped
 
 
+def _plain_spaces(text: str | None) -> str | None:
+    """Turn every kind of space, such as U+3000, into the one that a terminal shows as it is."""
+    return text and "".join(" " if unicodedata.category(c) == "Zs" else c for c in text)
+
+
+def _hidden(character: str) -> bool:
+    """Tell whether a terminal would show nothing, or something else, for a character."""
+    return character != "\n" and (not character.isprintable() or _BLANK.match(character) is not None)
+
+
+def _written(value: Any, change: Callable[[Any, str], Any], where: str = "documents") -> Any:
+    """Apply ``change`` to all text that the model wrote. Paths and quotes belong to the source."""
+    if isinstance(value, dict):
+        return {key: item if key in ("evidence", "searched") else _written(item, change, f"{where}.{key}")
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_written(item, change, f"{where}[{index}]") for index, item in enumerate(value)]
+    return change(value, where)
+
+
+def _build(repo: sources.Repository, candidate: dict[str, Any], created_at: str) -> dict[str, bytes]:
+    """Render a candidate, but refuse text that the approving person could not see."""
+    def visible(value: Any, where: str) -> None:
+        if isinstance(value, str) and any(map(_hidden, value)):
+            raise CodeKBError("invisible_character", where)
+
+    _written(candidate["documents"], visible)
+    return codekb.build(repo, candidate, created_at=created_at)
+
+
 def _candidate(response: dict[str, Any], revision: str, language: str, coverage: dict[str, Any]) -> dict[str, Any]:
     """Turn the strict answer into a candidate. Everything but the documents is ours."""
     documents = {
@@ -400,6 +452,8 @@ def _candidate(response: dict[str, Any], revision: str, language: str, coverage:
             for section, value in sections.items()}
         for name, sections in response["documents"].items()
     }
+    # Done before anything is reviewed or hashed, so all later steps see the same text.
+    documents = _written(documents, lambda value, where: _plain_spaces(value))
     return {"schema_version": codekb.SCHEMA_VERSION, "revision": revision, "language": language,
             "coverage": coverage, "documents": documents}
 
@@ -438,7 +492,7 @@ def _review(
         expected = {claim["id"]: claim for claim in claims if "cited" not in claim
                     or source.batch_of(claim["cited"][0]["path"], claim["cited"][0]["start"]) == index}
         earlier = {item["id"]: item for item in prior if item["batch"] == index}
-        response = calls.ask("reviewer", _REVIEW, {
+        response = calls.ask(calls.step("review", batch=index + 1, attempt=attempt), "reviewer", _REVIEW, {
             **source.batch_data(index), "claims": list(expected.values()),
             "other_claims": [{key: claim[key] for key in ("id", "topic", "name", "text") if key in claim}
                              for claim in claims if claim["id"] not in expected],
@@ -473,37 +527,48 @@ def _review(
 # --- drafts ----------------------------------------------------------------
 
 
-def draft(repo: sources.Repository, agents: Any, *, language: str, allow_model_data: bool) -> dict[str, Any]:
-    """Write and review a draft. Nothing is saved to the repository."""
+def draft(
+    repo: sources.Repository, agents: Any, *, language: str, allow_model_data: bool,
+    progress: Callable[[str], None] = lambda line: None,
+) -> dict[str, Any]:
+    """Write and review a draft. Nothing is saved to the repository.
+
+    ``progress`` gets lines of fixed words and numbers, never repository text,
+    paths or model output.
+    """
     if allow_model_data is not True:
         raise CodeKBError("model_data_not_allowed")
     if language not in codekb.LANGUAGES:
         raise CodeKBError("unsupported_language")
     before = codekb.snapshot(repo)
     created_at = codekb._now()  # part of the documents, so it is fixed from here on
+    progress("reading the source")
     source = _Source(repo, before["revision"])
-    calls = _Calls(agents)
+    calls = _Calls(agents, progress, len(source.batches))
     findings, dropped = _survey(calls, source, language)
     previous: dict[str, Any] | None = None
     problems: dict[str, Any] | None = None
     prior: list[dict[str, Any]] = []
     failure: CodeKBError | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        response = calls.ask("worker", _WRITE, {
+        response = calls.ask(calls.step("write", attempt=attempt), "worker", _WRITE, {
             "language": language, "findings": findings, "readable_paths": source.readable,
             "everything_was_read": source.complete, "previous_documents": previous, "problems": problems,
         }, _DOCUMENTS_SCHEMA)
         previous = response["documents"]
         candidate = _candidate(response, before["revision"], language, source.coverage)
+        progress(calls.step("check", attempt=attempt))
         try:
-            documents = codekb.build(repo, candidate, created_at=created_at)
+            documents = _build(repo, candidate, created_at)
         except CodeKBError as exc:
+            progress(f"{calls.step('check', attempt=attempt)}: refused, {exc.reason_code}")
             failure = exc
             # Problems that a reviewer raised before still have to be solved.
             problems = {"check": {"reason_code": exc.reason_code, "where": exc.where}, "review": prior}
             continue
         failure = None
         prior = _review(calls, source, candidate, prior, attempt)
+        progress(f"{calls.step('review', attempt=attempt)}: {len(prior)} open problems")
         if not prior:
             break
         problems = {"check": None, "review": prior}
@@ -547,7 +612,7 @@ def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict
         if (_digest(record) != digest or record["id"] != draft_id or record["schema_version"] != 1
                 or record["review"]["verdict"] != ("BLOCK" if record["review"]["problems"] else "PASS")):
             raise ValueError
-        documents = codekb.build(repo, record["candidate"], created_at=record["created_at"])
+        documents = _build(repo, record["candidate"], record["created_at"])
         if {name: codekb._sha256(data) for name, data in documents.items()} != record["documents"]:
             raise ValueError
     except (ValueError, TypeError, KeyError):  # a CodeKBError is a ValueError
@@ -560,6 +625,11 @@ def show(repo: sources.Repository, draft_id: str) -> dict[str, Any]:
     record, documents = _load(repo, draft_id)
     return {**_summary(repo, record, documents),
             "documents": {name: documents[name].decode("utf-8") for name in codekb.DOCUMENTS}}
+
+
+def _shown(text: str) -> str:
+    """Name the characters that a terminal cannot show. Only file names can still hold some."""
+    return "".join(f"<U+{ord(c):04X}>" if _hidden(c) else c for c in text)
 
 
 def _pieces(text: str) -> list[str]:
@@ -590,7 +660,7 @@ def save(
     for key, reason in (("source_fingerprint", "source_changed"), ("store", "store_changed")):
         if now[key] != record["before"][key]:
             raise CodeKBError(reason)
-    parts = [(name, piece) for name in codekb.DOCUMENTS for piece in _pieces(documents[name].decode("utf-8"))]
+    parts = [(name, piece) for name in codekb.DOCUMENTS for piece in _pieces(_shown(documents[name].decode("utf-8")))]
     coverage = codekb._parse(documents)["coverage"]["kind"]
     for number, (name, piece) in enumerate(parts, 1):
         confirm(f"save CodeKB draft {draft_id}, part {number} of {len(parts)}",
@@ -731,9 +801,40 @@ def valid_reference_record(value: Any, status: str = "available") -> bool:
             and isinstance(value["sha256"], str) and codekb._SHA256_RE.fullmatch(value["sha256"]) is not None)
 
 
+def valid_stage_use(value: Any, stage: str, pin: Any) -> bool:
+    """Tell whether a stage of a run with this pin can have made the record."""
+    return (stage in REFERENCE_STAGES and valid_reference_record(value, "used")
+            and valid_reference_record(pin) and pin["status"] == "available"
+            and (value["status"] == "not_used" or value["sha256"] == pin["sha256"]))
+
+
+def valid_paused_uses(value: Any, stage: str, pin: Any) -> bool:
+    return (stage == "requirements" and isinstance(value, list) and 1 <= len(value) <= clarification.MAX_QUESTIONS
+            and all(valid_stage_use(item, stage, pin) for item in value))
+
+
+def stage_uses(state: dict[str, Any]) -> dict[str, Any]:
+    """Return the use of the latest attempt of each stage, and of the attempts that paused for a question."""
+    result = {}
+    for stage in REFERENCE_STAGES:
+        history = state["stages"][stage]["history"]
+        latest = history[-1] if history else {}
+        paused = latest.get("codekb_paused_uses", [])
+        if stage == "requirements" and "clarification" in state:
+            paused = state["clarification"].get("codekb_uses", [])
+        if "codekb_use" in latest or paused:
+            result[stage] = {**latest.get("codekb_use", {"status": "paused"}),
+                             **({"paused_attempts": paused} if paused else {})}
+    return result
+
+
 def reference_status(value: Any) -> dict[str, Any]:
     """Return what a person sees about the CodeKB of a run: fixed codes and texts only."""
-    def view(record: Any, status: str) -> dict[str, str]:
+    def view(record: Any, status: str) -> dict[str, Any]:
+        if status == "used" and isinstance(record, dict) and isinstance(record.get("paused_attempts"), list):
+            own = {key: item for key, item in record.items() if key != "paused_attempts"}
+            return {**(own if own == {"status": "paused"} else view(own, status)),
+                    "paused_attempts": [view(item, status) for item in record["paused_attempts"]]}
         if not valid_reference_record(record, status):
             return {"status": "invalid_record"}
         return {**record, "notice": _NOTICES[record["reason"]]} if "reason" in record else dict(record)
