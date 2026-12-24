@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import branch, clarification, delivery, evidence_learning, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
+from . import branch, clarification, codekb_draft, delivery, evidence_learning, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
 from .agents import (
     AgentError,
     AgentResponseContractError,
@@ -3391,6 +3391,7 @@ class Factory:
         self._candidate_snapshots: dict[str, Path] = {}
         self._candidate_branches: dict[str, str] = {}
         self._scoped_context_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._codekb_material: dict[str, dict[str, Any]] = {}
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
@@ -3788,6 +3789,9 @@ class Factory:
             create_kwargs["self_host"] = record
         if recovery is not None:
             create_kwargs["recovery"] = recovery
+        codekb_reference = codekb_draft.pin_reference(self.repo, revision, scoped=record is not None)
+        if codekb_reference is not None:
+            create_kwargs["codekb_reference"] = codekb_reference
         return self.store.create(revision, **create_kwargs)
 
     def bind_issue(
@@ -4058,6 +4062,10 @@ class Factory:
             and isinstance(state.get("issue"), dict)
         ):
             issue_binding = self._approved_issue_binding(run_id, state)
+        # Read once, so that the worker and the reviewer get the same documents.
+        codekb_material, codekb_use = codekb_draft.stage_reference(
+            self.repo, state["revision"], stage, state.get("codekb_reference")
+        )
         record = self._scope_record()
         run_stage_kwargs = {"self_host": record} if record is not None else {}
         runtime_records: list[dict[str, Any]] = []
@@ -4074,9 +4082,12 @@ class Factory:
                 raise WorkflowError(
                     "An approved issue input binding is required before stage production"
                 )
-            return self._produce(
+            produced = self._produce(
                 run_id, stage, current_state, issue_binding=issue_binding
             )
+            if codekb_use is not None:
+                produced["codekb_reference"] = codekb_use
+            return produced
 
         def review_stage(
             candidate: dict[str, Any], current_state: dict[str, Any]
@@ -4089,6 +4100,8 @@ class Factory:
                 issue_binding=issue_binding,
             )
 
+        if codekb_material is not None:
+            self._codekb_material[run_id] = codekb_material
         try:
             while True:
                 stage_retry = _StageRetry(
@@ -4153,6 +4166,7 @@ class Factory:
             raise
         finally:
             self._runtime_call_records.reset(collector_token)
+            self._codekb_material.pop(run_id, None)
             if stage == "implement":
                 self._scoped_context_cache.pop(run_id, None)
         assert artifact is not None
@@ -4714,6 +4728,16 @@ class Factory:
             result["verification_recovery"] = self._verification_recovery_evidence(state)[0]
         if "recovery" in state:
             result["recovery"] = state["recovery"]
+        if "codekb_reference" in state:
+            result["codekb_reference"] = {
+                "start": state["codekb_reference"],
+                "stages": {
+                    stage: artifact["codekb_reference"]
+                    for stage in codekb_draft.REFERENCE_STAGES
+                    if isinstance(artifact := state["stages"][stage].get("artifact"), dict)
+                    and "codekb_reference" in artifact
+                },
+            }
         return result
 
     @staticmethod
@@ -5539,6 +5563,14 @@ class Factory:
         if len(collector) < 16:
             collector.append(record)
 
+    def _add_codekb_reference(self, run_id: str | None, data: dict[str, Any]) -> str:
+        """Add the CodeKB of this stage attempt to a request and return the rules for it."""
+        material = getattr(self, "_codekb_material", {}).get(run_id)
+        if material is None:
+            return ""
+        data["codekb_reference"] = material
+        return codekb_draft.REFERENCE_RULES
+
     def _worker(
         self,
         stage: str,
@@ -5642,6 +5674,7 @@ class Factory:
             "or broadens a typed rule. Return uncertain or conflict if any comparison is unresolved. When no "
             "typed rules are present, return not_applicable for typed_rule_consistency. Do not quote source text."
         )
+        instructions += self._add_codekb_reference(binding["run_id"], data)
         response, reviewer = self._respond(
             "requirements",
             "reviewer",
@@ -5838,6 +5871,7 @@ class Factory:
             "source context, not as evidence or approval. Do not infer omitted evidence, invent requirements, "
             "or copy review IDs into evidence_paths."
         )
+        requirements_instructions += self._add_codekb_reference(run_id, worker_data)
         self._assert_issue_binding_current(
             run_id, state, issue_binding, phase="requirements worker"
         )
@@ -6150,6 +6184,7 @@ class Factory:
                 "business rule and map its reserved criterion to its exact check ID. Do not reuse fixed "
                 "AC IDs. Case amounts are inputs only; do not include private expected outcomes or commands."
             )
+        spec_instructions += self._add_codekb_reference(run_id, spec_data)
         if run_id is not None:
             self._assert_issue_binding_current(
                 run_id, state, issue_binding, phase="specification worker"
@@ -9128,6 +9163,7 @@ class Factory:
                         "means the host could not compare them. Do not clear a finding because its old "
                         "ID now names different text."
                     )
+        base_instructions += self._add_codekb_reference(run_id, data)
         prior_block_audit: dict[str, Any] | None = None
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
         graph_recheck_audit: dict[str, Any] | None = None

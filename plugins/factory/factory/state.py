@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import clarification, retry_policy, self_host as _self_host, sources
+from . import clarification, codekb_draft, retry_policy, self_host as _self_host, sources
 from .agents import STOP_REQUESTED
 
 
@@ -2152,6 +2152,7 @@ class Store:
         *,
         self_host: dict[str, Any] | None = None,
         recovery: dict[str, Any] | None = None,
+        codekb_reference: dict[str, str] | None = None,
     ) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
@@ -2194,6 +2195,8 @@ class Store:
                 state["self_host_scope"] = scope
             if provenance is not None:
                 state["recovery"] = provenance
+            if codekb_reference is not None:
+                state["codekb_reference"] = codekb_reference
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -4072,6 +4075,10 @@ class Store:
             required.add("self_host_scope")
         if "recovery" in state:
             required.add("recovery")
+        if "codekb_reference" in state:
+            required.add("codekb_reference")
+            if not codekb_draft.valid_reference_record(state["codekb_reference"]):
+                raise StateError("CodeKB reference record is invalid")
         if "clarification" in state:
             required.add("clarification")
             self._validate_clarification_state(state, expected_run_id)
