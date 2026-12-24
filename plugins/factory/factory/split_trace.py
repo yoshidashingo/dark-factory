@@ -200,19 +200,22 @@ def _run_checks(state: dict) -> dict[str, dict]:
     return result
 
 
-def _earlier_attempts(state: dict, usable: bool, bound: str) -> tuple[set[str], int]:
+def _earlier_attempts(state: dict, usable: bool, bound: str, compares: bool) -> tuple[set[str], int]:
     """Return the checks that failed in the other attempts, and how many of them saved too little to tell.
 
     A retry replaces the check records. The history keeps a bounded list of
     failed IDs, for the candidate only, and names the preview they belong to.
+    ``compares`` tells whether the current recipe checks the base commit at all.
     """
     history = state["stages"]["verify"].get("history") or []
-    current = {s: state["stages"][s].get("artifact_sha256") for s in ("implement", "preview")}
+    current = {s: state["stages"][s].get("artifact_sha256") for s in ("spec", "implement", "preview")}
     failed, unrecorded = set(), 0
     for entry in history[:-1] if usable else history:
         before = entry.get("prerequisites") or {}
         if bound == "candidate" and before.get("implement", current["implement"]) != current["implement"]:
             continue  # other code, so another commit
+        if bound == "baseline" and not compares and before.get("spec") == current["spec"]:
+            continue  # the specification fixes the recipe, so the base commit was never checked
         ids = entry.get("failed_check_ids")
         if bound == "candidate" and ids is not None and before.get("preview") == current["preview"]:
             failed |= {i.partition(":")[2] for i in ids if i.startswith(("test:", "regression:"))}
@@ -403,7 +406,8 @@ def _verification(repo: sources.Repository, store: Store, target: str, raw: Any)
             values = {i: v for i, v in values.items() if v is False}
             result["status"] = "not_approved" if checks else "not_verified"
     # A retry that passed does not clear the failure before it.
-    earlier, result["unrecorded"] = _earlier_attempts(state, bool(checks), bound)
+    earlier, result["unrecorded"] = _earlier_attempts(
+        state, bool(checks), bound, any(c.get("baseline_mode") == "compare" for c in pinned["recipe"]["checks"]))
     return dict(result, bound_as=bound, recipe_sha256=pinned["recipe_digest"], last=values,
                 results=values | dict.fromkeys(earlier, False))
 
@@ -822,6 +826,7 @@ def run(repo: sources.Repository, payload: Any) -> dict:
     # A failure of a check that this query uses comes first, and is never cut off.
     local.sort(key=lambda f: not f["same_check"])
     unrecorded = {v["run_id"]: v["unrecorded"] for v in [*given, *partial] if v["unrecorded"]}
+    attempts = sum(unrecorded.values())
     counts = {name: sum(r["status"] == name for r in requirements) for name in ("met", "excluded")}
     counts["open"] = len(requirements) - counts["met"] - counts["excluded"]
     complete = (counts["met"] > 0 and not counts["open"] and not unknown and not unexplained
@@ -830,7 +835,8 @@ def run(repo: sources.Repository, payload: Any) -> dict:
                f"{counts['excluded']} excluded, {counts['open']} open" + _tags(
                    {label for r in requirements for label in r.get("evidence_labels", [])})
                + (f" [{len(local)} unlisted local failure{'s' if len(local) > 1 else ''}]" if local else "")
-               + (f" [{len(reviewed)} reviewed failure{'s' if len(reviewed) > 1 else ''}]" if reviewed else "")]
+               + (f" [{len(reviewed)} reviewed failure{'s' if len(reviewed) > 1 else ''}]" if reviewed else "")
+               + (f" [{attempts} attempt{'s' if attempts > 1 else ''} without saved results]" if attempts else "")]
     for row in requirements:
         parts = ", ".join(f"{i}={s}" for i, s in row.get("children", {}).items())
         summary.append(f"{row['id']}: {row['status']}" + (f" ({parts})" if parts else "")
@@ -879,8 +885,8 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         summary.append(f"{len(local) - MAX_LOCAL_FAILURES} more local failures are not shown.")
     if unrecorded:
         shown = sorted(unrecorded)[:MAX_EVIDENCE]
-        summary.append(f"{sum(unrecorded.values())} other verification attempts at this commit did not save every check "
-                       f"result. They may hold failures. Runs: {', '.join(shown)}"
+        summary.append(f"{attempts} other verification attempt{'s' if attempts > 1 else ''} at this commit did not save "
+                       f"every check result. They may hold failures. Runs: {', '.join(shown)}"
                        + (f" and {len(unrecorded) - len(shown)} more." if len(unrecorded) > len(shown) else "."))
     if unreadable:
         summary.append(f"{unreadable} local runs could not be read. They may hold failures.")
