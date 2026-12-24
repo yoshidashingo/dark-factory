@@ -68,7 +68,7 @@
 
 手元の run に統合コミットでの失敗があれば、`verifications` に書かれていなくても `local_failures` と `summary` に示します。判定に使う検査と同じ検査の失敗（`same_check` が `true`）なら、その要求は `integration_check_failed` になります。同じコミットで後から合格しても、失敗は消えません。それ以外の検査の失敗は表示だけです。別の変更のために追加した検査は、変更前の基点で失敗するのが普通だからです。
 
-探すのは、この環境に保存された run だけです。別の環境での失敗と、読めない run（`unreadable_local_runs` に件数を表示）の中身は分かりません。
+探すのは、この環境に保存された run だけです。別の環境での失敗と、読めない run の中身は分かりません。読めない run には、データベースがないものとシンボリックリンクも含みます。件数は `unreadable_local_runs` と `summary` に出ます。`summary` の先頭行には、照会に書かなかった失敗の件数も付きます。
 
 ### 判定
 
@@ -128,9 +128,9 @@ printf '%s' '{"paths":["src/orders.py"]}' | "$FACTORY" domain trace --repo "$APP
 
 `none_in_analyzed_scope` は、解析した範囲に関係がなかったことを示します。影響がないという保証ではありません。除外したファイル、解析できない Python、他の言語、動的な呼び出しなどがあれば `unknown` になります。関係が見つかっていても、`scope_complete` が `false` なら続きがあるかもしれません。
 
-欠けた範囲は `analysis` と `unresolved` で確認できます。`orders.confirm()` のような属性呼び出しと、`import` 文で別モジュールから再公開した名前（別名を含む）、モジュール直下の代入で付けた別名（`settle = confirm`）は解決せず、`unresolved` に場所を示します。
+欠けた範囲は `analysis` と `unresolved` で確認できます。`orders.confirm()` のような属性呼び出しと、`import` 文で別モジュールから再公開した名前（別名を含む）、モジュール直下の単純な代入で付けた別名（`settle = confirm`、`settle = orders.confirm`）は解決せず、`unresolved` に場所を示します。
 
-ラッパー関数、辞書などの入れ物、クラス属性、関数内の別名、値として渡したモジュールを通した呼び出し元は、たどらず、`unresolved` にも出しません。`scope_complete` が `true` でも、こうした呼び出し元は残っているかもしれません。
+ラッパー関数、`partial(...)` やデコレーターによる包装、条件式、タプルの代入、`:=`、辞書などの入れ物、クラス属性、関数内の別名、値として渡したモジュールを通した呼び出し元は、たどらず、`unresolved` にも出しません。`scope_complete` が `true` でも、こうした呼び出し元は残っているかもしれません。
 
 ソースグラフと同じ上限を使うため、4,000 文字を超える Python ファイルは解析しません。
 

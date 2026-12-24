@@ -265,10 +265,16 @@ class KnowledgeTraceTests(TraceFixture):
         # Assignments that rename something else leave no gap.
         self.commit({"shop.py": "LIMIT = 3\nsettle = LIMIT\n", "api.py": use})
         self.assertEqual(self.trace(paths=["api.py"])["status"], "none_in_analyzed_scope")
-        self.commit({"shop.py": "from orders import confirm\n\n\ndef settle(order):\n    return confirm(order)\n"})
-        result = self.trace(paths=["api.py"])
-        self.assertEqual(result["status"], "none_in_analyzed_scope")
-        self.assertTrue(any("wrapper" in limit for limit in result["limits"]))
+        for word, form in (("wrapper", "\n\ndef settle(order):\n    return confirm(order)\n"),
+                           ("partial(", "from functools import partial\nsettle = partial(confirm)\n"),
+                           ("decorator", "\n\n@confirm\ndef settle(order):\n    return order\n"),
+                           ("conditional", "settle = confirm if confirm else None\n"),
+                           ("tuple", "settle, other = confirm, 1\n"), (":=", "(settle := confirm)\n")):
+            with self.subTest(form=form):
+                self.commit({"shop.py": "from orders import confirm\n" + form})
+                result = self.trace(paths=["api.py"])
+                self.assertEqual(result["status"], "none_in_analyzed_scope")
+                self.assertTrue(any(word in limit for limit in result["limits"]))
 
     def test_an_assigned_name_with_its_own_evidence_is_linked(self):
         self.commit({"orders.py": "BASE = 3\nLIMIT = BASE\n",

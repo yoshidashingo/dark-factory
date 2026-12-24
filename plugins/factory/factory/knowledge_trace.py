@@ -26,8 +26,10 @@ _LIMITS = [
     "Python definitions and one step of static references are analysed.",
     "A confirmed definition contains approved evidence. Nobody has approved that it enforces the rule.",
     "Attribute calls, dynamic calls and other languages are not resolved.",
-    "Callers that reach a definition through a wrapper function, a container, a class attribute, a local name "
-    "or a module passed as a value are neither followed nor listed, even when scope_complete is true.",
+    "Of other names, only imports and simple module-level assignments (a = b, a = m.b) are reported.",
+    "Callers that reach a definition through a wrapper function, partial(...), a decorator, a conditional "
+    "expression, a tuple assignment, :=, a container, a class attribute, a local name or a module passed as a "
+    "value are neither followed nor listed, even when scope_complete is true.",
 ]
 
 
