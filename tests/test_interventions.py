@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_clarification
 import test_risk_approval
@@ -169,6 +169,104 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual(value["records"][0]["evidence"], released)
         self.assertNotIn(MARKER, json.dumps(value))
 
+    def blocked_then(self, produce, retry_reason="review_feedback_applied"):
+        run_id = self.store.create(self.base.repo.revision)
+        with self.assertRaises(StateError):
+            self.store.run_stage(run_id, "analyze", lambda _: {"summary": "first"}, lambda *_: {
+                "verdict": "BLOCK", "evidence": ["no"], "session_id": "r", "checks": [],
+                "feedback_ids": ["F-001"], "reason_code": "requirement_mismatch"})
+        with self.assertRaises((StateError, KeyboardInterrupt)):
+            self.store.run_stage(run_id, "analyze", produce, lambda *_: None, retry_reason=retry_reason)
+        return run_id
+
+    def test_retry_reason_lost_before_a_candidate_is_a_gap(self):
+        for error in (AgentTimeoutError("t"), KeyboardInterrupt()):
+            with self.subTest(type(error).__name__):
+                run_id = self.blocked_then(Mock(side_effect=error))
+                value = self.show(run_id)
+                for category in ("correction", "added_information"):
+                    self.assertEqual(value["categories"][category], {"count": None, "measured": "partial"})
+                    self.assertIn({"category": category, "operation": "retry", "stage": "analyze", "attempt": 2,
+                                   "reason": "retry_reason_not_saved"}, value["unmeasured"])
+                with closing(self.store._connect(run_id)) as db, db:
+                    db.execute("DROP TABLE human_interventions")
+                self.assertEqual(self.show(run_id)["categories"]["correction"], {"count": None, "measured": "partial"})
+
+    def test_retry_undone_by_a_question_is_a_gap(self):
+        run_id = self.blocked_then(Mock(side_effect=AgentTimeoutError("t")))
+        state = self.store.load(run_id)
+        history = [dict(state["stages"]["analyze"]["history"][0])]
+        state["stages"]["analyze"].update(history=[], attempts=0, status="pending")
+        state["stages"]["requirements"].update(history=history, attempts=1, status="blocked")
+        self.assertEqual(interventions.summary(self.store, state)["categories"]["correction"],
+                         {"count": 0, "measured": "full"})
+        state["clarification"] = {"status": "pending", "question": {"id": "q-" + "1" * 24}, "answers": []}
+        self.assertEqual(interventions.summary(self.store, state)["categories"]["correction"],
+                         {"count": None, "measured": "partial"})
+
+    def test_stop_whose_record_is_lost_stays_visible_until_it_is_recorded(self):
+        run_id = self.base.factory.new_run()
+        zero = {"count": 0, "measured": "full"}
+        self.assertEqual(self.cli("interventions", "stop", "--run", run_id, confirm=refuse)[0], 1)
+        self.assertEqual(self.show(run_id)["categories"]["stop"], zero)
+        with patch.object(interventions, "_save", side_effect=sqlite3.OperationalError("disk full")):
+            self.assertEqual(self.cli("interventions", "stop", "--run", run_id)[0], 1)
+        value = self.show(run_id)
+        self.assertEqual(value["categories"]["stop"], {"count": None, "measured": "partial"})
+        self.assertEqual(value["unmeasured"], [{"category": "stop", "operation": "run_stop",
+                                                "reason": "declaration_not_completed"}])
+        self.assertEqual(value["categories"]["take_over"], zero)
+        self.assertEqual(self.cli("interventions", "stop", "--run", run_id)[0], 0)
+        value = self.show(run_id)
+        self.assertEqual((value["categories"]["stop"], value["unmeasured"]), ({"count": 1, "measured": "full"}, []))
+
+        asked, state = [], self.store.load(run_id)
+        with patch.object(self.store, "_connect", side_effect=sqlite3.OperationalError("disk full")), \
+                patch.object(self.store, "load", return_value=state), \
+                self.assertRaises(interventions.InterventionError):
+            interventions.declare(self.store, run_id, "manual_take_over", lambda *args: asked.append(args))
+        self.assertEqual(asked, [])
+
+    def test_stop_must_match_the_saved_attempts(self):
+        run_id = self.approved_spec(test_workflow.FixtureAgents())
+        self.assertEqual(self.cli("interventions", "stop", "--run", run_id)[0], 0)
+        self.store.approve_stage(run_id, "spec")
+        self.base.factory.run_stage(run_id, "implement")
+        # The run went on, and the earlier stop still belongs to its history.
+        self.assertEqual(self.show(run_id)["categories"]["stop"], {"count": 1, "measured": "full"})
+        state = self.store.load(run_id)
+        interventions._save(self.store, interventions._record(
+            state, "run_stop", "implement", {"position_sha256": "a" * 64, "history_sha256": "b" * 64}))
+        value = self.show(run_id)
+        # A row that cannot be used also ends the claim that everything was measured.
+        self.assertEqual((value["categories"]["stop"], value["invalid_records"]), ({"count": 1, "measured": "partial"}, 1))
+        self.assertEqual(value["categories"]["take_over"], {"count": None, "measured": "partial"})
+
+    def test_unreadable_row_ends_full_coverage(self):
+        run_id = self.base.factory.new_run()
+        self.assertEqual(self.show(run_id)["categories"]["stop"], {"count": 0, "measured": "full"})
+        for identifier in ("damaged", "pending:run_stop:" + MARKER):
+            with self.subTest(identifier):
+                with closing(self.store._connect(run_id)) as db, db:
+                    db.execute("DELETE FROM human_interventions WHERE id<>'measurement-start'")
+                    db.execute("INSERT INTO human_interventions VALUES (?, '{')", (identifier,))
+                value = self.show(run_id)
+                self.assertEqual((value["categories"]["stop"], value["invalid_records"]),
+                                 ({"count": None, "measured": "partial"}, 1))
+
+    def test_no_stage_can_start_while_a_stop_is_recorded(self):
+        run_id, held = self.base.factory.new_run(), []
+
+        def save(*_args, **_kwargs):
+            with self.assertRaises(StateError):
+                Store(self.store.state_dir).run_stage(run_id, "analyze", lambda _: {"summary": "x"}, lambda *_: None)
+            held.append(self.store.load(run_id)["stages"]["analyze"]["attempts"])
+            return True
+
+        with patch.object(interventions, "_save", save):
+            interventions.declare(self.store, run_id, "run_stop", lambda *_: None)
+        self.assertEqual(held, [0])
+
     def test_stop_and_take_over_need_a_person_and_are_separate(self):
         run_id = self.base.factory.new_run()
         self.base.factory.run_stage(run_id, "analyze")
@@ -302,9 +400,9 @@ class InterventionTests(unittest.TestCase):
         evidence = {"artifact_sha256": entry["artifact_sha256"], "review_sha256": entry["review_sha256"],
                     "gates": ["operator"]}
         forged = interventions._record(state, "stage_approval", "spec", evidence)
-        foreign = interventions._record({**state, "run_id": "f" * 32}, "run_stop", "spec", {"position_sha256": "a" * 64})
-        stops = [interventions._record(state, "run_stop", "spec", {"position_sha256": digit * 64}) for digit in "123"]
-        extra = interventions._record(state, "run_stop", "spec", {"position_sha256": "4" * 64, "approved_at_ms": 1})
+        foreign = interventions._record({**state, "run_id": "f" * 32}, "run_stop", "spec", {"position_sha256": "a" * 64, "history_sha256": interventions.digest(state["stages"]["spec"]["history"])})
+        stops = [interventions._record(state, "run_stop", "spec", {"position_sha256": digit * 64, "history_sha256": interventions.digest(state["stages"]["spec"]["history"])}) for digit in "123"]
+        extra = interventions._record(state, "run_stop", "spec", {"position_sha256": "4" * 64, "history_sha256": "4" * 64, "approved_at_ms": 1})
         rows = [forged, foreign, {**stops[0], "note": MARKER}, {**stops[1], "run_id": "f" * 32},
                 {**stops[2], "id": "5" * 64}, extra]
         with closing(self.store._connect(run_id)) as db, db:

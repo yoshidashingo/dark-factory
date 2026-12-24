@@ -4372,7 +4372,7 @@ def _dispatch(
                 "error": f"{args.command}_failed",
                 "reason_code": "human_confirmation_required" if isinstance(exc, HumanConfirmationError)
                 else getattr(exc, "reason_code", "input_or_saved_record_invalid"),
-                "message": "Nothing was saved. The run, its gates and its results are unchanged.",
+                "message": "The request was not completed. The run, its gates and its results are unchanged.",
                 "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1

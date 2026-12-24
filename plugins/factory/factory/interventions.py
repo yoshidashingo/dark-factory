@@ -13,6 +13,7 @@ import json
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import closing
 from typing import Any, Callable
 
@@ -26,6 +27,8 @@ _MAX_ROWS = 1_000
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
 _QUESTION = re.compile(r"q-[0-9a-f]{24}\Z")
+# Written before the question is asked, so that a stop whose record is lost stays visible.
+_PENDING = re.compile(r"pending:(run_stop|manual_take_over):[0-9a-f]{64}:[0-9a-f]{32}\Z")
 _GATES = ("change_risk", "operator")
 # operation: (category, how a person stands behind it, evidence fields)
 _JOURNALED: dict[str, tuple[str, str, dict[str, re.Pattern[str] | None]]] = {
@@ -34,9 +37,10 @@ _JOURNALED: dict[str, tuple[str, str, dict[str, re.Pattern[str] | None]]] = {
     "clarification_answer": ("added_information", "terminal_confirmed", {"question_id": _QUESTION}),
     "issue_hold_release": ("added_information", "terminal_confirmed",
                            {"decision_id": _HEX32, "release_id": _HEX32}),
-    "run_stop": ("stop", "terminal_confirmed", {"position_sha256": _SHA256}),
+    "run_stop": ("stop", "terminal_confirmed", {"position_sha256": _SHA256, "history_sha256": _SHA256}),
     "queue_abandon": ("stop", "terminal_confirmed", {"queue_id": _HEX32}),
-    "manual_take_over": ("take_over", "terminal_confirmed", {"position_sha256": _SHA256}),
+    "manual_take_over": ("take_over", "terminal_confirmed",
+                         {"position_sha256": _SHA256, "history_sha256": _SHA256}),
 }
 # A retry reason is durable in the attempt history, so it needs no row.
 _RETRY_REASONS = {
@@ -48,6 +52,7 @@ _NOT_OBSERVED = (
     "issue_text_or_comment_selection",
     "work_outside_factory",
     "interrupt_without_a_confirmed_stop",
+    "retry_reason_without_a_prior_block",
 )
 
 
@@ -114,14 +119,19 @@ def _record(state: dict[str, Any], operation: str, stage: str, evidence: dict[st
     }
 
 
-def _save(store: Any, record: dict[str, Any]) -> bool:
-    """Add one row; the same completed operation is stored only once."""
+def _save(store: Any, record: dict[str, Any], *, completes: str | None = None) -> bool:
+    """Add one row; the same completed operation is stored only once.
+
+    ``completes`` is the ID prefix of the pending rows that this record settles.
+    """
     _validate(record, record["run_id"])
     with closing(store._connect(record["run_id"])) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
             create_table(db)
             cursor = db.execute(f"INSERT OR IGNORE INTO {_TABLE} VALUES (?, ?)", (record["id"], _json(record)))
+            if completes is not None:
+                db.execute(f"DELETE FROM {_TABLE} WHERE substr(id, 1, ?)=?", (len(completes), completes))
             return cursor.rowcount == 1
 
 
@@ -164,20 +174,23 @@ def _validate(value: Any, run_id: str) -> dict[str, Any]:
     return value
 
 
-def _read_rows(store: Any, run_id: str) -> tuple[str, dict[str, dict[str, Any]], int]:
-    """Return the measured range, the valid rows by ID, and the number of unusable rows."""
+def _read_rows(store: Any, run_id: str) -> tuple[str, dict[str, dict[str, Any]], int, list[str]]:
+    """Return the measured range, the valid rows by ID, the number of unusable rows, and unsettled declarations."""
     try:
         with closing(store._connect(run_id, read_only=True)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TABLE,)).fetchone() is None:
-                return "none", {}, 0
+                return "none", {}, 0, []
             raw = db.execute(f"SELECT id, payload FROM {_TABLE} LIMIT ?", (_MAX_ROWS + 1,)).fetchall()
     except sqlite3.Error:
-        return "partial", {}, 1
-    coverage, rows = "partial", {}
+        return "partial", {}, 1, []
+    coverage, rows, pending = "partial", {}, []
     invalid = int(len(raw) > _MAX_ROWS)
     for identifier, payload in raw[:_MAX_ROWS]:
         if identifier == _START_ID and payload == _START:
             coverage = "full"
+            continue
+        if isinstance(identifier, str) and (match := _PENDING.fullmatch(identifier)):
+            pending.append(match[1])
             continue
         try:
             record = _validate(json.loads(payload), run_id)
@@ -186,7 +199,7 @@ def _read_rows(store: Any, run_id: str) -> tuple[str, dict[str, dict[str, Any]],
             rows[identifier] = record
         except (ValueError, TypeError, RecursionError):
             invalid += 1
-    return ("partial" if invalid else coverage), rows, invalid
+    return ("partial" if invalid else coverage), rows, invalid, pending
 
 
 def _intake_evidence(store: Any, run_id: str) -> tuple[set[tuple[str, str]], set[str], bool]:
@@ -244,13 +257,15 @@ def _matches(record: dict[str, Any], state: dict[str, Any], completed: dict[str,
         return not intake_readable or (evidence["decision_id"], evidence["release_id"]) in completed[operation]
     if operation == "queue_abandon":
         return not intake_readable or evidence["queue_id"] in completed[operation]
-    return True
+    # The last attempt may have been running without a live process, and changed since.
+    attempts = record["attempt"] or 0
+    return evidence["history_sha256"] in {digest(history[:attempts]), digest(history[:max(0, attempts - 1)])}
 
 
 def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
     """Count completed operations and say which part of the run was measured."""
     run_id = state["run_id"]
-    coverage, rows, invalid = _read_rows(store, run_id)
+    coverage, rows, invalid, pending = _read_rows(store, run_id)
     releases, abandoned, intake_readable = _intake_evidence(store, run_id)
     completed: dict[str, set[Any]] = {
         "stage_approval": _approved_gates(state),
@@ -288,13 +303,20 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
             else:
                 missing["evidence_id"] = item[1] if isinstance(item, tuple) else item
             unmeasured.append(missing)
+    unmeasured.extend({"category": _JOURNALED[operation][0], "operation": operation,
+                       "reason": "declaration_not_completed"} for operation in sorted(pending))
     if not intake_readable:
         unmeasured.extend({"category": category, "operation": operation, "reason": "evidence_unreadable"}
                           for category, operation in (("added_information", "issue_hold_release"),
                                                       ("stop", "queue_abandon")))
 
     interrupted = timeouts = unclassified_retries = 0
-    correction_gap = False
+
+    def reason_lost(stage: str, attempt: int | None) -> None:
+        # The lost reason could have been either of these.
+        unmeasured.extend({"category": category, "operation": "retry", "stage": stage, "attempt": attempt,
+                           "reason": "retry_reason_not_saved"} for category in ("correction", "added_information"))
+
     for stage, stage_record in state["stages"].items():
         blocked_before = False
         for entry in stage_record["history"]:
@@ -314,19 +336,19 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
                         "recorded_at_ms": entry.get("finished_at_ms", entry.get("started_at_ms")),
                         "category": category, "assurance": "declared_with_retry_reason", "evidence": evidence,
                     })
-            elif blocked_before and entry["status"] in {"passed", "blocked"}:
-                correction_gap = True
-                unmeasured.append({"category": "correction", "operation": "retry", "stage": stage,
-                                   "attempt": entry["attempt"], "reason": "retry_reason_not_saved"})
+            elif blocked_before:
+                # The reason is saved only with a candidate, so it is lost when none was produced.
+                reason_lost(stage, entry["attempt"])
             blocked_before = blocked_before or entry["status"] == "blocked"
+        if blocked_before and stage == "requirements" and isinstance(state.get("clarification"), dict):
+            # The attempt that asked the question was undone, together with its reason.
+            reason_lost(stage, None)
 
     categories = {}
     for category in CATEGORIES:
         count = sum(record["category"] == category for record in records)
-        measured = coverage
-        if category == "correction":
-            measured = "partial" if correction_gap else "full"
-        elif any(item["category"] == category for item in unmeasured) or (measured == "none" and count):
+        measured = "full" if category == "correction" else coverage
+        if any(item["category"] == category for item in unmeasured) or (measured == "none" and count):
             measured = "partial"
         # Zero is a result only where the whole run was measured.
         categories[category] = {"count": count if measured == "full" or count else None, "measured": measured}
@@ -354,18 +376,43 @@ def declare(store: Any, run_id: str, operation: str, confirm: Callable[[str, str
 
     state = check()
     stage, position = current_stage(state), position_sha256(state)
+    prefix = f"pending:{operation}:{position}:"
+    pending = prefix + uuid.uuid4().hex
+
+    def change_pending(statement: str) -> None:
+        with closing(store._connect(run_id)) as db, db:
+            create_table(db)
+            db.execute(statement, (pending,))
+
+    try:
+        change_pending(f"INSERT INTO {_TABLE} VALUES (?, '{{}}')")
+    except sqlite3.Error as exc:
+        raise InterventionError("record_not_saved") from exc
     action = "stop" if operation == "run_stop" else "manual take-over"
-    confirm(f"record a {action} of run {run_id}",
-            f"stage: {stage}\nstatus: {state['stages'][stage]['status']}\n"
-            "This only records what you decided. It changes no gate and does not end a process.")
-    with store.hold_stage_admission(run_id):
-        if position_sha256(check()) != position:
-            raise InterventionError("run_changed_during_confirmation")
-        record = _record(state, operation, stage, {"position_sha256": position})
-        try:
-            created = _save(store, record)
-        except sqlite3.Error as exc:
-            raise InterventionError("record_not_saved") from exc
+    unsaved: InterventionError | None = None
+    try:
+        confirm(f"record a {action} of run {run_id}",
+                f"stage: {stage}\nstatus: {state['stages'][stage]['status']}\n"
+                "This only records what you decided. It changes no gate and does not end a process.")
+        with store.hold_stage_admission(run_id):
+            current = check()
+            if position_sha256(current) != position:
+                raise InterventionError("run_changed_during_confirmation")
+            finished = [entry for entry in current["stages"][stage]["history"] if entry["status"] != "running"]
+            record = _record(current, operation, stage,
+                             {"position_sha256": position, "history_sha256": digest(finished)})
+            try:
+                created = _save(store, record, completes=prefix)
+            except sqlite3.Error as exc:
+                unsaved = InterventionError("record_not_saved")
+                raise unsaved from exc
+    except BaseException as exc:
+        if exc is not unsaved:  # Nothing was decided, so there is nothing to miss.
+            try:
+                change_pending(f"DELETE FROM {_TABLE} WHERE id=?")
+            except sqlite3.Error:
+                pass  # The row stays and shows an unsettled declaration.
+        raise
     return {"run_id": run_id, "record_id": record["id"], "operation": operation, "stage": stage,
             "attempt": record["attempt"], "created": created}
 
