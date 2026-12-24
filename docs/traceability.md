@@ -23,7 +23,8 @@
      "run_id": "…", "links": {"req-…": ["REQ-001"]}}
   ],
   "verifications": [{"children": ["issue-1"], "run_id": "…"}],
-  "joint_checks": [{"id": "order-flow", "recipe_sha256": "…", "requirements": ["req-…"]}]
+  "joint_checks": [{"id": "order-flow", "recipe_sha256": "…", "requirements": ["req-…"]}],
+  "joint_checks_not_needed": [{"requirement": "req-…", "reason": "…", "confirmation": "知識ID"}]
 }
 ```
 
@@ -48,9 +49,11 @@
 - run の基点が統合コミットで、`baseline_mode: compare` の検査を基点でも実行している。
 - 子の検証済みコミット自体が統合コミットと同じ。この場合は再検証が要りません。
 
-検査名が同じでも、レシピの digest か検査の実行内容が一致しなければ使いません。検査だけが失敗して止まった run の結果も、検査ごとに読みます。レビューや承認が済んでいない run からは、失敗だけを読みます。レシートは、対応する run が手元にあれば照合します。なければ `integrity_only` と表示します。これはレシート自身の digest を確かめただけで、作成者の証明ではありません。
+検査名が同じでも、レシピの digest か検査の実行内容が一致しなければ使いません。検査だけが失敗して止まった run の結果も、検査ごとに読みます。レビューや承認が済んでいない run からは、失敗だけを読みます。レシートは、対応する run が手元にあれば照合します。対応する run がないレシートは、自身の digest しか確かめられず、誰でも書き換えられます。その結果は検査では `unconfirmed`、要求では `result_unconfirmed` となり、`integrity_only` の表示が付きます。統合コミットを自分で検証したと記す Issue 資産も同じ扱いで、表示は `unsigned_asset` です。どちらも、それだけでは全体を `complete` にしません。run がある環境で照会するか、手元で検査を実行してください。
 
-`joint_checks` には、子をまたぐ結合検査と、それを必要とする元要求を書きます。複数の子が担当する要求に指定がないと `not_covered_by_checks` が付きます。この場合に確認したのは子ごとの検査までで、組み合わせた動作は未確認です。
+`joint_checks` には、子をまたぐ結合検査と、それを必要とする元要求を書きます。使うのは、レシピの digest が一致し、リポジトリが担当する子と同じで、`verifications` の `children` に担当する子がすべて入っている結果だけです。
+
+複数の子が担当する要求に結合検査の指定がないと、`joint_check_missing` になり、全体は `complete` になりません。確認したのは子ごとの検査までで、組み合わせた動作は未確認だからです。結合検査が不要なら、`joint_checks_not_needed` に理由と承認済みの決定を指定します。決定の本文には `結合検査不要: req-…` で始まる行が必要です。担当する子が変わったときは、この決定も見直してください。
 
 ### 判定
 
@@ -66,13 +69,15 @@
 | `check_failed` | 子の検証で検査が失敗 |
 | `not_integrated` / `integration_unconfirmed` | 未統合 / 統合を確認できない |
 | `reverification_pending` | 統合コミットで使える結果がない |
+| `result_unconfirmed` | 合格の根拠が、手元に run のないレシートか Issue 資産だけ |
+| `joint_check_missing` | 複数の子が担当するのに、結合検査も不要とする決定もない |
 | `integration_check_failed` | 単独では合格した検査か結合検査が、統合コミットで失敗 |
 
 対象外の決定は `domain apply` で承認し、コミットします。本文には `対象外: req-…` で始まる行が必要です。一行に複数の ID を書けます。背景や見出しのように変更か判断できない文も元要求の一覧に入るので、案に対応付けるか、対象外にしてください。
 
 全要求が `met` か `excluded`、少なくとも一件が `met`、全部の子が `met` で、説明のつかない失敗がないときだけ、全体が `complete` になります。`summary` は人が読むための要約です。
 
-Issue 資産は形式を検査しますが、署名はありません。コミットできる人は書き換えられるので、重要な判断では元の run も確認してください。
+Issue 資産は形式を検査しますが、署名はありません。コミットできる人は書き換えられます。子の証跡に使った要求には、要約にも `[unsigned_asset]` が付きます。この場合も、統合コミットでの再検証を手元の run で確認できれば `complete` になり得ます。重要な判断では、子の元の run も確認してください。
 
 ## 業務知識と実装を双方向にたどる
 
@@ -100,7 +105,7 @@ printf '%s' '{"paths":["src/orders.py"]}' | "$FACTORY" domain trace --repo "$APP
 
 - `confirmed` は、承認済みの根拠が変わっておらず、その行が定義の範囲内にあることを示します。その定義が規則を正しく実行することまで、誰かが承認したという意味ではありません。
 - `inferred` は推定です。`name_candidate` と `referenced_by` は常に推定です。
-- `needs_recheck` は、根拠のファイルが変わったか消えた、または知識が取り下げられた古い対応です。承認時の位置とコミットを表示し、新しい行や同名の関数へは付け替えません。根拠と同じファイルの別の行が変わっただけでも、再確認の対象になります（`file_changed`）。
+- `needs_recheck` は、根拠のファイルが変わったか消えた、または知識が取り下げられた古い対応です。承認時の位置とコミットを表示し、新しい行や同名の関数へは付け替えません。根拠と同じファイルの別の行が変わっただけでも、再確認の対象になります（`file_changed`）。有効な知識のコードの根拠が古い間は、呼び出し元や移動先を特定できません。そのため、ファイルやシンボルからの照会はすべて `scope_complete` が `false` になり、`unresolved` の `knowledge_needs_recheck` に対象の知識を示します。
 
 `via` をたどると、参照から定義、定義から出典へ戻れます。別の業務領域の根拠を含む同名の定義は候補に加えず、件数だけを `excluded_other_context` に示します。
 
@@ -108,6 +113,6 @@ printf '%s' '{"paths":["src/orders.py"]}' | "$FACTORY" domain trace --repo "$APP
 
 `none_in_analyzed_scope` は、解析した範囲に関係がなかったことを示します。影響がないという保証ではありません。除外したファイル、解析できない Python、他の言語、動的な呼び出しなどがあれば `unknown` になります。関係が見つかっていても、`scope_complete` が `false` なら続きがあるかもしれません。
 
-欠けた範囲は `analysis` と `unresolved` で確認できます。`orders.confirm()` のような属性呼び出しと、別モジュールで再公開した名前は解決せず、`unresolved` に場所を示します。ソースグラフと同じ上限を使うため、4,000 文字を超える Python ファイルは解析しません。
+欠けた範囲は `analysis` と `unresolved` で確認できます。`orders.confirm()` のような属性呼び出しと、別モジュールで再公開した名前は、別名を付けた場合も含めて解決せず、`unresolved` に場所を示します。ソースグラフと同じ上限を使うため、4,000 文字を超える Python ファイルは解析しません。
 
 存在しないパスは `not_in_commit`、解析対象から外れたファイルは `not_analyzed`、未登録の知識は `knowledge_not_found`、知識のないリポジトリは `knowledge_not_configured` と区別します。ステージしただけの知識は使わず、`knowledge_uncommitted` で知らせます。
