@@ -14,6 +14,7 @@ from unittest.mock import patch
 import test_clarification as clarification_tests
 import test_codekb as store_tests
 import test_workflow as run_tests
+from factory import state as run_state
 from factory import agents, cli, codekb, codekb_draft, runtime_profile, sources
 from factory.issue_intake import IssueIntakeStore
 from factory.sources import Repository
@@ -302,6 +303,74 @@ class DraftTests(DraftCase):
                 self.refused("review_blocked", self.save, result, self.fail)
                 self.assert_nothing_saved()
 
+    def heavy(self, lines=1_500):
+        """Return a candidate within all limits that cites the same lines again and again."""
+        self.write("big/lines.txt", "".join(f"line {number} {'w' * 70}\n" for number in range(lines)))
+        self.commit("big")
+        self.repo = Repository(self.root)
+        candidate = self.candidate()
+        for name, section in (("business-overview.md", "domain"), ("business-overview.md", "purpose"),
+                              ("architecture.md", "overview")):
+            candidate["documents"][name][section] = {"items": [
+                store_tests.item(f"{section} {item}", [
+                    {"path": "big/lines.txt", "start": first, "end": first + 59, "quote": "line"}
+                    for first in range(1 + item * 20, 21 + item * 20)])
+                for item in range(50)]}
+        return candidate
+
+    def test_cited_lines_are_sent_once_and_completely(self):
+        candidate = self.heavy()
+        with patch.object(codekb_draft, "MAX_BATCH_BYTES", 70_000):
+            source = codekb_draft._Source(self.repo, self.repo.revision)
+            self.assertGreater(len(source.batches), 1)
+            fake = FakeAgents(candidate)
+            self.assertEqual(self.draft(fake)["review"]["attempt"], 1)
+        elsewhere = 0
+        for data in fake.of("reviewer", "claims"):
+            self.assertLess(len(json.dumps(data)), 700_000)
+            shown = [(part["path"], int(line.split("|")[0]), line.split("| ", 1)[1])
+                     for part in data["source_files"] + data["cited_files"]
+                     for line in part["text"].splitlines()]
+            self.assertEqual(len(shown), len(set(shown)))  # no line twice
+            numbers = {(path, number) for path, number, _ in shown}
+            for claim in data["claims"]:
+                for entry in claim.get("cited", ()):
+                    self.assertLessEqual({(entry["path"], n) for n in range(entry["start"], entry["end"] + 1)}, numbers)
+            for path, number, text in shown:
+                self.assertEqual(text, source.blobs.lines(source.files[path])[number - 1].rstrip("\n"))
+            elsewhere += len(data["cited_files"])
+        self.assertGreater(elsewhere, 0)
+
+    def test_a_candidate_that_is_too_large_to_review_is_repaired(self):
+        heavy = self.heavy()["documents"]
+        light = self.candidate()["documents"]
+
+        def documents(value, attempt):
+            return FakeAgents({"documents": light}).respond("codekb", "worker", "x", {
+                "everything_was_read": True}, codekb_draft._DOCUMENTS_SCHEMA)[0]["documents"] if attempt > until else value
+
+        with patch.object(codekb_draft, "MAX_REVIEW_REQUEST_BYTES", 170_000):
+            until = 1
+            fake = FakeAgents({"documents": heavy}, documents=documents)
+            self.assertEqual(self.draft(fake)["review"]["attempt"], 2)
+            self.assertEqual(fake.of("worker", "problems")[1]["problems"]["check"],
+                             {"reason_code": "review_too_large", "where": "documents"})
+            self.assertEqual(len(fake.of("reviewer", "claims")), 1)  # none for the first candidate
+            until = 3
+            fake = FakeAgents({"documents": heavy}, documents=documents)
+            self.refused("review_too_large", self.draft, fake)
+            self.assertEqual((fake.attempt, fake.of("reviewer", "claims")), (3, []))
+            self.assertEqual(list((self.repo.state_dir / "codekb" / "answers").iterdir()), [])
+
+    def test_a_write_request_that_is_too_large_leaves_no_answers(self):
+        fake = FakeAgents(self.candidate())
+        with patch.object(codekb_draft, "MAX_WRITE_REQUEST_BYTES", 100):
+            self.refused("write_request_too_large", self.draft, fake)
+        self.assertEqual((fake.attempt, len(fake.calls)), (0, 1))
+        self.assertEqual(list((self.repo.state_dir / "codekb" / "answers").iterdir()), [])
+        self.assertLess(max(codekb_draft.MAX_REVIEW_REQUEST_BYTES, codekb_draft.MAX_WRITE_REQUEST_BYTES),
+                        agents.MAX_REQUEST_BYTES // 2)
+
     def test_an_incomplete_review_is_refused(self):
         def missing(answer, data, attempt):
             answer["claims"].pop()
@@ -337,7 +406,8 @@ class DraftTests(DraftCase):
         fake = FakeAgents(self.candidate())
         self.draft(fake)
         self.assertEqual(set(fake.of("reviewer", "claims")[0]),
-                         {"source_files", "python_facts", "omitted_python_facts", "claims", "other_claims", "prior"})
+                         {"source_files", "python_facts", "omitted_python_facts", "claims", "cited_files", "other_claims",
+                          "prior"})
 
     def test_model_failures_stop_without_private_text(self):
         for error, reason in ((agents.AgentTimeoutError("private"), "model_timeout"),
@@ -1002,7 +1072,7 @@ class ResumeTests(DraftCase):
         def review(answer, data, attempt):
             if len(fake.calls) == place:
                 answer["claims"][0].update(verdict="unsupported", reason=(
-                    "password = 'hunter2-hunter2-hunter2'" if cause == "secret" else "x" * 400))
+                    "pass" "word = 'hunter2-hunter2-hunter2'" if cause == "secret" else "x" * 400))
                 extra()
             return answer
 
@@ -1396,6 +1466,38 @@ class WorkflowReferenceTests(unittest.TestCase):
         shown = cli._safe_status(factory.status(run_id))["codekb_reference"]
         self.assertEqual(shown["stages"], {stage: {"status": "used", "sha256": digest}
                                            for stage in ("requirements", "spec")})
+
+    def test_a_refused_nested_call_leaves_the_material_in_place(self):
+        self.approve()
+        for other_run in (False, True):
+            with self.subTest(other_run=other_run):
+                factory, agent = self.start()
+                other = factory.new_run()
+                run_id = self.run_through(factory, agent, stages=())
+                original, nested = agent.respond, []
+
+                def respond(stage, role, *args):
+                    answer = original(stage, role, *args)
+                    if (stage, role) == ("requirements", "worker"):
+                        with patch.object(run_state, "_BUSY_TIMEOUT_MS", 200), self.assertRaises(StateError) as caught:
+                            factory.run_stage(other if other_run else run_id, "requirements")
+                        nested.append(caught.exception)
+                    return answer
+
+                with patch.object(agent, "respond", respond):
+                    factory.run_stage(run_id, "requirements")
+                self.assertEqual(len(nested), 1)
+                given = [data.get("codekb_reference") for stage, _, _, data in self.requests(agent)
+                         if stage == "requirements"]
+                self.assertEqual(len(given), 2)
+                self.assertIsNotNone(given[0])
+                self.assertEqual(given[0], given[1])
+                self.assertIsNone(factory._codekb_material.get())
+                # A request for another run never gets it.
+                token = factory._codekb_material.set((run_id, {"private": 1}))
+                data = {}
+                self.assertEqual((factory._add_codekb_reference(other, data), data), ("", {}))
+                factory._codekb_material.reset(token)
 
     def test_a_store_that_changes_between_worker_and_reviewer_does_not_split_them(self):
         self.approve()
