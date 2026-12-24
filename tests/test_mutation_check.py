@@ -362,6 +362,34 @@ class MutationCheckTests(Fixture):
         self.assertEqual((result["outcome"], result["reason"]), ("inconclusive", "time_limit"))
         self.only_the_foreign_container_remains()
 
+    def test_no_snapshot_is_exported_after_the_time_limit(self):
+        plans = [self.pinned(self.spec()) for _ in range(3)]
+        export, step = self.tool.branch.export_revision_snapshot, self.tool._run_step
+
+        def expire(function):
+            def wrapped(*args):
+                try:
+                    return function(*args)
+                finally:
+                    self.tool.STOP_REQUESTED.get().set()
+            return wrapped
+
+        # The limit passes in the first container, or during the first of two exports.
+        for name, function, exports in (("_run_step", expire(step), 2), ("export", expire(export), 1)):
+            with self.subTest(name), patch.object(
+                self.tool.branch, "export_revision_snapshot", side_effect=function if name == "export" else export
+            ) as exported, patch.object(self.tool, "_run_step", function if name == "_run_step" else step):
+                report = self.run_plans(*plans, code=1)
+                self.assertEqual(exported.call_count, exports)
+                self.assertEqual([(row["outcome"], row["reason"]) for row in report["comparisons"]],
+                                 [("inconclusive", "time_limit")] * 3)
+                self.assertEqual(report["totals"], {"detected": 0, "missed": 0, "inconclusive": 3})
+                self.assertEqual(report["not_run"], [])
+                for row in report["comparisons"][1:]:
+                    self.assertEqual(row["stopped_at"], {"version": None, "step": "conditions"})
+                    self.assertEqual(set(row["conditions"].values()), {"not_checked"})
+                self.only_the_foreign_container_remains()
+
     def test_an_unremoved_container_is_named_and_makes_the_result_inconclusive(self):
         plan = self.pinned(self.spec())
         (self.docker / "stuck").touch()

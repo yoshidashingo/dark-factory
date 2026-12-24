@@ -145,10 +145,19 @@ def _snapshot_sha256(root: Path) -> str:
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
+def _check_stop() -> None:
+    """Leave before more work once the run was interrupted or its time limit has passed."""
+    preview.exit_if_terminated()
+    stop = STOP_REQUESTED.get()
+    if stop is not None and stop.is_set():
+        raise _Inconclusive("time_limit")
+
+
 def _export_versions(repo: Repository, spec: dict[str, Any], directory: Path) -> tuple[Path, Path, int]:
     """Write both versions from the pinned commit and return the mutated line number."""
     versions = []
     for _ in range(2):
+        _check_stop()
         # A container can read its mount source, so the name must not say which version it is.
         try:
             versions.append(branch.export_revision_snapshot(repo, spec["base_commit"], directory / uuid.uuid4().hex))
@@ -264,7 +273,7 @@ def compare(repo: Repository, plan: dict[str, Any], plan_sha256: str, recipe_pat
             raise _Inconclusive(f"{name}_changed")
 
     try:
-        preview.exit_if_terminated()
+        _check_stop()
         try:
             recipe = _load_recipe(recipe_path, repo)
         except EvaluationError as exc:
@@ -280,6 +289,7 @@ def compare(repo: Repository, plan: dict[str, Any], plan_sha256: str, recipe_pat
                 base, mutant, result["mutation"]["line"] = _export_versions(repo, spec, Path(temporary))
             except EvaluationError as exc:
                 raise _Inconclusive("base_unavailable") from exc
+            _check_stop()
             matched("versions", (_snapshot_sha256(base), _snapshot_sha256(mutant))
                     == (plan["base_snapshot_sha256"], plan["mutant_snapshot_sha256"]))
             try:
