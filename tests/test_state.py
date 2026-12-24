@@ -10,9 +10,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents, cli, preview
+from factory import state as state_module
 from factory.state import (
     BlockedArtifactReplayError,
     RetryReasonRequiredError,
@@ -75,6 +77,69 @@ def self_host_record(issue=None, revision="a" * 40):
         "recipe_sha256": "4" * 64,
         "image_id": "sha256:" + "5" * 64,
     }
+
+
+class _LeaseClock:
+    """A clock that only the test moves; the heartbeat waits on it instead of on real time."""
+
+    def __init__(self, start=1_800_000_000.0):
+        self.now = start
+        self.changed = threading.Condition()
+        self.waiting = False
+        self.heartbeats = []
+
+    def heartbeat(self, *arguments):
+        heartbeat = _REAL_LEASE_HEARTBEAT(*arguments)
+        heartbeat.stopped = _ClockEvent(self)
+        self.heartbeats.append(heartbeat)
+        return heartbeat
+
+    def installed(self):
+        """Replace only the clock and the wait; the lease and heartbeat durations stay real."""
+        stack = contextlib.ExitStack()
+        fake_time = SimpleNamespace(time=lambda: self.now, monotonic=time.monotonic, sleep=time.sleep)
+        stack.enter_context(patch.object(state_module, "time", fake_time))
+        stack.enter_context(patch.object(state_module, "_LeaseHeartbeat", self.heartbeat))
+        return stack
+
+    def settle(self):
+        """Return once the heartbeat has finished its work and waits for the next interval."""
+        with self.changed:
+            if not self.changed.wait_for(lambda: self.waiting, timeout=10):
+                raise AssertionError("the heartbeat did not return to its wait")
+
+    def advance(self, seconds):
+        self.settle()
+        with self.changed:
+            self.now += seconds
+            self.waiting = False
+            self.changed.notify_all()
+        self.settle()
+
+
+class _ClockEvent:
+    def __init__(self, clock):
+        self.clock = clock
+        self.is_set = False
+
+    def set(self):
+        with self.clock.changed:
+            self.is_set = True
+            self.clock.changed.notify_all()
+
+    def wait(self, timeout):
+        clock = self.clock
+        with clock.changed:
+            due = clock.now + timeout
+            while not self.is_set and clock.now < due:
+                clock.waiting = True
+                clock.changed.notify_all()
+                clock.changed.wait()
+            clock.waiting = False
+            return self.is_set
+
+
+_REAL_LEASE_HEARTBEAT = state_module._LeaseHeartbeat
 
 
 class StoreTests(unittest.TestCase):
@@ -600,6 +665,56 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in history], ["interrupted", "passed"])
         self.assertEqual(history[0]["cause_code"], "orphaned_process")
 
+    def test_resume_after_interruptions_keeps_the_attempt_limit_and_approvals(self):
+        self.run_fixture_stage("analyze")
+        self.store.require_operator_approval(self.run_id, "analyze")
+        never = lambda *_arguments: self.fail("a refused stage must not call a model")
+        with self.assertRaisesRegex(StateError, "requires current operator approval"):
+            self.store.run_stage(self.run_id, "graph", never, never)
+        approval = self.store.approve_stage(self.run_id, "analyze")["operator_approvals"]
+
+        # The refusal above used attempt 1. Attempt 2 ends without any cleanup.
+        script = (
+            "import os, sys; from pathlib import Path; from factory.state import Store; "
+            "Store(Path(sys.argv[1])).run_stage(sys.argv[2], 'graph', lambda _state: os._exit(23), None.__eq__)"
+        )
+        child = subprocess.run(
+            [sys.executable, "-c", script, str(self.store.state_dir), self.run_id],
+            capture_output=True, timeout=30, check=False,
+        )
+        self.assertEqual(child.returncode, 23, child.stderr)
+        reopened = Store(self.store.state_dir)
+        with self.assertRaises(KeyboardInterrupt):
+            reopened.run_stage(
+                self.run_id, "graph", lambda _state: (_ for _ in ()).throw(KeyboardInterrupt()), never
+            )
+        resumed = Store(self.store.state_dir)
+        with self.assertRaisesRegex(StateError, "exhausted its 3-attempt budget"):
+            resumed.run_stage(self.run_id, "graph", never, never)
+
+        state = resumed.load(self.run_id)
+        graph = state["stages"]["graph"]
+        self.assertEqual(
+            [(item["attempt"], item["status"]) for item in graph["history"]],
+            [(1, "failed"), (2, "interrupted"), (3, "interrupted")],
+        )
+        self.assertEqual(state["operator_approvals"], approval)
+        self.assertEqual(resumed.operator_approval_status(state, "analyze"), "approved")
+
+    def test_resume_after_interruption_still_needs_the_missing_approval(self):
+        self.run_fixture_stage("analyze")
+        with self.assertRaises(KeyboardInterrupt):
+            self.store.run_stage(
+                self.run_id, "graph", lambda _state: (_ for _ in ()).throw(KeyboardInterrupt()), dict
+            )
+        self.store.require_operator_approval(self.run_id, "analyze")
+        never = lambda *_arguments: self.fail("a refused stage must not call a model")
+        with self.assertRaisesRegex(StateError, "requires current operator approval"):
+            Store(self.store.state_dir).run_stage(self.run_id, "graph", never, never)
+        self.store.approve_stage(self.run_id, "analyze")
+        self.run_fixture_stage("graph")
+        self.assertEqual(self.store.load(self.run_id)["stages"]["graph"]["attempts"], 3)
+
     def test_graph_recheck_checkpoint_requires_owned_graph_review_context(self):
         self.run_fixture_stage("analyze")
         artifact = artifact_for("graph", "worker-graph")
@@ -859,6 +974,96 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(record["history"][-1]["lease_renewal_failures"], 1)
         with patch("factory.state._MAX_RENEWAL_FAILURES", 0), self.assertRaisesRegex(StateError, "renewal record"):
             Store(self.store.state_dir).load(self.run_id)
+
+    def test_stage_outlives_its_initial_lease_through_several_renewals(self):
+        lease_ms = state_module._STAGE_LEASE_SECONDS * 1_000
+        interval = state_module._STAGE_HEARTBEAT_SECONDS
+        self.assertEqual((lease_ms, interval), (180_000, 30))
+        for ending in ("passed", "failed", "timeout"):
+            with self.subTest(ending=ending):
+                run_id = self.store.create("a" * 40)
+                clock = _LeaseClock()
+                expiries = []
+
+                def lease():
+                    return self.store.load(run_id)["stages"]["analyze"]["active_lease"]
+
+                def produce(_state):
+                    initial = lease()["expires_at_ms"]
+                    self.assertEqual(initial, int(clock.now * 1_000) + lease_ms)
+                    # 1800 seconds, the longest time one model call may take.
+                    for _ in range(1_800 // interval):
+                        clock.advance(interval)
+                        current = lease()
+                        self.assertEqual(current["expires_at_ms"], int(clock.now * 1_000) + lease_ms)
+                        expiries.append(current["expires_at_ms"])
+                    self.assertGreater(clock.now * 1_000, initial)
+                    if ending == "failed":
+                        raise RuntimeError("synthetic failure")
+                    if ending == "timeout":
+                        raise agents.AgentTimeoutError("synthetic timeout")
+                    return artifact_for("analyze", "worker-analyze")
+
+                arguments = (run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+                with clock.installed():
+                    if ending == "passed":
+                        self.store.run_stage(*arguments)
+                    else:
+                        with self.assertRaises(StateError):
+                            self.store.run_stage(*arguments)
+                self.assertEqual(len(set(expiries)), 60)
+                self.assertFalse(clock.heartbeats[0].thread.is_alive())
+                record = self.store.load(run_id)["stages"]["analyze"]
+                self.assertEqual(record["status"], "passed" if ending == "passed" else "failed")
+                self.assertNotIn("active_lease", record)
+                self.assertNotIn("lease_renewal_failures", record["history"][-1])
+                self.assertEqual(record["attempts"], 1)
+
+    @unittest.skipUnless(
+        os.environ.get("FACTORY_TEST_SOAK_SECONDS"),
+        "set FACTORY_TEST_SOAK_SECONDS to 181 through 1800 for the real-time lease check",
+    )
+    def test_real_time_worker_outlives_its_initial_lease(self):
+        seconds = int(os.environ["FACTORY_TEST_SOAK_SECONDS"])
+        lease = state_module._STAGE_LEASE_SECONDS
+        self.assertTrue(lease < seconds <= 1_800, "choose 181 through 1800 seconds")
+        margins = []
+        real_renew = self.store._renew_attempt
+
+        def renew(*arguments):
+            before = self._active_lease()["expires_at_ms"]
+            real_renew(*arguments)
+            margins.append(before / 1_000 - time.time())
+
+        def produce(_state):
+            # A real child process stands in for the model CLI; no model is called.
+            # Only here may a call last longer than 1800 seconds, so that a worker
+            # of 1800 seconds can start, finish, and save its result.
+            code, output, _error = agents._run_bounded(
+                [sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[1])); print('done')", str(seconds)],
+                cwd=Path(self.tempdir.name), environment=os.environ.copy(), request=b"",
+                timeout_seconds=seconds + 60,
+            )
+            self.assertEqual((code, output.strip()), (0, b"done"))
+            return artifact_for("analyze", "worker-analyze")
+
+        started = time.monotonic()
+        with patch.object(self.store, "_renew_attempt", side_effect=renew), patch.object(
+            agents, "MAX_TIMEOUT", seconds + 60
+        ):
+            self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
+        elapsed = time.monotonic() - started
+        record = self.store.load(self.run_id)["stages"]["analyze"]
+        failures = record["history"][-1].get("lease_renewal_failures", 0)
+        print(json.dumps({
+            "check": "real_time_lease_soak", "worker_seconds": seconds, "elapsed_seconds": round(elapsed, 1),
+            "initial_lease_seconds": lease, "renewals": len(margins), "renewal_failures": failures,
+            "smallest_time_left_at_renewal_seconds": round(min(margins), 1), "status": record["status"],
+        }))
+        self.assertGreaterEqual(elapsed, seconds)
+        self.assertEqual((record["status"], record["attempts"]), ("passed", 1))
+        self.assertGreater(min(margins), 0, "a renewal came after the lease had expired")
+        self.assertGreaterEqual(len(margins) + failures, seconds // state_module._STAGE_HEARTBEAT_SECONDS - 1)
 
     def test_lease_renewal_ends_after_stage_failure(self):
         renewals = []
