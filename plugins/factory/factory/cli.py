@@ -24,6 +24,7 @@ from .agents import (
 from . import (
     clarification,
     codekb,
+    codekb_draft,
     delivery,
     domain_knowledge,
     improvements,
@@ -823,6 +824,17 @@ def build_parser() -> argparse.ArgumentParser:
     codekb_actions = codekb_parser.add_subparsers(dest="codekb_action", required=True)
     _add_repo(codekb_actions.add_parser("status", help="tell whether the saved documents describe HEAD"))
     _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
+    codekb_write = codekb_actions.add_parser("draft", help="write and review a draft without saving it")
+    _add_repo(codekb_write)
+    codekb_write.add_argument("--language", required=True, choices=codekb.LANGUAGES, help="language of the documents")
+    _add_consent(codekb_write)
+    _add_agent_runtime(codekb_write)
+    for action, text in (("show", "print a whole draft"), ("save", "approve a reviewed draft and save it")):
+        operation = codekb_actions.add_parser(action, help=text)
+        _add_repo(operation)
+        operation.add_argument("--draft", required=True, help="draft ID printed by codekb draft")
+        if action == "save":
+            operation.add_argument("--approve", required=True, help="exact digest printed by codekb draft and show")
 
     interventions.add_parser(commands, _add_repo, _add_run)
     retrospective.add_parser(commands, _add_repo, _add_run)
@@ -2892,6 +2904,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
             summary["recovery"] = recovery
+    if "codekb_reference" in value:
+        summary["codekb_reference"] = codekb_draft.reference_status(value["codekb_reference"])
 
     safe_gate = summary.get("stop_gate")
     if isinstance(safe_gate, dict):
@@ -3762,6 +3776,16 @@ def _dispatch(
             if args.codekb_action == "check":
                 candidate = _domain_payload(_MAX_CODEKB_INPUT_BYTES)
                 _emit(codekb.check(Repository(args.repo), candidate))
+            elif args.codekb_action == "draft":
+                agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
+                result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
+                                            allow_model_data=args.allow_model_data)
+                _emit(result)
+                return 0 if result["status"] == "ready_for_approval" else 1
+            elif args.codekb_action == "show":
+                _emit(codekb_draft.show(Repository(args.repo), args.draft))
+            elif args.codekb_action == "save":
+                _emit(codekb_draft.save(Repository(args.repo), args.draft, args.approve, confirm=confirm_human))
             else:
                 _emit(codekb.status(Repository(args.repo)))
             return 0
@@ -4354,7 +4378,17 @@ def _dispatch(
                 **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
             }, sys.stderr)
             return 1
-        if args.command == "codekb":
+        if args.command == "codekb" and isinstance(exc, HumanConfirmationError):
+            _emit({
+                "error": "human_confirmation_required",
+                "message": (
+                    f"{exc}. Nothing was saved. The person who read the draft must run the same codekb save "
+                    "command in their own interactive terminal and type the code shown for each part."
+                ),
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
+        if args.command == "codekb" and not isinstance(exc, AgentRuntimeError):
             _emit({
                 "error": "codekb_operation_failed",
                 "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),

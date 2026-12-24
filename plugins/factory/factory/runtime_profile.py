@@ -14,9 +14,10 @@ from typing import Any, Callable, NamedTuple
 _STAGES = frozenset(
     {"analyze", "graph", "requirements", "spec", "implement", "preview", "verify", "report"}
 )
-# Issue triage is an adapter call recorded in the same bounded runtime profile,
-# but it is not a workflow stage and cannot receive a timeout override.
-_CALL_RECORD_STAGES = _STAGES | {"issue_triage"}
+# Issue triage and CodeKB drafts are adapter calls recorded in the same bounded
+# runtime profile, but they are not workflow stages and cannot receive a timeout
+# override.
+_CALL_RECORD_STAGES = _STAGES | {"issue_triage", "codekb"}
 _ROLES = frozenset({"worker", "reviewer"})
 _MODEL = "gpt-6-luna"
 _EFFORT = "max"
