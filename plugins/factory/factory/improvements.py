@@ -70,17 +70,23 @@ def _prose(value: Any) -> Iterator[str]:
 def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[str]:
     """Collect the private text that this run still stores, only to compare with it.
 
+    ``partial`` skips each stored candidate text that cannot be read, and keeps the others.
     The run keeps digests of the reviewers' prose, so that text cannot be checked.
     """
     issue, requirements = state.get("issue") or {}, state["stages"]["requirements"]
     saved = [issue.get("title"), issue.get("body"), state.get("clarification"),
              requirements.get("artifact"), state["stages"]["spec"].get("artifact")]
+    unreadable = (StateError, sqlite3.Error, OSError, TypeError, KeyError)
     try:
         with closing(store._connect(state["run_id"], read_only=True)) as db:
             for entry in requirements["history"]:
                 if (requirement_repair_context(entry) or {}).get("available"):
-                    saved.append(store._read_requirement_evidence_record(db, entry["attempt"])["requirements"])
-    except (StateError, sqlite3.Error, OSError, TypeError, KeyError) as exc:
+                    try:
+                        saved.append(store._read_requirement_evidence_record(db, entry["attempt"])["requirements"])
+                    except unreadable:
+                        if not partial:
+                            raise
+    except unreadable as exc:
         if not partial:
             raise ImprovementError("private_text_cannot_be_checked") from exc
     return list(_prose(saved))
@@ -346,9 +352,12 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
     with _database(store) as db:
         candidate, seen = check(repo, db)
     try:
-        _reference, source_state = _source(store, candidate["source"], stored=True)
-    except ImprovementError:
-        source_state = None  # A candidate whose evidence is gone can still be held or rejected.
+        # Not through _source: the run can still be compared when only its retrospective is gone.
+        source_state = store.load(candidate["source"]["run_id"])
+    except (StateError, sqlite3.Error, OSError) as exc:
+        if decision == "adopt":
+            raise ImprovementError("evidence_not_found") from exc
+        source_state = None  # A candidate whose run is gone can still be held or rejected.
     if source_state is not None and _copies_private_text(
             store, source_state, [reason], partial=decision != "adopt"):
         raise ImprovementError("text_copies_private_evidence")

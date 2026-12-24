@@ -443,6 +443,42 @@ class ImprovementTests(unittest.TestCase):
         # What is still stored is still compared.
         self.assertEqual(self.refused(self.decide, identifier, "hold", passed), "text_copies_private_evidence")
 
+    def test_one_unreadable_candidate_text_does_not_hide_the_others(self):
+        agents = test_workflow.RequirementRepairAgents()
+        factory = self.base.factory = test_workflow.Factory(self.repo, agents, test_workflow.recipe())
+        run_id = factory.new_run()
+        self.base.run_before_issue(run_id)
+        factory.bind_issue(run_id, "example/project#7", self.base.fixture)
+        self.base.triage_bound_issue(factory, run_id)
+        for retry_reason in (None, "review_feedback_applied"):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "requirements", retry_reason=retry_reason)
+        self.source = {"run_id": run_id, "stage": "requirements", "attempt": 1}
+        identifier = self.propose(self.addition_payload())
+        with closing(self.store._connect(run_id)) as db, db:
+            db.execute("UPDATE requirement_candidate_evidence SET payload='damaged' WHERE attempt=1")
+        for decision, result in (("hold", "held"), ("reject", "rejected")):
+            with self.subTest(decision):
+                self.assertEqual(self.refused(self.decide, identifier, decision, "Because: " + agents.candidate_texts[1]),
+                                 "text_copies_private_evidence")
+                self.assertEqual(self.decide(identifier, decision)["state"], result)
+        self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
+
+    def test_reason_is_compared_with_the_run_when_its_retrospective_is_gone(self):
+        self.source = self.blocked_run()
+        identifier = self.propose(self.addition_payload())
+        body = self.store.load(self.source["run_id"])["issue"]["body"]
+        with patch("factory.retrospective.load", return_value={}):
+            for decision, result in (("hold", "held"), ("reject", "rejected")):
+                with self.subTest(decision):
+                    self.assertEqual(self.refused(self.decide, identifier, decision, "Because: " + body),
+                                     "text_copies_private_evidence")
+                    self.assertEqual(self.decide(identifier, decision)["state"], result)
+            self.assertEqual(self.refused(self.decide, identifier, "adopt"), "evidence_not_found")
+        # Without the run itself nothing is left to compare, and the candidate can still be closed.
+        with patch.object(self.store, "load", side_effect=StateError("gone")):
+            self.assertEqual(self.decide(identifier, "reject")["state"], "rejected")
+
     def test_knowledge_approved_before_adoption_is_not_its_result(self):
         self.commit("rules.md", "Open on weekdays.\nThe shop is open on weekdays.\n")
         self.knowledge("Open on weekdays.", 1)
