@@ -284,6 +284,32 @@ class KnowledgeTraceTests(TraceFixture):
         self.assertEqual({r["symbol"] for r in self.pick(result, relation="referenced_by")}, {"f"})
         self.assertEqual((result["unresolved"], result["scope_complete"]), ([], True))
 
+    def test_evidence_inside_a_multi_line_assignment_finds_its_variable(self):
+        use = "from orders import LIMIT\n\n\ndef f():\n    return LIMIT\n"
+        for form in ("LIMIT = (\n    3\n)\n", "LIMIT: int = (\n    3\n)\n"):
+            with self.subTest(form=form):
+                self.commit({"orders.py": form, "api.py": use})
+                self.approve([self.entry("rule", "上限", "受注", self.lines("orders.py", 2, 2), "rule")])
+                forward = self.trace(id="rule")
+                link, = self.pick(forward, relation="evidence_in_definition", state="confirmed")
+                self.assertEqual((link["symbol"], link["location"]["start"], link["location"]["end"]), ("LIMIT", 1, 3))
+                self.assertEqual({r["symbol"] for r in self.pick(forward, relation="referenced_by")}, {"f"})
+                for query in ({"paths": ["api.py"]}, {"symbol": "LIMIT", "path": "orders.py"}):
+                    self.assertIn(link, self.trace(**query)["relations"])
+                # The old revision is read in the same way.
+                self.commit({"orders.py": form.replace("3", "4")})
+                old = self.pick(self.trace(id="rule"), relation="evidence_in_definition", state="needs_recheck")
+                self.assertEqual({r["symbol"] for r in old}, {"LIMIT"})
+                self.commit({domain_knowledge.PATH: None})
+
+    def test_lines_shared_by_several_assigned_names_are_not_given_to_one(self):
+        self.commit({"orders.py": "LOW = HIGH = (\n    3\n)\nONE = 1\n"})
+        self.approve([self.entry("both", "上限", "受注", self.lines("orders.py", 2, 2), "rule"),
+                      self.entry("one", "下限", "受注", self.lines("orders.py", 4, 4), "rule")])
+        self.assertFalse(self.pick(self.trace(id="both"), relation="evidence_in_definition"))
+        link, = self.pick(self.trace(id="one"), relation="evidence_in_definition")
+        self.assertEqual((link["symbol"], link["location"]["start"], link["location"]["end"]), ("ONE", 4, 4))
+
     def test_an_import_of_another_definition_with_the_same_name_is_not_a_gap(self):
         self.commit({"orders.py": ORDERS, "billing.py": BILLING, "api.py": API.replace("orders", "billing")})
         self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])

@@ -59,11 +59,32 @@ def _query(payload: Any) -> dict:
     return dict(payload, paths=sorted(set(paths)))
 
 
+def _mark_assignments(definitions: list[dict], nodes: list[ast.AST] | None) -> list[dict]:
+    """Add the lines of the whole assignment, because the index keeps only those of the name."""
+    top = {(d["line"], d["name"]): d for d in definitions if d["kind"] == "variable" and not d["scope"]}
+    for node in nodes or []:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                item = top.get((target.lineno, getattr(target, "id", None)))
+                if item:
+                    item["assignment"] = (node.lineno, node.end_lineno)
+    return definitions
+
+
+def _lines(definition: dict) -> tuple[int, int]:
+    return definition.get("assignment") or (definition["line"], definition["end_line"])
+
+
 def _innermost(definitions: list[dict], start: int, end: int) -> dict | None:
     """Return the smallest class or function around the lines, or a module variable."""
     around = [d for d in definitions if d["line"] <= start and end <= d["end_line"]]
     blocks = [d for d in around if d["kind"] in {"class", "function"}]
     blocks = blocks or [d for d in around if d["kind"] == "variable" and not d["scope"]]
+    if not blocks:
+        # Several names may share one assignment. Its lines then belong to none of them alone.
+        whole = [d for d in definitions if "assignment" in d
+                 and d["assignment"][0] <= start and end <= d["assignment"][1]]
+        blocks = whole if len(whole) == 1 else []
     return min(blocks, key=lambda d: (d["end_line"] - d["line"], -d["line"], d["id"]), default=None)
 
 
@@ -103,9 +124,11 @@ class _Source:
         for path in sorted(self.text):
             if not path.endswith((".py", ".pyi")) or path in self.gaps:
                 continue
+            nodes = sources.parse_python_ast(self.text[path], path)[1] or []
+            _mark_assignments(self.definitions.get(path, []), nodes)
             top = {(d["line"], d["name"]): d["id"] for d in self.definitions.get(path, [])
                    if d["kind"] == "variable" and not d["scope"]}
-            for node in sources.parse_python_ast(self.text[path], path)[1] or []:
+            for node in nodes:
                 if isinstance(node, ast.ImportFrom):
                     self.renames += [{"path": path, "line": node.lineno, "name": a.name, "import": True,
                                       "local": a.asname or a.name} for a in node.names]
@@ -147,9 +170,10 @@ class _Source:
         if key not in self._old:
             blob = sources.read_pinned_blob(self.repo, *key)
             text = blob["content"][:sources.MAX_EXCERPT_CHARS]
-            self._old[key] = knowledge.build_symbol_index({"revision": key[0], "files": [{
+            self._old[key] = _mark_assignments(knowledge.build_symbol_index({"revision": key[0], "files": [{
                 "path": key[1], "blob": blob["blob"], "excerpt": text,
-                "excerpt_truncated": len(text) < len(blob["content"])}]})["definitions"]
+                "excerpt_truncated": len(text) < len(blob["content"])}]})["definitions"],
+                sources.parse_python_ast(text, key[1])[1])
         found = _innermost(self._old[key], evidence["start"], evidence["end"])
         return found["qualified_name"] if found else None
 
@@ -198,7 +222,8 @@ class _Tracer:
 
     @staticmethod
     def _place(definition: dict) -> dict:
-        return {"path": definition["path"], "start": definition["line"], "end": definition["end_line"],
+        start, end = _lines(definition)
+        return {"path": definition["path"], "start": start, "end": end,
                 "revision": definition["revision"], "blob": definition["blob"]}
 
     def _evidence(self, node: dict) -> None:
@@ -363,7 +388,7 @@ def _reverse(tracer: _Tracer, query: dict) -> tuple[list[dict], int, list[dict]]
             return False
         # The lines of an old link mean nothing in this commit, so its file is enough.
         return chosen is None or relation["state"] == "needs_recheck" or any(
-            d["path"] == place["path"] and d["line"] <= place["start"] and place["end"] <= d["end_line"]
+            d["path"] == place["path"] and _lines(d)[0] <= place["start"] and place["end"] <= _lines(d)[1]
             for d in chosen)
 
     keep = {r["id"]: r for r in tracer.relations.values() if inside(r)}
