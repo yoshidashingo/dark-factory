@@ -800,7 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     domain = commands.add_parser("domain", help="manage reviewed domain knowledge and issue refinement")
     domain_actions = domain.add_subparsers(dest="domain_action", required=True)
-    for action in ("propose", "apply", "show", "grill", "split"):
+    for action in ("propose", "apply", "show", "grill", "split", "trace"):
         operation = domain_actions.add_parser(action)
         _add_repo(operation)
         if action == "apply":
@@ -3724,6 +3724,10 @@ def _dispatch(
             repo = Repository(args.repo)
             if args.domain_action in ("grill", "split"):
                 result = issue_refine.run(repo, args.domain_action, payload)
+            elif args.domain_action == "trace":
+                from . import knowledge_trace
+
+                result = knowledge_trace.run(repo, payload)
             else:
                 result = domain_knowledge.run(
                     repo, args.domain_action, payload, getattr(args, "approve", None),

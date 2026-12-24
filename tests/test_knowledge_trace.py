@@ -1,1 +1,288 @@
-"""Placeholder."""
+"""Tracing approved domain knowledge to code and back, on small local repositories."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from factory import domain_knowledge, knowledge_trace, sources
+from factory.sources import Repository
+
+FACTORY = Path(__file__).resolve().parents[1] / "plugins/factory/bin/factory"
+ORDERS = "def confirm(order):\n    order.state = 'fixed'\n    return order\n"
+BILLING = "def confirm(bill):\n    bill.closed = True\n    return bill\n"
+API = "from orders import confirm\n\n\ndef post_order(order):\n    return confirm(order)\n"
+
+
+class TraceFixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Factory Tests")
+        self.git("config", "user.email", "factory-tests@example.invalid")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, message="change"):
+        for name, text in files.items():
+            if text is None:
+                self.git("rm", "-q", name)
+                continue
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text, encoding="utf-8")
+            self.git("add", name)
+        self.git("commit", "-qm", message)
+
+    def approve(self, entries, edges=(), commit=True):
+        repo = Repository(self.root)
+        proposal = {"entries": entries, "edges": list(edges)}
+        digest = domain_knowledge.run(repo, "propose", proposal)["approval_digest"]
+        domain_knowledge.run(repo, "apply", proposal, digest, confirm=lambda *_args: None)
+        if commit:
+            self.git("commit", "-qm", "knowledge")
+
+    def lines(self, path, start, end):
+        text = (self.root / path).read_text(encoding="utf-8").splitlines()
+        return {"path": path, "start": start, "end": end, "quote": "\n".join(text[start - 1:end])}
+
+    @staticmethod
+    def entry(ident, label, context, evidence, kind="term", text="確認した内容"):
+        return {"id": ident, "label": label, "context": context, "kind": kind,
+                "text": text, "evidence": evidence}
+
+    def trace(self, **query):
+        return knowledge_trace.run(Repository(self.root), query)
+
+    @staticmethod
+    def pick(result, **want):
+        return [r for r in result["relations"] if all(r[k] == v for k, v in want.items())]
+
+
+class KnowledgeTraceTests(TraceFixture):
+    def shop(self):
+        """Orders and billing share a term and a function name."""
+        self.commit({"orders.py": ORDERS, "billing.py": BILLING, "api.py": API,
+                     "glossary.md": "受注の確定は出荷を許可する。\n請求の確定は締め処理である。\n"})
+        self.approve([
+            self.entry("order-confirm", "確定", "受注", self.lines("glossary.md", 1, 1)),
+            self.entry("bill-confirm", "確定", "請求", self.lines("glossary.md", 2, 2)),
+            self.entry("order-rule", "受注確定規則", "受注", self.lines("orders.py", 2, 2), "rule"),
+            self.entry("bill-rule", "請求確定規則", "請求", self.lines("billing.py", 2, 2), "rule"),
+        ], [
+            {"from": "order-rule", "to": "order-confirm", "kind": "depends_on",
+             "evidence": self.lines("orders.py", 2, 2)},
+            {"from": "bill-rule", "to": "bill-confirm", "kind": "depends_on",
+             "evidence": self.lines("billing.py", 2, 2)},
+        ])
+
+    def test_term_and_changed_file_reach_the_same_relations_without_mixing_areas(self):
+        self.shop()
+        self.assertEqual(self.trace(label="確定")["status"], "ambiguous")
+        self.assertEqual({m["context"] for m in self.trace(label="確定")["matches"]}, {"受注", "請求"})
+        forward = self.trace(label="確定", context="受注")
+        self.assertEqual(forward["status"], "found")
+        self.assertEqual({r["knowledge"] for r in forward["relations"]}, {"order-confirm", "order-rule"})
+        self.assertNotIn("billing.py", {(r["location"] or {}).get("path") for r in forward["relations"]})
+        # The document that explains the term, the code and its caller are three kinds of relation.
+        quote, = self.pick(forward, knowledge="order-confirm", relation="quoted_from")
+        self.assertEqual((quote["location"]["path"], quote["state"]), ("glossary.md", "confirmed"))
+        self.assertFalse(self.pick(forward, knowledge="order-confirm", relation="evidence_in_definition"))
+        code, = self.pick(forward, relation="evidence_in_definition")
+        self.assertEqual((code["knowledge"], code["location"]["path"], code["symbol"], code["state"]),
+                         ("order-rule", "orders.py", "confirm", "confirmed"))
+        caller, = self.pick(forward, relation="referenced_by")
+        self.assertEqual((caller["location"]["path"], caller["symbol"], caller["state"], caller["via"]),
+                         ("api.py", "post_order", "inferred", code["id"]))
+        for query in ({"paths": ["orders.py"]}, {"symbol": "confirm", "path": "orders.py"}):
+            backward = self.trace(**query)
+            self.assertEqual({r["knowledge"] for r in backward["relations"]}, {"order-rule"})
+            self.assertEqual(self.pick(backward, relation="evidence_in_definition"), [code])
+            self.assertEqual(self.pick(backward, relation="related_knowledge"),
+                             self.pick(forward, relation="related_knowledge"))
+        # A changed caller leads back over the whole path to the approved evidence.
+        from_caller = self.trace(paths=["api.py"])
+        self.assertIn(caller, from_caller["relations"])
+        self.assertIn(code, from_caller["relations"])
+
+    def test_names_and_text_stay_inferred(self):
+        self.commit({"glossary.md": "confirmは確定を意味する。\n", "orders.py": ORDERS,
+                     "ship.py": "def send(order):\n    # confirm must come first\n    return order\n"})
+        self.approve([self.entry("term", "confirm", "受注", self.lines("glossary.md", 1, 1))])
+        result = self.trace(id="term")
+        found = {(r["symbol"], r["basis"], r["state"]) for r in self.pick(result, relation="name_candidate")}
+        self.assertEqual(found, {("confirm", "same_name", "inferred"), ("send", "text_match", "inferred")})
+        self.assertFalse(self.pick(result, relation="evidence_in_definition"))
+        self.assertIn({"reason": "no_confirmed_definition", "knowledge": "term"}, result["unresolved"])
+
+    def test_a_candidate_that_another_area_owns_is_counted_not_linked(self):
+        self.commit({"glossary.md": "confirm\n", "billing.py": BILLING})
+        self.approve([
+            self.entry("order-term", "confirm", "受注", self.lines("glossary.md", 1, 1)),
+            self.entry("bill-rule", "締め", "請求", self.lines("billing.py", 2, 2), "rule")])
+        result = self.trace(id="order-term")
+        self.assertFalse(self.pick(result, relation="name_candidate"))
+        self.assertEqual(result["excluded_other_context"], 1)
+
+    def test_changed_evidence_makes_only_its_own_link_old(self):
+        self.shop()
+        self.commit({"orders.py": ORDERS.replace("fixed", "ready")})
+        for query in ({"id": "order-rule"}, {"paths": ["orders.py"]}, {"symbol": "confirm", "path": "orders.py"}):
+            result = self.trace(**query)
+            old, = self.pick(result, knowledge="order-rule", relation="evidence_in_definition")
+            self.assertEqual((old["state"], old["basis"], old["symbol"]),
+                             ("needs_recheck", "evidence_lines_changed", "confirm"))
+            self.assertNotEqual(old["location"]["revision"], result["revision"])
+            self.assertFalse(self.pick(result, relation="evidence_in_definition", state="confirmed"))
+        other = self.trace(id="bill-rule")
+        self.assertEqual(len(self.pick(other, relation="evidence_in_definition", state="confirmed")), 1)
+        self.assertEqual(other["counts"]["needs_recheck"], 0)
+
+    def test_a_reused_name_or_a_moved_file_is_not_linked_again(self):
+        self.commit({"orders.py": ORDERS})
+        self.approve([self.entry("rule", "confirm", "受注", self.lines("orders.py", 1, 2), "rule")])
+        renamed = ORDERS.replace("confirm", "settle") + "\n\ndef confirm(flag):\n    return bool(flag)\n"
+        self.commit({"orders.py": renamed})
+        result = self.trace(id="rule")
+        self.assertEqual({r["state"] for r in result["relations"]}, {"needs_recheck"})
+        self.assertEqual(self.pick(result, relation="evidence_in_definition")[0]["location"]["start"], 1)
+        self.commit({"orders.py": None, "moved.py": ORDERS})
+        result = self.trace(id="rule")
+        self.assertEqual({r["basis"] for r in self.pick(result, state="needs_recheck")}, {"path_missing"})
+        self.assertFalse(self.pick(result, state="confirmed"))
+        gone = self.trace(paths=["orders.py"])
+        self.assertEqual(gone["targets"], [{"path": "orders.py", "state": "not_in_commit"}])
+        self.assertEqual(gone["counts"]["needs_recheck"], 2)
+
+    def test_lines_added_above_the_evidence_need_a_new_check(self):
+        self.commit({"orders.py": ORDERS})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        self.commit({"orders.py": ORDERS + "\nLIMIT = 3\n"})
+        self.assertEqual({r["basis"] for r in self.trace(id="rule")["relations"]}, {"file_changed"})
+
+    def test_withdrawn_knowledge_shows_its_old_link(self):
+        self.commit({"orders.py": ORDERS})
+        entry = self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")
+        self.approve([entry])
+        source, = domain_knowledge.committed(Repository(self.root))["nodes"][0]["sources"]
+        self.approve([dict(entry, status="withdrawn", withdraw_sources=[source])])
+        for query in ({"id": "rule"}, {"paths": ["orders.py"]}):
+            result = self.trace(**query)
+            self.assertEqual({(r["state"], r["basis"]) for r in result["relations"]},
+                             {("needs_recheck", "knowledge_withdrawn")})
+
+    def test_a_statement_or_a_dynamic_call_does_not_invent_an_implementation(self):
+        self.commit({"orders.py": ORDERS, "run.py": "import orders\n\n\ndef go(name, order):\n"
+                     "    orders.confirm(order)\n    return getattr(orders, name)(order)\n"})
+        self.approve([
+            self.entry("spoken", "出荷許可", "受注", {"user_quote": "秘密の発言です"}, "decision", "秘密の発言です"),
+            self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        spoken = self.trace(id="spoken")
+        self.assertEqual([r["relation"] for r in spoken["relations"]], ["user_statement"])
+        self.assertEqual(spoken["status"], "unknown")
+        self.assertNotIn("秘密の発言", json.dumps(spoken, ensure_ascii=False))
+        rule = self.trace(id="rule")
+        self.assertFalse(self.pick(rule, relation="referenced_by"))
+        self.assertIn({"reason": "attribute_reference", "path": "run.py", "line": 5, "symbol": "confirm"},
+                      rule["unresolved"])
+        self.assertEqual((rule["scope_complete"], rule["analysis"]["dynamic_calls"]), (False, 1))
+
+    def test_a_reexported_name_is_reported_as_unresolved(self):
+        self.commit({"orders.py": ORDERS, "shop.py": "from orders import confirm\n",
+                     "api.py": API.replace("orders", "shop")})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        result = self.trace(id="rule")
+        self.assertFalse(self.pick(result, relation="referenced_by"))
+        self.assertIn("api.py", {u.get("path") for u in result["unresolved"]})
+
+    def test_nothing_found_is_certain_only_in_a_complete_scope(self):
+        self.commit({"orders.py": ORDERS, "other.py": "def free():\n    return 1\n"})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        complete = self.trace(paths=["other.py"])
+        self.assertEqual((complete["status"], complete["scope_complete"]), ("none_in_analyzed_scope", True))
+        with patch.object(sources, "MAX_SOURCE_FILES", 1):
+            limited = self.trace(paths=["other.py"])
+        self.assertEqual((limited["status"], limited["targets"][0]["state"]), ("unknown", "not_analyzed"))
+        self.assertEqual(limited["analysis"]["omitted_files"], {"file_count_limit": 1})
+        for name, text, state in (("long.py", "# " + "x" * 5000 + "\n", "python_excerpt_truncated"),
+                                  ("page.js", "confirm()\n", "language_not_analyzed")):
+            self.commit({name: text})
+            result = self.trace(paths=[name])
+            self.assertEqual((result["status"], result["targets"][0]["state"]), ("unknown", state))
+            self.assertEqual(self.trace(paths=["other.py"])["status"], "unknown")
+            self.commit({name: None})
+
+    def test_unknown_endpoints_and_other_repositories_are_told_apart(self):
+        self.commit({"orders.py": ORDERS})
+        self.assertEqual(self.trace(id="rule")["status"], "knowledge_not_configured")
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        self.assertEqual(self.trace(id="missing")["status"], "knowledge_not_found")
+        self.assertEqual(self.trace(paths=["none.py"])["targets"][0]["state"], "not_in_commit")
+        self.assertEqual(self.trace(paths=["none.py"])["status"], "unknown")
+        self.assertEqual(self.trace(symbol="absent")["targets"][0]["state"], "not_found")
+        self.assertEqual(self.trace(id="rule", repository="example/shop")["status"], "repository_not_identified")
+        self.git("remote", "add", "origin", "https://github.com/example/shop.git")
+        self.assertEqual(self.trace(id="rule", repository="example/shop")["status"], "found")
+        other = self.trace(id="rule", repository="example/other")
+        self.assertEqual((other["status"], other["relations"]), ("other_repository", []))
+
+    def test_order_and_ids_are_stable_and_a_path_counts_once(self):
+        self.commit({"orders.py": ORDERS, "api.py":
+                     "from orders import confirm\n\n\ndef both(a, b):\n    return confirm(a), confirm(b)\n"})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        first = self.trace(id="rule")
+        self.assertEqual(json.dumps(first), json.dumps(self.trace(id="rule")))
+        self.assertEqual(len(self.pick(first, relation="referenced_by")), 1)
+        ids = [r["id"] for r in first["relations"]]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_output_limit_is_reported(self):
+        self.shop()
+        with patch.object(knowledge_trace, "MAX_RELATIONS", 1):
+            result = self.trace(id="order-rule")
+        self.assertEqual(len(result["relations"]), 1)
+        self.assertGreater(result["omitted_relations"], 0)
+
+    def test_uncommitted_knowledge_is_not_used_and_bad_queries_stop(self):
+        self.commit({"orders.py": ORDERS})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")], commit=False)
+        result = self.trace(id="rule")
+        self.assertEqual((result["status"], result["knowledge_uncommitted"]), ("knowledge_not_configured", True))
+        for query in ({}, {"id": "a", "label": "b"}, {"paths": ["../x"]}, {"paths": []}, {"path": "a.py"},
+                      {"id": ""}, {"label": 3}, {"id": "a", "extra": "b"}):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                self.trace(**query)
+
+    def test_cli_query_changes_nothing(self):
+        self.shop()
+        (self.root / "orders.py").write_text("dirty\n", encoding="utf-8")
+
+        def snapshot():
+            return {str(p.relative_to(self.root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in sorted(self.root.rglob("*")) if p.is_file()}
+
+        before = snapshot()
+        environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        for query in ({"label": "確定", "context": "受注"}, {"paths": ["orders.py"]}):
+            done = subprocess.run([sys.executable, str(FACTORY), "domain", "trace", "--repo", str(self.root)],
+                                  input=json.dumps(query).encode(), capture_output=True, env=environment)
+            self.assertEqual(done.returncode, 0, done.stderr.decode())
+            self.assertEqual(json.loads(done.stdout)["status"], "found")
+        failed = subprocess.run([sys.executable, str(FACTORY), "domain", "trace", "--repo", str(self.root)],
+                                input=b'{"id": "private-text", "extra": 1}', capture_output=True, env=environment)
+        self.assertEqual(failed.returncode, 1)
+        self.assertNotIn(b"private-text", failed.stderr)
+        self.assertEqual(snapshot(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
