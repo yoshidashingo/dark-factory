@@ -346,6 +346,51 @@ class ImprovementTests(unittest.TestCase):
                 _factory, run_id = self.run_until("report")
                 self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), reason)
 
+    def test_implementation_attempt_without_a_time_leaves_the_start_unknown(self):
+        self.source = self.blocked_run()
+        identifier = self.propose(self.addition_payload())
+        self.decide(identifier, "adopt")
+        factory, run_id = self.run_until("spec")
+        factory.require_operator_approval(run_id, "spec")
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        self.store.approve_stage(run_id, "spec")
+        for stage in ("implement", "preview", "verify", "report"):
+            factory.run_stage(run_id, stage)
+        # Factory 0.11.0 saved the same fields for a worker that failed midway.
+        refused = self.store.load(run_id)["stages"]["implement"]["history"][0]
+        self.assertFalse({"started_at_ms", "prerequisites"} & set(refused))
+        self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "implementation_start_unknown")
+        # A new run after the adoption, without such an attempt, can be linked.
+        _factory, second = self.run_until("report")
+        self.git("merge", "--no-edit", f"factory/{second}")
+        self.assertEqual(self.apply(identifier, run_id=second)["state"], "applied")
+
+    def test_start_is_unknown_for_a_missing_time_and_a_recovery_cycle(self):
+        def run(name, *history, source=None):
+            return {"run_id": name, "stages": {"implement": {"history": list(history)}},
+                    **({"recovery": {"from_run": source}} if source else {})}
+
+        timed = {"started_at_ms": 5, "prerequisites": {}}
+        for name, runs in (
+            ("no time", [run("a", {"prerequisites": {}}, timed)]),
+            ("neither", [run("a", {}, timed)]),
+            ("neither in the source", [run("a", timed, source="b"), run("b", {})]),
+            ("own source", [run("a", timed, source="a")]),
+            ("cycle", [run("a", timed, source="b"), run("b", timed, source="a")]),
+        ):
+            loads = iter(["loaded"] * 5)  # An endless walk fails here instead of hanging.
+
+            def load(run_id, runs=runs, loads=loads):
+                next(loads)
+                return next(item for item in runs if item["run_id"] == run_id)
+
+            with self.subTest(name):
+                self.assertEqual(self.refused(improvements._implementation_started_at, SimpleNamespace(load=load), runs[0]),
+                                 "implementation_start_unknown")
+        self.assertEqual(improvements._implementation_started_at(
+            SimpleNamespace(load=lambda _run_id: run("b", {**timed, "started_at_ms": 3})), run("a", timed, source="b")), 3)
+
     def test_applied_run_must_change_the_proposed_file_and_leave_the_rest(self):
         self.source = self.blocked_run()
         other = self.propose(self.addition_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]}))
@@ -492,14 +537,20 @@ class ImprovementTests(unittest.TestCase):
                 factory.run_stage(run_id, "requirements", retry_reason=retry_reason)
         self.source = {"run_id": run_id, "stage": "requirements", "attempt": 1}
         identifier = self.propose(self.addition_payload())
-        with closing(self.store._connect(run_id)) as db, db:
-            db.execute("UPDATE requirement_candidate_evidence SET payload='damaged' WHERE attempt=1")
-        for decision, result in (("hold", "held"), ("reject", "rejected")):
-            with self.subTest(decision):
-                self.assertEqual(self.refused(self.decide, identifier, decision, "Because: " + agents.candidate_texts[1]),
-                                 "text_copies_private_evidence")
-                self.assertEqual(self.decide(identifier, decision)["state"], result)
-        self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
+        damaged = {"text": "damaged", "blob": b'{"requirements": "\xff"}', "too deep to parse": "[" * 200_000,
+                   "too deep to walk": '{"requirements": ' + "[" * 3_000 + "]" * 3_000 + "}",
+                   "long number": '{"requirements": ' + "1" * 5_000 + "}"}
+        for name, payload in damaged.items():
+            with closing(self.store._connect(run_id)) as db, db:
+                db.execute("UPDATE requirement_candidate_evidence SET payload=? WHERE attempt=1", (payload,))
+            for decision, result in (("hold", "held"), ("reject", "rejected")):
+                with self.subTest(name, decision=decision):
+                    self.assertEqual(self.refused(self.decide, identifier, decision,
+                                                  "Because: " + agents.candidate_texts[1]),
+                                     "text_copies_private_evidence")
+                    self.assertEqual(self.decide(identifier, decision)["state"], result)
+            with self.subTest(name, decision="adopt"):
+                self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
 
     def test_reason_is_compared_with_the_run_when_its_retrospective_is_gone(self):
         self.source = self.blocked_run()

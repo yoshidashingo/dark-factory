@@ -76,20 +76,23 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
     issue, requirements = state.get("issue") or {}, state["stages"]["requirements"]
     saved = [issue.get("title"), issue.get("body"), state.get("clarification"),
              requirements.get("artifact"), state["stages"]["spec"].get("artifact")]
-    unreadable = (StateError, sqlite3.Error, OSError, TypeError, KeyError)
+    candidates: list[str] = []
+    # A damaged row can also hold bytes that are no text, a number that is too long, or nesting that is too deep.
+    unreadable = (StateError, sqlite3.Error, OSError, TypeError, KeyError, ValueError, RecursionError)
     try:
         with closing(store._connect(state["run_id"], read_only=True)) as db:
             for entry in requirements["history"]:
                 if (requirement_repair_context(entry) or {}).get("available"):
                     try:
-                        saved.append(store._read_requirement_evidence_record(db, entry["attempt"])["requirements"])
+                        record = store._read_requirement_evidence_record(db, entry["attempt"])
+                        candidates.extend(_prose(record["requirements"]))
                     except unreadable:
                         if not partial:
                             raise
     except unreadable as exc:
         if not partial:
             raise ImprovementError("private_text_cannot_be_checked") from exc
-    return list(_prose(saved))
+    return [*_prose(saved), *candidates]
 
 
 def _copies_private_text(store: Any, state: dict[str, Any], texts: list[str], *, partial: bool = False) -> bool:
@@ -379,15 +382,18 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
 
 
 def _implementation_started_at(store: Any, state: dict[str, Any]) -> int:
-    """Return when the first implementation attempt started, also in the runs that this one recovers."""
+    """Return when the first implementation attempt started, also in the runs that this one recovers.
+
+    An attempt without a time makes the start unknown. It can be a harmless refusal before the
+    work began, but Factory 0.11.0 saved a worker that failed midway in the same way.
+    """
     first, seen = None, set()
     while True:
         seen.add(state["run_id"])
         for entry in state["stages"]["implement"]["history"]:
-            # An attempt that was refused before it began saves no prerequisites.
-            if "prerequisites" in entry:
-                started = entry.get("started_at_ms", 0)  # Older attempts have no time, so they count as too early.
-                first = started if first is None else min(first, started)
+            if "started_at_ms" not in entry:
+                raise ImprovementError("implementation_start_unknown")
+            first = entry["started_at_ms"] if first is None else min(first, entry["started_at_ms"])
         source = (state.get("recovery") or {}).get("from_run")
         if source is None:
             return first or 0
