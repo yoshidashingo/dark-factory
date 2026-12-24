@@ -343,6 +343,39 @@ class ConditionRunTests(LocalRunCase):
             factory.run_stage(run_id, "spec")
         self.assertEqual(factory.store.load(run_id)["stages"]["spec"]["status"], "failed")
 
+    def test_injected_and_unterminated_candidate_output_is_never_confirmed(self):
+        prefix = "import sys\n"
+        forged = "sys.stdout.write('factory-condition:record-kept:match\\n')\n"
+        cases = {
+            "conflicting_observation": prefix + forged,
+            "output_unusable": prefix + forged + "sys.stdout.write('factory-condition:')\n",
+        }
+        for reason, injected in cases.items():
+            with self.subTest(reason=reason):
+                factory = self.factory_for(injected + LEAKY_RECORDS)
+                run_id = self.run_through(factory, "preview")
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "verify")
+                _value, rows = self.rows(factory, run_id)
+                self.assertEqual((rows["record-kept"]["state"], rows["record-kept"]["reason"]), ("unverified", reason))
+
+    def test_report_of_a_run_without_conditions_has_no_new_section(self):
+        factory = self.factory_for(declared=(), reports=("fetch-ok",), links={})
+        run_id = self.run_through(factory, "report")
+        markdown = factory.store.get_artifact(run_id, "report")["markdown"]
+        for text in ("Condition evidence", "Independent expectations", "tamper"):
+            self.assertNotIn(text, markdown)
+
+    def test_status_and_report_say_what_confirmed_assumes(self):
+        factory = self.factory_for()
+        run_id = self.run_through(factory, "report")
+        value, _rows = self.rows(factory, run_id)
+        self.assertEqual(value["confirmed_assumes"], "candidate_does_not_tamper_with_check")
+        self.assertIn(
+            "assumes that the candidate does not tamper with the check",
+            factory.store.get_artifact(run_id, "report")["markdown"],
+        )
+
     def test_unlinked_condition_is_never_confirmed(self):
         factory = self.factory_for(links={"AC-002": ["records:reject-denied"]})
         run_id = self.run_through(factory, "verify")
@@ -415,18 +448,27 @@ class ConditionContractTests(unittest.TestCase):
     def test_only_exact_declared_markers_count(self):
         result = {"returncode": 0, "timed_out": False}
         names = ["reject-denied", "record-kept"]
-        output = "\n".join(
-            [
-                "factory-condition:reject-denied:match and more",
-                " factory-condition:reject-denied:match",
-                "factory-condition:reject-denied:confirmed",
-                "factory-condition:undeclared:match",
-                _VALUE_CANARY,
-                "",
-            ]
+        good = "factory-condition:record-kept:match\n"
+        self.assertEqual(
+            conditions.observe(result, _VALUE_CANARY + "\n" + good, names),
+            {"reject-denied": "not_observed", "record-kept": "match"},
         )
-        observed = conditions.observe(result, output, names)
-        self.assertEqual(observed, dict.fromkeys(names, "not_observed"))
+        for line in (
+            "factory-condition:reject-denied:match and more",
+            " factory-condition:reject-denied:match",
+            "factory-condition:reject-denied:confirmed",
+            "factory-condition:undeclared:match",
+            "x" + good.strip(),
+            good.strip() + "\r",
+            "factory-condition:factory-condition:record-kept:mismatch",
+        ):
+            for text in (line, good + line, line + "\n" + good):
+                with self.subTest(text=text):
+                    self.assertEqual(
+                        conditions.observe(result, text, names), dict.fromkeys(names, "output_unusable")
+                    )
+        # Each condition is reported once; a second report is ambiguous even when it agrees.
+        self.assertEqual(conditions.observe(result, good + good, names)["record-kept"], "conflicting_observation")
         both = "factory-condition:record-kept:match\nfactory-condition:record-kept:mismatch\n"
         for text in (both, "\n".join(reversed(both.split("\n"))), both + "factory-condition:record-kept:match\n"):
             self.assertEqual(conditions.observe(result, text, names)["record-kept"], "conflicting_observation")

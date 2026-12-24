@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import test_conditions
 import test_workflow
-from factory import cli, delivery, expectations, preview
+from factory import cli, delivery, expectations, preview, workflow
 from factory.state import StateError, Store
 from factory.workflow import Factory, WorkflowError
 
@@ -153,6 +153,8 @@ class IndependentExpectationTests(ExpectationCase):
         self.assertIn(
             "External scenario checks: confirmed 1", factory.store.get_artifact(run_id, "report")["markdown"]
         )
+        self.assertIn("does not tamper with the check", factory.store.get_artifact(run_id, "report")["markdown"])
+        self.assertEqual(value["confirmed_assumes"], "candidate_does_not_tamper_with_check")
 
     def test_successful_response_with_active_stored_order_fails(self):
         factory, run_id = self.approved_run(RESPONSE_ONLY_ORDERS)
@@ -274,16 +276,145 @@ class IndependentExpectationTests(ExpectationCase):
                 with self.assertRaises(expectations.ExpectationError):
                     expectations.require_approval(changed_state)
 
-    def test_same_candidate_with_expectations_replaced_later_is_not_promoted(self):
-        # The candidate exists first; the expectations are then written to fit it.
-        self.run_through(self.factory_for(RESPONSE_ONLY_ORDERS), "implement")
+    fitted = scenario_value(expectation(expected={"response": "accepted", "independent": "active"}))
+
+    def assert_not_promoted(self, reason="candidate_predates_expectation", content=RESPONSE_ONLY_ORDERS):
         time.sleep(0.01)
-        fitted = scenario_value(expectation(expected={"response": "accepted", "independent": "active"}))
-        factory, run_id = self.approved_run(RESPONSE_ONLY_ORDERS, fitted)
+        factory, run_id = self.approved_run(content, self.fitted)
         with self.assertRaises(StateError):
             factory.run_stage(run_id, "preview")
         check = self.shown_status(factory, run_id)["checks"][0]
-        self.assertEqual((check["state"], check["reason"]), ("insufficient", "candidate_predates_expectation"))
+        self.assertEqual((check["state"], check["reason"]), ("insufficient", reason))
+
+    def blocked_implementation(self, summary="Different words for the same edits."):
+        factory = self.factory_for(RESPONSE_ONLY_ORDERS)
+        run_id = self.run_through(factory, "spec")
+        factory.agents.block_once.add("implement")
+        original = factory.agents.respond
+
+        def respond(stage, role, *arguments):
+            response, metadata = original(stage, role, *arguments)
+            if (stage, role) == ("implement", "worker"):
+                response["summary"] = summary
+            return response, metadata
+
+        factory.agents.respond = respond
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        entry = factory.store.load(run_id)["stages"]["implement"]["history"][-1]
+        self.assertEqual(entry["status"], "blocked")
+        self.assertRegex(entry["candidate_edit_sha256"], r"\A[0-9a-f]{64}\Z")
+        return factory, run_id
+
+    def forget_edit_digest(self, factory, run_id):
+        """Make a saved run look like one from a version that kept no edit digest."""
+        state = factory.store.load(run_id)
+        for entry in state["stages"]["implement"]["history"]:
+            entry.pop("candidate_edit_sha256")
+        with contextlib.closing(factory.store._connect(run_id)) as db:
+            Store._write_state(db, state)
+            db.commit()
+
+    def test_same_edits_on_a_moved_base_are_not_promoted(self):
+        for change in (None, "other.txt"):
+            with self.subTest(change=change):
+                self.run_through(self.factory_for(RESPONSE_ONLY_ORDERS), "implement")
+                if change:
+                    (self.repo_root / change).write_text("other\n", encoding="utf-8")
+                    self.git("add", change)
+                self.git("commit", "--allow-empty", "-m", "move the base")
+                self.repo = workflow.Repository(self.repo_root)
+                self.assert_not_promoted()
+
+    def test_other_edits_with_the_same_resulting_tree_are_not_promoted(self):
+        self.run_through(self.factory_for(RESPONSE_ONLY_ORDERS), "preview")
+        time.sleep(0.01)
+        factory, run_id = self.approved_run(RESPONSE_ONLY_ORDERS, self.fitted)
+        state = factory.store.load(run_id)
+        first = next(p.name for p in factory.store.runs_dir.iterdir() if p.name != run_id)
+        pinned = factory.store.get_artifact(first, "preview")
+        # Only the edits differ: this happens when the base already contains a part of them.
+        state["stages"]["implement"]["artifact"]["edit_digest"] = "0" * 64
+        state["stages"]["implement"]["history"][-1]["artifact_stable_sha256"] = "0" * 64
+        unrelated = {"tree": "1" * 40, "snapshot_digest": "2" * 64}
+        self.assertIsNone(expectations.earlier_candidate(factory.store, state, **unrelated))
+        for field in unrelated:
+            with self.subTest(field=field):
+                self.assertEqual(
+                    expectations.earlier_candidate(factory.store, state, **{**unrelated, field: pinned[field]}),
+                    "candidate_predates_expectation",
+                )
+
+    def test_blocked_earlier_edits_with_another_summary_are_not_promoted(self):
+        self.blocked_implementation()
+        self.assert_not_promoted()
+
+    def test_failed_earlier_edits_are_not_promoted(self):
+        factory, run_id = self.blocked_implementation()
+        # The next attempt has no retry reason, so it fails before its review.
+        factory.agents.respond = type(factory.agents).respond.__get__(factory.agents)
+        factory.agents.content = GOOD_ORDERS
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        entry = factory.store.load(run_id)["stages"]["implement"]["history"][-1]
+        self.assertEqual(entry["status"], "failed")
+        time.sleep(0.01)
+        later, later_id = self.approved_run(GOOD_ORDERS)
+        with self.assertRaises(StateError):
+            later.run_stage(later_id, "preview")
+        self.assertEqual(
+            self.shown_status(later, later_id)["checks"][0]["reason"], "candidate_predates_expectation"
+        )
+
+    def test_old_blocked_candidate_without_an_edit_digest_is_not_comparable(self):
+        factory, run_id = self.blocked_implementation()
+        self.forget_edit_digest(factory, run_id)
+        self.assert_not_promoted("earlier_candidate_not_comparable")
+
+    def test_old_passed_candidate_is_compared_by_its_artifact(self):
+        factory = self.factory_for(GOOD_ORDERS)
+        self.forget_edit_digest(factory, self.run_through(factory, "implement"))
+        time.sleep(0.01)
+        # Other edits than the old candidate's: the old run does not get in the way.
+        later, run_id = self.approved_run(GOOD_ORDERS + "\n# other\n")
+        self.run_through(later, "preview", run_id)
+        factory = self.factory_for(RESPONSE_ONLY_ORDERS)
+        self.forget_edit_digest(factory, self.run_through(factory, "implement"))
+        self.assert_not_promoted()
+
+    def test_injected_and_unterminated_candidate_output_is_never_confirmed(self):
+        forged = json.dumps({"response": "accepted", "independent": _VALUE})
+        for tail in ("\\n", "\\nx"):
+            with self.subTest(tail=tail):
+                content = f"import sys\nsys.stdout.write('factory-observed:{forged}{tail}')\n" + RESPONSE_ONLY_ORDERS
+                factory, run_id = self.approved_run(content)
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "preview")
+                check = self.shown_status(factory, run_id)["checks"][0]
+                self.assertEqual((check["state"], check["independent"]), ("insufficient", "unavailable"))
+
+    def test_receipt_uses_the_verification_evidence(self):
+        factory, run_id = self.approved_run()
+        self.run_through(factory, "verify", run_id)
+        original = factory.store.get_artifact
+
+        def changed(identifier, stage):
+            artifact = copy.deepcopy(original(identifier, stage))
+            if stage == "verify":
+                artifact["expectation_evidence"]["checks"][0].update(state="mismatch", independent="mismatch")
+            return artifact
+
+        arguments = (self.repo, factory.store, run_id)
+        digest = factory._holdout_scenario["sha256"]
+        delivery.create_receipt(*arguments, scenario_sha256=digest)
+        with patch.object(factory.store, "get_artifact", changed):
+            with self.assertRaisesRegex(delivery.DeliveryError, "ndependent expectation"):
+                delivery.create_receipt(*arguments, scenario_sha256=digest)
+
+    def test_same_candidate_with_expectations_replaced_later_is_not_promoted(self):
+        # The candidate exists first; the expectations are then written to fit it.
+        self.run_through(self.factory_for(RESPONSE_ONLY_ORDERS), "implement")
+        self.assert_not_promoted()
 
     def test_repeating_a_run_with_the_same_prior_expectations_is_allowed(self):
         self.approved_run()
@@ -309,6 +440,9 @@ class IndependentExpectationTests(ExpectationCase):
         self.assertNotIn("expectation_approval", state)
         for stage in ("preview", "verify"):
             self.assertNotIn("expectation_evidence", state["stages"][stage]["artifact"])
+        markdown = state["stages"]["report"]["artifact"]["markdown"]
+        self.assertNotIn("Independent expectations", markdown)
+        self.assertNotIn("Condition evidence", markdown)
         value = self.shown_status(factory, run_id)
         self.assertEqual(value["approval"], "not_required")
         self.assertEqual(
@@ -419,7 +553,7 @@ class ExpectationFormatTests(unittest.TestCase):
             {"response": "match", "independent": "unavailable"},
         )
         for output in (
-            None, "", good + good, " " + good, "factory-observed:{", "factory-observed:[]x", "factory-observed:[[1]]",
+            None, "", good + good, " " + good, good + "x" + good, "x" + good, good + "factory-observed:", "factory-observed:{", "factory-observed:[]x", "factory-observed:[[1]]",
             'factory-observed:{"independent":"no","independent":"done","response":"ok"}',
             'factory-observed:{"response":"ok","independent":"done","extra":"x"}',
         ):
