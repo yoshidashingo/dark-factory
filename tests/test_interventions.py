@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import shutil
 import sqlite3
 import unittest
 from contextlib import closing
@@ -173,36 +174,125 @@ class InterventionTests(unittest.TestCase):
         run_id = self.store.create(self.base.repo.revision)
         with self.assertRaises(StateError):
             self.store.run_stage(run_id, "analyze", lambda _: {"summary": "first"}, lambda *_: {
-                "verdict": "BLOCK", "evidence": ["no"], "session_id": "r", "checks": [],
-                "feedback_ids": ["F-001"], "reason_code": "requirement_mismatch"})
+                "verdict": "BLOCK", "reviewer_verdict": "PASS", "checks_verdict": "BLOCK",
+                "stop_source": "deterministic_only", "evidence": ["no"], "session_id": "r",
+                "checks": [{"id": "check-1", "passed": False}], "reason_code": "other",
+                "feedback_ids": ["check-1"], "reviewer_feedback_ids": []})
         with self.assertRaises((StateError, KeyboardInterrupt)):
             self.store.run_stage(run_id, "analyze", produce, lambda *_: None, retry_reason=retry_reason)
         return run_id
 
-    def test_retry_reason_lost_before_a_candidate_is_a_gap(self):
+    def test_retry_reason_is_recorded_before_the_attempt_can_fail(self):
         for error in (AgentTimeoutError("t"), KeyboardInterrupt()):
             with self.subTest(type(error).__name__):
                 run_id = self.blocked_then(Mock(side_effect=error))
                 value = self.show(run_id)
-                for category in ("correction", "added_information"):
-                    self.assertEqual(value["categories"][category], {"count": None, "measured": "partial"})
-                    self.assertIn({"category": category, "operation": "retry", "stage": "analyze", "attempt": 2,
-                                   "reason": "retry_reason_not_saved"}, value["unmeasured"])
-                with closing(self.store._connect(run_id)) as db, db:
-                    db.execute("DROP TABLE human_interventions")
-                self.assertEqual(self.show(run_id)["categories"]["correction"], {"count": None, "measured": "partial"})
+                self.assertEqual((value["categories"]["correction"], value["unmeasured"]),
+                                 ({"count": 1, "measured": "full"}, []))
+                record = value["records"][0]
+                self.assertEqual((record["stage"], record["attempt"], record["assurance"]),
+                                 ("analyze", 2, "declared_with_retry_reason"))
+                # The same correction, given again after the failure, is still one operation.
+                self.store.run_stage(run_id, "analyze", lambda _: {"summary": "second"}, lambda *_: {
+                    "verdict": "PASS", "evidence": ["ok"], "session_id": "r", "checks": []},
+                    retry_reason="review_feedback_applied")
+                again = self.show(run_id)
+                self.assertEqual(again["categories"]["correction"], {"count": 1, "measured": "full"})
+                self.assertEqual(again["records"][0]["id"], record["id"])
+        run_id = self.blocked_then(Mock(side_effect=AgentTimeoutError("t")), "environment_recovered")
+        value = self.show(run_id)
+        self.assertEqual((value["categories"]["correction"]["count"], value["unmeasured"],
+                          value["not_counted"]["retries_without_a_category"]), (0, [], 1))
 
-    def test_retry_undone_by_a_question_is_a_gap(self):
+    def test_refused_retry_is_not_counted(self):
+        for candidate, reason in (("first", "review_feedback_applied"), ("second", None)):
+            with self.subTest(reason):
+                run_id = self.blocked_then(lambda _: {"summary": candidate}, reason)
+                value = self.show(run_id)
+                self.assertEqual((value["categories"]["correction"], value["unmeasured"]),
+                                 ({"count": 0, "measured": "full"}, []))
+
+    def test_retry_reason_that_was_not_recorded_is_a_gap(self):
+        with patch.object(interventions, "_save", side_effect=sqlite3.OperationalError("disk full")):
+            failed_write = self.blocked_then(Mock(side_effect=AgentTimeoutError("t")))
+        old = self.blocked_then(Mock(side_effect=AgentTimeoutError("t")))
+        with closing(self.store._connect(old)) as db, db:
+            db.execute("DROP TABLE human_interventions")
+        for run_id in (failed_write, old):
+            value = self.show(run_id)
+            self.assertEqual(self.store.load(run_id)["stages"]["analyze"]["attempts"], 2)
+            for category in ("correction", "added_information"):
+                self.assertEqual(value["categories"][category], {"count": None, "measured": "partial"})
+                self.assertIn({"category": category, "operation": "retry", "stage": "analyze", "attempt": 2,
+                               "reason": "retry_reason_not_saved"}, value["unmeasured"])
+
+    def test_retry_row_must_name_the_block_before_it(self):
         run_id = self.blocked_then(Mock(side_effect=AgentTimeoutError("t")))
-        state = self.store.load(run_id)
-        history = [dict(state["stages"]["analyze"]["history"][0])]
-        state["stages"]["analyze"].update(history=[], attempts=0, status="pending")
+        interventions.note(self.store, self.store.load(run_id), "retry_declared", {
+            "reason_code": "review_feedback_applied", "prior_review_sha256": "a" * 64,
+            "attempt_started_at_ms": "1700000000000"}, "analyze")
+        value = self.show(run_id)
+        self.assertEqual((value["categories"]["correction"]["count"], value["invalid_records"]), (1, 1))
+
+    def test_correction_whose_attempt_a_question_undid_is_kept_after_the_pass(self):
+        base = fixture(self, test_clarification.ClarificationCLITests)
+        base.agents = test_clarification.ClarificationAgents(block_requirements_once=True)
+        base.start(through="requirements")
+        store = Store(base.repo.state_dir)
+        run_id = next(path.name for path in store.runs_dir.iterdir())
+        run = ["--repo", str(base.repo_root), "--run", run_id]
+
+        def requirements(reason):
+            base.command(["stage", "requirements", *run, "--allow-model-data", "--retry-reason", reason])
+
+        def correction():
+            return interventions.summary(store, store.load(run_id))["categories"]["correction"]
+
+        def answer_until_passed():
+            while "clarification" in (state := store.load(run_id)):
+                self.assertEqual(state["stages"]["requirements"]["attempts"], 1)
+                self.assertEqual(correction(), expected)
+                question = state["clarification"]["question"]["id"]
+                self.assertEqual(base.command(["clarify", "answer", *run, "--question", question],
+                                              stdin=io.StringIO("As soon as it loads"))[0], 0)
+                self.assertEqual(correction(), expected)
+                requirements("independent_evidence_added")
+
+        requirements("review_feedback_applied")
+        self.assertIn("clarification", store.load(run_id))
+        expected = {"count": 1, "measured": "full"}
+        copy = base.root / "copy"
+        shutil.copytree(store.run_dir(run_id), copy)
+        answer_until_passed()
+        state = store.load(run_id)
+        self.assertEqual(state["stages"]["requirements"]["status"], "passed")
+        value = interventions.summary(store, state)
+        self.assertEqual((value["categories"]["correction"], value["unmeasured"]), (expected, []))
+        # Two answers, and the reason that the operator gave with them.
+        self.assertEqual(value["categories"]["added_information"], {"count": 3, "measured": "full"})
+
+        # The same path without the row for the undone retry stays a gap after the pass.
+        directory = store.run_dir(run_id)
+        shutil.rmtree(directory)
+        shutil.copytree(copy, directory)
+        with closing(store._connect(run_id)) as db, db:
+            db.execute("DELETE FROM human_interventions WHERE payload LIKE '%retry_declared%'")
+        base.agents.requirements_workers = 2
+        expected = {"count": None, "measured": "partial"}
+        answer_until_passed()
+        self.assertEqual(store.load(run_id)["stages"]["requirements"]["status"], "passed")
+        self.assertEqual(correction(), expected)
+
+    def test_question_before_the_block_undoes_no_retry(self):
+        history = [{"attempt": 1, "status": "blocked", "review_sha256": "a" * 64, "started_at_ms": 1_700_000_000_000}]
+        state = self.store.load(self.base.factory.new_run())
+        question = "q-" + "1" * 24
+        state["clarification"] = {"status": "answered", "question": {"id": question},
+                                  "answers": [{"question_id": question}]}
+        interventions.note(self.store, state, "clarification_answer", {"question_id": question}, "requirements")
         state["stages"]["requirements"].update(history=history, attempts=1, status="blocked")
         self.assertEqual(interventions.summary(self.store, state)["categories"]["correction"],
                          {"count": 0, "measured": "full"})
-        state["clarification"] = {"status": "pending", "question": {"id": "q-" + "1" * 24}, "answers": []}
-        self.assertEqual(interventions.summary(self.store, state)["categories"]["correction"],
-                         {"count": None, "measured": "partial"})
 
     def test_stop_whose_record_is_lost_stays_visible_until_it_is_recorded(self):
         run_id = self.base.factory.new_run()
@@ -226,6 +316,32 @@ class InterventionTests(unittest.TestCase):
                 self.assertRaises(interventions.InterventionError):
             interventions.declare(self.store, run_id, "manual_take_over", lambda *args: asked.append(args))
         self.assertEqual(asked, [])
+
+    def test_any_failure_after_the_confirmation_leaves_a_trace(self):
+        def move_on(run_id):
+            self.store.run_stage(run_id, "analyze", lambda _: {"summary": "x"}, lambda *_: {
+                "verdict": "PASS", "evidence": ["ok"], "session_id": "r", "checks": []})
+
+        for reason, confirm, save in (
+            ("record_not_saved", lambda _run_id: None, Mock(side_effect=StateError("Cannot open run state"))),
+            ("run_changed_during_confirmation", move_on, interventions._save),
+        ):
+            with self.subTest(reason):
+                run_id = self.base.factory.new_run()
+                with patch.object(interventions, "_save", save), \
+                        self.assertRaises(interventions.InterventionError) as caught:
+                    interventions.declare(self.store, run_id, "run_stop", lambda *_: confirm(run_id))
+                self.assertEqual(caught.exception.reason_code, reason)
+                self.assertEqual(self.show(run_id)["categories"]["stop"], {"count": None, "measured": "partial"})
+
+    def test_cancelled_stop_leaves_an_old_run_unmeasured(self):
+        run_id = self.base.factory.new_run()
+        with closing(self.store._connect(run_id)) as db, db:
+            db.execute("DROP TABLE human_interventions")
+        before = self.show(run_id)
+        self.assertEqual(before["categories"]["stop"], {"count": None, "measured": "none"})
+        self.assertEqual(self.cli("interventions", "stop", "--run", run_id, confirm=refuse)[0], 1)
+        self.assertEqual(self.show(run_id), before)
 
     def test_stop_must_match_the_saved_attempts(self):
         run_id = self.approved_spec(test_workflow.FixtureAgents())
@@ -427,7 +543,7 @@ class InterventionTests(unittest.TestCase):
     def test_no_gate_reads_the_record(self):
         source = Path(state_module.__file__).read_text(encoding="utf-8")
         calls = {line.split("interventions.")[1].split("(")[0] for line in source.splitlines() if "interventions." in line}
-        self.assertEqual(calls, {"create_table", "note"})
+        self.assertEqual(calls, {"create_table", "note", "note_retry"})
 
 
 if __name__ == "__main__":

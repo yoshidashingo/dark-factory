@@ -41,13 +41,19 @@ _JOURNALED: dict[str, tuple[str, str, dict[str, re.Pattern[str] | None]]] = {
     "queue_abandon": ("stop", "terminal_confirmed", {"queue_id": _HEX32}),
     "manual_take_over": ("take_over", "terminal_confirmed",
                          {"position_sha256": _SHA256, "history_sha256": _SHA256}),
+    # The attempt history keeps a reason only with a candidate, and a question undoes its attempt.
+    # The start time tells an undone attempt from the next one with the same number.
+    "retry_declared": ("by_reason", "declared_with_retry_reason", {
+        "reason_code": re.compile(r"(?:review_feedback_applied|independent_evidence_added|environment_recovered)\Z"),
+        "prior_review_sha256": _SHA256, "attempt_started_at_ms": re.compile(r"[0-9]{13}\Z")}),
 }
-# A retry reason is durable in the attempt history, so it needs no row.
 _RETRY_REASONS = {
     "review_feedback_applied": "correction",
     "independent_evidence_added": "added_information",
     "environment_recovered": None,
 }
+# The stage did not accept the retry: no usable reason, or the blocked artifact came back unchanged.
+_REFUSED_RETRIES = frozenset({"retry_reason_required", "blocked_artifact_replay"})
 _NOT_OBSERVED = (
     "issue_text_or_comment_selection",
     "work_outside_factory",
@@ -143,6 +149,23 @@ def note(store: Any, state: dict[str, Any], operation: str, evidence: dict[str, 
         return True
     except Exception:
         return False
+
+
+def _latest_block(history: list[dict[str, Any]]) -> str | None:
+    return next((entry["review_sha256"] for entry in reversed(history) if entry["status"] == "blocked"), None)
+
+
+def note_retry(store: Any, state: dict[str, Any], stage: str, reason_code: str) -> None:
+    """Record why an operator retries a blocked stage, before the new attempt can fail or be undone."""
+    blocked = store._blocked_artifacts(state, stage)
+    if not blocked:
+        return
+    prior = blocked[-1]
+    if reason_code == "review_feedback_applied" and not (prior["feedback_ids"] or prior["failed_check_ids"]):
+        return  # The stage refuses this reason, because the review named nothing to apply.
+    note(store, state, "retry_declared", {
+        "reason_code": reason_code, "prior_review_sha256": prior["review_sha256"],
+        "attempt_started_at_ms": str(state["stages"][stage]["history"][-1]["started_at_ms"])}, stage)
 
 
 def _validate(value: Any, run_id: str) -> dict[str, Any]:
@@ -242,6 +265,10 @@ def _matches(record: dict[str, Any], state: dict[str, Any], completed: dict[str,
     """Tell whether the operation's own evidence still confirms this row."""
     evidence, operation, stage = record["evidence"], record["operation"], record["stage"]
     history = state["stages"][stage]["history"]
+    if operation == "retry_declared":
+        attempt = record["attempt"]  # An undone attempt is no longer in the history.
+        return attempt is not None and attempt <= len(history) + 1 and \
+            _latest_block(history[:attempt - 1]) == evidence["prior_review_sha256"]
     if record["attempt"] is not None and record["attempt"] > len(history):
         return False
     if operation == "stage_approval":
@@ -274,6 +301,8 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
         "queue_abandon": abandoned,
     }
     records = []
+    declared: dict[tuple[str, int, str], dict[str, Any]] = {}
+    answered_at: dict[str, int] = {}
     seen: dict[str, set[Any]] = {name: set() for name in completed}
     for record in rows.values():
         if not _matches(record, state, completed, intake_readable):
@@ -285,10 +314,14 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
             seen[operation].update((record["stage"], gate) for gate in evidence["gates"])
         elif operation == "clarification_answer":
             seen[operation].add(evidence["question_id"])
+            answered_at[evidence["question_id"]] = record["attempt"] or 0
         elif operation == "issue_hold_release":
             seen[operation].add((evidence["decision_id"], evidence["release_id"]))
         elif operation == "queue_abandon":
             seen[operation].add(evidence["queue_id"])
+        elif operation == "retry_declared":
+            declared[record["stage"], record["attempt"], evidence["attempt_started_at_ms"]] = record
+            continue
         category, assurance, _fields = _JOURNALED[operation]
         records.append({**{key: record[key] for key in ("id", "operation", "stage", "attempt", "recorded_at_ms")},
                         "category": category, "assurance": assurance, "evidence": evidence})
@@ -310,39 +343,65 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
                           for category, operation in (("added_information", "issue_hold_release"),
                                                       ("stop", "queue_abandon")))
 
-    interrupted = timeouts = unclassified_retries = 0
+    interrupted = timeouts = 0
+    retries: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def retry(stage: str, attempt: int, reason: str, prior: str, at: int | None, artifact: str | None = None) -> None:
+        # Repeating the same reason for the same BLOCK, as after a timeout, is still one operation.
+        item = retries.setdefault((stage, prior, reason), {
+            "id": _identifier(run_id, "retry_" + reason, stage, None, {"prior_review_sha256": prior}),
+            "operation": "retry_" + reason, "stage": stage, "attempt": attempt, "recorded_at_ms": at,
+            "category": _RETRY_REASONS.get(reason), "assurance": "declared_with_retry_reason",
+            "evidence": {"prior_review_sha256": prior}})
+        if artifact is not None:
+            item["evidence"].setdefault("artifact_stable_sha256", artifact)
 
     def reason_lost(stage: str, attempt: int | None) -> None:
         # The lost reason could have been either of these.
         unmeasured.extend({"category": category, "operation": "retry", "stage": stage, "attempt": attempt,
                            "reason": "retry_reason_not_saved"} for category in ("correction", "added_information"))
 
+    refused = {(stage, entry["attempt"], str(entry.get("started_at_ms")))
+               for stage, stage_record in state["stages"].items() for entry in stage_record["history"]
+               if entry.get("failure_class") in _REFUSED_RETRIES}
+    for key, record in declared.items():
+        if key in refused:
+            continue
+        stage, attempt, _started = key
+        retry(stage, attempt, record["evidence"]["reason_code"], record["evidence"]["prior_review_sha256"],
+              record["recorded_at_ms"])
     for stage, stage_record in state["stages"].items():
-        blocked_before = False
-        for entry in stage_record["history"]:
+        history = stage_record["history"]
+        for index, entry in enumerate(history):
             interrupted += entry["status"] == "interrupted"
             timeouts += entry.get("failure_class") == "model_timeout"
-            retry = entry.get("regeneration")
-            if isinstance(retry, dict):
-                category = _RETRY_REASONS.get(retry["reason_code"])
-                evidence = {"prior_review_sha256": retry["prior_review_sha256"],
-                            "artifact_stable_sha256": retry["artifact_stable_sha256"]}
-                if category is None:
-                    unclassified_retries += 1
-                else:
-                    records.append({
-                        "id": _identifier(run_id, "retry_" + retry["reason_code"], stage, entry["attempt"], evidence),
-                        "operation": "retry_" + retry["reason_code"], "stage": stage, "attempt": entry["attempt"],
-                        "recorded_at_ms": entry.get("finished_at_ms", entry.get("started_at_ms")),
-                        "category": category, "assurance": "declared_with_retry_reason", "evidence": evidence,
-                    })
-            elif blocked_before:
-                # The reason is saved only with a candidate, so it is lost when none was produced.
+            known = declared.pop((stage, entry["attempt"], str(entry.get("started_at_ms"))), None)
+            saved = entry.get("regeneration")
+            if isinstance(saved, dict):
+                retry(stage, entry["attempt"], saved["reason_code"], saved["prior_review_sha256"],
+                      entry.get("finished_at_ms", entry.get("started_at_ms")), saved["artifact_stable_sha256"])
+            elif known is None and _latest_block(history[:index]) is not None \
+                    and entry.get("failure_class") not in _REFUSED_RETRIES:
                 reason_lost(stage, entry["attempt"])
-            blocked_before = blocked_before or entry["status"] == "blocked"
-        if blocked_before and stage == "requirements" and isinstance(state.get("clarification"), dict):
-            # The attempt that asked the question was undone, together with its reason.
-            reason_lost(stage, None)
+
+    # Every question after a BLOCK undid one retry. What is left in ``declared`` are those retries.
+    history = state["stages"]["requirements"]["history"]
+    clarification = state.get("clarification")
+    questions = set(completed["clarification_answer"])
+    if isinstance(clarification, dict):
+        questions.add(clarification["question"]["id"])
+        answered_at.setdefault(clarification["question"]["id"], len(history))
+    undone = [attempt - 1 for stage, attempt, _started in declared if stage == "requirements"]
+    for question in sorted(questions):
+        position = answered_at.get(question, len(history))
+        if _latest_block(history[:position]) is None:
+            continue
+        if question in answered_at and position in undone:
+            undone.remove(position)
+        else:
+            reason_lost("requirements", None)
+    records.extend(item for item in retries.values() if item["category"] is not None)
+    unclassified_retries = sum(item["category"] is None for item in retries.values())
 
     categories = {}
     for category in CATEGORIES:
@@ -379,40 +438,49 @@ def declare(store: Any, run_id: str, operation: str, confirm: Callable[[str, str
     prefix = f"pending:{operation}:{position}:"
     pending = prefix + uuid.uuid4().hex
 
-    def change_pending(statement: str) -> None:
+    had_table = True
+
+    def change_pending(*, add: bool) -> None:
+        nonlocal had_table
         with closing(store._connect(run_id)) as db, db:
-            create_table(db)
-            db.execute(statement, (pending,))
+            db.execute("BEGIN IMMEDIATE")
+            if add:
+                had_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                       (_TABLE,)).fetchone() is not None
+                create_table(db)
+                db.execute(f"INSERT INTO {_TABLE} VALUES (?, '{{}}')", (pending,))
+                return
+            db.execute(f"DELETE FROM {_TABLE} WHERE id=?", (pending,))
+            if not had_table and db.execute(f"SELECT 1 FROM {_TABLE}").fetchone() is None:
+                db.execute(f"DROP TABLE {_TABLE}")  # An old run stays one that was never measured.
 
     try:
-        change_pending(f"INSERT INTO {_TABLE} VALUES (?, '{{}}')")
-    except sqlite3.Error as exc:
+        change_pending(add=True)
+    except Exception as exc:
         raise InterventionError("record_not_saved") from exc
     action = "stop" if operation == "run_stop" else "manual take-over"
-    unsaved: InterventionError | None = None
     try:
         confirm(f"record a {action} of run {run_id}",
                 f"stage: {stage}\nstatus: {state['stages'][stage]['status']}\n"
                 "This only records what you decided. It changes no gate and does not end a process.")
-        with store.hold_stage_admission(run_id):
-            current = check()
-            if position_sha256(current) != position:
-                raise InterventionError("run_changed_during_confirmation")
-            finished = [entry for entry in current["stages"][stage]["history"] if entry["status"] != "running"]
-            record = _record(current, operation, stage,
-                             {"position_sha256": position, "history_sha256": digest(finished)})
-            try:
-                created = _save(store, record, completes=prefix)
-            except sqlite3.Error as exc:
-                unsaved = InterventionError("record_not_saved")
-                raise unsaved from exc
-    except BaseException as exc:
-        if exc is not unsaved:  # Nothing was decided, so there is nothing to miss.
-            try:
-                change_pending(f"DELETE FROM {_TABLE} WHERE id=?")
-            except sqlite3.Error:
-                pass  # The row stays and shows an unsettled declaration.
+    except BaseException:
+        try:
+            change_pending(add=False)
+        except Exception:
+            pass  # The row stays and shows an unsettled declaration.
         raise
+    # From here on a person has decided, so the pending row stays until the record is saved.
+    with store.hold_stage_admission(run_id):
+        current = check()
+        if position_sha256(current) != position:
+            raise InterventionError("run_changed_during_confirmation")
+        finished = [entry for entry in current["stages"][stage]["history"] if entry["status"] != "running"]
+        record = _record(current, operation, stage,
+                         {"position_sha256": position, "history_sha256": digest(finished)})
+        try:
+            created = _save(store, record, completes=prefix)
+        except Exception as exc:
+            raise InterventionError("record_not_saved") from exc
     return {"run_id": run_id, "record_id": record["id"], "operation": operation, "stage": stage,
             "attempt": record["attempt"], "created": created}
 
