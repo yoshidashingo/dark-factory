@@ -536,6 +536,8 @@ elif kind == 'ps' and name:
                     time.sleep(0.02)
                 self.assertTrue(cleaning.exists())
                 self.assertIsNone(process.poll())
+                if hang == "stop":
+                    time.sleep(0.4)  # Two pending signals of one kind would merge.
                 process.send_signal(number)  # A second signal must not cut the cleanup short.
                 (root / "hold").unlink()
                 stdout, stderr = process.communicate(timeout=50)
