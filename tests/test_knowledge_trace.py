@@ -334,6 +334,18 @@ class KnowledgeTraceTests(TraceFixture):
                 self.assertEqual((other["status"], other["scope_complete"]), ("none_in_analyzed_scope", True))
                 self.commit({domain_knowledge.PATH: None, "orders.py": "", "api.py": ""})
 
+    def test_a_confirmed_link_does_not_bring_gaps_of_unrelated_files(self):
+        """One quote lies in a definition, the other one outside every definition of another file."""
+        self.commit({"orders.py": ORDERS, "loose.py": "# note\n\nprint(1)\n", "free.py": "X = 1\n"})
+        for start, path in ((2, "orders.py"), (1, "loose.py")):
+            self.approve([self.entry("rule", "規則", "受注", self.lines(path, start, start), "rule")])
+        gap = {"reason": "evidence_outside_definition", "knowledge": "rule", "path": "loose.py"}
+        for query in ({"id": "rule"}, {"paths": ["loose.py"]}):
+            self.assertIn(gap, self.trace(**query)["unresolved"])
+        for path, status in (("free.py", "none_in_analyzed_scope"), ("orders.py", "found")):
+            result = self.trace(paths=[path])
+            self.assertEqual((result["status"], result["scope_complete"], result["unresolved"]), (status, True, []))
+
     def test_decorators_and_the_comment_directly_above_belong_to_the_definition(self):
         method = "class Orders:\n    LIMIT = 3\n\n    # orders ship\n    def confirm(self):\n        return 1\n"
         cases = {"comment": ("# orders ship\n" + ORDERS, 1, 1, "confirm"),
