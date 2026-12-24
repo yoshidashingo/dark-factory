@@ -8,6 +8,7 @@ never moved to other lines or to a new definition with the same name.
 """
 from __future__ import annotations
 
+import ast
 import re
 import unicodedata
 from pathlib import PurePosixPath
@@ -25,6 +26,8 @@ _LIMITS = [
     "Python definitions and one step of static references are analysed.",
     "A confirmed definition contains approved evidence. Nobody has approved that it enforces the rule.",
     "Attribute calls, dynamic calls and other languages are not resolved.",
+    "Callers that reach a definition through a wrapper function, a container, a class attribute, a local name "
+    "or a module passed as a value are neither followed nor listed, even when scope_complete is true.",
 ]
 
 
@@ -92,6 +95,29 @@ class _Source:
             "python_omitted_paths": sorted(self.gaps)[:MAX_UNRESOLVED],
             "other_languages": dict(sorted(others.items())), "dynamic_calls": dynamic,
         }
+        # The index does not keep what an import or an assignment renames.
+        self.renames: list[dict] = []
+        renamed = set()
+        for path in sorted(self.text):
+            if not path.endswith((".py", ".pyi")) or path in self.gaps:
+                continue
+            top = {(d["line"], d["name"]): d["id"] for d in self.definitions.get(path, [])
+                   if d["kind"] == "variable" and not d["scope"]}
+            for node in sources.parse_python_ast(self.text[path], path)[1] or []:
+                if isinstance(node, ast.ImportFrom):
+                    self.renames += [{"path": path, "line": node.lineno, "name": a.name, "import": True,
+                                      "local": a.asname or a.name} for a in node.names]
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    name = getattr(node.value, "id", getattr(node.value, "attr", None))
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        ident = top.get((target.lineno, getattr(target, "id", None)))
+                        if name and ident:
+                            self.renames.append({"path": path, "line": node.lineno, "name": name,
+                                                 "import": False, "local": target.id})
+                            renamed.add(ident)
+        # A reference is settled only when it does not end at another name for something else.
+        self.settled = self.by_id.keys() - renamed
+        self.resolved = {(r["path"], r["name"]) for r in self.references if r["target_symbol"] in self.settled}
         self._old: dict[tuple[str, str], list[dict]] = {}
 
     def path_state(self, path: str) -> str:
@@ -102,6 +128,14 @@ class _Source:
         if PurePosixPath(path).suffix.casefold() not in _DOCUMENT_SUFFIXES | {".py", ".pyi"}:
             return "language_not_analyzed"
         return self.gaps.get(path, "analyzed")
+
+    def names_of(self, name: str) -> set[str]:
+        """Return the name and every other name that imports and module-level assignments give it, over several modules."""
+        names, before = {name}, 0
+        while len(names) != before:
+            before = len(names)
+            names |= {i["local"] for i in self.renames if i["name"] in names}
+        return names
 
     def old_symbol(self, evidence: dict) -> str | None:
         """Name the definition that held the evidence in its own revision."""
@@ -143,6 +177,8 @@ class _Tracer:
         self.owners: dict[str, set[str]] = {}
         self.stale_symbols: dict[str, set[tuple[str, str]]] = {}
         self.confirmed: dict[str, list[dict]] = {}
+        # Active knowledge whose code link is old. Its callers cannot be followed.
+        self.stale_code: dict[str, list[str]] = {}
         for ident in sorted(self.nodes):
             self._evidence(self.nodes[ident])
 
@@ -174,6 +210,8 @@ class _Tracer:
             changed = "knowledge_withdrawn" if withdrawn else self.source.evidence_change(evidence)
             if changed:
                 symbol = self.source.old_symbol(evidence)
+                if not withdrawn and PurePosixPath(evidence["path"]).suffix.casefold() not in _DOCUMENT_SUFFIXES:
+                    self.stale_code.setdefault(node["id"], []).append(evidence["path"])
                 quote = self._add(node, "quoted_from", "needs_recheck", changed, location=place)
                 if symbol:
                     self.stale_symbols.setdefault(node["id"], set()).add((evidence["path"], symbol))
@@ -193,6 +231,11 @@ class _Tracer:
                              via=quote["id"], symbol_id=definition["id"])
             self.confirmed.setdefault(node["id"], []).append(link)
 
+    def recheck(self, ident: str) -> None:
+        """Name knowledge that may still apply somewhere, but whose code link is old."""
+        for path in self.stale_code.get(ident, []):
+            self._unknown("knowledge_needs_recheck", knowledge=ident, path=path)
+
     def follow(self, node: dict) -> None:
         """Add the static references to each confirmed definition, and gaps."""
         source = self.source
@@ -203,21 +246,29 @@ class _Tracer:
             state = source.path_state(path)
             if path.endswith((".py", ".pyi")) and state not in {"analyzed", "not_in_commit"}:
                 self._unknown(state, path=path)
+        self.recheck(node["id"])
         links = self.confirmed.get(node["id"], [])
         if not links:
             self._unknown("no_confirmed_definition", knowledge=node["id"])
         for link in links:
             name = link["symbol"].rsplit(".", 1)[-1]
+            names = source.names_of(name)
             for item in source.references:
                 where = {"path": item["path"], "start": item["line"], "end": item["line"],
                          "revision": item["revision"], "blob": item["blob"]}
                 if item["target_symbol"] == link["symbol_id"]:
                     self._add(node, "referenced_by", "inferred", "python-static-reference",
                               location=where, symbol=item["scope"] or None, via=link["id"])
-                elif item["name"] == name and item["target_symbol"] not in source.by_id:
-                    # Unresolved, or resolved only to a name that another module imports again.
+                elif item["name"] in names and item["target_symbol"] not in source.settled:
+                    # Unresolved, or resolved only to an import or an assigned name.
                     self._unknown("unresolved_reference", path=item["path"], line=item["line"], symbol=name)
-            attribute = re.compile(r"\." + re.escape(name) + r"\b")
+            direct = {(r["path"], r["name"]) for r in source.references if r["target_symbol"] == link["symbol_id"]}
+            for item in source.renames:
+                # An import that this file does not use may pass the name on to others.
+                if item["import"] and item["name"] in names and (
+                        item["path"], item["local"]) not in source.resolved | direct:
+                    self._unknown("import_not_followed", path=item["path"], line=item["line"], symbol=name)
+            attribute = re.compile(r"\.\s*(?:" + "|".join(map(re.escape, sorted(names))) + r")\b")
             for path in sorted(source.definitions.keys() | {r["path"] for r in source.references}):
                 for number, line in enumerate(source.text[path].splitlines(), 1):
                     if attribute.search(line):
@@ -299,6 +350,7 @@ def _reverse(tracer: _Tracer, query: dict) -> tuple[list[dict], int, list[dict]]
                         else "not_found_in_analyzed_scope"}]
     other_area = 0
     for ident in sorted(tracer.nodes):
+        tracer.recheck(ident)
         if tracer.confirmed.get(ident):
             tracer.follow(tracer.nodes[ident])
         other_area += tracer.candidates(tracer.nodes[ident], paths)
@@ -376,7 +428,9 @@ def run(repo: sources.Repository, payload: Any) -> dict:
         names = {t["symbol"].rsplit(".", 1)[-1] for t in result["targets"] if "symbol" in t}
         # Gaps that name no target are left to the report of the analysed scope.
         unresolved = [u for u in tracer.unresolved.values()
-                      if u.get("path") in shown or u.get("symbol") in names]
+                      if u.get("path") in shown or u.get("symbol") in names
+                      # A caller of old evidence cannot be found, so any target may be one.
+                      or u["reason"] == "knowledge_needs_recheck"]
     relations.sort(key=lambda r: (_STATES.index(r["state"]), r["knowledge"], r["relation"],
                                   (r["location"] or {}).get("path", ""),
                                   (r["location"] or {}).get("start", 0), r["id"]))

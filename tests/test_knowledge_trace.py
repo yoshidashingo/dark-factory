@@ -163,6 +163,31 @@ class KnowledgeTraceTests(TraceFixture):
         self.assertEqual(gone["targets"], [{"path": "orders.py", "state": "not_in_commit"}])
         self.assertEqual(gone["counts"]["needs_recheck"], 2)
 
+    def test_old_evidence_keeps_every_reverse_query_open(self):
+        self.commit({"orders.py": ORDERS, "api.py": API})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        self.assertTrue(self.trace(paths=["api.py"])["scope_complete"])
+        old = {"reason": "knowledge_needs_recheck", "knowledge": "rule", "path": "orders.py"}
+        # An unrelated line, then a move: the callers and the new file can no longer be followed.
+        self.commit({"orders.py": ORDERS + "\nLIMIT = 3\n"})
+        edited = [self.trace(**q) for q in ({"paths": ["api.py"]}, {"symbol": "post_order"}, {"id": "rule"})]
+        self.commit({"orders.py": None, "sales.py": ORDERS, "api.py": API.replace("orders", "sales")})
+        moved = [self.trace(**q) for q in ({"paths": ["api.py"]}, {"paths": ["sales.py"]}, {"symbol": "confirm"})]
+        for result in edited + moved:
+            self.assertFalse(result["scope_complete"])
+            self.assertNotEqual(result["status"], "none_in_analyzed_scope")
+            self.assertIn(old, result["unresolved"])
+
+    def test_old_evidence_beside_current_evidence_is_named(self):
+        self.commit({"orders.py": ORDERS, "sales.py": ORDERS})
+        first = self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")
+        self.approve([first])
+        self.approve([dict(first, evidence=self.lines("sales.py", 2, 2))])
+        self.commit({"sales.py": ORDERS + "\nLIMIT = 3\n"})
+        result = self.trace(id="rule")
+        self.assertEqual({r["state"] for r in result["relations"]}, {"confirmed", "needs_recheck"})
+        self.assertFalse(result["scope_complete"])
+
     def test_lines_added_above_the_evidence_need_a_new_check(self):
         self.commit({"orders.py": ORDERS})
         self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
@@ -179,6 +204,8 @@ class KnowledgeTraceTests(TraceFixture):
             result = self.trace(**query)
             self.assertEqual({(r["state"], r["basis"]) for r in result["relations"]},
                              {("needs_recheck", "knowledge_withdrawn")})
+            # Knowledge that no longer applies leaves no link to look for elsewhere.
+            self.assertNotIn("knowledge_needs_recheck", {u["reason"] for u in result["unresolved"]})
 
     def test_a_statement_or_a_dynamic_call_does_not_invent_an_implementation(self):
         self.commit({"orders.py": ORDERS, "run.py": "import orders\n\n\ndef go(name, order):\n"
@@ -203,6 +230,65 @@ class KnowledgeTraceTests(TraceFixture):
         result = self.trace(id="rule")
         self.assertFalse(self.pick(result, relation="referenced_by"))
         self.assertIn("api.py", {u.get("path") for u in result["unresolved"]})
+
+    def test_a_renamed_reexport_is_reported_from_both_ends(self):
+        self.commit({"orders.py": ORDERS, "shop.py": "from orders import confirm as c\n",
+                     "front.py": "from shop import c as settle\n",
+                     "api.py": "from front import settle\n\n\ndef f(order):\n    return settle(order)\n",
+                     "direct.py": "from orders import confirm as c\n\n\ndef g(order):\n    return c(order)\n",
+                     "view.py": "import shop\n\n\ndef h(order):\n    return shop.c(order)\n"})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        result = self.trace(id="rule")
+        self.assertFalse(result["scope_complete"])
+        self.assertEqual({(u["reason"], u["path"]) for u in result["unresolved"]}, {
+            ("import_not_followed", "shop.py"), ("import_not_followed", "front.py"),
+            ("import_not_followed", "api.py"), ("unresolved_reference", "api.py"),
+            ("attribute_reference", "view.py")})
+        self.assertEqual({r["symbol"] for r in self.pick(result, relation="referenced_by")}, {"g"})
+        for path in ("shop.py", "front.py", "api.py", "view.py"):
+            self.assertEqual((path, self.trace(paths=[path])["status"]), (path, "unknown"))
+
+    def test_an_assigned_name_is_reported_and_a_wrapper_is_a_stated_limit(self):
+        use = "from shop import settle\n\n\ndef f(order):\n    return settle(order)\n"
+        for source in ("from orders import confirm\nsettle = confirm\n", "import orders\nsettle = orders.confirm\n",
+                       "from orders import confirm\nsettle: object = confirm\n"):
+            with self.subTest(source=source):
+                self.commit({"orders.py": ORDERS, "shop.py": source, "api.py": use})
+                if not (self.root / domain_knowledge.PATH).exists():
+                    self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+                self.assertEqual(self.trace(paths=["api.py"])["status"], "unknown")
+                gaps = {(u["reason"], u.get("path")) for u in self.trace(id="rule")["unresolved"]}
+                self.assertIn(("unresolved_reference", "api.py"), gaps)
+                self.assertNotIn(("import_not_followed", "shop.py"), gaps)
+        self.commit({"api.py": "import orders\n\n\ndef f(order):\n    return orders. confirm(order)\n"})
+        self.assertEqual(self.trace(paths=["api.py"])["status"], "unknown")
+        # Assignments that rename something else leave no gap.
+        self.commit({"shop.py": "LIMIT = 3\nsettle = LIMIT\n", "api.py": use})
+        self.assertEqual(self.trace(paths=["api.py"])["status"], "none_in_analyzed_scope")
+        self.commit({"shop.py": "from orders import confirm\n\n\ndef settle(order):\n    return confirm(order)\n"})
+        result = self.trace(paths=["api.py"])
+        self.assertEqual(result["status"], "none_in_analyzed_scope")
+        self.assertTrue(any("wrapper" in limit for limit in result["limits"]))
+
+    def test_an_assigned_name_with_its_own_evidence_is_linked(self):
+        self.commit({"orders.py": "BASE = 3\nLIMIT = BASE\n",
+                     "api.py": "from orders import LIMIT\n\n\ndef f():\n    return LIMIT\n"})
+        self.approve([self.entry("rule", "上限", "受注", self.lines("orders.py", 2, 2), "rule")])
+        result = self.trace(id="rule")
+        self.assertEqual({r["symbol"] for r in self.pick(result, relation="referenced_by")}, {"f"})
+        self.assertEqual((result["unresolved"], result["scope_complete"]), ([], True))
+
+    def test_an_import_of_another_definition_with_the_same_name_is_not_a_gap(self):
+        self.commit({"orders.py": ORDERS, "billing.py": BILLING, "api.py": API.replace("orders", "billing")})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        self.assertEqual(self.trace(paths=["api.py"])["status"], "none_in_analyzed_scope")
+
+    def test_a_dynamic_call_anywhere_makes_the_scope_incomplete(self):
+        self.commit({"orders.py": ORDERS, "other.py": "def free():\n    return 1\n",
+                     "run.py": "def go(module, name):\n    return getattr(module, name)()\n"})
+        self.approve([self.entry("rule", "規則", "受注", self.lines("orders.py", 2, 2), "rule")])
+        result = self.trace(paths=["other.py"])
+        self.assertEqual((result["status"], result["scope_complete"], result["unresolved"]), ("unknown", False, []))
 
     def test_nothing_found_is_certain_only_in_a_complete_scope(self):
         self.commit({"orders.py": ORDERS, "other.py": "def free():\n    return 1\n"})
