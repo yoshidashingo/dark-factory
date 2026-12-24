@@ -97,7 +97,7 @@ elif kind == "health":
 elif kind == "check":
     record = container(args[3])[1]
     command = [a.replace("/workspace", record["source"]) for a in args[4:]]
-    if "8765" not in command[3]:
+    if "127.0.0.1:8765" not in command[3]:  # A random path can contain the digits.
         sys.exit(subprocess.run([sys.executable, *command[1:]], stderr=subprocess.DEVNULL).returncode)
     (state / "checking").touch()
     answer = application(record["source"])["decide"](int(command[4]))
@@ -491,13 +491,23 @@ class MutationCheckTests(Fixture):
         for name, field, value in (("kind", "kind", "preview"), ("image", "image_id", "python:3.12-slim"),
                                    ("digest", "recipe_sha256", "x"), ("version", "schema_version", 2)):
             plans[name] = {**copy.deepcopy(document), field: value}
-        deep = self.root / "deep.json"
-        deep.write_text("[" * 30_000 + "]" * 30_000, encoding="utf-8")  # below the recipe size limit
-        for arguments in (("pin", "--comparison", deep, "--recipe", recipe), ("run", "--plan", deep, recipe),
-                          ("pin", "--comparison", self.write("comparison.json", self.spec()), "--recipe", deep)):
-            code, stdout, stderr = self.cli(*arguments, "--repo", self.repo)
-            self.assertEqual((code, stdout, stderr.count("\n")), (2, "", 1))
-        self.assertEqual(self.run_plans((plan, deep), code=1)["comparisons"][0]["reason"], "recipe_unavailable")
+        unreadable = self.root / "unreadable.json"
+        comparison = self.write("comparison.json", self.spec())
+        # Both are below the recipe size limit.
+        for text, message in (("[" * 30_000 + "]" * 30_000, "The input JSON is nested too deeply"),
+                              ('{"version": ' + "1" * 5_000 + "}", "Evaluation input is not valid UTF-8 JSON")):
+            unreadable.write_text(text, encoding="utf-8")
+            for arguments, expected in (
+                (("pin", "--comparison", unreadable, "--recipe", recipe), message),
+                (("run", "--plan", unreadable, recipe), message),
+                (("pin", "--comparison", comparison, "--recipe", unreadable),
+                 "The recipe is not usable; see factory_recipe_check.py"),
+            ):
+                with self.subTest(message=message, action=arguments[:2]):
+                    self.assertEqual(self.cli(*arguments, "--repo", self.repo),
+                                     (2, "", f"factory_mutation_check: {expected}\n"))
+            result = self.run_plans((plan, unreadable), code=1)["comparisons"][0]
+            self.assertEqual(result["reason"], "recipe_unavailable")
         for name, value in plans.items():
             with self.subTest(name):
                 code, stdout, _stderr = self.cli(

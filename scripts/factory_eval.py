@@ -66,7 +66,11 @@ def _decode_json(raw: bytes) -> Any:
             object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except EvaluationError:
+        raise
+    except RecursionError as exc:
+        raise EvaluationError("The input JSON is nested too deeply") from exc
+    except ValueError as exc:  # Also an integer above Python's digit limit.
         raise EvaluationError("Evaluation input is not valid UTF-8 JSON") from exc
 
 
