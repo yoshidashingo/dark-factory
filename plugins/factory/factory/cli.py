@@ -4374,6 +4374,16 @@ def _dispatch(
         }
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
+            # These are fixed sentences without run data. They separate a receipt
+            # of another run from a run that has not finished verification.
+            diagnostic.update({
+                "message": f"{exc}.",
+                "next_action": (
+                    "Check this run with factory status. When its verify stage has passed, issue its receipt again "
+                    "with factory delivery receipt and check that one. Do not use a receipt or a result of another run."
+                ),
+            })
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":

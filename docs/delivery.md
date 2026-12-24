@@ -44,6 +44,39 @@ remains readable for its own schema and digest, but cannot verify or serve as
 proof for a current run; current-run verification requires a version 2 receipt
 bound to the current risk assessment and regression evidence.
 
+## Receipts after a recovery or an interruption
+
+A run whose verification failed never gets a receipt. When you start a new run
+with `--recover-from OLD_RUN`, the new run keeps a reference to the old one for
+explanation only. It takes over no approval, review, or check result, and it
+needs its own passing `verify` before it can issue a receipt:
+
+```sh
+factory delivery receipt --repo . --run NEW_RUN > receipt.json
+factory delivery verify --repo . --run NEW_RUN --receipt receipt.json
+```
+
+- If Factory ends before the result of `verify` is saved, there is no receipt to
+  issue. Run `verify` again; the interrupted attempt stays in the history.
+- If Factory ends after the result is saved, a new process can issue the receipt.
+  You do not need to run `verify` again.
+- A receipt belongs to one run. Checking it against the old run, or against
+  another passed run on the same base, fails with
+  `Receipt run ID does not match the requested run.`
+- A receipt that contains the result of another run, a moved candidate ref, or a
+  changed operator scenario also fails. If you put the original ref or scenario
+  back, the same receipt is valid again.
+
+Both commands only read. Repeating them, or failing, changes no stage, review,
+approval, or candidate ref. On a refusal, standard error holds one JSON object:
+`message` gives the reason, `run_id` names the run you asked about, and
+`next_action` says how to get a current receipt. Issuing a receipt fails with
+`Run has no valid reviewed verification chain` when verification is unfinished
+or failed, or when an approval is missing; `factory status` shows which.
+
+The receipt does not name the old run. `factory status --run NEW_RUN` shows it
+under `recovery`.
+
 ## Independent operator scenario
 
 Pass `--holdout-scenario PATH` before approving the `spec` stage, and pass the
