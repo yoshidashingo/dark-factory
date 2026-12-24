@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import clarification, retry_policy, self_host as _self_host, sources
+from . import clarification, interventions, retry_policy, self_host as _self_host, sources
 from .agents import STOP_REQUESTED
 
 
@@ -2208,6 +2208,7 @@ class Store:
                         f"CREATE TABLE {_REQUIREMENT_EVIDENCE_TABLE} ("
                         "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
                     )
+                    interventions.create_table(db, from_run_start=True)
                     db.execute(
                         "INSERT INTO state (id, payload) VALUES (1, ?)",
                         (_json_text(state, sort_keys=False),),
@@ -2671,6 +2672,9 @@ class Store:
                     self._verify_passed_stage(state, prior_stage)
                 self._verify_passed_stage(state, stage, enforce_approval=False)
                 record = state["stages"][stage]
+                newly_approved = ["change_risk"] if risk_status in {"pending", "stale"} else []
+                if self.operator_approval_status(state, stage) in {"pending", "stale"}:
+                    newly_approved.append("operator")
                 if risk_status in {"pending", "stale"}:
                     plan_digest = _rollback_plan_digest(rollback_plan)
                     assessment = self.change_risk_assessment(state)
@@ -2705,11 +2709,21 @@ class Store:
                     state.setdefault("operator_approvals", {})[stage] = approval
                 self._write_state(db, state)
                 db.commit()
-                return state
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
+        if newly_approved:
+            interventions.note(
+                self, state, "stage_approval",
+                {
+                    "artifact_sha256": record["artifact_sha256"],
+                    "review_sha256": record["review_sha256"],
+                    "gates": newly_approved,
+                },
+                stage,
+            )
+        return state
 
     @staticmethod
     def operator_approval_status(state: dict[str, Any], stage: str) -> str:
@@ -3004,16 +3018,19 @@ class Store:
                 self._validate_state(state, run_id)
                 self._write_state(db, state)
                 db.commit()
-                return {
-                    "run_id": run_id,
-                    "status": "answered",
-                    "question_id": updated["question"]["id"],
-                    "round": updated["round"],
-                }
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
+        interventions.note(
+            self, state, "clarification_answer", {"question_id": updated["question"]["id"]}, "requirements"
+        )
+        return {
+            "run_id": run_id,
+            "status": "answered",
+            "question_id": updated["question"]["id"],
+            "round": updated["round"],
+        }
 
     @staticmethod
     def _clarification_binding_matches_state(

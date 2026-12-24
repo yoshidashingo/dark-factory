@@ -21,7 +21,19 @@ from .agents import (
     create_agents,
     require_same_agent_runtime,
 )
-from . import clarification, codekb, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from . import (
+    clarification,
+    codekb,
+    delivery,
+    domain_knowledge,
+    improvements,
+    interventions,
+    issue_intake,
+    issue_refine,
+    knowledge,
+    retrospective,
+    sources,
+)
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
@@ -43,6 +55,7 @@ from .state import (
 )
 
 
+_RUN_REVIEW_COMMANDS = frozenset({"interventions", "retrospective", "improvement"})
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _CLARIFICATION_ID_RE = re.compile(r"q-[0-9a-f]{24}\Z")
 _MAX_CLARIFICATION_INPUT_BYTES = 8_002
@@ -810,6 +823,10 @@ def build_parser() -> argparse.ArgumentParser:
     codekb_actions = codekb_parser.add_subparsers(dest="codekb_action", required=True)
     _add_repo(codekb_actions.add_parser("status", help="tell whether the saved documents describe HEAD"))
     _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
+
+    interventions.add_parser(commands, _add_repo, _add_run)
+    retrospective.add_parser(commands, _add_repo, _add_run)
+    improvements.add_parser(commands, _add_repo, _add_holdout_scenario)
 
     graph = commands.add_parser("graph", help="query or export a run's pinned source graph")
     graph_commands = graph.add_subparsers(dest="graph_command", required=True)
@@ -3748,6 +3765,16 @@ def _dispatch(
             else:
                 _emit(codekb.status(Repository(args.repo)))
             return 0
+        if args.command in _RUN_REVIEW_COMMANDS:
+            repo = Repository(args.repo)
+            store = Store(repo.state_dir)
+            if args.command == "interventions":
+                _emit(interventions.run(args, store, confirm_human))
+            elif args.command == "retrospective":
+                _emit(retrospective.run(args, store))
+            else:
+                _emit(improvements.run(args, repo, store, confirm_human, _domain_payload))
+            return 0
         if args.command == "assets" and args.assets_command == "show":
             _emit(_show_committed_asset(args))
             return 0
@@ -3937,6 +3964,10 @@ def _dispatch(
                 args.decision_id,
                 args.actor,
                 args.basis,
+            )
+            interventions.note(
+                Store(repo.state_dir), state, "issue_hold_release",
+                {"decision_id": args.decision_id, "release_id": release["release_id"]},
             )
             _emit({"release": release})
             return 0
@@ -4329,6 +4360,15 @@ def _dispatch(
                 "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
                 "where": getattr(exc, "where", ""),
                 "message": "Nothing was saved. Check the candidate against the CodeKB guide.",
+                "error_type": type(exc).__name__,
+            }, sys.stderr)
+            return 1
+        if args.command in _RUN_REVIEW_COMMANDS:
+            _emit({
+                "error": f"{args.command}_failed",
+                "reason_code": "human_confirmation_required" if isinstance(exc, HumanConfirmationError)
+                else getattr(exc, "reason_code", "input_or_saved_record_invalid"),
+                "message": "Nothing was saved. The run, its gates and its results are unchanged.",
                 "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
