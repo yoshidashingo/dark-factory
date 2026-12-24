@@ -87,12 +87,16 @@ def _observation(run_id: str, stage: str, entry: dict[str, Any]) -> dict[str, An
             result[key] = entry[key]
     if entry["status"] == "interrupted":
         result["interruption_reason"] = entry["cause_code"]
+    if "reason_code" in result:
+        result["reason_code_source"] = {"none": "none", "deterministic_only": "deterministic_checks"}.get(
+            entry.get("stop_source"), "reviewer_statement")
     # Only IDs that the host itself issued. Others are reviewer text.
     if entry.get("feedback_status") == "identified":
         result["feedback_ids"] = entry["feedback_ids"]
     findings = _findings(stage, entry)
     if findings:
-        result["findings"] = findings
+        # What the reviewer claims about the candidate. Factory did not confirm it.
+        result["reviewer_statements"] = findings
     return result
 
 
@@ -105,6 +109,59 @@ def _findings(stage: str, entry: dict[str, Any]) -> list[dict[str, str]]:
     keys = ("requirement_id", "criterion_id", "evidence_id", "gap_kind")
     return [{key: item[key] for key in keys if isinstance(item.get(key), str)}
             for item in (context["findings"] if isinstance(context, dict) else [])]
+
+
+_Attempt = tuple[str, dict[str, Any]]
+
+
+def _started_normally(item: _Attempt) -> bool:
+    """Tell whether all earlier stages had passed. An attempt that was refused before that saves no prerequisites."""
+    prerequisites = item[1].get("prerequisites")
+    return isinstance(prerequisites, dict) and set(STAGES[:STAGES.index(item[0])]) <= set(prerequisites)
+
+
+def _certainly_before(left: _Attempt, right: _Attempt) -> bool:
+    """Order two attempts by what the run enforces, not by the clock, which can be set back.
+
+    A passed stage never runs again, so all its attempts precede a later stage that started normally.
+    """
+    if left[0] == right[0]:
+        return left[1]["attempt"] < right[1]["attempt"]
+    return STAGES.index(left[0]) < STAGES.index(right[0]) and _started_normally(right)
+
+
+def _clock_contradicts(entries: list[_Attempt]) -> bool:
+    latest = 0
+    for item in entries:
+        if _started_normally(item) and "started_at_ms" in item[1]:
+            if item[1]["started_at_ms"] < latest:
+                return True
+            latest = item[1].get("finished_at_ms", item[1]["started_at_ms"])
+    return False
+
+
+def _first_divergence(entries: list[_Attempt]) -> tuple[_Attempt | None, list[dict[str, Any]], str]:
+    """Return the first attempt that is known to have diverged, what may precede it, and how sure that is."""
+    diverged = [item for item in entries if item[1]["status"] != "passed" and _reason_is_saved(item[1])]
+    earliest = [item for item in diverged if not any(_certainly_before(other, item) for other in diverged)]
+    # Prefer an attempt whose place in the run is known.
+    first = min(earliest, key=lambda item: not _started_normally(item), default=None)
+    unknown = []
+    for item in entries:
+        stage, entry = item
+        if item is first or first is not None and _certainly_before(first, item):
+            continue
+        if not _reason_is_saved(entry):
+            missing = "review_record" if entry["status"] in {"passed", "blocked"} else "failure_reason"
+        elif entry["status"] != "passed":
+            missing = "attempt_order"
+        else:
+            continue
+        unknown.append({"stage": stage, "attempt": entry["attempt"], "status": entry["status"], "missing": missing})
+    if first is not None:
+        certain = not unknown and not _clock_contradicts(entries)
+        return first, unknown, "confirmed" if certain else "first_that_can_be_confirmed"
+    return None, unknown, "undetermined" if unknown else "none"
 
 
 def _end_point(state: dict[str, Any], people: dict[str, Any] | None) -> dict[str, Any]:
@@ -252,22 +309,9 @@ def build(store: Any, run_id: str) -> dict[str, Any]:
                     "reference": attempt_reference(run_id, stage, entry),
                 })
 
-    unknown = []
-    first = None
-    for stage, entry in entries:
-        if not _reason_is_saved(entry):
-            unknown.append({"stage": stage, "attempt": entry["attempt"], "status": entry["status"],
-                            "missing": "review_record" if entry["status"] in {"passed", "blocked"}
-                            else "failure_reason"})
-        elif entry["status"] != "passed":
-            first = (stage, entry)
-            break
-    divergences = [item for item in entries if item[1]["status"] != "passed"]
-    if first is not None:
-        first_status = "confirmed" if not unknown else "first_that_can_be_confirmed"
-    else:
-        first_status = "undetermined" if divergences or unknown else "none"
-    divergence: dict[str, Any] = {"status": first_status, "unknown_before": unknown}
+    first, unknown, first_status = _first_divergence(entries)
+    divergence: dict[str, Any] = {"status": first_status, "unknown_before": unknown,
+                                  "clock_contradicts_order": _clock_contradicts(entries)}
     if first is not None:
         stage, entry = first
         prerequisites = entry.get("prerequisites")

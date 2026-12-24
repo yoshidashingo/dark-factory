@@ -3265,6 +3265,8 @@ class Store:
                         db.rollback()
                     raise
 
+            if retry_reason is not None:
+                interventions.note_retry(self, state, stage, retry_reason)
             self._emit_event(event_sink, run_id, stage, attempt, "started")
             with _LeaseHeartbeat(self, run_id, stage, token):
                 artifact: dict[str, Any] | None = None

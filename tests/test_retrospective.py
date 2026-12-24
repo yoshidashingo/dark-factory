@@ -6,6 +6,7 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
+import test_clarification
 import test_workflow
 from factory import interventions, preview, retrospective
 from factory.state import BlockedArtifactReplayError, StateError, Store, _digest
@@ -97,9 +98,10 @@ class RetrospectiveTests(unittest.TestCase):
         first = value["facts"]["first_divergence"]
         self.assertEqual(first["status"], "confirmed")
         observed = first["observed"]
+        self.assertEqual(observed["reason_code_source"], "reviewer_statement")
         self.assertEqual((observed["stage"], observed["attempt"], observed["status"], observed["reason_code"]),
                          ("requirements", 1, "blocked", "requirement_mismatch"))
-        self.assertEqual([(item["requirement_id"], item["gap_kind"]) for item in observed["findings"]],
+        self.assertEqual([(item["requirement_id"], item["gap_kind"]) for item in observed["reviewer_statements"]],
                          [("REQ-001", "missing_behavior")])
         self.assertEqual(observed["reference"]["review_sha256"], blocked["review_sha256"])
         self.assertEqual(observed["reference"]["attempt_sha256"], interventions.digest(blocked))
@@ -164,6 +166,56 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertNotIn("observed", value["facts"]["first_divergence"])
         self.assertEqual([(item["code"], item["confirmed"]) for item in value["cause_hypotheses"]],
                          [("not_known", False)])
+
+    def test_attempt_refused_before_its_prerequisites_has_no_known_order(self):
+        factory, run_id = self.ready(CorrectedRequirementAgents())
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "preview")  # Fails at once, and saves no time.
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements")
+
+        def name_reason(state):
+            state["stages"]["preview"]["history"][0]["failure_class"] = "model_timeout"
+
+        for missing in ("failure_reason", "attempt_order"):
+            first = self.build(run_id)["facts"]["first_divergence"]
+            self.assertEqual((first["status"], first["observed"]["stage"]),
+                             ("first_that_can_be_confirmed", "requirements"))
+            self.assertEqual(first["unknown_before"], [
+                {"stage": "preview", "attempt": 1, "status": "failed", "missing": missing}])
+            self.rewrite(run_id, name_reason)
+
+    def test_clock_set_back_does_not_hide_the_first_divergence(self):
+        class BlockedSpecAgents(CorrectedRequirementAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "spec" and role == "reviewer":
+                    response.update(verdict="BLOCK", reason_code="requirement_mismatch", feedback_ids=["AC-001"])
+                return response, metadata
+
+        clock = time.time
+        for back, status in ((0, "confirmed"), (3600, "first_that_can_be_confirmed")):
+            with self.subTest(back):
+                factory, run_id = self.ready(BlockedSpecAgents())
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "requirements")
+                factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+                with patch("time.time", lambda: clock() - back):
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, "spec")
+                    facts = self.build(run_id)["facts"]
+                first = facts["first_divergence"]
+                self.assertEqual((first["status"], first["observed"]["stage"], first["clock_contradicts_order"]),
+                                 (status, "requirements", bool(back)))
+                self.assertEqual(facts["final_stop"]["stage"], "spec")
+                self.assertEqual(facts["relation_between_first_divergence_and_final_stop"], "not_established")
+
+    def test_run_that_waits_for_an_answer_has_not_ended(self):
+        base = fixture(self, test_clarification.ClarificationCLITests)
+        run_id = base.start()[1]["run_id"]
+        with self.assertRaises(retrospective.RetrospectiveError) as caught:
+            retrospective.build(Store(base.repo.state_dir), run_id)
+        self.assertEqual(caught.exception.reason_code, "run_waits_for_clarification")
 
     def test_unresolved_and_foreign_references_are_not_facts(self):
         _factory, run_id = self.stopped_in_preview()

@@ -9,13 +9,14 @@ and Factory records it as applied only after it has checked that result.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import domain_knowledge, interventions, issue_intake, retrospective, sources
-from .state import STAGES, StateError
+from .state import STAGES, StateError, requirement_repair_context
 
 
 SCHEMA_VERSION = 1
@@ -31,6 +32,7 @@ _SCHEMA = (
 _MAX_PATHS = 10
 _TEXT_FIELDS = ("change", "reproduction", "expected_result")
 _COPY_CHARS = 40
+_TOKEN = re.compile(r"[!-~]*\Z")
 
 
 class ImprovementError(ValueError):
@@ -54,12 +56,42 @@ def _text(value: Any) -> str:
         raise ImprovementError("text_invalid_or_sensitive") from exc
 
 
-def _copies_private_text(state: dict[str, Any], texts: list[str]) -> bool:
-    """Refuse a passage copied from the issue, a review or an answer of the source run."""
-    clarification = state.get("clarification") or {}
-    private = [(state.get("issue") or {}).get("body"), *(item for row in state["evidence"] for item in row["items"]),
-               *(item.get("answer") for item in clarification.get("answers", []))]
-    saved = [" ".join(item.split()) for item in private if isinstance(item, str)]
+def _prose(value: Any) -> Iterator[str]:
+    """Yield every saved text except single tokens such as IDs, digests and paths."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from _prose(item)
+    elif isinstance(value, str) and not _TOKEN.fullmatch(value):
+        yield " ".join(value.split())
+
+
+def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[str]:
+    """Collect the private text that this run still stores, only to compare with it.
+
+    The run keeps digests of the reviewers' prose, so that text cannot be checked.
+    """
+    issue, requirements = state.get("issue") or {}, state["stages"]["requirements"]
+    saved = [issue.get("title"), issue.get("body"), state.get("clarification"),
+             requirements.get("artifact"), state["stages"]["spec"].get("artifact")]
+    try:
+        with closing(store._connect(state["run_id"], read_only=True)) as db:
+            for entry in requirements["history"]:
+                if (requirement_repair_context(entry) or {}).get("available"):
+                    saved.append(store._read_requirement_evidence_record(db, entry["attempt"])["requirements"])
+    except (StateError, sqlite3.Error, OSError, TypeError, KeyError) as exc:
+        if not partial:
+            raise ImprovementError("private_text_cannot_be_checked") from exc
+    return list(_prose(saved))
+
+
+def _copies_private_text(store: Any, state: dict[str, Any], texts: list[str], *, partial: bool = False) -> bool:
+    """Tell whether a text repeats a passage of the private text that the source run stores.
+
+    ``partial`` compares with what can still be read when a stored text is gone.
+    """
+    saved = _private_texts(store, state, partial=partial)
     for text in (" ".join(item.split()) for item in texts):
         for start in range(max(0, len(text) - _COPY_CHARS + 1)):
             if any(text[start:start + _COPY_CHARS] in item for item in saved):
@@ -132,6 +164,33 @@ def _committed_knowledge(repo: sources.Repository) -> dict[str, Any]:
         raise ImprovementError("knowledge_unreadable") from exc
 
 
+def _other_approvals(repo: sources.Repository, knowledge_id: str) -> list[str]:
+    """List approvals of this entry that local Git already holds outside the current history.
+
+    This covers all refs, reflogs and indexes of this repository. It cannot see another clone.
+    """
+    current = {event["approval_digest"] for event in _committed_knowledge(repo)["history"]}
+    try:
+        listed = sources.git_run(repo.root, "rev-list", "--objects", "--full-history", "--all", "--reflog",
+                                 "--indexed-objects", "HEAD", "--", domain_knowledge.PATH).stdout
+    except sources.SourceError as exc:
+        raise ImprovementError("knowledge_history_unreadable") from exc
+    found = set()
+    for row in listed.decode("utf-8", "surrogateescape").splitlines():
+        blob, _, path = row.partition(" ")
+        if path != domain_knowledge.PATH:
+            continue
+        try:
+            for event in json.loads(sources.git_run(repo.root, "cat-file", "blob", blob).stdout)["history"]:
+                if any(entry["id"] == knowledge_id for entry in event["entries"]):
+                    found.add(event["approval_digest"])
+        except sources.SourceError as exc:
+            raise ImprovementError("knowledge_history_unreadable") from exc
+        except (ValueError, TypeError, KeyError, RecursionError):
+            continue  # Factory refuses such a version, so it can never be the applied one.
+    return sorted(found - current)
+
+
 def _node(graph: dict[str, Any], identifier: Any) -> dict[str, Any]:
     node = next((item for item in graph["nodes"] if item["id"] == identifier), None)
     if node is None or node["status"] != "active":
@@ -165,7 +224,7 @@ def propose(repo: sources.Repository, store: Any, payload: Any) -> dict[str, Any
         raise ImprovementError("candidate_kind_invalid")
     texts = {field: _text(payload[field]) for field in _TEXT_FIELDS}
     source, state = _source(store, payload["source"])
-    if _copies_private_text(state, list(texts.values())):
+    if _copies_private_text(store, state, list(texts.values())):
         raise ImprovementError("text_copies_private_evidence")
     candidate = {"schema_version": SCHEMA_VERSION, "repository_sha256": _repository(repo), "kind": payload["kind"],
                  "source": source, "target": _target(repo, payload["kind"], payload["target"]), **texts}
@@ -236,27 +295,31 @@ def _target_problems(repo: sources.Repository, candidate: dict[str, Any]) -> lis
         return [exc.reason_code]
 
 
-def _state_of(events: list[dict[str, Any]], problems: list[str]) -> str:
+def _state_of(events: list[dict[str, Any]], evidence: list[str], target: list[str]) -> str:
     if not events:
         return "proposed"
     if events[-1]["type"] == "applied":
         return "applied"
     decision = events[-1]["decision"]
     if decision == "adopt":
-        return "adopted_but_out_of_date" if problems else "adopted"
+        # The adopted change itself also changes the target, so this is not yet out of date.
+        return "adopted_but_out_of_date" if evidence else "adopted_target_changed" if target else "adopted"
     return {"hold": "held", "reject": "rejected"}[decision]
 
 
 def _view(repo: sources.Repository, store: Any, identifier: Any) -> dict[str, Any]:
     with _database(store) as db:
         candidate, registration, events = _load(db, identifier)
-    problems = _evidence_problems(repo, store, candidate)
+    evidence, target = _evidence_problems(repo, store, candidate), []
     if not (events and events[-1]["type"] == "applied"):
-        problems += _target_problems(repo, candidate)
-    state = _state_of(events, problems)
-    return {"candidate_id": identifier, "state": state, "problems": problems,
-            "next_step": "Check the proposal against the current version and register it again."
-            if problems and state != "applied" else None,
+        target = _target_problems(repo, candidate)
+    state = _state_of(events, evidence, target)
+    again = "Check the proposal against the current version and register it again."
+    if state == "adopted_target_changed":
+        again = ("If the reviewed change of this candidate is in HEAD, link it with `factory improvement applied`. "
+                 "Otherwise: " + again)
+    return {"candidate_id": identifier, "state": state, "problems": evidence + target,
+            "next_step": again if evidence + target and state != "applied" else None,
             **registration, "candidate": candidate, "history": events}
 
 
@@ -286,7 +349,8 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
         _reference, source_state = _source(store, candidate["source"], stored=True)
     except ImprovementError:
         source_state = None  # A candidate whose evidence is gone can still be held or rejected.
-    if source_state is not None and _copies_private_text(source_state, [reason]):
+    if source_state is not None and _copies_private_text(
+            store, source_state, [reason], partial=decision != "adopt"):
         raise ImprovementError("text_copies_private_evidence")
     details = domain_knowledge._visible
     confirm(f"{decision} improvement candidate {identifier}", "\n".join(
@@ -299,6 +363,8 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
             raise ImprovementError("candidate_changed_during_confirmation")
         event = {"type": "decision", "candidate_id": identifier, "sequence": len(seen) + 1, "decision": decision,
                  "reason": reason, "revision": repo.revision, "decided_at_ms": int(time.time() * 1_000)}
+        if candidate["kind"] == "knowledge_correction" and decision == "adopt":
+            event["other_known_approvals"] = _other_approvals(repo, candidate["target"]["knowledge_id"])
         _append(db, event)
     return _view(repo, store, identifier)
 
@@ -328,7 +394,7 @@ def _applied_test(repo: sources.Repository, store: Any, candidate: dict[str, Any
         raise ImprovementError("change_is_not_in_head")
     if any(at_head[path] not in {expected[path], changed[path]} for path in target["paths"]):
         raise ImprovementError("target_version_changed")
-    return {"route": "factory_run", "run_id": run_id, "commit": commit, "head_revision": repo.revision,
+    return {"route": "factory_run", "run_id": run_id, "base_revision": state["revision"], "commit": commit, "head_revision": repo.revision,
             "receipt_sha256": receipt["receipt_sha256"],
             "changed_paths": {path: changed[path] for path in target["change_paths"]},
             "implement_review_sha256": receipt["provenance"]["implement_review_sha256"],
@@ -336,16 +402,20 @@ def _applied_test(repo: sources.Repository, store: Any, candidate: dict[str, Any
             "passed_checks": [item["id"] for item in receipt["verification"]["checks"] if item["passed"] is True]}
 
 
-def _applied_knowledge(repo: sources.Repository, candidate: dict[str, Any], approval: str) -> dict[str, Any]:
+def _applied_knowledge(repo: sources.Repository, candidate: dict[str, Any], decision: dict[str, Any],
+                       approval: str) -> dict[str, Any]:
     """Check that the committed version of this entry directly follows the adopted one.
 
-    Adoption required the target to be the latest version, so its successor is newer than the decision.
+    An approval has no time. It is refused when local Git already held it at adoption;
+    an approval that was made earlier in another clone cannot be recognized.
     """
     graph, target = _committed_knowledge(repo), candidate["target"]
     versions = [(event, entry) for event in graph["history"]
                 for entry in event["entries"] if entry["id"] == target["knowledge_id"]]
     if len(versions) < 2 or versions[-1][0]["approval_digest"] != approval:
         raise ImprovementError("approval_is_not_the_current_knowledge_version")
+    if approval in decision["other_known_approvals"]:
+        raise ImprovementError("change_began_before_adoption")
     entry = versions[-1][1]
     if interventions.digest(versions[-2][1]) != target["knowledge_sha256"]:
         raise ImprovementError("target_version_changed")
@@ -353,31 +423,53 @@ def _applied_knowledge(repo: sources.Repository, candidate: dict[str, Any], appr
     if target["source_paths"].get(evidence.get("path"), "") != evidence.get("blob"):
         raise ImprovementError("change_does_not_use_the_proposed_source")
     return {"route": "domain_knowledge_approval", "approval_digest": approval, "head_revision": repo.revision,
+            "approval_order": "not_in_this_repository_at_adoption",
             "knowledge_id": entry["id"], "knowledge_sha256": interventions.digest(entry),
             "source": {"path": evidence["path"], "blob": evidence["blob"], "revision": evidence["revision"]}}
 
 
-def apply_result(repo: sources.Repository, store: Any, identifier: str, *, run_id: str | None = None,
-                 knowledge_approval: str | None = None, scenario_sha256: str | None = None) -> dict[str, Any]:
-    """Link an adopted candidate to the reviewed change. This makes no change itself."""
-    with _database(store, create=True) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+def apply_result(repo: sources.Repository, store: Any, identifier: str, confirm: Callable[[str, str], None], *,
+                 run_id: str | None = None, knowledge_approval: str | None = None,
+                 scenario_sha256: str | None = None) -> dict[str, Any]:
+    """Link an adopted candidate to the reviewed change. This makes no change itself.
+
+    Factory checks where the change came from. Only a person can say that it does what was proposed.
+    """
+    def check(db: sqlite3.Connection) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        current = sources.Repository(repo.root)
         candidate, _registration, events = _load(db, identifier)
         if events and events[-1]["type"] == "applied":
             raise ImprovementError("already_applied")
         if not events or events[-1]["decision"] != "adopt":
             raise ImprovementError("candidate_is_not_adopted")
-        problems = _evidence_problems(repo, store, candidate)
+        problems = _evidence_problems(current, store, candidate)
         if problems:
             raise ImprovementError(problems[0])
         if candidate["kind"] == "test_addition" and run_id is not None and knowledge_approval is None:
-            result = _applied_test(repo, store, candidate, events[-1], run_id, scenario_sha256)
+            result = _applied_test(current, store, candidate, events[-1], run_id, scenario_sha256)
         elif candidate["kind"] == "knowledge_correction" and knowledge_approval is not None and run_id is None:
-            result = _applied_knowledge(repo, candidate, knowledge_approval)
+            result = _applied_knowledge(current, candidate, events[-1], knowledge_approval)
         else:
             raise ImprovementError("wrong_kind_of_result")
-        _append(db, {"type": "applied", "candidate_id": identifier, "sequence": len(events) + 1, "result": result,
-                     "decision_sha256": interventions.digest(events[-1]), "recorded_at_ms": int(time.time() * 1_000)})
+        return candidate, events, result
+
+    with _database(store) as db:
+        seen = check(db)
+    candidate, _events, result = seen
+    details = domain_knowledge._visible
+    confirm(f"link improvement candidate {identifier} to its change", "\n".join(
+        [f"{key}: {details(candidate[key])}" for key in ("kind", "source", "target", *_TEXT_FIELDS)]
+        + [f"result: {details(result)}",
+           "Factory did not compare the change with the proposal. Confirm only if you read the change "
+           "and it implements this candidate."]))
+    with _database(store, create=True) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if check(db) != seen:
+            raise ImprovementError("candidate_changed_during_confirmation")
+        _append(db, {"type": "applied", "candidate_id": identifier, "sequence": len(seen[1]) + 1, "result": result,
+                     "match_with_proposal": "confirmed_by_person",
+                     "decision_sha256": interventions.digest(seen[1][-1]),
+                     "recorded_at_ms": int(time.time() * 1_000)})
     return _view(repo, store, identifier)
 
 
@@ -389,7 +481,7 @@ def add_parser(commands: Any, add_repo: Callable[[Any], None], add_holdout: Call
     parsers = {name: actions.add_parser(name, help=text) for name, text in (
         ("show", "show one candidate, its evidence and its history"),
         ("decide", "save a person's decision; it changes nothing else"),
-        ("applied", "link an adopted candidate to its reviewed change"),
+        ("applied", "link an adopted candidate to its reviewed change, after a person confirms it"),
     )}
     for action in parsers.values():
         add_repo(action)
@@ -423,5 +515,5 @@ def run(args: Any, repo: sources.Repository, store: Any, confirm: Callable[[str,
         from . import delivery
 
         scenario = delivery.load_holdout_scenario(args.holdout_scenario, repo.root)["sha256"]
-    return apply_result(repo, store, args.candidate, run_id=args.run, knowledge_approval=args.knowledge_approval,
-                        scenario_sha256=scenario)
+    return apply_result(repo, store, args.candidate, confirm, run_id=args.run,
+                        knowledge_approval=args.knowledge_approval, scenario_sha256=scenario)

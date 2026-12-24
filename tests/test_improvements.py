@@ -15,7 +15,7 @@ import test_workflow
 from factory import domain_knowledge, evidence_learning, improvements, retrospective
 from factory.sources import Repository
 from factory.state import StateError
-from test_interventions import dispatch, fixture, refuse
+from test_interventions import CorrectedRequirementAgents, dispatch, fixture, refuse
 
 
 class ImprovementTests(unittest.TestCase):
@@ -72,8 +72,8 @@ class ImprovementTests(unittest.TestCase):
     def decide(self, identifier, decision, reason="Reviewed by the team.", confirm=lambda *_: None):
         return improvements.decide(self.repo, self.store, identifier, decision, reason, confirm)
 
-    def apply(self, identifier, **result):
-        return improvements.apply_result(self.repo, self.store, identifier, **result)
+    def apply(self, identifier, confirm=lambda *_: None, **result):
+        return improvements.apply_result(self.repo, self.store, identifier, confirm, **result)
 
     def view(self, identifier):
         return improvements._view(self.repo, self.store, identifier)
@@ -252,7 +252,7 @@ class ImprovementTests(unittest.TestCase):
         self.decide(identifier, "adopt")
         self.commit("README.md", "The covered behavior changed.\n")
         value = self.view(identifier)
-        self.assertEqual((value["state"], value["problems"]), ("adopted_but_out_of_date", ["target_version_changed"]))
+        self.assertEqual((value["state"], value["problems"]), ("adopted_target_changed", ["target_version_changed"]))
         self.assertIn("register it again", value["next_step"])
         self.assertEqual(self.refused(self.decide, identifier, "adopt"), "target_version_changed")
         _factory, run_id = self.run_until("report")
@@ -276,6 +276,9 @@ class ImprovementTests(unittest.TestCase):
         factory, run_id = self.run_until("report")
         self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "change_is_not_in_head")
         self.git("merge", "--no-edit", f"factory/{run_id}")
+        value = self.view(identifier)
+        self.assertEqual(value["state"], "adopted_target_changed")
+        self.assertIn("factory improvement applied", value["next_step"])
         self.store.require_operator_approval(run_id, "verify")
         self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "run_is_not_verified_and_approved")
         self.store.approve_stage(run_id, "verify")
@@ -285,7 +288,18 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(code, 1, stderr)
         self.assertEqual([item["type"] for item in self.view(identifier)["history"]], ["decision"] * 3)
 
-        code, value, stderr = self.cli("applied", "--candidate", identifier, "--run", run_id)
+        shown = []
+        code, _value, stderr = self.cli("applied", "--candidate", identifier, "--run", run_id, confirm=refuse)
+        self.assertEqual((code, json.loads(stderr)["reason_code"]), (1, "human_confirmation_required"))
+        self.assertEqual(self.refused(self.apply, identifier, lambda *_: self.commit("notes.md", "Moved on.\n"),
+                                      run_id=run_id),
+                         "candidate_changed_during_confirmation")
+        code, value, stderr = self.cli("applied", "--candidate", identifier, "--run", run_id,
+                                       confirm=lambda *args: shown.append(args[1]))
+        for part in (self.test_payload()["change"], run_id, self.git("rev-parse", f"factory/{run_id}"),
+                     "did not compare the change with the proposal"):
+            self.assertIn(part, shown[0])
+        self.assertEqual(value["history"][-1]["match_with_proposal"], "confirmed_by_person")
         self.assertEqual((code, value["state"], value["problems"]), (0, "applied", []), stderr)
         result, state = value["history"][-1]["result"], factory.store.load(run_id)
         self.assertEqual(result["commit"], self.git("rev-parse", f"factory/{run_id}"))
@@ -331,6 +345,7 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(value["state"], "applied")
         result = value["history"][-1]["result"]
         self.assertEqual((result["approval_digest"], result["head_revision"]), (digest, self.repo.revision))
+        self.assertEqual(result["approval_order"], "not_in_this_repository_at_adoption")
         self.assertEqual(result["source"]["blob"], self.git("rev-parse", "HEAD:rules.md"))
 
     def test_a_later_knowledge_version_is_not_the_adopted_correction(self):
@@ -384,6 +399,81 @@ class ImprovementTests(unittest.TestCase):
                          "text_copies_private_evidence")
         self.assertEqual(self.refused(self.propose, self.test_payload(
             target={"paths": ["../outside"], "change_paths": ["index.html"]})), "target_paths_invalid")
+
+    def test_copies_of_every_private_text_that_the_run_stores_are_refused(self):
+        agents = CorrectedRequirementAgents()
+        factory = self.base.factory = test_workflow.Factory(self.repo, agents, test_workflow.recipe())
+        run_id = factory.new_run()
+        self.base.run_before_issue(run_id)
+        factory.bind_issue(run_id, "example/project#7", self.base.fixture)
+        self.base.triage_bound_issue(factory, run_id)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements")
+        self.source = {"run_id": run_id, "stage": "requirements", "attempt": 1}
+        state = self.store.load(run_id)
+        blocked, passed = agents.candidate_texts
+        identifier = self.propose(self.test_payload())
+        self.assertEqual(self.refused(self.propose, self.test_payload(change=blocked)), "text_copies_private_evidence")
+        factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+        for text in (blocked, passed):
+            self.assertEqual(self.refused(self.propose, self.test_payload(change=text)), "text_copies_private_evidence")
+
+        text = "Synthetic Person confirmed this limit by phone on Monday."
+        empty = {name: {"history": []} for name in state["stages"]}
+        for name, change in (
+            ("title", {"issue": {"title": text}}), ("body", {"issue": {"body": text}}),
+            ("answer", {"clarification": {"answers": [{"answer": text}]}}),
+            ("question", {"clarification": {"question": {"why": text}}}),
+            ("requirements", {"stages": {**empty, "requirements": {"history": [], "artifact": {"summary": text}}}}),
+            ("spec", {"stages": {**empty, "spec": {"history": [], "artifact": {"summary": text}}}}),
+        ):
+            with self.subTest(name):
+                saved = {"run_id": run_id, "stages": empty, **change}
+                self.assertTrue(improvements._copies_private_text(self.store, saved, ["Note: " + text]))
+                self.assertFalse(improvements._copies_private_text(self.store, saved, ["Unrelated words " * 5]))
+        # An ID or a path is not prose, and a proposal may have to name it.
+        path = "tests/" + "a" * 60 + ".py"
+        named = {"run_id": run_id, "stages": {**empty, "spec": {"history": [], "artifact": {"path": path}}}}
+        self.assertFalse(improvements._copies_private_text(self.store, named, ["Change " + path]))
+        with closing(self.store._connect(run_id)) as db, db:
+            db.execute("DELETE FROM requirement_candidate_evidence")
+        self.assertEqual(self.refused(self.propose, self.test_payload(change="New words.")),
+                         "private_text_cannot_be_checked")
+        self.assertEqual(self.refused(self.decide, identifier, "adopt"), "private_text_cannot_be_checked")
+        for decision, result in (("hold", "held"), ("reject", "rejected")):
+            self.assertEqual(self.decide(identifier, decision)["state"], result)
+        # What is still stored is still compared.
+        self.assertEqual(self.refused(self.decide, identifier, "hold", passed), "text_copies_private_evidence")
+
+    def test_knowledge_approved_before_adoption_is_not_its_result(self):
+        self.commit("rules.md", "Open on weekdays.\nThe shop is open on weekdays.\n")
+        self.knowledge("Open on weekdays.", 1)
+        self.source = self.blocked_run()
+        node, main = domain_knowledge.current(self.repo)["nodes"][0], self.git("rev-parse", "--abbrev-ref", "HEAD")
+        self.git("checkout", "-b", "side")
+        early = self.knowledge("The shop is open on weekdays.", 2, withdraw=node["sources"])
+        self.git("checkout", main)
+        identifier = self.propose(self.test_payload(
+            kind="knowledge_correction", target={"knowledge_id": "hours", "source_paths": ["rules.md"]}))
+        event = self.decide(identifier, "adopt")["history"][-1]
+        self.assertEqual(event["other_known_approvals"], [early])
+        self.git("merge", "--ff-only", "side")
+        self.assertEqual(self.refused(self.apply, identifier, knowledge_approval=early), "change_began_before_adoption")
+        # The branch is gone, but the reflog still holds it.
+        self.git("reset", "--hard", "HEAD~1")
+        self.git("branch", "-D", "side")
+        self.assertEqual(improvements._other_approvals(self.repo, "hours"), [early])
+
+    def test_knowledge_staged_in_another_worktree_is_known_at_adoption(self):
+        self.commit("rules.md", "Open on weekdays.\nThe shop is open on weekdays.\n")
+        self.knowledge("Open on weekdays.", 1)
+        node = domain_knowledge.current(self.repo)["nodes"][0]
+        self.git("worktree", "add", "--detach", str(self.base.root / "other"))
+        root, self.base.repo_root = self.base.repo_root, self.base.root / "other"
+        with patch.object(self, "git", lambda *_: None):
+            staged = self.knowledge("The shop is open on weekdays.", 2, withdraw=node["sources"])
+        self.base.repo_root = root
+        self.assertEqual(improvements._other_approvals(self.repo, "hours"), [staged])
 
     def test_changed_records_are_refused(self):
         self.source = self.blocked_run()
