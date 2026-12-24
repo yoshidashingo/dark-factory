@@ -21,7 +21,7 @@ from .agents import (
     create_agents,
     require_same_agent_runtime,
 )
-from . import clarification, codekb, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from . import clarification, codekb, conditions, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
@@ -2871,6 +2871,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
         acceptance_mapping = _safe_acceptance_mapping(value.get("acceptance_mapping"))
         if acceptance_mapping is not None:
             summary["acceptance_mapping"] = acceptance_mapping
+    condition_evidence = conditions.public(value.get("condition_evidence"))
+    if condition_evidence is not None:
+        summary["condition_evidence"] = condition_evidence
     if "recovery" in value:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
