@@ -68,11 +68,22 @@ factory delivery verify --repo . --run NEW_RUN --receipt receipt.json
   back, the same receipt is valid again.
 
 Both commands only read. Repeating them, or failing, changes no stage, review,
-approval, or candidate ref. On a refusal, standard error holds one JSON object:
-`message` gives the reason, `run_id` names the run you asked about, and
-`next_action` says how to get a current receipt. Issuing a receipt fails with
-`Run has no valid reviewed verification chain` when verification is unfinished
-or failed, or when an approval is missing; `factory status` shows which.
+approval, or candidate ref. On a refusal, standard error holds one JSON object.
+`message` gives the reason and `run_id` names the run you asked about. Where the
+way out is known, `reason_code` and `next_action` give it:
+
+| `reason_code` | What to do |
+| --- | --- |
+| `run_not_ready` | Verification is unfinished or failed, or an approval is missing. `factory status` shows which. Complete it, then repeat the command. |
+| `receipt_of_another_run` | Check the receipt against the run that issued it, or issue one for the requested run. |
+| `receipt_not_current` | The file is damaged, edited, or older than the saved run. Issue the receipt again. |
+| `candidate_ref_changed` | The candidate branch was moved or deleted. Point it at the reviewed commit again, or start a new run for a different candidate. A new receipt or another `verify` does not help. |
+| `scenario_mismatch` | Use the unchanged scenario file that was approved, or start a new run for a different one. |
+| `new_run_required` | The saved run can no longer prove the change, for example because its snapshot is missing or older risk rules judged it. Start a new run. |
+
+To put a moved or deleted candidate branch back, take `branch.name` and
+`branch.commit` from `factory status` and run
+`git branch --force BRANCH_NAME COMMIT`.
 
 The receipt does not name the old run. `factory status --run NEW_RUN` shows it
 under `recovery`.

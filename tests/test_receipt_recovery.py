@@ -142,14 +142,18 @@ class ReceiptRecoveryTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         return json.loads(stdout)
 
-    def refused(self, run_id, *args):
-        """The command fails, prints no receipt, and names the run to check again."""
+    def refused(self, run_id, reason_code, *args):
+        """The command fails, prints no receipt, and gives the advice for this reason."""
         code, stdout, stderr = self.cli(*args)
         self.assertEqual((code, stdout), (1, ""))
         error = json.loads(stderr)
         self.assertEqual((error["error"], error["error_type"]), ("operation_failed", "DeliveryError"))
         self.assertEqual(error["run_id"], run_id)
-        self.assertIn("factory delivery receipt", error["next_action"])
+        self.assertEqual(error.get("reason_code"), reason_code)
+        if reason_code is None:
+            self.assertNotIn("next_action", error)
+        else:
+            self.assertEqual(error["next_action"], delivery.NEXT_ACTIONS[reason_code])
         return error["message"]
 
     def new_process(self, *args):
@@ -243,7 +247,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
             (recovery["classification"], recovery["reason_code"], recovery["check_id"]),
             ("candidate_revision_required", "candidate_regression", CHECK_ID),
         )
-        self.assertIn("no valid reviewed verification chain", self.refused(run_a, *self.receipt_command(run_a)))
+        self.assertIn("no valid reviewed verification chain", self.refused(run_a, "run_not_ready", *self.receipt_command(run_a)))
         saved_a = self.state(run_a)
         calls_before = len(self.agents.calls)
 
@@ -273,7 +277,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
             "--recipe", self.recipe, "--through", "preview", "--allow-model-data",
         )
         # Verification has not run: the receipt is refused, not taken from A.
-        self.assertIn("no valid reviewed verification chain", self.refused(run_b, *self.receipt_command(run_b)))
+        self.assertIn("no valid reviewed verification chain", self.refused(run_b, "run_not_ready", *self.receipt_command(run_b)))
         gate = self.ok("status", "--run", run_b)["status"]["stop_gate"]
         self.assertEqual((gate["stage"], gate["reason"]), ("verify", "stage_pending"))
         self.ok(*self.verify_command(run_b))
@@ -289,7 +293,9 @@ class ReceiptRecoveryTests(unittest.TestCase):
 
         # An approval that B needs is not taken from A either.
         self.ok("approval", "require", "--run", run_b, "--stage", "verify")
-        self.refused(run_b, *self.receipt_command(run_b))
+        self.refused(run_b, "run_not_ready", *self.receipt_command(run_b))
+        shown = self.ok("status", "--run", run_b)["status"]["stages"]["verify"]
+        self.assertEqual((shown["status"], shown["operator_approval"]), ("passed", {"status": "pending"}))
         self.ok("approval", "approve", "--run", run_b, "--stage", "verify")
         receipt = self.ok(*self.receipt_command(run_b))
         state_b = self.state(run_b)
@@ -322,7 +328,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
         run_b = self.recovered_run(self.failed_run(), through="preview")
         self.crash_in_verify(run_b, saved=False)
         self.assertEqual(self.state(run_b)["stages"]["verify"]["status"], "running")
-        self.assertIn("no valid reviewed verification chain", self.refused(run_b, *self.receipt_command(run_b)))
+        self.assertIn("no valid reviewed verification chain", self.refused(run_b, "run_not_ready", *self.receipt_command(run_b)))
         code, stdout, _stderr = self.new_process(*self.receipt_command(run_b))
         self.assertEqual((code, stdout), (1, ""))
 
@@ -366,7 +372,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
             with self.subTest(other="failed" if other == run_a else "passed"):
                 # Not the refusal of an unfinished run.
                 self.assertEqual(
-                    self.refused(other, *self.check_command(other, receipts[run_b])),
+                    self.refused(other, "receipt_of_another_run", *self.check_command(other, receipts[run_b])),
                     "Receipt run ID does not match the requested run.",
                 )
         self.assertEqual(self.everything(), before)
@@ -395,7 +401,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
                 # The file alone is well formed; only the saved run shows the mix.
                 delivery.verify_receipt(mixed)
                 self.assertEqual(
-                    self.refused(run_b, *self.check_command(run_b, mixed)),
+                    self.refused(run_b, "receipt_not_current", *self.check_command(run_b, mixed)),
                     "Receipt does not match the current local approved run.",
                 )
         self.assertTrue(self.ok(*self.check_command(run_b, receipt))["valid"])
@@ -426,28 +432,87 @@ class ReceiptRecoveryTests(unittest.TestCase):
         self.assertTrue(self.ok(*check)["valid"])
 
         ref = f"refs/heads/factory/{run_b}"
-        candidate = self.git("rev-parse", ref)
-        for other in ("main", f"factory/{run_a}"):
-            self.git("update-ref", ref, self.git("rev-parse", other))
-            moved = self.everything()
-            for command in (check, self.receipt_command(run_b)):
-                self.assertEqual(
-                    self.refused(run_b, *command), "Live candidate ref differs from the reviewed preview."
-                )
-            self.assertEqual(self.everything(), moved)
-            self.git("update-ref", ref, candidate)
+        for name in ("main", f"factory/{run_a}", None):
+            with self.subTest(moved_to=name):
+                if name is None:
+                    self.git("update-ref", "-d", ref)
+                    message = "Approved candidate ref is unavailable."
+                else:
+                    self.git("update-ref", ref, self.git("rev-parse", name))
+                    message = "Live candidate ref differs from the reviewed preview."
+                moved = self.everything()
+                # Issuing again or verifying again cannot help, so neither is advised.
+                self.ok(*self.verify_command(run_b))
+                for command in (check, self.receipt_command(run_b)):
+                    self.assertEqual(self.refused(run_b, "candidate_ref_changed", *command), message)
+                self.assertEqual(self.everything(), moved)
+                # The advice: status still names the branch and its reviewed commit.
+                branch = self.ok("status", "--run", run_b)["status"]["branch"]
+                self.git("branch", "--force", branch["name"], branch["commit"])
+                self.assertTrue(self.ok(*check)["valid"])
         self.assertTrue(self.ok(*check)["valid"])
 
         changed = json.loads(json.dumps(scenario))
         changed["files"][0]["content"] = "assert 1\n"
         self.write_json("scenario.json", changed)
         self.assertEqual(
-            self.refused(run_b, *check), "Operator scenario does not match the reviewed preview."
+            self.refused(run_b, "scenario_mismatch", *check), "Operator scenario does not match the reviewed preview."
         )
         self.write_json("scenario.json", scenario)
-        self.assertIn("must be supplied", self.refused(run_b, *check[:-2]))
+        self.assertIn("must be supplied", self.refused(run_b, "scenario_mismatch", *check[:-2]))
         self.assertTrue(self.ok(*check)["valid"])
         self.assertEqual(self.everything(), before)
+
+    def test_advice_is_given_only_where_it_solves_the_refusal(self):
+        code, stdout, stderr = self.start(CORRECTED_PAGE)
+        self.assertEqual(code, 0, stderr)
+        run = json.loads(stdout)["run_id"]
+        receipt = self.ok(*self.receipt_command(run))
+        damaged = json.loads(json.dumps(receipt)) | {"receipt_sha256": "0" * 64}
+        self.assertEqual(
+            self.refused(run, "receipt_not_current", *self.check_command(run, damaged)),
+            "Receipt digest does not match its contents.",
+        )
+        outdated = json.loads(json.dumps(receipt))
+        evidence = outdated["verification"]["change_risk"]
+        evidence["report"]["schema_version"] = 1
+        outdated.pop("receipt_sha256")
+        outdated["receipt_sha256"] = delivery.canonical_sha256(outdated)
+        self.assertIn(
+            "older change-risk rules", self.refused(run, "new_run_required", *self.check_command(run, outdated))
+        )
+        # A receipt issued before a required approval is replaced by a new one.
+        self.ok("approval", "require", "--run", run, "--stage", "verify")
+        self.ok("approval", "approve", "--run", run, "--stage", "verify")
+        self.refused(run, "receipt_not_current", *self.check_command(run, receipt))
+        self.assertTrue(self.ok(*self.check_command(run, self.ok(*self.receipt_command(run))))["valid"])
+
+        huge = self.root / "huge.json"
+        huge.write_text('{"schema_version": ' + "9" * 5_000 + "}", encoding="utf-8")
+        scenario = self.write_json("bad-scenario.json", {"schema_version": 1})
+        self.assertIn("must be valid UTF-8 JSON", self.refused(run, None, *self.check_command(run, str(huge))))
+        self.assertIn("unsupported shape", self.refused(
+            run, None, *self.receipt_command(run), "--holdout-scenario", scenario))
+        unknown = "f" * 32
+        self.refused(unknown, None, *self.receipt_command(unknown))
+        self.assertIn("has not started", self.refused(run, None, "delivery", "provider", "stop", "--run", run))
+
+    def test_plan_without_an_approval_names_the_approval_only(self):
+        code, stdout, stderr = self.start(CORRECTED_PAGE)
+        self.assertEqual(code, 0, stderr)
+        run = json.loads(stdout)["run_id"]
+        self.assertIn("requires explicit current operator approval", self.refused(
+            run, None, "delivery", "pr-plan", "--run", run, "--target-repository", "example/project",
+            "--target-ref", "main", "--target-sha", self.git("rev-parse", "main"),
+        ))
+
+    def test_missing_snapshot_asks_for_a_new_run(self):
+        code, stdout, stderr = self.start(CORRECTED_PAGE)
+        self.assertEqual(code, 0, stderr)
+        run = json.loads(stdout)["run_id"]
+        snapshot = Path(self.state(run)["stages"]["preview"]["artifact"]["snapshot_path"])
+        snapshot.rename(snapshot.with_name("moved-away"))
+        self.assertIn("could not be re-read", self.refused(run, "new_run_required", *self.receipt_command(run)))
 
     def test_version_1_receipt_stays_readable_but_cannot_prove_the_recovered_run(self):
         run_b = self.recovered_run(self.failed_run())
@@ -464,7 +529,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
         self.assertEqual(delivery.load_receipt(path), legacy)
         before = self.everything()
         self.assertEqual(
-            self.refused(run_b, *self.check_command(run_b, path)),
+            self.refused(run_b, "receipt_not_current", *self.check_command(run_b, path)),
             "Version 1 receipts are readable but cannot prove a current run.",
         )
         self.assertEqual(json.loads(Path(path).read_text(encoding="utf-8")), legacy)

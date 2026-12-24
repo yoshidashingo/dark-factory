@@ -131,6 +131,7 @@ def _python_environment(*, lean: str | None = None) -> dict[str, str]:
         )
     )
     environment.pop("FACTORY_TEST_DOCKER", None)
+    environment.pop("FACTORY_TEST_SOAK_SECONDS", None)
     if lean is None:
         environment.pop("FACTORY_LEAN", None)
     else:

@@ -52,8 +52,40 @@ _SCENARIO_INTERPRETERS = {
 }
 
 
+# Fixed advice for refusals that have one known way out. Other refusals carry no
+# reason code, because their message already says what is wrong.
+NEXT_ACTIONS = {
+    "run_not_ready": (
+        "Check this run with factory status. Finish its verify stage, or follow the next step shown there if it "
+        "failed, and record any pending or stale approval with factory approval approve. Then run this command again."
+    ),
+    "receipt_not_current": (
+        "Issue the receipt of this run again with factory delivery receipt and check the new file."
+    ),
+    "receipt_of_another_run": (
+        "Check this receipt with --run set to the run that issued it. To prove the requested run, use a receipt "
+        "that factory delivery receipt issues for that run."
+    ),
+    "candidate_ref_changed": (
+        "Point the branch of this run at the reviewed commit again; factory status shows both under branch. To "
+        "deliver a different candidate, start a new run. A new receipt or another verify cannot fix this."
+    ),
+    "scenario_mismatch": (
+        "Give --holdout-scenario the unchanged file that was approved for this run, or omit the option if the run "
+        "used none. To use a different scenario, start a new run."
+    ),
+    "new_run_required": (
+        "Start a new run for this change. A new receipt or another verify of this run cannot fix this."
+    ),
+}
+
+
 class DeliveryError(ValueError):
     """Raised when local delivery evidence or a handoff input is invalid."""
+
+    def __init__(self, message: str, *, reason_code: str | None = None):
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 def canonical_sha256(value: Any) -> str:
@@ -94,8 +126,11 @@ def _checked_json(path: Path, limit: int, label: str) -> Any:
         raise DeliveryError(f"{label} file exceeds the size limit")
     try:
         return json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_pairs_no_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise DeliveryError(f"{label} must be valid UTF-8 JSON") from exc
+    except DeliveryError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        # Python also refuses a number with too many digits as a plain ValueError.
+        raise DeliveryError(f"{label} must be valid UTF-8 JSON with numbers of ordinary size") from exc
 
 
 def _safe_component(name: str) -> bool:
@@ -337,13 +372,13 @@ def _live_candidate(repo: sources.Repository, run_id: str) -> tuple[str, str, st
         )
         commit = result.stdout.decode("ascii", "strict").strip()
         if not _OID_RE.fullmatch(commit):
-            raise DeliveryError("Approved candidate identity is invalid")
+            raise DeliveryError("Approved candidate identity is invalid", reason_code="candidate_ref_changed")
         tree_result = sources.git_run(repo.root, "rev-parse", "--verify", f"{commit}^{{tree}}")
         tree = tree_result.stdout.decode("ascii", "strict").strip()
     except (sources.SourceError, UnicodeDecodeError, OSError) as exc:
-        raise DeliveryError("Approved candidate ref is unavailable") from exc
+        raise DeliveryError("Approved candidate ref is unavailable", reason_code="candidate_ref_changed") from exc
     if not _OID_RE.fullmatch(commit) or not _OID_RE.fullmatch(tree):
-        raise DeliveryError("Approved candidate identity is invalid")
+        raise DeliveryError("Approved candidate identity is invalid", reason_code="candidate_ref_changed")
     return ref, commit, tree
 
 
@@ -553,6 +588,7 @@ def create_receipt(
     scenario_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a versioned integrity receipt from a currently approved run."""
+    state: dict[str, Any] = {}
     try:
         state = store.load(run_id)
         change_risk_approval = Store.require_current_change_risk_approval(state)
@@ -560,7 +596,13 @@ def create_receipt(
         pinned = store.get_artifact(run_id, "preview")
         verified = store.get_artifact(run_id, "verify")
     except StateError as exc:
-        raise DeliveryError("Run has no valid reviewed verification chain") from exc
+        implemented = state.get("stages", {}).get("implement", {}).get("artifact")
+        outdated = isinstance(implemented, dict) and risk.judged_by_older_rules(implemented.get("change_risk"))
+        raise DeliveryError(
+            "Run has no valid reviewed verification chain",
+            # An unknown or unreadable run has no state to finish.
+            reason_code="new_run_required" if outdated else "run_not_ready" if state else None,
+        ) from exc
     try:
         requirements = store.get_artifact(run_id, "requirements")
     except (StateError, KeyError):
@@ -570,14 +612,14 @@ def create_receipt(
     try:
         implementation = store.get_artifact(run_id, "implement")
     except (StateError, KeyError) as exc:
-        raise DeliveryError("Implementation is missing its current change-risk approval") from exc
+        raise DeliveryError("Implementation is missing its current change-risk approval", reason_code="run_not_ready") from exc
     if state.get("run_id") != run_id or state.get("revision") != pinned.get("revision"):
         raise DeliveryError("Run and preview source identity do not match")
     if any(state["stages"][stage]["status"] != "passed" for stage in ("spec", "preview", "verify")):
-        raise DeliveryError("Specification, preview, and verification must all pass")
+        raise DeliveryError("Specification, preview, and verification must all pass", reason_code="run_not_ready")
     approval = Store.operator_approval_status(state, "verify")
     if approval not in {"approved", "not_required"}:
-        raise DeliveryError("Verification has a missing or stale operator approval")
+        raise DeliveryError("Verification has a missing or stale operator approval", reason_code="run_not_ready")
     verify_checks = verified.get("checks")
     deterministic = verified.get("deterministic_checks")
     saved_checks = state.get("checks", {}).get("verify")
@@ -593,14 +635,14 @@ def create_receipt(
         or not isinstance(review, dict)
         or review.get("verdict") != "PASS"
     ):
-        raise DeliveryError("Verification evidence is incomplete or blocked")
+        raise DeliveryError("Verification evidence is incomplete or blocked", reason_code="run_not_ready")
     stored_scenario = pinned.get("operator_scenario_sha256")
     if stored_scenario is not None and not _SHA256_RE.fullmatch(str(stored_scenario)):
         raise DeliveryError("Pinned operator scenario identity is invalid")
     if scenario_sha256 is not None and scenario_sha256 != stored_scenario:
-        raise DeliveryError("Operator scenario does not match the reviewed preview")
+        raise DeliveryError("Operator scenario does not match the reviewed preview", reason_code="scenario_mismatch")
     if stored_scenario is not None and scenario_sha256 != stored_scenario:
-        raise DeliveryError("The approved operator scenario must be supplied for receipt verification")
+        raise DeliveryError("The approved operator scenario must be supplied for receipt verification", reason_code="scenario_mismatch")
     if verified.get("operator_scenario_sha256") != stored_scenario:
         raise DeliveryError("Verification did not use the reviewed operator scenario")
     preview_scenario_checks = pinned.get("operator_scenario_checks", [])
@@ -627,7 +669,7 @@ def create_receipt(
         raise DeliveryError("Operator scenario results are missing, failed, or inconsistent")
     ref, commit, tree = _live_candidate(repo, run_id)
     if commit != pinned.get("commit") or tree != pinned.get("tree"):
-        raise DeliveryError("Live candidate ref differs from the reviewed preview")
+        raise DeliveryError("Live candidate ref differs from the reviewed preview", reason_code="candidate_ref_changed")
     business_rule_data = _business_rule_receipt_data(
         repo,
         state,
@@ -697,9 +739,9 @@ def create_receipt(
         snapshot_path = Factory._verified_snapshot(verifier, pinned, run_id)
         manifest = _snapshot_manifest(snapshot_path)
     except (KeyError, OSError, ValueError, RuntimeError) as exc:
-        raise DeliveryError("Approved preview snapshot could not be re-read") from exc
+        raise DeliveryError("Approved preview snapshot could not be re-read", reason_code="new_run_required") from exc
     if canonical_sha256(manifest) != pinned.get("snapshot_digest") or manifest != pinned.get("snapshot_manifest"):
-        raise DeliveryError("Approved snapshot bytes differ from the reviewed digest")
+        raise DeliveryError("Approved snapshot bytes differ from the reviewed digest", reason_code="new_run_required")
     check_rows = []
     for kind, values in (("recipe", verify_checks), ("deterministic", deterministic)):
         for item in values:
@@ -782,7 +824,10 @@ def _verify_receipt_change_risk(
     band = report.get("band") if isinstance(report, dict) else None
     # Not evidence of tampering: the rules that judged this report are obsolete.
     if risk.judged_by_older_rules(report):
-        raise DeliveryError("Receipt was judged by older change-risk rules; reassess the change in a new run")
+        raise DeliveryError(
+            "Receipt was judged by older change-risk rules; reassess the change in a new run",
+            reason_code="new_run_required",
+        )
     approval = value.get("approval")
     rollback_digest = value.get("rollback_plan_sha256")
     if (
@@ -1003,7 +1048,14 @@ def verify_receipt(value: Any) -> dict[str, Any]:
 
 
 def load_receipt(path: Path | str) -> dict[str, Any]:
-    return verify_receipt(_checked_json(Path(path), MAX_RECEIPT_BYTES, "Receipt"))
+    value = _checked_json(Path(path), MAX_RECEIPT_BYTES, "Receipt")
+    try:
+        return verify_receipt(value)
+    except DeliveryError as exc:
+        # The file is damaged, edited, or not a receipt; the saved run can issue it again.
+        if exc.reason_code is None:
+            exc.reason_code = "receipt_not_current"
+        raise
 
 
 def verify_receipt_against_run(
@@ -1016,12 +1068,12 @@ def verify_receipt_against_run(
 ) -> dict[str, Any]:
     verified = verify_receipt(value)
     if verified.get("schema_version") != RECEIPT_VERSION:
-        raise DeliveryError("Version 1 receipts are readable but cannot prove a current run")
+        raise DeliveryError("Version 1 receipts are readable but cannot prove a current run", reason_code="receipt_not_current")
     if expected_run_id is not None:
         if not isinstance(expected_run_id, str) or not _RUN_ID_RE.fullmatch(expected_run_id):
             raise DeliveryError("Expected run ID is invalid")
         if verified["identity"]["run_id"] != expected_run_id:
-            raise DeliveryError("Receipt run ID does not match the requested run")
+            raise DeliveryError("Receipt run ID does not match the requested run", reason_code="receipt_of_another_run")
     expected = create_receipt(
         repo,
         store,
@@ -1029,7 +1081,7 @@ def verify_receipt_against_run(
         scenario_sha256=scenario_sha256,
     )
     if verified != expected:
-        raise DeliveryError("Receipt does not match the current local approved run")
+        raise DeliveryError("Receipt does not match the current local approved run", reason_code="receipt_not_current")
     return verified
 
 
@@ -1069,7 +1121,7 @@ def create_draft_pr_plan(
     """Save an idempotent local Draft PR plan without contacting a remote."""
     current = create_receipt(repo, store, run_id, scenario_sha256=scenario_sha256)
     if receipt is not None and verify_receipt(receipt) != current:
-        raise DeliveryError("Supplied receipt is stale or belongs to another run")
+        raise DeliveryError("Supplied receipt is stale or belongs to another run", reason_code="receipt_not_current")
     identity = current["identity"]
     current_state = store.load(run_id)
     if Store.operator_approval_status(current_state, "verify") != "approved":
