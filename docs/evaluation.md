@@ -79,11 +79,13 @@ Factoryの実行で使うモデルは固定されており、この手順では�
 {"schema_version": 1, "corpus_sha256": "514c3757d98eae7d8948e9af02dd5088b7583ca63cfef842153b74ff8f018c97", "trials": 3,
  "criteria": {"max_critical_misses": 0, "min_detection_rate": 0.8, "max_false_block_rate": 0.2},
  "configurations": [
-  {"id": "opus-high", "reviewer_model": "claude-opus-5-6", "reviewer_effort": "high"},
-  {"id": "sonnet-high", "reviewer_model": "claude-sonnet-5-6", "reviewer_effort": "high"},
-  {"id": "haiku-high", "reviewer_model": "claude-haiku-5-5", "reviewer_effort": "high"},
+  {"id": "claude-default", "reviewer_model": "claude-opus-5-5", "reviewer_effort": "max"},
+  {"id": "sonnet", "reviewer_model": "claude-sonnet-5-6", "reviewer_effort": "max"},
+  {"id": "haiku", "reviewer_model": "claude-haiku-5-5", "reviewer_effort": "max"},
   {"id": "codex-default", "reviewer_model": "gpt-6-luna", "reviewer_effort": "max"}]}
 ```
+
+`claude-default`と`codex-default`は、Factoryの2つの実行方式がレビュアーに指定する設定です。最初の計画は既定と異なるモデルと推論設定を指定していたため、結果を記録・確認する前に中止し、この計画に置き換えました。
 
 条件はすべての構成で同じです。空の作業フォルダー、道具なし、設定の読み込みなし、1入力1sessionとし、レビュアーには要件、パス、変更前後のコードだけを渡します。推論設定の実測値はCLIが返さないため、`null`と記録します。
 
