@@ -14,6 +14,17 @@ factory status --repo . --run <RUN_ID> --recipe /absolute/path/recipe.json
 
 The key is created on the first approved preview outside the repository and Git state: `~/.config/dark-factory/runtime-auth.key` on macOS, or the XDG configuration directory on Linux. Windows is not supported for preview and verify, because Factory cannot check there that only the operator can read the key. The key directory and file are private. Status reads the key without creating or changing it. A missing key, changed artifact, or recipe mismatch stops execution before Docker starts. Rebuild a preview in a fresh run when an old run has no valid authorization.
 
+## Files that stop source analysis
+
+`analyze` stops before any model call when a committed file looks like it holds a credential. The failure class is `sensitive_path`. The error of `start` and `stage analyze` lists the files under `sensitive_files`, each with one reason:
+
+- `sensitive_name`: the file or directory name is a typical credential name, such as `.env` or `*.pem`. Rename the file or stop tracking it in Git.
+- `obvious_secret_content`: the content matches a known credential form. Move the value out of the file. If it is a synthetic test value, split it so that the file does not contain it whole.
+
+Commit the change and start a new run, because a run stays on its original commit. If the credential is real, also replace it at its issuer: Git history keeps the old value.
+
+The error shows at most 20 files and the last 200 characters of a long path; `sensitive_files_not_shown` counts the rest. It never shows the matched text or its line. Control characters in names appear as escapes, and a path that itself looks like a credential is withheld. The paths go only to stderr of that command. They are not saved in the run, so `status` shows only the failure class. To see the list again, rerun `factory stage analyze --run <RUN_ID> --allow-model-data`, which uses one of the three attempts, or start a new run. The check covers known forms only and is not a complete secret scan.
+
 ## Platforms
 
 Run the stages on macOS or Linux, including WSL. Saving a graph, an issue record, or domain knowledge to the repository needs directory handles and locks that native Windows does not offer. On native Windows, `graph` and later stages, issue triage, and `domain apply` stop with `error: unsupported_platform` before they call a model, start a container, or ask a person to confirm. Read-only commands such as `assets show` and `domain show` are not blocked, but no part of Factory has been verified on a native Windows computer.

@@ -143,6 +143,14 @@ _VERIFICATION_RECOVERY_ACTIONS = {
         "retry or a fresh run only after understanding what remains uncertain."
     ),
 }
+_MAX_SENSITIVE_FILES = 20
+_MAX_SENSITIVE_PATH_CHARS = 200
+_SENSITIVE_SOURCE_ACTION = (
+    "For obvious_secret_content, move the value out of the file, or split a synthetic value so that the file does "
+    "not contain it whole. For sensitive_name, rename the file or stop tracking it in Git. Commit the change, then "
+    "start a new run; this run stays on its original commit. Replace a real credential at its issuer, because Git "
+    "history keeps it."
+)
 _STATUS_STOP_ACTIONS = {
     "spec_review_blocked": (
         "Review the validated REQ to AC coverage, failed checks, and configured acceptance mapping. Correct only "
@@ -3251,6 +3259,49 @@ def _safe_query(value: Any) -> dict[str, Any]:
 
 
 
+def _sensitive_file_path(path: str) -> str:
+    """Show one repository path on a single line, without control characters or credentials."""
+    if sources._contains_obvious_secret(path):
+        return "(path withheld: the name itself looks like a credential)"
+    # Repository paths with a backslash are never analyzed, so an escape is unambiguous.
+    parts = [char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in path]
+    if sum(map(len, parts)) <= _MAX_SENSITIVE_PATH_CHARS:
+        return "".join(parts)
+    kept: list[str] = []
+    room = _MAX_SENSITIVE_PATH_CHARS - 3
+    for part in reversed(parts):
+        room -= len(part)
+        if room < 0:
+            break
+        kept.append(part)
+    return "..." + "".join(reversed(kept))
+
+
+def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
+    """Name the files that stopped source analysis, for the operator's terminal only."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        files = getattr(current, "sensitive_files", None)
+        if isinstance(files, list) and files:
+            return {
+                "reason_code": "sensitive_path",
+                "message": (
+                    "Source analysis found files that look like they hold credentials. No model was called. "
+                    "Matched text is never shown."
+                ),
+                "sensitive_files": [
+                    {"path": _sensitive_file_path(path), "reason": reason}
+                    for path, reason in files[:_MAX_SENSITIVE_FILES]
+                ],
+                "sensitive_files_not_shown": max(0, len(files) - _MAX_SENSITIVE_FILES),
+                "next_action": _SENSITIVE_SOURCE_ACTION,
+            }
+        current = current.__cause__ or current.__context__
+    return {}
+
+
 def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
     """Find the preview container that a failed operation may have left behind."""
     seen: set[int] = set()
@@ -4536,6 +4587,8 @@ def _dispatch(
             else:
                 diagnostic["error"] = "asset_publication_failed"
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
+        if args.command in {"start", "stage"}:
+            diagnostic.update(_sensitive_source_files(exc))
         if args.command == "start" and not run_initialized and not isinstance(exc, AgentRuntimeError):
             diagnostic.update(
                 {

@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -471,6 +473,103 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertEqual(agent.calls, [])
         status = cli._safe_status(factory.status(run_id))
         self.assertEqual(status["stages"]["analyze"]["failure_class"], "sensitive_path")
+
+    def run_analyze_cli(self, *command):
+        calls = []
+
+        class NoCallAgent:
+            def respond(self, stage, role, *_args):
+                calls.append((stage, role))
+                raise AssertionError("sensitive input reached the model")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [*command, "--repo", str(self.root), "--allow-model-data"],
+                factory_factory=lambda repo, *_args, **_kwargs: workflow.Factory(repo, NoCallAgent()),
+            )
+        self.assertEqual((code, calls), (1, []))
+        self.assertNotIn("sensitive_files", stdout.getvalue())
+        return stderr.getvalue()
+
+    def assert_not_saved(self, run_id, *texts):
+        """No saved run file, event or status may name the files."""
+        repo = Repository(self.root)
+        saved = b"".join(path.read_bytes() for path in repo.state_dir.rglob("*") if path.is_file())
+        self.assertIn(b"no model payload was sent", saved)
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+            cli.main(["status", "--repo", str(self.root), "--run", run_id])
+        self.assertIn("sensitive_path", shown.getvalue())
+        for text in texts:
+            self.assertNotIn(text.encode("utf-8"), saved)
+            self.assertNotIn(text, shown.getvalue())
+
+    def test_sensitive_source_stop_names_files_and_reasons_but_no_content(self):
+        secret_value = "AbC123" + "-_secret_value"
+        self.write("src/settings_fixture.py", "# neighbour line\nAPI_" + 'KEY = "' + secret_value + '"\n')
+        self.write("config/service.env", "MODE=private-setting\n")
+        self.write("README.md", "Ordinary safe text.\n")
+        self.commit("two sensitive files")
+        expected = [
+            {"path": "config/service.env", "reason": "sensitive_name"},
+            {"path": "src/settings_fixture.py", "reason": "obvious_secret_content"},
+        ]
+
+        error = json.loads(started := self.run_analyze_cli("start"))
+        self.assertEqual(error["reason_code"], "sensitive_path")
+        self.assertEqual(error["sensitive_files"], expected)
+        self.assertEqual(error["sensitive_files_not_shown"], 0)
+        self.assertIn("split a synthetic value", error["next_action"])
+        self.assertIn("start a new run", error["next_action"])
+
+        # The same list is available again by running the stage, not from status.
+        again = self.run_analyze_cli("stage", "analyze", "--run", error["run_id"])
+        self.assertEqual(json.loads(again)["sensitive_files"], expected)
+        for text in (secret_value, "neighbour", "private-setting", "API_" + "KEY", "README.md"):
+            self.assertNotIn(text, started + again)
+        self.assert_not_saved(error["run_id"], "settings_fixture", "service.env", secret_value)
+
+        # The advice works: fix both files, commit, start a new run.
+        self.write("src/settings_fixture.py", 'VALUE = "AbC" + "123"\n')
+        self.git("mv", "config/service.env", "config/service.txt")
+        self.commit("follow the advice")
+        analysis = sources.analyze(Repository(self.root), "HEAD")
+        self.assertNotIn("sensitive_name", analysis["summary"]["omissions"])
+        self.assertNotIn("obvious_secret_content", analysis["summary"]["omissions"])
+
+    def test_sensitive_file_list_is_bounded_in_number_and_length(self):
+        long_path = "/".join(["d" * 100] * 3) + "/last.pem"
+        self.write(long_path, "x\n")
+        for index in range(24):
+            self.write(f"z{index:02}/token.txt", "x\n")
+        self.commit("many sensitive names")
+        # Ordinary omissions must not push the sensitive files out of the list.
+        with patch.object(sources, "MAX_OMISSION_DETAILS", 0):
+            error = json.loads(self.run_analyze_cli("start"))
+        self.assertEqual(len(error["sensitive_files"]), 20)
+        self.assertEqual(error["sensitive_files_not_shown"], 5)
+        shown = error["sensitive_files"][0]["path"]
+        self.assertEqual(len(shown), 200)
+        self.assertTrue(shown.startswith("...") and shown.endswith("/last.pem"))
+
+    @unittest.skipIf(os.name == "nt", "Windows file names cannot hold control characters")
+    def test_sensitive_file_names_reach_the_terminal_without_control_characters_or_credentials(self):
+        self.write("a\x1b[2Jb\nc\u202e\x9b日本.pem", "x\n")
+        token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+        self.assertTrue(sources._contains_obvious_secret(token))
+        self.write(f"{token}.pem", "x\n")
+        self.commit("hostile names")
+        raw = self.run_analyze_cli("start")
+        self.assertTrue(all(char.isprintable() for char in raw.rstrip("\n")))
+        self.assertNotIn(token, raw)
+        self.assertEqual(
+            [item["path"] for item in json.loads(raw)["sensitive_files"]],
+            [
+                r"a\x1b[2Jb\nc\u202e\x9b日本.pem",
+                "(path withheld: the name itself looks like a credential)",
+            ],
+        )
 
     def test_graph_review_sample_resolves_all_34_node_11_edge_endpoints(self):
         self.write("nodes/node00.py", "\n".join(f"import nodes.node{index:02}" for index in range(1, 12)) + "\n")
