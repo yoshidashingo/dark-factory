@@ -3401,7 +3401,9 @@ class Factory:
         self._candidate_snapshots: dict[str, Path] = {}
         self._candidate_branches: dict[str, str] = {}
         self._scoped_context_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
-        self._codekb_material: dict[str, dict[str, Any]] = {}
+        self._codekb_material: ContextVar[tuple[str, dict[str, Any] | None] | None] = ContextVar(
+            f"factory_codekb_material_{id(self)}", default=None
+        )
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
@@ -4125,8 +4127,8 @@ class Factory:
                 issue_binding=issue_binding,
             )
 
-        if codekb_material is not None:
-            self._codekb_material[run_id] = codekb_material
+        # Set for this call only, so a nested call cannot replace or remove it.
+        material_token = self._codekb_material.set((run_id, codekb_material))
         try:
             while True:
                 stage_retry = _StageRetry(
@@ -4191,7 +4193,7 @@ class Factory:
             raise
         finally:
             self._runtime_call_records.reset(collector_token)
-            self._codekb_material.pop(run_id, None)
+            self._codekb_material.reset(material_token)
             if stage == "implement":
                 self._scoped_context_cache.pop(run_id, None)
         assert artifact is not None
@@ -5593,10 +5595,11 @@ class Factory:
 
     def _add_codekb_reference(self, run_id: str | None, data: dict[str, Any]) -> str:
         """Add the CodeKB of this stage attempt to a request and return the rules for it."""
-        material = getattr(self, "_codekb_material", {}).get(run_id)
-        if material is None:
+        current = getattr(self, "_codekb_material", None)
+        held = current.get() if current is not None else None
+        if held is None or held[0] != run_id or held[1] is None:
             return ""
-        data["codekb_reference"] = material
+        data["codekb_reference"] = held[1]
         return codekb_draft.REFERENCE_RULES
 
     def _worker(

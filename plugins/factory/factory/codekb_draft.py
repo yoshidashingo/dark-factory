@@ -35,7 +35,10 @@ MAX_ATTEMPTS = 3
 MAX_BATCHES = 12
 MAX_BATCH_BYTES = 160_000
 MAX_BATCH_FACTS = 1_000
-MAX_CITED_CHARS = 4_000
+# A larger request is refused before the call, so that the draft can react to it.
+# Both limits are well below the one of the adapter.
+MAX_REVIEW_REQUEST_BYTES = 1024 * 1024
+MAX_WRITE_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_FINDINGS = 40
 MAX_ITEMS = 60
 # confirm_on_terminal refuses more than 60,000 characters at once.
@@ -465,10 +468,25 @@ class _Source:
     def evidence(self, raw: Any) -> None:
         codekb._check_evidence(raw, "evidence", self.files, self.classes, self.blobs)
 
-    def cited(self, entry: dict[str, Any]) -> dict[str, Any]:
-        text = "".join(self.blobs.lines(self.files[entry["path"]])[entry["start"] - 1:entry["end"]])
-        return {"path": entry["path"], "start": entry["start"], "end": entry["end"],
-                "text": text[:MAX_CITED_CHARS], "text_is_cut": len(text) > MAX_CITED_CHARS}
+    def cited_files(self, claims: list[dict[str, Any]], index: int) -> list[dict[str, Any]]:
+        """Return every line that the claims cite and the batch does not show, each of them once."""
+        wanted: dict[str, set[int]] = {}
+        for claim in claims:
+            for entry in claim.get("cited", ()):
+                wanted.setdefault(entry["path"], set()).update(range(entry["start"], entry["end"] + 1))
+        for part in self.batches[index]:
+            if part["path"] in wanted:
+                wanted[part["path"]].difference_update(range(part["first_line"], part["last_line"] + 1))
+        result = []
+        for path in sorted(wanted):
+            lines = self.blobs.lines(self.files[path])
+            numbers = sorted(wanted[path])
+            starts = [number for number in numbers if number - 1 not in wanted[path]]
+            ends = [number for number in numbers if number + 1 not in wanted[path]]
+            result += [{"path": path, "first_line": start, "last_line": end, "lines_in_file": len(lines),
+                        "text": "".join(f"{number}| {lines[number - 1]}" for number in range(start, end + 1))}
+                       for start, end in zip(starts, ends)]
+        return result
 
 
 # --- model requests --------------------------------------------------------
@@ -559,7 +577,8 @@ _WRITE = (
     "sequenceDiagram, without links, styles, HTML, '//', '&', '#' or backslashes; text must say in words everything "
     "that the diagram shows. architecture.md components and interactions need at least one diagram when they have items. "
     "Merge duplicates, keep important details, and write no heading or list markup. When problems is not null, change "
-    "previous_documents so that every listed problem is solved and return all documents again. Write text, note and "
+    "previous_documents so that every listed problem is solved and return all documents again. When its check says "
+    "review_too_large, cite fewer and shorter line ranges and merge statements. Write text, note and "
     "diagram labels in the requested language, without invisible or private-use characters or emoji variation "
     "selectors. "
 )
@@ -568,8 +587,9 @@ _REVIEW = (
     + _DATA_RULE + _SOURCE_RULE +
     "Answer for every entry of claims exactly once, using its id. Return supported only when the cited lines show the "
     "whole statement, including its name, version, dependencies and diagram, and the diagram says the same as the text. "
-    "Return misclassified when fact and inferred are confused, and unsupported otherwise. Text marked text_is_cut counts "
-    "only as far as it is shown. A claim with not_found is supported when nothing in source_files contradicts it. "
+    "cited names the lines by path, start and end. Each of them is in source_files or in cited_files, which holds lines "
+    "of other files in the same form. Return misclassified when fact and inferred are confused, and unsupported "
+    "otherwise. A claim with not_found is supported when nothing in source_files contradicts it. "
     "In omissions, list what a reader must know from source_files and the documents do not say; other_claims shows the "
     "statements that other reviews check. Give exact evidence for each omission. Answer every entry of prior exactly "
     "once: cleared only when the current documents solve that earlier problem. Return BLOCK when any claim is not "
@@ -729,8 +749,8 @@ def _candidate(response: dict[str, Any], revision: str, language: str, coverage:
             "coverage": coverage, "documents": documents}
 
 
-def _claims(candidate: dict[str, Any], source: _Source) -> list[dict[str, Any]]:
-    """Give every statement an ID, and show the lines that it cites."""
+def _claims(candidate: dict[str, Any]) -> list[dict[str, Any]]:
+    """Give every statement an ID, and name the lines that it cites."""
     claims = []
     for topic in _TOPICS:
         name, section = topic.split("/")
@@ -739,16 +759,49 @@ def _claims(candidate: dict[str, Any], source: _Source) -> list[dict[str, Any]]:
             claim = {"id": f"C-{len(claims) + 1:04d}", "topic": topic,
                      **{key: item for key, item in entry.items() if key != "evidence"}}
             if "evidence" in entry:
-                claim["cited"] = [source.cited(item) for item in entry["evidence"]]
+                claim["cited"] = [{key: item[key] for key in ("path", "start", "end")} for item in entry["evidence"]]
             claims.append(claim)
     return claims
 
 
+def _request_bytes(instructions: str, data: dict[str, Any]) -> int:
+    return len(json.dumps([instructions, data], ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+
+def _review_requests(
+    source: _Source, candidate: dict[str, Any], prior: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
+    """Return (claims, earlier problems, data) of each batch, or refuse a candidate that is too large.
+
+    All requests are built before the first call. None of them leaves anything out.
+    """
+    claims = _claims(candidate)
+    requests = []
+    for index in range(len(source.batches)):
+        # Every batch can contradict "nothing found". Any other claim is judged
+        # once, beside the file that its first evidence comes from.
+        expected = {claim["id"]: claim for claim in claims if "cited" not in claim
+                    or source.batch_of(claim["cited"][0]["path"], claim["cited"][0]["start"]) == index}
+        earlier = {item["id"]: item for item in prior if item["batch"] == index}
+        data = {
+            **source.batch_data(index), "claims": list(expected.values()),
+            "cited_files": source.cited_files(list(expected.values()), index),
+            "other_claims": [{key: claim[key] for key in ("id", "topic", "name", "text") if key in claim}
+                             for claim in claims if claim["id"] not in expected],
+            "prior": [{key: item[key] for key in ("id", "kind", "topic", "claim", "detail")}
+                      for item in earlier.values()],
+        }
+        if _request_bytes(_REVIEW, data) > MAX_REVIEW_REQUEST_BYTES:
+            raise CodeKBError("review_too_large", "documents")
+        requests.append((expected, earlier, data))
+    return requests
+
+
 def _review(
-    calls: _Calls, source: _Source, candidate: dict[str, Any], prior: list[dict[str, Any]], attempt: int,
+    calls: _Calls, source: _Source, requests: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+    attempt: int,
 ) -> list[dict[str, Any]]:
     """Return the open problems. An answer that skips a claim or an earlier problem is refused."""
-    claims = _claims(candidate, source)
     problems: list[dict[str, Any]] = []
 
     def add(batch: int, kind: str, **fields: Any) -> None:
@@ -757,26 +810,15 @@ def _review(
             problem["detail"] = ""
         problems.append({"id": f"P-{attempt}-{len(problems) + 1:04d}", "batch": batch, "kind": kind, **problem})
 
-    for index in range(len(source.batches)):
-        # Every batch can contradict "nothing found". Any other claim is judged
-        # once, beside the file that its first evidence comes from.
-        expected = {claim["id"]: claim for claim in claims if "cited" not in claim
-                    or source.batch_of(claim["cited"][0]["path"], claim["cited"][0]["start"]) == index}
-        earlier = {item["id"]: item for item in prior if item["batch"] == index}
-
+    for index, (expected, earlier, data) in enumerate(requests):
         def complete(answer: dict[str, Any], expected: Any = expected, earlier: Any = earlier) -> None:
             if sorted(item["id"] for item in answer["claims"]) != sorted(expected):
                 raise CodeKBError("review_incomplete", "claims")
             if sorted(item["id"] for item in answer["prior"]) != sorted(earlier):
                 raise CodeKBError("review_incomplete", "prior")
 
-        response = calls.ask(calls.step("review", batch=index + 1, attempt=attempt), "reviewer", _REVIEW, {
-            **source.batch_data(index), "claims": list(expected.values()),
-            "other_claims": [{key: claim[key] for key in ("id", "topic", "name", "text") if key in claim}
-                             for claim in claims if claim["id"] not in expected],
-            "prior": [{key: item[key] for key in ("id", "kind", "topic", "claim", "detail")}
-                      for item in earlier.values()],
-        }, _REVIEW_SCHEMA, complete)
+        response = calls.ask(calls.step("review", batch=index + 1, attempt=attempt), "reviewer", _REVIEW,
+                             data, _REVIEW_SCHEMA, complete)
         before = len(problems)
         for item in response["claims"]:
             if item["verdict"] != "supported":
@@ -864,15 +906,20 @@ def _draft(
     prior: list[dict[str, Any]] = []
     failure: CodeKBError | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        response = calls.ask(calls.step("write", attempt=attempt), "worker", _WRITE, {
+        data = {
             "language": language, "findings": findings, "readable_paths": source.readable,
             "everything_was_read": source.complete, "previous_documents": previous, "problems": problems,
-        }, _DOCUMENTS_SCHEMA)
+        }
+        if _request_bytes(_WRITE, data) > MAX_WRITE_REQUEST_BYTES:
+            answers.discard()  # a repeat would build the same request again
+            raise CodeKBError("write_request_too_large")
+        response = calls.ask(calls.step("write", attempt=attempt), "worker", _WRITE, data, _DOCUMENTS_SCHEMA)
         previous = response["documents"]
         candidate = _candidate(response, before["revision"], language, source.coverage)
         progress(calls.step("check", attempt=attempt))
         try:
             documents = _build(repo, candidate, created_at)
+            requests = _review_requests(source, candidate, prior)
         except CodeKBError as exc:
             progress(f"{calls.step('check', attempt=attempt)}: refused, {exc.reason_code}")
             failure = exc
@@ -880,7 +927,7 @@ def _draft(
             problems = {"check": {"reason_code": exc.reason_code, "where": exc.where}, "review": prior}
             continue
         failure = None
-        prior = _review(calls, source, candidate, prior, attempt)
+        prior = _review(calls, source, requests, attempt)
         progress(f"{calls.step('review', attempt=attempt)}: {len(prior)} open problems")
         if not prior:
             break
