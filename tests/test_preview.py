@@ -318,6 +318,12 @@ if kind == 'run':
         code = 'import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).write_text(sys.argv[2])'
         quiet = dict.fromkeys(('stdin', 'stdout', 'stderr'), subprocess.DEVNULL)
         subprocess.Popen([sys.executable, '-c', code, str(container), new], start_new_session=True, **quiet)
+if kind == 'stop' and kind != hang and (root / 'hold').exists():
+    # Keep the cleanup running until the test has sent its second signal.
+    (root / 'stopping').touch()
+    limit = time.monotonic() + 6
+    while (root / 'hold').exists() and time.monotonic() < limit:
+        time.sleep(0.02)
 if kind == hang and not (root / 'hanging').exists():
     (root / 'hanging').touch()
     if crash:
@@ -512,6 +518,7 @@ elif kind == 'ps' and name:
         for hang, engine, number, confirmed in cases:
             with self.subTest(hang=hang, engine=engine):
                 root = self._fake_docker(hang=hang, engine=engine)
+                (root / "hold").touch()
                 process = subprocess.Popen(
                     [sys.executable, "-c", code, str(root), str(self._snapshot()), json.dumps(recipe)],
                     env=dict(os.environ, PYTHONPATH=str(Path(cli.__file__).parents[1])),
@@ -523,8 +530,14 @@ elif kind == 'ps' and name:
                     time.sleep(0.02)
                 process.send_signal(number)
                 begin = time.monotonic()
-                time.sleep(0.4)
+                # The fake ``stop`` does not return before the second signal is sent.
+                cleaning = root / ("hanging" if hang == "stop" else "stopping")
+                while not cleaning.exists() and time.monotonic() < begin + 15:
+                    time.sleep(0.02)
+                self.assertTrue(cleaning.exists())
+                self.assertIsNone(process.poll())
                 process.send_signal(number)  # A second signal must not cut the cleanup short.
+                (root / "hold").unlink()
                 stdout, stderr = process.communicate(timeout=50)
                 self.assertEqual(process.returncode, 128 + number, stderr)
                 # The fake command hangs for 20 seconds, so it was stopped.
