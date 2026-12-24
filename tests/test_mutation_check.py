@@ -521,20 +521,26 @@ class MutationCheckTests(Fixture):
             plans[name] = {**copy.deepcopy(document), field: value}
         unreadable = self.root / "unreadable.json"
         comparison = self.write("comparison.json", self.spec())
-        # Both are below the recipe size limit.
-        for text, message in (("[" * 30_000 + "]" * 30_000, "The input JSON is nested too deeply"),
-                              ('{"version": ' + "1" * 5_000 + "}", "Evaluation input is not valid UTF-8 JSON")):
+        # Python 3.14 decodes tens of thousands of levels, depending on the stack size.
+        # The recipe text stays below the recipe size limit, so its content is what is refused.
+        number = '{"version": ' + "1" * 5_000 + "}"
+        for text, recipe_text, message in (
+            ("[" * 1_000_000 + "]" * 1_000_000, "[" * 30_000 + "]" * 30_000, "The input JSON is nested too deeply"),
+            (number, number, "Evaluation input is not valid UTF-8 JSON"),
+        ):
             unreadable.write_text(text, encoding="utf-8")
+            unreadable_recipe = self.root / "unreadable-recipe.json"
+            unreadable_recipe.write_text(recipe_text, encoding="utf-8")
             for arguments, expected in (
                 (("pin", "--comparison", unreadable, "--recipe", recipe), message),
                 (("run", "--plan", unreadable, recipe), message),
-                (("pin", "--comparison", comparison, "--recipe", unreadable),
+                (("pin", "--comparison", comparison, "--recipe", unreadable_recipe),
                  "The recipe is not usable; see factory_recipe_check.py"),
             ):
                 with self.subTest(message=message, action=arguments[:2]):
                     self.assertEqual(self.cli(*arguments, "--repo", self.repo),
                                      (2, "", f"factory_mutation_check: {expected}\n"))
-            result = self.run_plans((plan, unreadable), code=1)["comparisons"][0]
+            result = self.run_plans((plan, unreadable_recipe), code=1)["comparisons"][0]
             self.assertEqual(result["reason"], "recipe_unavailable")
         for name, value in plans.items():
             with self.subTest(name):
