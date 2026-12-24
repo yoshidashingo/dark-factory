@@ -309,6 +309,43 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(self.refused(self.decide, identifier, "reject"), "already_applied")
         self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "already_applied")
 
+    def test_an_implementation_attempt_before_the_adoption_is_not_its_result(self):
+        class ChangedAgents(test_workflow.FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "implement" and role == "worker" and "implement" in self.blocked:
+                    response["edits"][0]["content"] = "<h1>Checkout review, changed</h1>\n"
+                return response, metadata
+
+        self.source = self.blocked_run()
+        identifier = self.propose(self.addition_payload())
+        factory, early = self.run_until("spec", ChangedAgents(block_once={"implement"}))
+        with self.assertRaises(StateError):
+            factory.run_stage(early, "implement")
+        self.decide(identifier, "adopt")
+        factory.run_stage(early, "implement", retry_reason="review_feedback_applied")
+        for stage in ("preview", "verify", "report"):
+            factory.run_stage(early, stage)
+        self.assertEqual(self.refused(self.apply, identifier, run_id=early), "change_began_before_adoption")
+
+        def recovered_from(source):
+            digest = "sha256:" + "a" * 64
+            return self.store.create(self.repo.revision, recovery={
+                "from_run": source, "classification": "candidate_revision_required",
+                "reason_code": "candidate_regression", "candidate_commit": "a" * 40, "image_id": digest,
+                **{key: "a" * 64 for key in ("verify_artifact_sha256", "verify_review_sha256",
+                                             "snapshot_digest", "recipe_digest")}})
+
+        # The source run of the first case never reached its implementation; the last one cannot be read.
+        for source, reason in ((self.source["run_id"], "change_is_not_in_head"),
+                               (early, "change_began_before_adoption"),
+                               (recovered_from(early), "change_began_before_adoption"),
+                               ("f" * 32, "implementation_start_unknown")):
+            with self.subTest(source), patch.object(test_workflow.Factory, "new_run",
+                                                    lambda _factory, source=source: recovered_from(source)):
+                _factory, run_id = self.run_until("report")
+                self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), reason)
+
     def test_applied_run_must_change_the_proposed_file_and_leave_the_rest(self):
         self.source = self.blocked_run()
         other = self.propose(self.addition_payload(target={"paths": ["index.html"], "change_paths": ["README.md"]}))

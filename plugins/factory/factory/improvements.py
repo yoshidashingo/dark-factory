@@ -378,6 +378,27 @@ def decide(repo: sources.Repository, store: Any, identifier: str, decision: str,
     return _view(repo, store, identifier)
 
 
+def _implementation_started_at(store: Any, state: dict[str, Any]) -> int:
+    """Return when the first implementation attempt started, also in the runs that this one recovers."""
+    first, seen = None, set()
+    while True:
+        seen.add(state["run_id"])
+        for entry in state["stages"]["implement"]["history"]:
+            # An attempt that was refused before it began saves no prerequisites.
+            if "prerequisites" in entry:
+                started = entry.get("started_at_ms", 0)  # Older attempts have no time, so they count as too early.
+                first = started if first is None else min(first, started)
+        source = (state.get("recovery") or {}).get("from_run")
+        if source is None:
+            return first or 0
+        try:
+            if source in seen:
+                raise StateError("Recovery refers to itself")
+            state = store.load(source)
+        except (StateError, sqlite3.Error, OSError) as exc:
+            raise ImprovementError("implementation_start_unknown") from exc
+
+
 def _applied_test(repo: sources.Repository, store: Any, candidate: dict[str, Any], decision: dict[str, Any],
                   run_id: str, scenario_sha256: str | None) -> dict[str, Any]:
     """Check that an approved, verified run made this change and that HEAD contains it."""
@@ -388,8 +409,7 @@ def _applied_test(repo: sources.Repository, store: Any, candidate: dict[str, Any
         state = store.load(run_id)
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         raise ImprovementError("run_is_not_verified_and_approved") from exc
-    implementation = state["stages"]["implement"]["history"][-1]
-    if implementation.get("started_at_ms", 0) < decision["decided_at_ms"]:
+    if _implementation_started_at(store, state) < decision["decided_at_ms"]:
         raise ImprovementError("change_began_before_adoption")
     target, commit = candidate["target"], receipt["identity"]["candidate_sha"]
     expected = {**target["paths"], **target["change_paths"]}

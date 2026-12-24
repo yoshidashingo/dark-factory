@@ -93,7 +93,7 @@ factory improvement applied --repo /path/to/repo --candidate CANDIDATE_ID --know
 
 `applied` は、変更を行わずに反映結果を照合します。Factoryが確かめるのは変更の経路と版だけで、内容が候補のとおりかは判定しません。候補と反映結果を端末に並べて示すので、人が変更を読み、候補を実現していると判断した場合だけ確認コードを入力してください。
 
-- テスト追加案: 採用後に実装を始めたrunが検証と必要な承認を終え、候補の版を基点に `change_paths` を変更し、その内容がHEADに入っていること。照合には `delivery receipt` と同じ検査を使うため、GitHub origin と検証済みsnapshotが必要です。
+- テスト追加案: 採用後に初めて実装を始めたrunが検証と必要な承認を終え、候補の版を基点に `change_paths` を変更し、その内容がHEADに入っていること。照合には `delivery receipt` と同じ検査を使うため、GitHub origin と検証済みsnapshotが必要です。BLOCKや失敗で終わった試行と、復旧元のrunの試行も、実装の開始に数えます。復旧元のrunを読めない場合は `implementation_start_unknown` として拒否します。
 - 知識修正案: 採用した版の直後の版が `domain apply` で承認されてコミット済みで、候補に示した版の原資料を根拠にしていること。承認には時刻がないため、採用の時点でこのリポジトリのbranch、reflog、indexにあった承認を記録し、その承認は拒否します。別のcloneで採用前に行われた承認は見分けられません。壊れた参照が1つでもあると過去の承認を確かめられないため、`knowledge_history_unreadable` として採用を拒否します。参照を直してからやり直してください。結果の `approval_order` は `not_in_this_repository_at_adoption` と表示し、採用後の承認だとは断定しません。
 
 条件を満たさない場合や書き込みに失敗した場合は、適用済みにせず、以前の判断を残します。Factoryのrunを通さずに追加したテストは、適用済みと記録できません。
