@@ -820,10 +820,11 @@ def stage_uses(state: dict[str, Any]) -> dict[str, Any]:
         history = state["stages"][stage]["history"]
         latest = history[-1] if history else {}
         paused = latest.get("codekb_paused_uses", [])
-        if stage == "requirements" and "clarification" in state:
+        waiting = stage == "requirements" and "clarification" in state
+        if waiting:
             paused = state["clarification"].get("codekb_uses", [])
         if "codekb_use" in latest or paused:
-            result[stage] = {**latest.get("codekb_use", {"status": "paused"}),
+            result[stage] = {**latest.get("codekb_use", {"status": "paused"} if waiting else {}),
                              **({"paused_attempts": paused} if paused else {})}
     return result
 

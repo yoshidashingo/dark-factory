@@ -665,6 +665,16 @@ class DraftTests(DraftCase):
         closed = io.StringIO()
         closed.close()
         run(closed)
+        run(None)  # Python has no stderr object when the descriptor is closed at the start.
+
+    def test_a_finished_stage_without_its_use_record_is_not_shown_as_paused(self):
+        use = {"status": "used", "codekb_sha256": "a" * 64}
+        stages = {stage: {"history": []} for stage in codekb_draft.REFERENCE_STAGES}
+        stages["requirements"]["history"] = [{"codekb_paused_uses": [use]}]
+        shown = codekb_draft.reference_status({"stages": codekb_draft.stage_uses({"stages": stages})})
+        self.assertEqual(shown["stages"]["requirements"]["status"], "invalid_record")
+        waiting = codekb_draft.stage_uses({"stages": stages, "clarification": {"codekb_uses": [use]}})
+        self.assertEqual(waiting["requirements"]["status"], "paused")
 
     def command(self, *args, confirm=None):
         out, err = io.StringIO(), io.StringIO()
