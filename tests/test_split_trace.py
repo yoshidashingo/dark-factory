@@ -48,6 +48,12 @@ class ChildAgents(FixtureAgents):
 class SnapshotDeployment(FakeDeployment):
     """A check passes when its file holds every word of its command."""
 
+    image = "sha256:" + "a" * 64  # what the image tag of the recipe resolves to now
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.health["image_id"] = self.image
+
     def _run_checks(self, checks):
         rows = super()._run_checks(checks)
         for row in rows:
@@ -754,7 +760,8 @@ class SplitTraceTests(unittest.TestCase):
             if given:
                 del self.payload["children"][0]["run_id"]  # leaves the unsigned asset, which names no definition
             result = split_trace.run(Repository(self.root), self.payload)
-            self.assertEqual(self.of(result, "notice")["status"], "met")
+            # An asset records no image, so a run alone does not show that the same check ran.
+            self.assertEqual(self.of(result, "notice")["status"], "result_unconfirmed" if given else "met")
             self.assertEqual((result["status"], result["joint_checks"][0]["integration"],
                               result["joint_checks"][0]["belongs_to"]), ("incomplete", "passed", ["notice"]))
 
@@ -799,6 +806,95 @@ class SplitTraceTests(unittest.TestCase):
         self.assertEqual(self.query(target, [labelled])["status"], "complete")
         # A result with another time limit or start command does not stand in for the child's own check.
         self.assertEqual(self.states(self.query(target, [moved])), ["reverification_pending"])
+
+    def test_a_rebuilt_image_needs_a_new_check_or_a_decision(self):
+        old, new = SnapshotDeployment.image, "sha256:" + "b" * 64
+        target = self.only_notice()
+        same = self.verify_at(target, only=self.used)
+        with patch.object(SnapshotDeployment, "image", new):
+            rebuilt = self.verify_at(target, number=91, only=self.used)
+        digests = {self.factory.store.get_artifact(r, "preview")["recipe_digest"] for r in (same, rebuilt)}
+        self.assertEqual(len(digests), 1)
+
+        def ask(*runs, **fields):
+            self.query(target, list(runs))
+            self.payload["children"][0].update(fields)
+            result = split_trace.run(Repository(self.root), self.payload)
+            row = self.of(result, "notice")["requirements"][0]["criteria"][0]["checks"][0]
+            return result, (result["status"], self.states(result)[0], row["integration"], row["reason"])
+
+        blocked = ("incomplete", "result_unconfirmed", "unconfirmed", "image_differs")
+        result, seen = ask(rebuilt)
+        self.assertEqual(seen, blocked)
+        self.assertTrue(result["summary"][0].endswith("[image_differs]"))
+        self.assertEqual(self.of(result, "notice")["image_differences"], [
+            {"run_id": rebuilt, "child": old, "integration": new, "approved": False}])
+        self.assertEqual(result["verifications"][0]["image_id"], new)
+        line, = [text for text in result["summary"] if old in text]
+        for part in (new, "image_confirmation", f"example/shop#14 {old} {new}"):
+            self.assertIn(part, line)
+        # One result in the child's own image is enough, in either order.
+        for runs in ((rebuilt, same), (same, rebuilt)):
+            result, seen = ask(*runs)
+            self.assertEqual(seen, ("complete", "met", "passed", "baseline"))
+            self.assertEqual(self.of(result, "notice")["image_differences"], [])
+        # An honest rebuild goes on with a decision that names the issue and both images.
+        for ident, text in (("other-issue", f"イメージ更新: example/shop#1 {old} {new}"),
+                            ("other-image", f"イメージ更新: example/shop#14 {old} sha256:{'c' * 64}"),
+                            ("other-child", f"イメージ更新: example/shop#14 sha256:{'c' * 64} {new}"),
+                            ("no-word", f"example/shop#14 {old} {new}")):
+            self.decide(ident, text)
+            self.assertEqual(ask(rebuilt, image_confirmation=ident)[1], blocked)
+        self.decide("rebuild", f"イメージ更新: example/shop#14 {old} {new}")
+        result, seen = ask(rebuilt, image_confirmation="rebuild")
+        self.assertEqual(seen, ("complete", "met", "passed", "image_change_approved"))
+        self.assertTrue(result["summary"][0].endswith("[image_change_approved]"))
+        # A failure counts in any image, given or not.
+        original = Store.load
+
+        def load(store, name):
+            state = original(store, name)
+            for row in state["checks"].get("verify", []) if name == rebuilt else ():
+                if row["id"] == "test:notice-sent":
+                    row["baseline_passed"] = False
+            return state
+        with patch.object(Store, "load", load):
+            for runs in ((same,), (same, rebuilt)):
+                self.assertEqual(ask(*runs)[1][:3], ("incomplete", "integration_check_failed", "failed"))
+
+    def test_evidence_without_an_image_is_never_taken_for_the_same_check(self):
+        image = SnapshotDeployment.image
+        target = self.only_notice()
+        run_id, commit = self.runs["notice"]
+        verified = self.verify_at(target, only=self.used)
+        original = split_trace._artifact
+
+        def ask(*without, **fields):
+            """Read the runs in ``without`` as if they had recorded no image."""
+            def artifact(store, name, stage):
+                value = copy.deepcopy(original(store, name, stage))
+                if stage == "preview" and name in without:
+                    del value["health"]["image_id"]
+                return value
+            self.query(target, [verified])
+            self.payload["children"][0].update(fields)
+            with patch.object(split_trace, "_artifact", artifact):
+                result = split_trace.run(Repository(self.root), self.payload)
+            return result, (result["status"], self.states(result)[0], result["requirements"][0]["evidence_labels"])
+
+        self.assertEqual(ask()[1], ("complete", "met", []))
+        blocked = ("incomplete", "result_unconfirmed", ["image_unknown"])
+        # Where no image is recorded, the child's commit or the run stands for it.
+        for ident, without, text in (("child", (run_id,), f"{commit} {image}"),
+                                     ("check", (verified,), f"{image} {verified}"),
+                                     ("both", (run_id, verified), f"{commit} {verified}")):
+            with self.subTest(without=ident):
+                result, seen = ask(*without)
+                self.assertEqual(seen, blocked)
+                self.assertTrue(any(f"example/shop#14 {text}" in line for line in result["summary"]))
+                self.decide(ident, f"イメージ更新: example/shop#14 {text}")
+                self.assertEqual(ask(*without, image_confirmation=ident)[1],
+                                 ("complete", "met", ["image_change_approved"]))
 
     def test_a_child_outside_every_requirement_still_blocks_completion(self):
         self.only_notice()
