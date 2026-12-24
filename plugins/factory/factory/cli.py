@@ -4374,6 +4374,12 @@ def _dispatch(
         }
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
+            # The message and the advice are fixed sentences without run data.
+            diagnostic["message"] = f"{exc}."
+            if exc.reason_code is not None:
+                diagnostic["reason_code"] = exc.reason_code
+                diagnostic["next_action"] = delivery.NEXT_ACTIONS[exc.reason_code]
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":

@@ -53,11 +53,36 @@ Timeout overrides do not change the model-data consent requirement. One stage ha
 
 While a model call runs, Factory renews the stage lease every 30 seconds. A transient renewal failure is retried at the next interval, and the number of failures is saved with the next successful renewal or at the end of the attempt; `status` shows it as `lease_renewal_failures`. Factory versions without this field refuse to read a run that contains it, so finish or restart such a run before going back to an older version. If the saved lease names another owner, renewal stops, a model call or preview Docker command in progress is stopped with its child processes, the remaining preview checks are skipped, and the attempt cannot start its review or save its result. The lost attempt ends with `StageOwnershipLostError`; it does not write to the history, which belongs to the new owner. The loss is noticed at the next renewal, so a command can still start in the meantime. The preview container of the lost attempt is still stopped and removed. The run lock, not lease expiry, prevents two processes from executing the same stage. When a lease passes its expiry, `status` reports `stage_lease_expired` without changing the run: confirm that the recorded process has stopped, then rerun the stage. The interrupted attempt still counts toward the budget.
 
+### When Factory stops a child process
+
+| Event | Model CLI | Preview Docker command | What is saved |
+| --- | --- | --- | --- |
+| The call reaches its time limit | Stopped with its child processes | Stopped with its process group; the container is replaced or removed | The attempt fails; an automatic retry follows only within the three-attempt budget |
+| The saved lease names another owner | Stopped at the next renewal, so within about 30 seconds | The same, and the container is removed | Nothing; the history belongs to the new owner |
+| Renewal fails for another reason, such as a busy database | Continues | Continues | `lease_renewal_failures` |
+| Ctrl-C, or a default `SIGTERM` or `SIGHUP` to Factory | Stopped with its child processes | Stopped, and the container is removed | The attempt is `interrupted` and counts toward the budget |
+| `SIGKILL` of Factory, or a power loss | Not stopped | Not stopped | The attempt stays `running`; the next run of the stage records it as `interrupted` |
+
+A resumed stage continues the same attempt count and keeps the recorded approvals. An approval that was still missing before the interruption is still required. The two paragraphs below give the limits of this policy.
+
 On a timeout, an oversized response, Ctrl-C, or a default `SIGTERM`/`SIGHUP` to Factory, macOS and Linux stop the model CLI together with its child processes. A child that starts its own session is outside this control. A forced `SIGKILL` of Factory cannot run any cleanup. On Windows only the CLI process itself is stopped.
 
 A preview Docker command that passes its time limit is stopped together with its process group, and Factory waits at most about two more seconds for its output. A child that started its own session keeps running, but no longer holds up the stage. Stopping the Docker CLI does not stop a check inside the container, so after a check passes its limit Factory removes the container and runs the next check in a new one. When `docker run` itself is cut short or ends without an answer from the Docker Engine, Factory looks for the container for about ten more seconds; if it never appears, the cleanup is reported as `unknown`, not as removed. When a stage command fails and a container may be left, its error output names it in `preview_leftover`; `serve` reports it in its result with the status `cleanup_failed` and exits with 1. Remove it with `docker rm --force <container>`.
 
 A default `SIGTERM` or `SIGHUP` to Factory during a preview, `serve` included, stops the running Docker command and removes the container before Factory exits with 128 plus the signal number. Removal usually takes a few seconds, and more than half a minute if Docker does not answer; further `SIGTERM` or `SIGHUP` signals do not cut it short, but Ctrl-C does. If the removal cannot be confirmed, `preview_leftover` on standard error names the container. A forced `SIGKILL` cannot remove or name it, nor can Factory name it when another signal ends it right after the cleanup: check `docker ps --all` for names that start with `dark-factory-preview-`.
+
+### Synthetic and real-time lease checks
+
+The normal tests are synthetic. They move a controlled clock through 1800 seconds, so a stage outlives its initial 180-second lease and renews it 60 times within a moment. This shows that the rules are right. It does not show how a computer behaves over that time, for example under load or during sleep.
+
+The real-time check is skipped unless you ask for it. It runs a local child process that only waits; it calls no model and starts no container. Choose from 181 through 1800 seconds:
+
+```sh
+FACTORY_TEST_SOAK_SECONDS=240 PYTHONPATH=plugins/factory python3 -m pytest -s \
+  tests/test_state.py -k real_time_worker
+```
+
+It prints one JSON line with the elapsed time, the number of renewals and failed renewals, and the smallest time that was left on the lease at a renewal. Report the two kinds of result separately: a skipped real-time check is not a pass, and a result covers only the duration and the computer it ran on.
 
 Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
 

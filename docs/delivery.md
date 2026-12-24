@@ -44,6 +44,50 @@ remains readable for its own schema and digest, but cannot verify or serve as
 proof for a current run; current-run verification requires a version 2 receipt
 bound to the current risk assessment and regression evidence.
 
+## Receipts after a recovery or an interruption
+
+A run whose verification failed never gets a receipt. When you start a new run
+with `--recover-from OLD_RUN`, the new run keeps a reference to the old one for
+explanation only. It takes over no approval, review, or check result, and it
+needs its own passing `verify` before it can issue a receipt:
+
+```sh
+factory delivery receipt --repo . --run NEW_RUN > receipt.json
+factory delivery verify --repo . --run NEW_RUN --receipt receipt.json
+```
+
+- If Factory ends before the result of `verify` is saved, there is no receipt to
+  issue. Run `verify` again; the interrupted attempt stays in the history.
+- If Factory ends after the result is saved, a new process can issue the receipt.
+  You do not need to run `verify` again.
+- A receipt belongs to one run. Checking it against the old run, or against
+  another passed run on the same base, fails with
+  `Receipt run ID does not match the requested run.`
+- A receipt that contains the result of another run, a moved candidate ref, or a
+  changed operator scenario also fails. If you put the original ref or scenario
+  back, the same receipt is valid again.
+
+Both commands only read. Repeating them, or failing, changes no stage, review,
+approval, or candidate ref. On a refusal, standard error holds one JSON object.
+`message` gives the reason and `run_id` names the run you asked about. Where the
+way out is known, `reason_code` and `next_action` give it:
+
+| `reason_code` | What to do |
+| --- | --- |
+| `run_not_ready` | Verification is unfinished or failed, or an approval is missing. `factory status` shows which. Complete it, then repeat the command. |
+| `receipt_of_another_run` | Check the receipt against the run that issued it, or issue one for the requested run. |
+| `receipt_not_current` | The file is damaged, edited, or older than the saved run. Issue the receipt again. |
+| `candidate_ref_changed` | The candidate branch was moved or deleted. Point it at the reviewed commit again, or start a new run for a different candidate. A new receipt or another `verify` does not help. |
+| `scenario_mismatch` | Use the unchanged scenario file that was approved, or start a new run for a different one. |
+| `new_run_required` | The saved run can no longer prove the change, for example because its snapshot is missing or older risk rules judged it. Start a new run. |
+
+To put a moved or deleted candidate branch back, take `branch.name` and
+`branch.commit` from `factory status` and run
+`git branch --force BRANCH_NAME COMMIT`.
+
+The receipt does not name the old run. `factory status --run NEW_RUN` shows it
+under `recovery`.
+
 ## Independent operator scenario
 
 Pass `--holdout-scenario PATH` before approving the `spec` stage, and pass the

@@ -116,6 +116,20 @@ class LocalVerificationContractTests(unittest.TestCase):
         self.assertIn("tests.test_business_workflow.BusinessWorkflowTests.test_docker_pipeline_verifies_live_binding_and_includes_it_in_report_and_receipt", command)
         self.assertEqual(environment["FACTORY_TEST_DOCKER"], "1")
 
+    def test_exported_opt_in_variables_do_not_reach_the_ordinary_checks(self):
+        calls = []
+        exported = {"FACTORY_TEST_DOCKER": "1", "FACTORY_TEST_SOAK_SECONDS": "240"}
+        with patch.dict(os.environ, exported), patch.object(self.contract.shutil, "which", return_value=None):
+            self.contract.run_contract(
+                which=lambda name: "/fake/python3.14" if name == "python3.14" else None,
+                runner=self.fake_runner(calls),
+                environment={"PATH": ""},
+            )
+        tests = [environment for command, environment in calls if "unittest" in command]
+        self.assertTrue(tests)
+        for environment in tests:
+            self.assertFalse(set(exported) & set(environment))
+
     def test_required_checks_cannot_pass_with_skips_or_missing_tests(self):
         for name in ("lean:formal", "docker:local-integration"):
             for output in ("Ran 6 tests in 1.0s\nOK (skipped=1)", "Ran 0 tests in 1.0s\nOK"):
