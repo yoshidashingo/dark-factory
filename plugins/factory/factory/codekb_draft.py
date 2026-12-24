@@ -17,11 +17,14 @@ import stat
 import time
 import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 from . import clarification, codekb, sources
-from .agents import DEFAULT_TIMEOUT, AgentError, AgentRuntimeError, _matches_schema
+from .agents import (
+    DEFAULT_TIMEOUT, AgentError, AgentRuntimeError, _defer_interrupts, _exit_on_termination, _matches_schema,
+)
 from .codekb import CodeKBError
 from .domain_knowledge import _BLANK
 
@@ -38,6 +41,10 @@ MAX_ITEMS = 60
 # confirm_on_terminal refuses more than 60,000 characters at once.
 CONFIRM_CHARS = 50_000
 MAX_RECORD_BYTES = 32 * 1024 * 1024
+# Answers that an interrupted draft leaves behind.
+MAX_ANSWER_BYTES = 4 * 1024 * 1024
+MAX_ANSWERS_BYTES = 64 * 1024 * 1024
+MAX_UNFINISHED_DRAFTS = 4
 
 _ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _TOPICS = tuple(f"{name}/{section}" for name, (_, layout) in codekb._LAYOUT.items() for section in layout)
@@ -64,7 +71,7 @@ def _open_private(repo: sources.Repository, name: str, *, create: bool = False) 
         raise sources.UnsupportedPlatformError("CodeKB drafts require macOS or Linux")
     current = os.open(repo.state_dir.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for depth, part in enumerate((repo.state_dir.name, "codekb", name)):
+        for depth, part in enumerate((repo.state_dir.name, "codekb", *name.split("/"))):
             if create:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, 0o700, dir_fd=current)
@@ -133,6 +140,228 @@ def _read_record(repo: sources.Repository, kind: str, name: str) -> dict[str, An
     except (ValueError, TypeError, RecursionError):
         raise CodeKBError("record_changed") from None
     return value
+
+
+# --- answers of an interrupted draft ----------------------------------------
+
+
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _strings(item)
+
+
+def _empty(directory: int, keep: Callable[[str], bool] = lambda name: False) -> None:
+    """Delete files without following links. A folder inside is not ours and stops this.
+
+    ``start.json`` goes first. Without it no answer is used again, so an
+    interruption here cannot leave a shorter list of answers that still counts.
+    """
+    for name in sorted(os.listdir(directory), key=lambda name: name != "start.json"):
+        if not keep(name):
+            try:
+                os.unlink(name, dir_fd=directory)
+            except OSError:
+                raise CodeKBError("private_storage_unsafe") from None
+
+
+class _Answers:
+    """Finished answers of one draft, kept so that the same draft can continue.
+
+    ``job`` names everything that is fixed before the first call. Each answer
+    also names its exact request and the answer before it. An answer is used
+    again only in its old place, after the same answers, for the same request.
+    """
+
+    _START = frozenset({"schema_version", "job", "created_at"})
+    _ANSWER = frozenset({"schema_version", "job", "previous", "run", "role", "request", "session", "response"})
+
+    def __init__(self, repo: sources.Repository, job: str, restart: bool):
+        self._repo, self._job, self._kind = repo, job, f"answers/{job}"
+        self._bytes = 0
+        self._reading = self._writing = True
+        self._run = uuid.uuid4().hex
+        self.earlier_runs: set[str] = set()
+        self.saved = 0
+        self.unusable = self.stuck = False
+        directory = self._claim(self._kind, create=True)
+        if directory is None:
+            raise CodeKBError("draft_already_running")
+        self._directory = directory
+        try:
+            if restart:
+                _empty(directory)
+            start = self._read("start", self._START)
+            if start is None:
+                _empty(directory)
+                # Part of the documents, so a resumed draft keeps the first time.
+                start = {"schema_version": 1, "job": job, "created_at": codekb._now()}
+                self._previous = self._write("start", start)
+            else:
+                self._previous = _digest(start)
+                if not isinstance(start["created_at"], str) or not codekb._CREATED_RE.fullmatch(start["created_at"]):
+                    raise CodeKBError("saved_answer_changed")
+            self.created_at = start["created_at"]
+            self._prune()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._directory != -1:
+            os.close(self._directory)  # also releases the lock
+            self._directory = -1
+
+    def _claim(self, kind: str, *, create: bool = False) -> int | None:
+        """Open and lock the folder of one draft, or return None when another process uses it."""
+        import fcntl
+
+        directory = _open_private(self._repo, kind, create=create)
+        if directory is None:
+            return None
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # The process that held the lock may have removed the folder.
+            current = _open_private(self._repo, kind)
+            if current is not None:
+                same = os.path.samestat(os.fstat(current), os.fstat(directory))
+                os.close(current)
+                if same:
+                    return directory
+        except BlockingIOError:
+            pass
+        except BaseException:
+            os.close(directory)
+            raise
+        os.close(directory)
+        return None
+
+    def _remove(self, job: str, directory: int) -> None:
+        _empty(directory)
+        parent = _open_private(self._repo, "answers")
+        if parent is not None:
+            try:
+                os.rmdir(job, dir_fd=parent)
+            finally:
+                os.close(parent)
+
+    def _prune(self) -> None:
+        """Keep only the newest unfinished drafts. What is in use or not ours stays."""
+        parent = _open_private(self._repo, "answers")
+        if parent is None:
+            return
+        try:
+            others = [(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mtime_ns, name)
+                      for name in os.listdir(parent) if name != self._job and codekb._SHA256_RE.fullmatch(name)]
+        except OSError:
+            return  # another process changes the folder; the next draft tries again
+        finally:
+            os.close(parent)
+        for _, name in sorted(others, reverse=True)[MAX_UNFINISHED_DRAFTS - 1:]:
+            with contextlib.suppress(CodeKBError, OSError):
+                directory = self._claim(f"answers/{name}")
+                if directory is not None:
+                    try:
+                        self._remove(name, directory)
+                    finally:
+                        os.close(directory)
+
+    def _write(self, name: str, value: dict[str, Any]) -> str:
+        digest = _digest(value)
+        _write_record(self._repo, self._kind, name, {**value, "digest": digest})
+        return digest
+
+    def _read(self, name: str, fields: frozenset[str]) -> dict[str, Any] | None:
+        try:
+            value = _read_record(self._repo, self._kind, name)
+        except CodeKBError as exc:
+            if exc.reason_code == "record_changed":
+                raise CodeKBError("saved_answer_changed") from None
+            raise
+        if value is None:
+            return None
+        digest = value.pop("digest", None)
+        if (_digest(value) != digest or set(value) != fields or value["schema_version"] != 1
+                or value["job"] != self._job):
+            raise CodeKBError("saved_answer_changed")
+        return value
+
+    def reuse(self, number: int, role: str, request: str) -> dict[str, Any] | None:
+        """Return the saved answer for this place. The first one that does not fit ends the reuse."""
+        if not self._reading:
+            return None
+        value = self._read(f"{number:02d}", self._ANSWER)
+        if value is None or (value["previous"], value["role"], value["request"]) != (self._previous, role, request):
+            self._reading = False
+            kept = {"start.json", *(f"{earlier:02d}.json" for earlier in range(1, number))}
+            _empty(self._directory, kept.__contains__)
+            return None
+        if not isinstance(value["run"], str) or not _ID_RE.fullmatch(value["run"]):
+            raise CodeKBError("saved_answer_changed")
+        self.earlier_runs.add(value["run"])
+        self._previous = _digest(value)
+        self._bytes += len(_json(value))
+        self.saved = number
+        return value
+
+    def keep(self, number: int, role: str, request: str, session: str, response: dict[str, Any]) -> bool:
+        """Save an answer. One that cannot be saved makes the earlier ones unusable too.
+
+        Otherwise a person who stops after an unwelcome review could ask for
+        another one of the same candidate, again and again. The caller shows
+        nothing about the answer before this returns.
+        """
+        if not self._writing:
+            return False
+        value = {"schema_version": 1, "job": self._job, "previous": self._previous, "run": self._run, "role": role,
+                 "request": request, "session": session, "response": response}
+        size = len(_json(value))
+        self._bytes += size
+        fits = (size <= MAX_ANSWER_BYTES and self._bytes <= MAX_ANSWERS_BYTES
+                and not any(map(sources._contains_obvious_secret, _strings(response))))
+        if fits:
+            try:
+                self._previous = self._write(f"{number:02d}", value)
+                self.saved = number
+                return True
+            except OSError:
+                pass  # such as a full disk; the draft itself can go on
+        self._writing = False
+        self.saved = 0
+        try:
+            os.unlink("start.json", dir_fd=self._directory)
+            os.fsync(self._directory)
+        except OSError:
+            self.stuck = True
+            # An empty file is refused later, where a file that cannot be removed would be read.
+            with contextlib.suppress(OSError):
+                os.close(os.open("start.json", os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, dir_fd=self._directory))
+            raise CodeKBError("saved_answers_not_deleted") from None
+        self.unusable = True
+        with contextlib.suppress(CodeKBError):
+            _empty(self._directory)  # the folder stays, because it holds the lock
+        return False
+
+    def discard(self) -> bool:
+        """Delete everything that this draft kept."""
+        self.saved = 0
+        self._reading = self._writing = False
+        try:
+            self._remove(self._job, self._directory)
+        except (CodeKBError, OSError):
+            return False
+        return True
+
+
+def _job(before: dict[str, Any], language: str, agents: Any) -> str:
+    """Name a draft by what decides its answers, including the code that builds requests and checks answers."""
+    code = {name: hashlib.sha256(Path(__file__).with_name(f"{name}.py").read_bytes()).hexdigest()
+            for name in ("agents", "codekb", "codekb_draft", "domain_knowledge", "knowledge", "runtime_profile",
+                         "sources")}
+    runtime = {name: getattr(agents, name, None) for name in ("executor_kind", "protocol", "model", "effort")}
+    return _digest({"code": code, "runtime": runtime, "language": language, "before": before})
 
 
 # --- reading the source ----------------------------------------------------
@@ -351,14 +580,16 @@ _REVIEW = (
 class _Calls:
     """Ask models, and refuse a session that answers twice."""
 
-    def __init__(self, agents: Any, progress: Callable[[str], None], batches: int):
+    def __init__(self, agents: Any, progress: Callable[[str], None], batches: int, answers: _Answers):
         self._agents = agents
+        self._answers = answers
         self._progress = progress
         self._batches = batches
         self._maximum = batches + MAX_ATTEMPTS * (1 + batches)
         progress(f"{batches} batches, {2 * batches + 1} to {self._maximum} model calls, one after another; "
                  f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
-        self._count = 0
+        self._count = self._reused = 0
+        self._reported = False
         self._seen: set[str] = set()
         self.sessions: dict[str, list[str]] = {"worker": [], "reviewer": []}
 
@@ -369,8 +600,27 @@ class _Calls:
 
     def ask(
         self, step: str, role: str, instructions: str, data: dict[str, Any], schema: dict[str, Any],
+        check: Callable[[dict[str, Any]], None] = lambda response: None,
     ) -> dict[str, Any]:
+        """Return an answer that has the right form and passes ``check``. Only such an answer is saved."""
         self._count += 1
+        request = _digest({"instructions": instructions, "data": data, "schema": schema})
+        saved = self._answers.reuse(self._count, role, request)
+        if saved is not None:
+            response, digest = saved["response"], saved["session"]
+            if (not _matches_schema(response, schema) or not isinstance(digest, str)
+                    or not codekb._SHA256_RE.fullmatch(digest)):
+                raise CodeKBError("saved_answer_changed")
+            try:
+                check(response)
+                self._record_session(role, digest)
+            except CodeKBError:  # refused before it was saved, so it was changed since
+                raise CodeKBError("saved_answer_changed") from None
+            self._reused += 1
+            self._progress(f"{step}: answer {self._count} reused from an earlier run")
+            return response
+        if self._reused:
+            self.report()
         self._progress(f"{step}: model call {self._count} started")
         started = time.monotonic()
         try:
@@ -379,18 +629,39 @@ class _Calls:
             raise  # a fixed message that tells the person what to install or choose
         except AgentError as exc:
             raise CodeKBError(getattr(exc, "factory_failure_class", "model_call_failed")) from None
-        self._progress(f"{step}: model call {self._count} answered after {time.monotonic() - started:.0f} s")
-        if not _matches_schema(response, schema):
-            raise CodeKBError("response_contract")
-        session = metadata.get("session_id") if isinstance(metadata, dict) else None
-        if not isinstance(session, str) or not session.strip():
-            raise CodeKBError("session_invalid")
-        digest = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
+        elapsed = time.monotonic() - started
+        # Nothing about the answer is shown until it is saved or the saved ones are unusable.
+        with _defer_interrupts():
+            if not _matches_schema(response, schema):
+                raise CodeKBError("response_contract")
+            session = metadata.get("session_id") if isinstance(metadata, dict) else None
+            if not isinstance(session, str) or not session.strip():
+                raise CodeKBError("session_invalid")
+            response = json.loads(_json(response))  # the same key order as a saved answer
+            check(response)
+            digest = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
+            self._record_session(role, digest)
+            kept = self._answers.keep(self._count, role, request, digest, response)
+        self._progress(f"{step}: model call {self._count} answered after {elapsed:.0f} s")
+        if not kept:
+            self._progress(f"{step}: answer {self._count} is not kept, so an interrupted draft will begin again")
+        return response
+
+    def _record_session(self, role: str, digest: str) -> None:
         if digest in self._seen:
             raise CodeKBError("session_reused")
         self._seen.add(digest)
         self.sessions[role].append(digest)
-        return response
+
+    def report(self) -> None:
+        """Say once how many answers were reused."""
+        if not self._reported:
+            self._reported = True
+            self._progress(f"{self._reused} answers of an earlier run reused")
+
+    def counts(self) -> dict[str, int]:
+        return {"answers": self._count, "reused_answers": self._reused,
+                "earlier_runs": len(self._answers.earlier_runs)}
 
 
 def _survey(calls: _Calls, source: _Source, language: str) -> tuple[list[dict[str, Any]], int]:
@@ -492,17 +763,20 @@ def _review(
         expected = {claim["id"]: claim for claim in claims if "cited" not in claim
                     or source.batch_of(claim["cited"][0]["path"], claim["cited"][0]["start"]) == index}
         earlier = {item["id"]: item for item in prior if item["batch"] == index}
+
+        def complete(answer: dict[str, Any], expected: Any = expected, earlier: Any = earlier) -> None:
+            if sorted(item["id"] for item in answer["claims"]) != sorted(expected):
+                raise CodeKBError("review_incomplete", "claims")
+            if sorted(item["id"] for item in answer["prior"]) != sorted(earlier):
+                raise CodeKBError("review_incomplete", "prior")
+
         response = calls.ask(calls.step("review", batch=index + 1, attempt=attempt), "reviewer", _REVIEW, {
             **source.batch_data(index), "claims": list(expected.values()),
             "other_claims": [{key: claim[key] for key in ("id", "topic", "name", "text") if key in claim}
                              for claim in claims if claim["id"] not in expected],
             "prior": [{key: item[key] for key in ("id", "kind", "topic", "claim", "detail")}
                       for item in earlier.values()],
-        }, _REVIEW_SCHEMA)
-        if sorted(item["id"] for item in response["claims"]) != sorted(expected):
-            raise CodeKBError("review_incomplete", "claims")
-        if sorted(item["id"] for item in response["prior"]) != sorted(earlier):
-            raise CodeKBError("review_incomplete", "prior")
+        }, _REVIEW_SCHEMA, complete)
         before = len(problems)
         for item in response["claims"]:
             if item["verdict"] != "supported":
@@ -529,9 +803,13 @@ def _review(
 
 def draft(
     repo: sources.Repository, agents: Any, *, language: str, allow_model_data: bool,
-    progress: Callable[[str], None] = lambda line: None,
+    progress: Callable[[str], None] = lambda line: None, restart: bool = False,
 ) -> dict[str, Any]:
     """Write and review a draft. Nothing is saved to the repository.
+
+    When the same draft was interrupted before, its finished answers are used
+    again, unless ``restart`` is true. The attempts are counted from the first
+    run, because every answer keeps its place.
 
     ``progress`` gets lines of fixed words and numbers, never repository text,
     paths or model output.
@@ -541,10 +819,45 @@ def draft(
     if language not in codekb.LANGUAGES:
         raise CodeKBError("unsupported_language")
     before = codekb.snapshot(repo)
-    created_at = codekb._now()  # part of the documents, so it is fixed from here on
     progress("reading the source")
     source = _Source(repo, before["revision"])
-    calls = _Calls(agents, progress, len(source.batches))
+    answers: _Answers | None = None
+    with _exit_on_termination():
+        try:
+            answers = _Answers(repo, _job(before, language, agents), restart)
+            calls = _Calls(agents, progress, len(source.batches), answers)
+            return _draft(repo, calls, answers, source, before, language, progress)
+        except BaseException as exc:
+            advice = _advice(exc, answers)
+            if advice:
+                progress(f"stopped; {advice}")
+            raise
+        finally:
+            if answers is not None:
+                answers.close()
+
+
+def _advice(exc: BaseException, answers: _Answers | None) -> str:
+    """Say what helps after a draft stopped."""
+    reason = getattr(exc, "reason_code", "")
+    if reason == "saved_answer_changed":
+        return "a saved answer was changed. Add --restart to discard the saved answers and begin again"
+    if reason == "private_storage_unsafe" or answers is not None and answers.stuck:
+        return ("check the permissions and links of the private CodeKB folder that the guide names, "
+                "then add --restart to begin again")
+    if answers is not None and answers.unusable:
+        return "an answer could not be kept, so the same command begins a new draft"
+    if answers is not None and answers.saved:
+        return (f"{answers.saved} finished answers are kept. Run the same command again to continue, "
+                "or add --restart to begin again")
+    return ""
+
+
+def _draft(
+    repo: sources.Repository, calls: _Calls, answers: _Answers, source: _Source, before: dict[str, Any],
+    language: str, progress: Callable[[str], None],
+) -> dict[str, Any]:
+    created_at = answers.created_at
     findings, dropped = _survey(calls, source, language)
     previous: dict[str, Any] | None = None
     problems: dict[str, Any] | None = None
@@ -572,17 +885,22 @@ def draft(
         if not prior:
             break
         problems = {"check": None, "review": prior}
+    calls.report()
     if failure is not None:
+        answers.discard()  # a repeat would only replay the three refused attempts
         raise failure
     record = {
         "schema_version": 1, "id": uuid.uuid4().hex, "created_at": created_at, "before": before,
         "candidate": candidate, "documents": {name: codekb._sha256(data) for name, data in documents.items()},
         "review": {"verdict": "BLOCK" if prior else "PASS", "attempt": attempt, "problems": prior,
                    "worker_sessions": calls.sessions["worker"], "reviewer_sessions": calls.sessions["reviewer"]},
-        "reading": {"batches": len(source.batches), "findings": len(findings), "dropped_findings": dropped},
+        "reading": {"batches": len(source.batches), "findings": len(findings), "dropped_findings": dropped,
+                    **calls.counts()},
     }
     record["digest"] = _digest(record)
     _write_record(repo, "drafts", record["id"], record)
+    if not answers.discard():
+        progress("the answers of this draft could not be deleted")
     return _summary(repo, record, documents)
 
 
@@ -662,10 +980,13 @@ def save(
             raise CodeKBError(reason)
     parts = [(name, piece) for name in codekb.DOCUMENTS for piece in _pieces(_shown(documents[name].decode("utf-8")))]
     coverage = codekb._parse(documents)["coverage"]["kind"]
+    reading = record["reading"]
+    answers = " ".join(str(reading.get(name, "unknown")) + text for name, text in (
+        ("answers", ","), ("reused_answers", " reused from"), ("earlier_runs", " earlier runs")))
     for number, (name, piece) in enumerate(parts, 1):
         confirm(f"save CodeKB draft {draft_id}, part {number} of {len(parts)}",
                 f"approval digest: {approval}\ncommit: {record['before']['revision']}\n"
-                f"coverage: {coverage}\ndocument: {name}\n\n{piece}")
+                f"coverage: {coverage}\nmodel answers: {answers}\ndocument: {name}\n\n{piece}")
     # Written first: a save that is killed can be completed later, and this only
     # says which exact bytes a person approved. It does not say that they were saved.
     store = codekb._store_digest(documents)

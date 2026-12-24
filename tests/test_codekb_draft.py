@@ -1,8 +1,11 @@
+import contextlib
 import copy
 import io
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -321,9 +324,11 @@ class DraftTests(DraftCase):
         for review, where in ((missing, "claims"), (twice, "claims"), (invented, "claims"),
                               (prior_unanswered, "prior")):
             with self.subTest(review=review.__name__):
-                error = self.refused("review_incomplete", self.draft, FakeAgents(self.candidate(), review=review))
+                fake = FakeAgents(self.candidate(), review=review)
+                error = self.refused("review_incomplete", lambda: codekb_draft.draft(
+                    self.repo, fake, language="ja", allow_model_data=True, restart=True))
                 self.assertEqual(error.where, where)
-                self.assertFalse((self.repo.state_dir / "codekb").exists())
+                self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
 
     def test_the_reviewer_is_another_session_without_the_workers_judgement(self):
         self.refused("session_reused", self.draft,
@@ -718,6 +723,472 @@ class DraftTests(DraftCase):
                 self.assertRaises(cli.HumanConfirmationError):
             self.save(result, cli.confirm_on_terminal)
         self.assert_nothing_saved()
+
+
+class ResumeTests(DraftCase):
+    """An interrupted draft continues with the answers that it already has."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("zz/other.txt", "other line\n" * 60)
+        self.commit("other")
+        self.repo = Repository(self.root)
+        limit = patch.object(codekb_draft, "MAX_BATCH_BYTES", 1_100)
+        limit.start()
+        self.addCleanup(limit.stop)
+        self.answers = self.repo.state_dir / "codekb" / "answers"
+        self.lines = []
+
+    def run_draft(self, fake, **changes):
+        self.lines.clear()
+        return codekb_draft.draft(self.repo, fake, allow_model_data=True, progress=self.lines.append,
+                                  **{"language": "ja", **changes})
+
+    def stop_at(self, fake, call, stop=KeyboardInterrupt, **changes):
+        """Run until the model call with this number, counted from the first run, starts."""
+        original = fake.respond
+
+        def respond(*args):
+            if len(fake.calls) + 1 == call:
+                if callable(stop) and not isinstance(stop, type):
+                    stop()
+                raise stop
+            return original(*args)
+
+        with patch.object(fake, "respond", respond), self.assertRaises(BaseException) as caught:
+            self.run_draft(fake, **changes)
+        return caught.exception
+
+    def saved(self):
+        return sorted(path.name for path in self.answers.glob("*/*"))
+
+    @staticmethod
+    def block_once(answer, data, attempt):
+        if attempt == 1:
+            answer["claims"][0].update(verdict="unsupported", reason="no line says so")
+        return answer
+
+    def test_a_second_run_makes_only_the_remaining_calls(self):
+        with patch.object(codekb, "_now", return_value="2026-01-01T00:00:00Z"):
+            whole = FakeAgents(self.candidate(), review=self.block_once)
+            expected = self.run_draft(whole)
+        total = len(whole.calls)
+        self.assertEqual((expected["review"]["attempt"], self.saved()), (2, []))
+        documents = codekb_draft.show(self.repo, expected["draft"])["documents"]
+        for call in range(2, total + 1):
+            with self.subTest(call=call):
+                fake = FakeAgents(self.candidate(), review=self.block_once)
+                with patch.object(codekb, "_now", return_value="2026-01-01T00:00:00Z"):
+                    self.assertIsInstance(self.stop_at(fake, call), KeyboardInterrupt)
+                self.assertEqual(len(self.saved()), call)  # the finished answers and start.json
+                self.assertIn(f"stopped; {call - 1} finished answers are kept", self.lines[-1])
+                with patch.object(codekb, "_now", return_value="2026-02-02T00:00:00Z"):
+                    result = self.run_draft(fake)
+                # Nothing was asked twice, and saved answers are passed on in the same form.
+                self.assertEqual(json.dumps(fake.calls), json.dumps(whole.calls))
+                self.assertEqual(sum("started" in line for line in self.lines), total - call + 1)
+                self.assertEqual([line for line in self.lines if "of an earlier run" in line],
+                                 [f"{call - 1} answers of an earlier run reused"])
+                counts = {"answers": total, "reused_answers": call - 1, "earlier_runs": 1}
+                for reading in (result["reading"], codekb_draft.show(self.repo, result["draft"])["reading"]):
+                    self.assertEqual({key: reading[key] for key in counts}, counts)
+                self.assertEqual(codekb_draft.show(self.repo, result["draft"])["documents"], documents)
+                self.assertEqual(result["review"], expected["review"])
+                self.assertEqual(self.saved(), [])
+                self.assertFalse(list(self.answers.iterdir()))
+        # What was saved after a resume passes the same human confirmation.
+        self.refused("approval_mismatch", lambda: self.save(result, self.fail, approval="0" * 64))
+        asked = []
+        self.save(result, lambda action, details: asked.append(details))
+        self.assertGreaterEqual(len(asked), 9)
+        self.assertTrue(all(f"\nmodel answers: {total}, {total - 1} reused from 1 earlier runs\n" in details
+                            for details in asked))
+
+    def test_a_restart_does_not_add_attempts(self):
+        def block(answer, data, attempt):
+            answer["claims"][0].update(verdict="unsupported", reason="no line says so")
+            return answer
+
+        fake = FakeAgents(self.candidate(), review=block)
+        original, result, runs = fake.respond, None, 0
+        while result is None:  # every run may make one call only
+            ready = len(fake.calls)
+
+            def respond(*args):
+                if len(fake.calls) > ready:
+                    raise KeyboardInterrupt
+                return original(*args)
+
+            with patch.object(fake, "respond", respond), contextlib.suppress(KeyboardInterrupt):
+                result = self.run_draft(fake)
+            runs += 1
+            self.assertLess(runs, 60)
+        self.assertEqual(runs, len(fake.calls))
+        self.assertEqual((result["reading"]["reused_answers"], result["reading"]["earlier_runs"]), (runs - 1, runs - 1))
+        self.assertEqual((result["status"], result["review"]["attempt"], fake.attempt), ("blocked", 3, 3))
+        self.assertEqual(len(fake.calls), 4 * result["reading"]["batches"] + 3)
+        self.assertEqual(self.saved(), [])
+
+    def test_three_refused_attempts_keep_nothing(self):
+        def documents(value, attempt):
+            value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "not there"
+            return value
+
+        fake = FakeAgents(self.candidate(), documents=documents)
+        self.stop_at(fake, len(codekb_draft._Source(self.repo, self.repo.revision).batches) + 3)
+        self.assertEqual(fake.attempt, 2)
+        self.refused("evidence_quote_not_found", self.run_draft, fake)
+        self.assertEqual((fake.attempt, self.saved()), (3, []))
+        self.assertNotIn("kept", self.lines[-1])
+
+    def test_other_inputs_do_not_reuse_an_answer(self):
+        def fresh(**changes):
+            fake = FakeAgents(self.candidate(), sessions=lambda number, role: f"other-{number}")
+            for name, value in changes.pop("runtime", {}).items():
+                setattr(fake, name, value)
+            self.run_draft(fake, **changes)
+            self.assertIn("0 answers of an earlier run reused", self.lines)
+            return fake
+
+        self.stop_at(FakeAgents(self.candidate()), 5)
+        kept = self.saved()
+        self.assertEqual(len(kept), 5)
+        fresh(language="en")
+        for name in ("executor_kind", "protocol", "model", "effort"):
+            fresh(runtime={name: "other"})
+        with patch.object(codekb_draft.Path, "read_bytes", return_value=b"another version of Factory"):
+            fresh()
+        self.write("web/new.ts", "export {};\n")
+        self.commit("source")
+        self.repo = Repository(self.root)
+        fresh()
+        self.assertEqual(self.saved(), kept)  # all of these were other drafts
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.repo = Repository(self.root)
+        # The request itself is compared as well: a changed prompt, schema or data ends the reuse.
+        with patch.object(codekb_draft, "_SURVEY", "Another prompt."):
+            fresh()
+        self.assertEqual(self.saved(), [])
+        self.stop_at(FakeAgents(self.candidate()), 5)
+        with patch.object(codekb_draft._Source, "batch_data", lambda source, index: {
+                "source_files": source.batches[index], "python_facts": [], "x": 1}):
+            fresh()
+        self.stop_at(FakeAgents(self.candidate()), 5)
+        fresh(restart=True)
+        self.assertEqual({adapter.model for adapter in (agents.CodexAgents, agents.ClaudeAgents)},
+                         {agents.MODEL, agents.CLAUDE_MODEL})
+
+    def reseal(self, name, change):
+        path = next(self.answers.glob(f"*/{name}.json"))
+        record = json.loads(path.read_bytes())
+        change(record)
+        record.pop("digest")
+        record["digest"] = codekb_draft._digest(record)
+        path.write_bytes(codekb_draft._json(record))
+
+    def test_a_review_is_not_reused_for_another_candidate(self):
+        batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
+        candidate = self.candidate()
+        candidate["documents"]["business-overview.md"]["domain"]["items"].append(
+            store_tests.item("judged by the last review", store_tests.cite("zz/other.txt", 60, "other line")))
+        fake = FakeAgents(candidate)
+        self.stop_at(fake, 2 * batches + 1)  # all but the last review
+        reviews = len(fake.of("reviewer", "claims"))
+        self.assertEqual(reviews, batches - 1)
+
+        judged = {claim.get("text") for claim in fake.of("reviewer", "claims")[0]["claims"]}
+
+        def other(record):
+            # The first review does not see the classification of a claim that another one judges,
+            # so its own request stays the same.
+            items = [item for sections in record["response"]["documents"].values() for section in sections.values()
+                     for item in section.get("items", []) if item["text"] not in judged]
+            self.assertTrue(items)
+            for item in items:
+                item["classification"] = "inferred" if item["classification"] == "fact" else "fact"
+
+        self.reseal(f"{batches + 1:02d}", other)
+        self.run_draft(fake)
+        self.assertEqual(len(fake.of("reviewer", "claims")), reviews + batches)
+
+    def test_a_changed_or_foreign_answer_stops_the_draft(self):
+        def path(name="02"):
+            return next(self.answers.glob(f"*/{name}.json"))
+
+        def text(name, old=b'"schema_version":1', new=b'"schema_version":2'):
+            return lambda: path(name).write_bytes(path(name).read_bytes().replace(old, new, 1))
+
+        def foreign():
+            self.reseal("02", lambda record: record.update(job="0" * 64))
+
+        def session():
+            self.reseal("02", lambda record: record.update(session="private"))
+
+        def response():
+            self.reseal("02", lambda record: record.update(response={"private": 1}))
+
+        def link():
+            target = self.root.parent / f"{self.root.name}-target"
+            self.addCleanup(target.unlink)
+            path().rename(target)
+            path("01").with_name("02.json").symlink_to(target)
+
+        changes = (
+            ("saved_answer_changed", text("02")), ("saved_answer_changed", text("start")),
+            ("saved_answer_changed", text("01", b'"fact"', b'"inferred"')),
+            ("saved_answer_changed", lambda: path().write_bytes(b"{")), ("saved_answer_changed", foreign),
+            ("saved_answer_changed", session), ("saved_answer_changed", response),
+            ("private_storage_unsafe", link), ("private_storage_unsafe", lambda: path().chmod(0o644)),
+            ("private_storage_unsafe", lambda: path().parent.chmod(0o755)),
+        )
+        for number, (reason, change) in enumerate(changes):
+            with self.subTest(number=number):
+                fake = FakeAgents(self.candidate(), sessions=lambda call, role: f"{number}-{call}")
+                self.stop_at(fake, 5)
+                change()
+                calls = len(fake.calls)
+                self.assertNotIn("private\"", str(self.refused(reason, self.run_draft, fake)))
+                self.assertEqual(len(fake.calls), calls)
+                self.assertIn("--restart", self.lines[-1])
+                self.assertNotIn("same command", self.lines[-1])
+                for folder in self.answers.iterdir():
+                    folder.chmod(0o700)
+                self.run_draft(FakeAgents(self.candidate()), restart=True)
+                self.assertEqual(self.saved(), [])
+
+    def test_sessions_stay_recorded_and_independent(self):
+        fake = FakeAgents(self.candidate())
+        self.stop_at(fake, 5)
+        repeated = FakeAgents(self.candidate(), sessions=lambda number, role: "session-1")
+        self.refused("session_reused", self.run_draft, repeated)
+        self.assertEqual(len(repeated.calls), 1)
+        result = self.run_draft(fake)
+        review = result["review"]
+        self.assertEqual(sorted(review["worker_sessions"] + review["reviewer_sessions"]), sorted(
+            codekb_draft.hashlib.sha256(f"session-{number}".encode()).hexdigest()
+            for number in range(1, len(fake.calls) + 1)))
+
+    def test_failures_and_termination_keep_finished_answers(self):
+        for stop in (agents.AgentTimeoutError("private"), agents.AgentError("private"),
+                     agents.AgentRuntimeError("fixed"), lambda: os.kill(os.getpid(), signal.SIGTERM)):
+            with self.subTest(stop=str(stop)):
+                fake = FakeAgents(self.candidate())
+                error = self.stop_at(fake, 4, stop)
+                if not isinstance(stop, Exception):
+                    self.assertEqual((type(error), error.code), (SystemExit, 128 + signal.SIGTERM))
+                self.assertEqual(self.saved(), ["01.json", "02.json", "03.json", "start.json"])
+                self.assertNotIn("private", "".join(self.lines))
+                self.run_draft(fake)
+                self.assertIn("3 answers of an earlier run reused", self.lines)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_an_incomplete_review_is_asked_again(self):
+        batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
+
+        def incomplete(answer, data, attempt):
+            return {**answer, "claims": answer["claims"][1:]}
+
+        fake = FakeAgents(self.candidate(), review=incomplete)
+        self.refused("review_incomplete", self.run_draft, fake)
+        self.assertEqual(len(self.saved()), batches + 2)
+        fake.review = lambda answer, data, attempt: answer
+        self.assertEqual(self.run_draft(fake)["status"], "ready_for_approval")
+
+    def unkept(self, cause, *, extra=lambda: None):
+        """Return an agent whose first review blocks, and the patch that keeps this answer from being saved."""
+        batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
+        place = batches + 2
+
+        def review(answer, data, attempt):
+            if len(fake.calls) == place:
+                answer["claims"][0].update(verdict="unsupported", reason=(
+                    "password = 'hunter2-hunter2-hunter2'" if cause == "secret" else "x" * 400))
+                extra()
+            return answer
+
+        fake = FakeAgents(self.candidate(), review=review)
+        write = codekb_draft._write_record
+
+        def failing(repo, kind, name, value):
+            if cause == "disk" and name == f"{place:02d}":
+                raise OSError("disk full")
+            write(repo, kind, name, value)
+
+        fits = codekb_draft._Answers.keep
+
+        def keep(answers, number, *args):
+            with patch.object(codekb_draft, "MAX_ANSWER_BYTES", 10 if cause == "size" and number == place else 1 << 22):
+                return fits(answers, number, *args)
+
+        limits = contextlib.ExitStack()
+        limits.enter_context(patch.object(codekb_draft, "_write_record", failing))
+        limits.enter_context(patch.object(codekb_draft._Answers, "keep", keep))
+        return fake, place, limits
+
+    def test_an_answer_that_cannot_be_kept_ends_the_whole_draft(self):
+        for cause in ("secret", "size", "disk"):
+            for when in ("next call", "in the answer"):
+                with self.subTest(cause=cause, when=when):
+                    stop = [False]
+
+                    def interrupt():
+                        if when == "in the answer":
+                            stop[0] = True
+
+                    fake, place, limits = self.unkept(cause, extra=interrupt)
+                    real = codekb_draft._defer_interrupts
+
+                    @contextlib.contextmanager
+                    def defer():
+                        with real():
+                            if stop[0]:  # after the answer, before anything is deleted
+                                stop[0] = False
+                                os.kill(os.getpid(), signal.SIGINT)
+                            yield
+
+                    with limits, patch.object(codekb_draft, "_defer_interrupts", defer):
+                        self.assertIsInstance(self.stop_at(fake, place + 1), KeyboardInterrupt)
+                    self.assertEqual(self.saved(), [])
+                    shown = [line for line in self.lines if f"model call {place} answered" in line]
+                    self.assertEqual(len(shown), 1 if when == "next call" else 0)
+                    self.assertIn("begins a new draft", self.lines[-1])
+                    self.assertNotIn("hunter2", "".join(self.lines))
+                    again = FakeAgents(self.candidate())
+                    result = self.run_draft(again)
+                    # A new survey and a new candidate, not only another review.
+                    self.assertEqual((result["reading"]["reused_answers"], len(again.calls)),
+                                     (0, 2 * result["reading"]["batches"] + 1))
+
+    def test_a_draft_stops_when_it_cannot_delete_the_answers(self):
+        fake, place, limits = self.unkept("secret")
+        unlink = os.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == "start.json":
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+
+        with limits, patch.object(codekb_draft.os, "unlink", refuse):
+            self.refused("saved_answers_not_deleted", self.run_draft, fake)
+        self.assertEqual(len(fake.calls), place)
+        # The person learns nothing about the answer that a repeat would replace.
+        self.assertFalse([line for line in self.lines if "answered" in line and f"call {place} " in line])
+        self.assertFalse([line for line in self.lines if "open problems" in line or "not kept" in line])
+        self.assertIn("--restart", self.lines[-1])
+
+        self.refused("saved_answer_changed", self.run_draft, fake)  # a repeat does not use them either
+        self.assertEqual(len(fake.calls), place)
+
+        # Other files that stay behind do not count without start.json.
+        fake, place, limits = self.unkept("secret")
+
+        def only_start(path, *args, **kwargs):
+            if path != "start.json":
+                raise PermissionError
+            return unlink(path, *args, **kwargs)
+
+        self.run_draft(FakeAgents(self.candidate()), restart=True)
+        with limits, patch.object(codekb_draft.os, "unlink", only_start):
+            self.stop_at(fake, place + 1)
+        self.assertIn("01.json", self.saved())
+        self.assertNotIn("start.json", self.saved())
+        self.assertEqual(self.run_draft(FakeAgents(self.candidate()))["reading"]["reused_answers"], 0)
+
+    def test_an_interrupted_restart_leaves_no_usable_answer(self):
+        self.stop_at(FakeAgents(self.candidate()), 5)
+        unlink, done = os.unlink, []
+
+        def once(path, *args, **kwargs):
+            if done:
+                raise KeyboardInterrupt
+            done.append(path)
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(codekb_draft.os, "unlink", once), self.assertRaises(KeyboardInterrupt):
+            self.run_draft(FakeAgents(self.candidate()), restart=True)
+        self.assertEqual(done, ["start.json"])
+        self.assertEqual(self.run_draft(FakeAgents(self.candidate()))["reading"]["reused_answers"], 0)
+
+    def test_an_answer_is_saved_although_a_signal_arrives(self):
+        write = codekb_draft._write_record
+
+        def signalled(repo, kind, name, value):
+            if name == "03":
+                os.kill(os.getpid(), signal.SIGINT)
+            write(repo, kind, name, value)
+
+        fake = FakeAgents(self.candidate())
+        with patch.object(codekb_draft, "_write_record", signalled), self.assertRaises(KeyboardInterrupt):
+            self.run_draft(fake)
+        self.assertEqual(self.saved(), ["01.json", "02.json", "03.json", "start.json"])
+        self.assertIn("3 finished answers are kept", self.lines[-1])
+
+    def test_a_reused_answer_is_checked_again(self):
+        batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
+        for change in (lambda record: record["response"]["claims"].pop(),
+                       lambda record: record.update(run="private"),
+                       lambda record: record.update(session=codekb_draft.hashlib.sha256(b"session-1").hexdigest())):
+            fake = FakeAgents(self.candidate())
+            self.stop_at(fake, batches + 3, restart=True)
+            self.reseal(f"{batches + 2:02d}", change)
+            calls = len(fake.calls)
+            with self.subTest():
+                self.refused("saved_answer_changed", self.run_draft, fake)
+                self.assertEqual(len(fake.calls), calls)
+                self.assertIn("--restart", self.lines[-1])
+                self.assertNotIn("same command", self.lines[-1])
+
+    def test_the_locked_folder_is_still_the_one_in_use(self):
+        import fcntl
+        self.stop_at(FakeAgents(self.candidate()), 3)
+        flock = fcntl.flock
+
+        def replaced(handle, operation):
+            flock(handle, operation)
+            folder = next(self.answers.iterdir())
+            folder.rename(self.root.parent / f"{self.root.name}-moved")
+            folder.mkdir(0o700)
+
+        self.addCleanup(shutil.rmtree, self.root.parent / f"{self.root.name}-moved", True)
+        with patch.object(fcntl, "flock", replaced):
+            with self.assertRaises(codekb.CodeKBError) as caught:
+                codekb_draft._Answers(self.repo, next(self.answers.iterdir()).name, False)
+        self.assertEqual(caught.exception.reason_code, "draft_already_running")
+
+    def test_the_number_of_unfinished_drafts_is_bounded(self):
+        for number in range(codekb_draft.MAX_UNFINISHED_DRAFTS + 2):
+            fake = FakeAgents(self.candidate())
+            fake.model = f"model-{number}"
+            self.stop_at(fake, 3)
+            for age, folder in enumerate(sorted(self.answers.iterdir(), key=lambda path: path.stat().st_mtime_ns)):
+                os.utime(folder, (age + 1, age + 1))
+        self.assertEqual(len(list(self.answers.iterdir())), codekb_draft.MAX_UNFINISHED_DRAFTS)
+        self.run_draft(fake)  # the newest one is still there
+        self.assertIn("2 answers of an earlier run reused", self.lines)
+
+    def test_the_same_draft_does_not_run_twice_at_once(self):
+        fake = FakeAgents(self.candidate())
+        original = fake.respond
+
+        def respond(*args):
+            if len(fake.calls) == 1:
+                self.refused("draft_already_running", self.draft)
+                self.refused("draft_already_running", lambda: codekb_draft.draft(
+                    self.repo, fake, language="ja", allow_model_data=True, restart=True))
+            return original(*args)
+
+        with patch.object(fake, "respond", respond):
+            self.assertEqual(self.run_draft(fake)["status"], "ready_for_approval")
+
+    def test_the_command_can_restart(self):
+        self.stop_at(FakeAgents(self.candidate()), 4)
+        fake = FakeAgents(self.candidate())
+        err = io.StringIO()
+        with patch.object(cli, "create_agents", return_value=fake), redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(cli.main(["codekb", "draft", "--repo", str(self.root), "--language", "ja",
+                                       "--allow-model-data", "--restart"]), 0)
+        self.assertIn("codekb draft: 0 answers of an earlier run reused", err.getvalue())
+        self.assertIn("model call 1 started", err.getvalue())
 
 
 class ExistingStoreTests(DraftCase):
