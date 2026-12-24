@@ -959,6 +959,8 @@ class CodexAgents:
     protocol = "dark-factory-codex-agent-v1"
     executor_kind = "codex-cli"
     version_source = "codex --version"
+    model = MODEL
+    effort = EFFORT
 
     def __init__(
         self,
@@ -1448,6 +1450,8 @@ class ClaudeAgents(CodexAgents):
     protocol = "dark-factory-claude-agent-v1"
     executor_kind = "claude-code"
     version_source = "claude --version"
+    model = CLAUDE_MODEL
+    effort = CLAUDE_EFFORT
 
     def _execute(
         self,

@@ -841,6 +841,8 @@ def build_parser() -> argparse.ArgumentParser:
     codekb_write.add_argument("--language", required=True, choices=codekb.LANGUAGES, help="language of the documents")
     _add_consent(codekb_write)
     _add_agent_runtime(codekb_write)
+    codekb_write.add_argument("--restart", action="store_true",
+                              help="discard the answers that an interrupted run of this draft kept")
     for action, text in (("show", "print a whole draft"), ("save", "approve a reviewed draft and save it")):
         operation = codekb_actions.add_parser(action, help=text)
         _add_repo(operation)
@@ -3825,7 +3827,8 @@ def _dispatch(
             elif args.codekb_action == "draft":
                 agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
                 result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
-                                            allow_model_data=args.allow_model_data, progress=_codekb_progress)
+                                            allow_model_data=args.allow_model_data, restart=args.restart,
+                                            progress=_codekb_progress)
                 _emit(result)
                 return 0 if result["status"] == "ready_for_approval" else 1
             elif args.codekb_action == "show":
