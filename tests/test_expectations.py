@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import test_conditions
 import test_workflow
-from factory import cli, delivery, expectations, preview, workflow
+from factory import cli, delivery, expectations, interventions, preview, workflow
 from factory.state import StateError, Store
 from factory.workflow import Factory, WorkflowError
 
@@ -215,6 +215,64 @@ class IndependentExpectationTests(ExpectationCase):
         self.assertFalse(any(call["stage"] == "implement" for call in factory.agents.calls))
         self.assertEqual(self.approve(factory, run_id)[0], 0)
         self.run_through(factory, "implement", run_id)
+
+    def waiting_run(self):
+        factory = self.factory_for(scenario=self.write_scenario(scenario_value(expectation())))
+        return factory, self.run_through(factory, "spec")
+
+    def review(self, factory, command, action, run_id):
+        code, output, error = self.cli(factory, command, action, "--repo", str(self.repo.root), "--run", run_id)
+        return code, json.loads(output or error)
+
+    def test_approval_is_recorded_as_one_planned_approval(self):
+        factory, run_id = self.waiting_run()
+
+        def shown():
+            return self.review(factory, "interventions", "show", run_id)[1]
+
+        refused = cli.HumanConfirmationError("Human confirmation was not confirmed")
+        self.assertEqual(self.approve(factory, run_id, confirm=refused)[0], 1)
+        self.assertEqual(shown()["categories"]["planned_approval"], {"count": 0, "measured": "full"})
+        for _ in range(2):  # The same expectations, approved again, are one operation.
+            self.assertEqual(self.approve(factory, run_id)[0], 0)
+            value = shown()
+            self.assertEqual((value["categories"]["planned_approval"], value["invalid_records"], value["unmeasured"]),
+                             ({"count": 1, "measured": "full"}, 0, []))
+        record, saved = value["records"][0], factory.store.load(run_id)["expectation_approval"]
+        self.assertEqual((record["operation"], record["stage"], record["attempt"], record["assurance"]),
+                         ("expectation_approval", "spec", 1, "terminal_confirmed"))
+        self.assertEqual(record["evidence"], {key: saved[key] for key in ("spec_review_sha256", "plan_sha256")})
+        self.assertFalse(any(text in json.dumps(value) for text in _CANARIES))
+
+        missing = {"category": "planned_approval", "operation": "expectation_approval",
+                   "reason": "completed_without_record", "evidence_id": saved["plan_sha256"]}
+        # A lost row, and a run from before the recording.
+        for statement in ("DELETE FROM human_interventions WHERE id<>'measurement-start'",
+                          "DROP TABLE human_interventions"):
+            with contextlib.closing(factory.store._connect(run_id)) as db, db:
+                db.execute(statement)
+            value = shown()
+            self.assertEqual(value["categories"]["planned_approval"], {"count": None, "measured": "partial"})
+            self.assertEqual(value["unmeasured"], [missing])
+
+    def test_failed_record_does_not_change_the_approval(self):
+        factory, run_id = self.waiting_run()
+        with patch("factory.interventions._save", side_effect=OSError("disk full")):
+            self.assertEqual(self.approve(factory, run_id)[0], 0)
+        self.assertEqual(self.shown_status(factory, run_id)["approval"], "approved")
+        value = self.review(factory, "interventions", "show", run_id)[1]
+        self.assertEqual(value["categories"]["planned_approval"], {"count": None, "measured": "partial"})
+        self.run_through(factory, "implement", run_id)
+
+    def test_record_of_other_expectations_is_not_counted(self):
+        factory, run_id = self.waiting_run()
+        self.assertEqual(self.approve(factory, run_id)[0], 0)
+        state = factory.store.load(run_id)
+        interventions.note(factory.store, state, "expectation_approval", {
+            "spec_review_sha256": state["expectation_approval"]["spec_review_sha256"], "plan_sha256": "a" * 64}, "spec")
+        value = self.review(factory, "interventions", "show", run_id)[1]
+        self.assertEqual((value["categories"]["planned_approval"], value["invalid_records"]),
+                         ({"count": 1, "measured": "partial"}, 1))
 
     def test_approval_needs_the_terminal_confirmation_and_shows_the_full_record(self):
         factory = self.factory_for(scenario=self.write_scenario(scenario_value(expectation())))

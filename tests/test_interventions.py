@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import re
 import shutil
 import sqlite3
 import unittest
@@ -546,6 +547,21 @@ class InterventionTests(unittest.TestCase):
         value = self.show(run_id)
         self.assertEqual(value["categories"]["stop"], {"count": None, "measured": "partial"})
         self.assertEqual(value["categories"]["take_over"], {"count": 0, "measured": "full"})
+
+    def test_every_terminal_confirmation_is_recorded_or_named_as_not_observed(self):
+        """A new confirmed command must be added here, and either recorded or named in ``not_observed``."""
+        recorded = {"interventions", "queue", "clarify", "issue-release", "approval", "expectations"}
+        not_observed = {"domain": "domain_knowledge_approval", "codekb": "codekb_save",
+                        "improvement": "improvement_candidate_decision"}
+        command, found = None, set()
+        source = Path(cli.__file__).read_text(encoding="utf-8").split("confirm_human = ", 1)[1]
+        for line in source.splitlines()[1:]:
+            if match := re.search(r'args\.command == "([a-z-]+)"', line):
+                command = match[1]
+            if "confirm_human" in line:
+                found.add("improvement" if "improvements.run" in line else command)
+        self.assertEqual(found, recorded | set(not_observed))
+        self.assertLessEqual(set(not_observed.values()), set(self.show(self.base.factory.new_run())["not_observed"]))
 
     def test_no_gate_reads_the_record(self):
         source = Path(state_module.__file__).read_text(encoding="utf-8")

@@ -2750,11 +2750,16 @@ class Store:
                 self._validate_state(state, run_id)
                 self._write_state(db, state)
                 db.commit()
-                return state
             except Exception:
                 if db.in_transaction:
                     db.rollback()
                 raise
+        approval = state["expectation_approval"]
+        interventions.note(
+            self, state, "expectation_approval",
+            {key: approval[key] for key in ("spec_review_sha256", "plan_sha256")}, "spec",
+        )
+        return state
 
     @staticmethod
     def operator_approval_status(state: dict[str, Any], stage: str) -> str:

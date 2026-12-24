@@ -34,6 +34,8 @@ _GATES = ("change_risk", "operator")
 _JOURNALED: dict[str, tuple[str, str, dict[str, re.Pattern[str] | None]]] = {
     "stage_approval": ("planned_approval", "terminal_confirmed",
                        {"artifact_sha256": _SHA256, "review_sha256": _SHA256, "gates": None}),
+    "expectation_approval": ("planned_approval", "terminal_confirmed",
+                             {"spec_review_sha256": _SHA256, "plan_sha256": _SHA256}),
     "clarification_answer": ("added_information", "terminal_confirmed", {"question_id": _QUESTION}),
     "issue_hold_release": ("added_information", "terminal_confirmed",
                            {"decision_id": _HEX32, "release_id": _HEX32}),
@@ -59,6 +61,10 @@ _NOT_OBSERVED = (
     "work_outside_factory",
     "interrupt_without_a_confirmed_stop",
     "retry_reason_without_a_prior_block",
+    # Confirmed by a person, but for the repository and not for one run. Each keeps its own record.
+    "codekb_save",
+    "domain_knowledge_approval",
+    "improvement_candidate_decision",
 )
 
 
@@ -260,6 +266,11 @@ def _approved_gates(state: dict[str, Any]) -> set[tuple[str, str]]:
             for stage in state.get(key, {})}
 
 
+def _expectation_approvals(state: dict[str, Any]) -> set[tuple[str, str]]:
+    value = state.get("expectation_approval")
+    return set() if value is None else {(value["spec_review_sha256"], value["plan_sha256"])}
+
+
 def _matches(record: dict[str, Any], state: dict[str, Any], completed: dict[str, set[Any]],
              intake_readable: bool) -> bool:
     """Tell whether the operation's own evidence still confirms this row."""
@@ -278,6 +289,8 @@ def _matches(record: dict[str, Any], state: dict[str, Any], completed: dict[str,
         return entry["status"] == "passed" and all(
             (stage, gate) in completed["stage_approval"] for gate in evidence["gates"]
         ) and all(entry[key] == evidence[key] for key in ("artifact_sha256", "review_sha256"))
+    if operation == "expectation_approval":
+        return (evidence["spec_review_sha256"], evidence["plan_sha256"]) in completed[operation]
     if operation == "clarification_answer":
         return evidence["question_id"] in completed[operation]
     if operation == "issue_hold_release":
@@ -296,6 +309,7 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
     releases, abandoned, intake_readable = _intake_evidence(store, run_id)
     completed: dict[str, set[Any]] = {
         "stage_approval": _approved_gates(state),
+        "expectation_approval": _expectation_approvals(state),
         "clarification_answer": _answered_questions(state),
         "issue_hold_release": releases,
         "queue_abandon": abandoned,
@@ -312,6 +326,8 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
         operation, evidence = record["operation"], record["evidence"]
         if operation == "stage_approval":
             seen[operation].update((record["stage"], gate) for gate in evidence["gates"])
+        elif operation == "expectation_approval":
+            seen[operation].add((evidence["spec_review_sha256"], evidence["plan_sha256"]))
         elif operation == "clarification_answer":
             seen[operation].add(evidence["question_id"])
             answered_at[evidence["question_id"]] = record["attempt"] or 0
