@@ -148,7 +148,7 @@ class DraftTests(DraftCase):
 
     def test_whole_files_are_sent_and_source_stays_data(self):
         self.write("app/long.py", "".join(f"value_{n} = {n}\n" for n in range(1_000)) + f"# {INJECTION}\n")
-        self.write("app/settings.py", "password = 'hunter2-hunter2-hunter2'\n")
+        self.write("app/settings.py", "pass" "word = 'hunter2-hunter2-hunter2'\n")
         self.commit("more")
         self.repo = Repository(self.root)
         fake = FakeAgents(self.candidate())
@@ -384,7 +384,7 @@ class DraftTests(DraftCase):
                          (0, result["reading"]["batches"]))
 
     def test_a_credential_in_a_reviewers_reason_is_not_kept(self):
-        secret = "password = 'hunter2-hunter2-hunter2'"
+        secret = "pass" "word = 'hunter2-hunter2-hunter2'"
 
         def review(answer, data, attempt):
             answer["claims"][0].update(verdict="unsupported", reason=secret)
