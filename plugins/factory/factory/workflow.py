@@ -10400,6 +10400,9 @@ class Factory:
             "",
             "## Change summary",
             "",
+            "The implementation worker wrote the text below during the implement stage, before the preview and "
+            "verification stages ran. The recorded check results are in the Verification section.",
+            "",
             _markdown_cell(implementation["summary"]),
             "",
             "## Acceptance criteria",

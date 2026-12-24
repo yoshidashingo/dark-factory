@@ -115,6 +115,14 @@ A prior `BLOCK` cannot be cleared by reviewing the same stable artifact again. A
 factory stage requirements --repo . --run <RUN_ID> --retry-reason review_feedback_applied --allow-model-data
 ```
 
+The report is generated from the saved run, so it normally cannot change after a `BLOCK`. Versions up to 0.14 did not say that the implementation worker wrote the change summary before verification. If that summary said that the checks had not run yet, the reviewer could block the report with `report_mismatch` although the checks passed later. The report now states who wrote the text and when, so it differs from the blocked one. Continue such a run with the same recipe and options, and the reason above:
+
+```text
+factory stage report --repo . --run <RUN_ID> --recipe <RECIPE> --retry-reason review_feedback_applied --allow-model-data
+```
+
+The report is reviewed again and can still be blocked, for example when the summary claims a result that the checks do not show.
+
 Use `--events` to write content-free JSONL lifecycle events to stderr while the final command result remains one JSON object on stdout.
 
 ## Human approval
