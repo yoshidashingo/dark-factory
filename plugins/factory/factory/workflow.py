@@ -4730,11 +4730,7 @@ class Factory:
         if "codekb_reference" in state:
             result["codekb_reference"] = {
                 "start": state["codekb_reference"],
-                "stages": {
-                    stage: history[-1]["codekb_use"]
-                    for stage in codekb_draft.REFERENCE_STAGES
-                    if (history := state["stages"][stage]["history"]) and "codekb_use" in history[-1]
-                },
+                "stages": codekb_draft.stage_uses(state),
             }
         return result
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -303,6 +304,12 @@ def _terminal_safe(text: str) -> str:
         character if character in "\n\t" or (character.isprintable()) else "?"
         for character in text
     )
+
+
+def _codekb_progress(line: str) -> None:
+    # A closed stderr must not stop work that already cost model calls.
+    with contextlib.suppress(OSError, ValueError):
+        print(f"codekb draft: {line}", file=sys.stderr, flush=True)
 
 
 def _open_terminal() -> tuple[int, int]:
@@ -3765,7 +3772,7 @@ def _dispatch(
             elif args.codekb_action == "draft":
                 agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
                 result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
-                                            allow_model_data=args.allow_model_data)
+                                            allow_model_data=args.allow_model_data, progress=_codekb_progress)
                 _emit(result)
                 return 0 if result["status"] == "ready_for_approval" else 1
             elif args.codekb_action == "show":
