@@ -325,6 +325,14 @@ def _package_paths(
     required_modules = {
         "plugins/factory/factory/queue_dispatch.py",
         "plugins/factory/factory/codekb.py",
+        "plugins/factory/factory/codekb_draft.py",
+        "plugins/factory/factory/conditions.py",
+        "plugins/factory/factory/expectations.py",
+        "plugins/factory/factory/improvements.py",
+        "plugins/factory/factory/interventions.py",
+        "plugins/factory/factory/knowledge_trace.py",
+        "plugins/factory/factory/retrospective.py",
+        "plugins/factory/factory/split_trace.py",
         "plugins/factory/factory/domain_knowledge.py",
         "plugins/factory/factory/issue_refine.py",
     }
