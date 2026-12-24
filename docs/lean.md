@@ -37,6 +37,19 @@ rm -rf "$FORMAL_TMP"
 
 `tests/test_lean.py` は正常 project を実際に build し、shared vector 用に生成した Lean theorem 群も同じ Lake 環境でコンパイルします。#21 の durable ordinal 条件を外した場合を含め、意味のある一箇所の mutant で、それぞれの元の対象定理が失敗することも確認します。モデルの構文エラー、import error、ツール不足は mutant の証拠に数えません。
 
+## 形式化しなかった判定と理由
+
+次の判定は、新しいLeanモデルにせず、実装を直接動かすテストで確かめます。
+
+| 対象 | 理由 | テスト |
+|---|---|---|
+| 所要時間やCodeKBの利用記録が変わっても、同じ成果物と扱うこと（#76、#96） | 「一度BLOCKしたdigestはPASSにできない」という性質は `StageGate.lean` の `blocked_digest_cannot_be_passed` にあります。直した誤りは、何をdigestに含めるかというJSONの計算にあり、モデルの範囲外です。 | `tests/test_workflow.py`、`tests/test_codekb_draft.py` |
+| 条件ごとの確認状況と、実装前に決めた期待値（#110、#111） | 誤りが起きやすいのは、検査の出力の読み取り、別のrunの探索、保存済み記録の照合です。どれも入出力であり、残る論理は数個の等値比較です。 | `tests/test_conditions.py`、`tests/test_expectations.py` |
+| 分割した子Issueの完了判定と、知識の照会（#113、#117） | 正しさは、Git、レシート、ソース解析から集めた事実に依存します。集めた後の判定は「すべて満たす」の論理積で、モデルにしても、取りこぼした事実は見つかりません。 | `tests/test_split_trace.py`、`tests/test_knowledge_trace.py` |
+| 介入の記録、振り返り、改善候補（#114、#115、#116） | どのゲートにも影響しない記録と表示です。 | `tests/test_interventions.py`、`tests/test_retrospective.py`、`tests/test_improvements.py` |
+
+これらのテストには仕様違反の入力を含めています。開発時には判定を一つずつ外し、テストが失敗することも確かめました。
+
 ## 測定した `#print axioms` 出力
 
 固定ローカル版 Lean 4.31.0 / Lake 5.0.0-src+68218e8 で、一時コピーの既定 `lake build` を実行しました。終了コードは 0、default target は10 job成功でした。選択定理の実測出力は以下です。
