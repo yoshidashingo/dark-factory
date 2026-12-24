@@ -76,14 +76,15 @@ way out is known, `reason_code` and `next_action` give it:
 | --- | --- |
 | `run_not_ready` | Verification is unfinished or failed, or an approval is missing. `factory status` shows which. Complete it, then repeat the command. |
 | `receipt_of_another_run` | Check the receipt against the run that issued it, or issue one for the requested run. |
-| `receipt_not_current` | The file is damaged, edited, or older than the saved run. Issue the receipt again. |
+| `receipt_not_current` | The file is damaged, edited, older than the saved run, or judged by older risk rules. Issue the receipt again. If the saved run is outdated too, that command answers `new_run_required`. |
 | `candidate_ref_changed` | The candidate branch was moved or deleted. Point it at the reviewed commit again, or start a new run for a different candidate. A new receipt or another `verify` does not help. |
 | `scenario_mismatch` | Use the unchanged scenario file that was approved, or start a new run for a different one. |
-| `new_run_required` | The saved run can no longer prove the change, for example because its snapshot is missing or older risk rules judged it. Start a new run. |
+| `new_run_required` | The saved run can no longer prove the change, for example because its snapshot is missing or older risk rules judged the run itself. Start a new run. |
 
 To put a moved or deleted candidate branch back, take `branch.name` and
 `branch.commit` from `factory status` and run
-`git branch --force BRANCH_NAME COMMIT`.
+`git branch --force BRANCH_NAME COMMIT`. Git refuses this while that branch is
+checked out, so switch to another branch first.
 
 The receipt does not name the old run. `factory status --run NEW_RUN` shows it
 under `recovery`.

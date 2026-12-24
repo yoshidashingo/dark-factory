@@ -823,10 +823,11 @@ def _verify_receipt_change_risk(
     report_digest = value.get("report_sha256")
     band = report.get("band") if isinstance(report, dict) else None
     # Not evidence of tampering: the rules that judged this report are obsolete.
+    # Only the file is known to be outdated here. If the saved run is outdated too,
+    # issuing its receipt again says so.
     if risk.judged_by_older_rules(report):
         raise DeliveryError(
-            "Receipt was judged by older change-risk rules; reassess the change in a new run",
-            reason_code="new_run_required",
+            "Receipt was judged by older change-risk rules", reason_code="receipt_not_current"
         )
     approval = value.get("approval")
     rollback_digest = value.get("rollback_plan_sha256")

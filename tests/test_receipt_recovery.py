@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, delivery
+from factory import cli, delivery, risk
 from factory.state import STAGES, Store
 from factory.workflow import Factory
 from test_workflow import FakeDeployment, FixtureAgents
@@ -473,14 +473,6 @@ class ReceiptRecoveryTests(unittest.TestCase):
             self.refused(run, "receipt_not_current", *self.check_command(run, damaged)),
             "Receipt digest does not match its contents.",
         )
-        outdated = json.loads(json.dumps(receipt))
-        evidence = outdated["verification"]["change_risk"]
-        evidence["report"]["schema_version"] = 1
-        outdated.pop("receipt_sha256")
-        outdated["receipt_sha256"] = delivery.canonical_sha256(outdated)
-        self.assertIn(
-            "older change-risk rules", self.refused(run, "new_run_required", *self.check_command(run, outdated))
-        )
         # A receipt issued before a required approval is replaced by a new one.
         self.ok("approval", "require", "--run", run, "--stage", "verify")
         self.ok("approval", "approve", "--run", run, "--stage", "verify")
@@ -496,6 +488,68 @@ class ReceiptRecoveryTests(unittest.TestCase):
         unknown = "f" * 32
         self.refused(unknown, None, *self.receipt_command(unknown))
         self.assertIn("has not started", self.refused(run, None, "delivery", "provider", "stop", "--run", run))
+
+    def test_old_receipt_file_is_replaced_by_a_receipt_of_the_current_run(self):
+        runs = []
+        for _ in range(2):
+            code, stdout, stderr = self.start(CORRECTED_PAGE)
+            self.assertEqual(code, 0, stderr)
+            runs.append(json.loads(stdout)["run_id"])
+        old_file = self.ok(*self.receipt_command(runs[0]))
+        old_file["verification"]["change_risk"]["report"]["schema_version"] = 1
+        old_file.pop("receipt_sha256")
+        old_file["receipt_sha256"] = delivery.canonical_sha256(old_file)
+        for run in runs:
+            with self.subTest(issued_by="the same run" if run == runs[0] else "another run"):
+                self.assertEqual(
+                    self.refused(run, "receipt_not_current", *self.check_command(run, old_file)),
+                    "Receipt was judged by older change-risk rules.",
+                )
+                # The advice: issue the receipt of the requested run and check that.
+                self.assertTrue(self.ok(*self.check_command(run, self.ok(*self.receipt_command(run))))["valid"])
+
+    def stricter_rules(self):
+        """Later rules treat the page as a control file, so older results are outdated."""
+        real = risk.control_file_signals
+        return patch.object(
+            risk, "control_file_signals",
+            lambda path: {"agent_instruction_signal"} if path == "index.html" else real(path),
+        )
+
+    def run_waiting_for_risk_approval(self):
+        code, _stdout, stderr = self.start(CORRECTED_PAGE)
+        self.assertEqual(code, 1)
+        run = json.loads(stderr)["run_id"]
+        gate = self.ok("status", "--run", run)["status"]["stop_gate"]
+        self.assertEqual((gate["stage"], gate["reason"]), ("preview", "change_risk_approval_required"))
+        return run, gate["next_action"]
+
+    def approve_and_finish(self, run, *approve):
+        plan = b"Restore index.html from the base commit.\nCheck that the checkout page shows its heading.\n"
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(plan), encoding="utf-8")):
+            self.ok(*approve)
+        for stage in ("preview", "verify"):
+            self.ok("stage", stage, *self.verify_command(run)[2:])
+
+    def test_old_receipt_file_of_an_outdated_run_leads_to_a_new_run(self):
+        code, stdout, stderr = self.start(CORRECTED_PAGE)
+        self.assertEqual(code, 0, stderr)
+        old_run = json.loads(stdout)["run_id"]
+        old_file = self.ok(*self.receipt_command(old_run))
+        with self.stricter_rules():
+            self.assertEqual(
+                self.refused(old_run, "receipt_not_current", *self.check_command(old_run, old_file)),
+                "Receipt was judged by older change-risk rules.",
+            )
+            self.refused(old_run, "new_run_required", *self.receipt_command(old_run))
+            run, _action = self.run_waiting_for_risk_approval()
+            self.approve_and_finish(
+                run, "approval", "approve", "--run", run, "--stage", "implement",
+                "--recipe", self.recipe, "--rollback-plan", "-",
+            )
+            receipt = self.ok(*self.receipt_command(run))
+            self.assertEqual(receipt["verification"]["change_risk"]["approval"], "approved")
+            self.assertTrue(self.ok(*self.check_command(run, receipt))["valid"])
 
     def test_plan_without_an_approval_names_the_approval_only(self):
         code, stdout, stderr = self.start(CORRECTED_PAGE)
