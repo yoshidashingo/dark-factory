@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import branch, clarification, conditions, delivery, evidence_learning, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
+from . import branch, clarification, conditions, delivery, evidence_learning, expectations, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
 from .agents import (
     AgentError,
     AgentResponseContractError,
@@ -3449,7 +3449,20 @@ class Factory:
             raise WorkflowError("Operator scenario is missing or differs from the approved specification")
         if scenario is not None and not isinstance(actual, str):
             raise WorkflowError("Operator scenario identity is invalid")
+        if expectations.plan(scenario) != (spec.get("expectation_plan") if isinstance(spec, dict) else None):
+            raise WorkflowError("Independent expectations differ from the approved specification")
+        expectations.require_approval(state)
         return scenario
+
+    def approve_expectations(self, run_id: str) -> dict[str, Any]:
+        """Fix the independent expectations of this run before its implementation starts."""
+        state = self.store.load(run_id)
+        self._check_self_host(state["revision"], state)
+        scenario = self._holdout_scenario
+        if expectations.plan(scenario) is None:
+            raise expectations.ExpectationError("Operator scenario has no independent expectations")
+        approved = self.store.approve_expectations(run_id, scenario["sha256"])
+        return expectations.public(expectations.report(approved)) or {}
 
     def _pinned_business_rule_bundle(
         self, state: dict[str, Any]
@@ -4051,6 +4064,9 @@ class Factory:
             and state["stages"]["requirements"].get("status") == "passed"
         ):
             self._pinned_business_rule_bundle(state)
+        if stage == "implement":
+            # Stop before an attempt starts, so a late approval is still possible.
+            expectations.require_approval(state)
         stage_index = STAGES.index(stage)
         prerequisites_ready = all(
             state.get("stages", {}).get(prior, {}).get("status") == "passed"
@@ -4656,6 +4672,7 @@ class Factory:
             "stop_gate": stop_gate,
             "acceptance_mapping": acceptance_mapping,
             "condition_evidence": conditions.report(state),
+            "independent_expectations": expectations.report(state),
             "checks": checks,
             "branch": (
                 {"name": preview_artifact.get("branch"), "commit": preview_artifact.get("commit")}
@@ -6031,6 +6048,10 @@ class Factory:
             else _issue_context(issue, intake_context)
         )
         requirements = state["stages"]["requirements"]["artifact"]
+        expectations.require_known_requirements(
+            self._holdout_scenario, requirements["requirements"]
+        )
+        expectation_plan = expectations.plan(self._holdout_scenario)
         recipe_snapshot, recipe_digest = self._current_recipe_snapshot()
         # Spec approval starts a new binding; keep the instance on this exact normalized copy.
         self.recipe = recipe_snapshot
@@ -6264,6 +6285,8 @@ class Factory:
         }
         if condition_plan is not None:
             artifact["condition_plan"] = condition_plan
+        if expectation_plan is not None:
+            artifact["expectation_plan"] = expectation_plan
         if business_rule_bundle is not None:
             artifact["business_rule_bundle"] = business_rule_bundle
         projection = spec_acceptance_mapping_projection(artifact, requirements)
@@ -7137,6 +7160,16 @@ class Factory:
                     "url_expires_when_stage_closes": True,
                 },
             }
+            expectation_evidence = expectations.evidence(
+                self.store,
+                state,
+                scenario,
+                scenario_results,
+                commit=branch_result["commit"],
+                snapshot_digest=snapshot_digest,
+            )
+            if expectation_evidence is not None:
+                artifact["expectation_evidence"] = expectation_evidence
             if business_rule_bundle is not None:
                 artifact["business_rule_plan_sha256"] = business_rule_bundle["plan_sha256"]
             if self._self_host_grant is not None:
@@ -7952,6 +7985,16 @@ class Factory:
             "change_risk_digest": change_risk_sha256,
             "regression_evidence": regression_evidence,
         }
+        expectation_evidence = expectations.evidence(
+            self.store,
+            state,
+            scenario,
+            scenario_results,
+            commit=pinned["commit"],
+            snapshot_digest=pinned["snapshot_digest"],
+        )
+        if expectation_evidence is not None:
+            artifact["expectation_evidence"] = expectation_evidence
         if business_rule_bundle is not None:
             artifact["business_rule_plan_sha256"] = business_rule_bundle["plan_sha256"]
             artifact["business_rule_verification"] = {
@@ -9914,6 +9957,12 @@ class Factory:
                     and [item.get("id") for item in scenario_results if isinstance(item, dict)] == expected_ids
                     and all(isinstance(item, dict) and item.get("passed") is True for item in scenario_results)
                 )
+            scenario_ok = scenario_ok and expectations.passes(
+                artifact.get("expectation_evidence"),
+                state,
+                commit=artifact.get("commit"),
+                snapshot_digest=artifact.get("snapshot_digest"),
+            )
             checks = [
                 _check_record(
                     "branch_parent",
@@ -9946,6 +9995,7 @@ class Factory:
                     "Preview uses the normalized recipe and approved requirement-to-check plan",
                 ),
             ]
+            expectations.attach(checks, artifact)
             required_bundle = state["stages"]["requirements"]["artifact"].get(
                 "business_rule_bundle"
             )
@@ -10025,6 +10075,12 @@ class Factory:
                     and [item.get("id") for item in scenario_results if isinstance(item, dict)] == expected_ids
                     and all(isinstance(item, dict) and item.get("passed") is True for item in scenario_results)
                 )
+            scenario_ok = scenario_ok and expectations.passes(
+                artifact.get("expectation_evidence"),
+                state,
+                commit=pinned_preview.get("commit"),
+                snapshot_digest=pinned_preview.get("snapshot_digest"),
+            )
             checks.extend(
                 [
                     _check_record(
@@ -10054,6 +10110,7 @@ class Factory:
                     ),
                 ]
             )
+            expectations.attach(checks, artifact)
             implementation = state["stages"]["implement"]["artifact"]
             change_risk = implementation.get("change_risk")
             change_risk_sha256 = risk.change_risk_digest(change_risk)
@@ -10364,6 +10421,7 @@ class Factory:
                 f"{_markdown_cell(item['duration_seconds'])} |"
             )
         lines.extend(conditions.report_lines(state, _markdown_cell))
+        lines.extend(expectations.report_lines(state))
         if business_rule_bundle is not None:
             plans_by_binding = {
                 item["binding_id"]: item for item in business_rule_bundle["plans"]

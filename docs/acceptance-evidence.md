@@ -1,6 +1,6 @@
 # 受け入れの根拠
 
-検査が合格したことと、要件の各条件を確かめたことは別です。この文書では、条件ごとの確認状況を説明します。
+検査が合格したことと、要件の各条件を確かめたことは別です。この文書では、条件ごとの確認状況と、実装前に決めた期待値の扱いを説明します。
 
 ## 条件ごとの確認状況（#110）
 
@@ -56,3 +56,57 @@ Factoryが読むのは、宣言済みの条件IDと `match` / `mismatch` だけ�
 この表示は合否を変えません。検査が合格していても `mismatch` や `unverified` は表示され、検査の失敗と独立レビューのBLOCKは従来どおり効きます。`mismatch` で止めたい場合は、検査を0以外の終了コードで終わらせてください。
 
 検査の報告が正しいかどうかは、検査の作り方に依存します。候補の出力を検査の標準出力へそのまま流すと、候補が報告行を偽れます。候補の出力は検査の中で受け取り、判定だけを出力してください。
+
+## 実装前に決めた期待値（#111）
+
+[外部シナリオ](delivery.md)の検査に `independent_expectation` を付けると、「期待値を実装前に決め、候補の応答とは別の経路で結果を確かめる」ことをその検査に要求できます。付けない検査とシナリオは従来どおり動き、独立確認は `unverified` と表示します。
+
+```json
+{
+  "id": "cancel-order",
+  "category": "acceptance",
+  "description": "Cancel an unshipped order.",
+  "file": "cancel.py",
+  "argv": ["python3", "-I", "/factory-holdout/cancel.py"],
+  "independent_expectation": {
+    "specification_version": "orders-1",
+    "requirement_id": "REQ-001",
+    "basis_reference": "Order rules, section 3",
+    "observation_method": "Read the order store directly after the call.",
+    "expected": {"response": "accepted", "independent": "cancelled"}
+  }
+}
+```
+
+`response` は候補の応答、`independent` は検証側が別の経路で読んだ結果です。検査は期待値を持たず、観測した値だけを標準出力の一行で報告します。
+
+```text
+factory-observed:{"response":"accepted","independent":"cancelled"}
+```
+
+Factoryが期待値と比べ、`match`、`mismatch`、`unavailable` だけを保存します。別経路の値を読めなかったときは `independent` を書かないでください。応答の値では補いません。報告行がない、二つ以上ある、形式が違う場合も `unavailable` です。
+
+手順は次のとおりです。
+
+1. `requirements` の後で要件IDを確かめ、シナリオを用意します。
+2. `--holdout-scenario` を付けて `spec` を通します。仕様がシナリオのdigestを固定します。
+3. 期待値を確認した本人が、自分の端末で承認します。根拠、観測方法、期待値の全文と一度限りのコードが端末に表示されます。
+
+   ```sh
+   factory expectations approve --repo "$APP" --run RUN_ID --holdout-scenario /private/scenario.json
+   ```
+
+4. `implement` 以降へ進みます。承認がない間、`implement` は試行を始めずに止まります。
+
+承認は、そのrunの実装の試行が0回のときだけ保存できます。順序はFactoryの記録で決まり、入力に書いた時刻は使いません。対象仕様の版、根拠の参照先、期待値、観測方法、検査の内容のどれを変えてもシナリオのdigestが変わり、以前の承認では進めません。新しいrunを作って承認し直してください。
+
+同じ候補が、承認より前に別のrunで実装されていた場合も `confirmed` にしません（`candidate_predates_expectation`）。以前のrunが同じ期待値を実装前に承認していた場合は除きます。
+
+`preview`、`verify`、`serve`、レシートの作成は、すべての対象検査が `confirmed` でなければ通りません。結果は `factory status` の `independent_expectations` で確認できます。`insufficient` は根拠不足、`mismatch` は不一致で、`response` と `independent` のどちらが合わなかったかも分かります。レシートには検査ID、要件ID、digest、状態だけを載せ、レポートには件数だけを載せます。期待値、根拠、観測方法、観測した値は、モデル、レポート、レシート、エラーに出しません。
+
+### 限界
+
+- `confirmed` は、期待値を先に決めたことと、観測が一致したことだけを示します。期待値が正しいか、根拠から正しく導いたかは、承認する人が確かめる必要があります。
+- 観測が本当に別経路かどうかを、Factoryは判定できません。検査の内容と観測方法を承認時に確認してください。検査と候補は同じcontainerで動きます。
+- 承認は手続き上の統制で、本人認証ではありません。同じ利用者の権限でrunの記録を直接書き換える処理は防げません。
+- 別のrunとの比較は、このリポジトリに残っている、読み取れるrunだけが対象です。編集内容が少しでも違う候補は別の候補として扱います。

@@ -21,7 +21,7 @@ from .agents import (
     create_agents,
     require_same_agent_runtime,
 )
-from . import clarification, codekb, conditions, delivery, domain_knowledge, issue_intake, issue_refine, knowledge, sources
+from . import clarification, codekb, conditions, delivery, domain_knowledge, expectations, issue_intake, issue_refine, knowledge, sources
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import load_recipe, safe_check_metadata, safe_diagnostic_fields
@@ -664,7 +664,7 @@ def _workflow_definition() -> dict[str, Any]:
             "issue_adoption": "Bind an issue before requirements and obtain an independently reviewed adopt decision before implement.",
             "operator_approval": "Optional per run and stage; when required, approval binds the exact artifact and predecessor chain.",
             "preview_recipe": "A recipe may be bound at spec; if so, later use must match its normalized digest. Preview requires a recipe, and verify requires the matching external recipe and authenticated preview.",
-            "holdout_scenario": "Optional; when configured, the same pinned scenario is required for spec, preview, verify, serve, and delivery commands.",
+            "holdout_scenario": "Optional; when configured, the same pinned scenario is required for spec, preview, verify, serve, and delivery commands. If its checks carry independent expectations, run expectations approve after spec and before implement.",
         },
     }
 
@@ -874,6 +874,19 @@ def build_parser() -> argparse.ArgumentParser:
                 "--rollback-plan",
                 help="bounded operator rollback plan text; use '-' to read from stdin",
             )
+
+    expectation = commands.add_parser(
+        "expectations", help="fix independent expected results before implementation"
+    )
+    expectation_actions = expectation.add_subparsers(dest="expectations_action", required=True)
+    expectation_approve = expectation_actions.add_parser(
+        "approve", help="approve the pinned scenario's expectations on the terminal"
+    )
+    _add_repo(expectation_approve)
+    _add_run(expectation_approve)
+    _add_holdout_scenario(expectation_approve)
+    _add_self_host_grant(expectation_approve)
+    _add_recipe(expectation_approve)
 
     self_host = commands.add_parser("self-host", help="inspect the verified self-host runner")
     self_host_commands = self_host.add_subparsers(dest="self_host_command", required=True)
@@ -2874,6 +2887,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
     condition_evidence = conditions.public(value.get("condition_evidence"))
     if condition_evidence is not None:
         summary["condition_evidence"] = condition_evidence
+    independent_expectations = expectations.public(value.get("independent_expectations"))
+    if independent_expectations is not None:
+        summary["independent_expectations"] = independent_expectations
     if "recovery" in value:
         recovery = _safe_recovery(value.get("recovery"))
         if recovery is not None:
@@ -3871,6 +3887,9 @@ def _dispatch(
                     "valid": True,
                     "trust": "local_integrity_only",
                     "receipt_sha256": verified_receipt["receipt_sha256"],
+                    "independent_expectations": (
+                        "confirmed" if "independent_expectations" in verified_receipt else "unverified"
+                    ),
                 })
                 return 0
             if args.delivery_action == "pr-plan":
@@ -4227,6 +4246,16 @@ def _dispatch(
             _emit({"run_id": run_id, "result": result})
             return 0
 
+        if args.command == "expectations":
+            if expectations.plan(holdout_scenario) is None:
+                raise expectations.ExpectationError("Operator scenario has no independent expectations")
+            confirm_human(
+                f"fix independent expectations for run {run_id}",
+                expectations.confirmation_text(holdout_scenario),
+            )
+            _emit({"run_id": run_id, "independent_expectations": factory.approve_expectations(run_id)})
+            return 0
+
         if args.command == "graph" and args.graph_command == "query":
             _emit({"run_id": run_id, "query": _safe_query(factory.query(run_id, args.term))})
             return 0
@@ -4377,6 +4406,9 @@ def _dispatch(
         }
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        if isinstance(exc, expectations.ExpectationError):
+            # These messages are fixed text without scenario content.
+            diagnostic.update({"error": "independent_expectations_blocked", "message": f"{exc}."})
         if isinstance(exc, knowledge.GraphPublicationError):
             diagnostic["error"] = "graph_publication_failed"
             if args.command == "graph":

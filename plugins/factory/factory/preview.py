@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from . import conditions, sources
+from . import conditions, expectations, sources
 from .agents import STOP_REQUESTED
 
 
@@ -1729,6 +1729,8 @@ class PreviewDeployment:
         for check in checks:
             if not isinstance(check, dict):
                 raise PreviewError("operator scenario check is malformed")
+            check = dict(check)
+            expected = check.pop("independent_expectation", None)
             try:
                 normalized = normalize_recipe(
                     {**self.recipe, "checks": [check]}
@@ -1795,6 +1797,11 @@ class PreviewDeployment:
                 "category": normalized["category"],
                 "passed": passed,
             }
+            if expected is not None:
+                output = _validated_check_output(result)
+                judged = expectations.judge(None if output is None else output[0], expected)
+                item["independent_expectation"] = judged
+                item["passed"] = passed and expectations.confirmed(judged)
             item.update(safe_check_metadata(result))
             evidence.append(item)
         return evidence

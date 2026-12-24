@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import clarification, retry_policy, self_host as _self_host, sources
+from . import clarification, expectations, retry_policy, self_host as _self_host, sources
 from .agents import STOP_REQUESTED
 
 
@@ -2711,6 +2711,24 @@ class Store:
                     db.rollback()
                 raise
 
+    def approve_expectations(self, run_id: str, scenario_sha256: str) -> dict[str, Any]:
+        """Save the expectation approval in one transaction, only before implementation."""
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                self._verify_passed_stage(state, "spec")
+                expectations.approve(state, scenario_sha256)
+                self._validate_state(state, run_id)
+                self._write_state(db, state)
+                db.commit()
+                return state
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
     @staticmethod
     def operator_approval_status(state: dict[str, Any], stage: str) -> str:
         """Return a bounded approval state after comparing the current chain."""
@@ -4077,6 +4095,12 @@ class Store:
             self._validate_clarification_state(state, expected_run_id)
         if "risk_approvals" in state:
             required.add("risk_approvals")
+        if "expectation_approval" in state:
+            required.add("expectation_approval")
+            try:
+                expectations.validate_approval(state)
+            except expectations.ExpectationError as exc:
+                raise StateError(str(exc)) from exc
         approval_keys = {"approval_requirements", "operator_approvals"}
         present_approval_keys = approval_keys.intersection(state)
         if present_approval_keys and present_approval_keys != approval_keys:
