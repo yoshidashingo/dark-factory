@@ -2,7 +2,7 @@
 
 Factory packages are built from a committed Git tree. A release candidate is the pair of a target ZIP and its detached `.provenance.json` file. The sidecar records the full source commit, target, version, ZIP SHA-256, and each archive member's path, Git mode, byte count, and SHA-256.
 
-The current package version is `0.14.14`. Keep it synchronized in `scripts/package_factory.py`, `plugins/factory/plugin.json`, `plugins/factory/.claude-plugin/plugin.json`, and the `version` field for Factory in `.claude-plugin/marketplace.json`. The packager checks the four source manifests before creating either target. The Codex marketplace continues to use its Codex-specific source and policy fields.
+The current package version is `0.15.0`. Keep it synchronized in `scripts/package_factory.py`, `plugins/factory/plugin.json`, `plugins/factory/.claude-plugin/plugin.json`, and the `version` field for Factory in `.claude-plugin/marketplace.json`. The packager checks the four source manifests before creating either target. The Codex marketplace continues to use its Codex-specific source and policy fields.
 
 ## Build a candidate
 
@@ -13,11 +13,11 @@ SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py \
   --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.14-codex.zip
+  --output dist/factory-0.15.0-codex.zip
 python3 scripts/package_factory.py \
   --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.14.14-claude-code.zip
+  --output dist/factory-0.15.0-claude-code.zip
 ```
 
 The ZIP has a fixed member order, timestamp, storage method, and Git-derived mode. Rebuilding from the same commit for the same target produces the same ZIP bytes. The detached sidecar is canonical JSON and is written next to the ZIP as `<zip-name>.provenance.json`.
@@ -28,11 +28,11 @@ Run the smoke command for the exact target and commit:
 
 ```sh
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.14-codex.zip \
+  --zip dist/factory-0.15.0-codex.zip \
   --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.14.14-claude-code.zip \
+  --zip dist/factory-0.15.0-claude-code.zip \
   --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 ```
