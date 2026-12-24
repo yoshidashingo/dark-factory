@@ -111,27 +111,41 @@ def _findings(stage: str, entry: dict[str, Any]) -> list[dict[str, str]]:
             for item in (context["findings"] if isinstance(context, dict) else [])]
 
 
-def _certainly_before(left: tuple[str, dict[str, Any]], right: tuple[str, dict[str, Any]]) -> bool:
-    """Compare two attempts by number in one stage, or by recorded end time across stages.
+_Attempt = tuple[str, dict[str, Any]]
 
-    The order of the stages says nothing about time: a later stage can be tried, and fail, first.
+
+def _started_normally(item: _Attempt) -> bool:
+    """Tell whether all earlier stages had passed. An attempt that was refused before that saves no prerequisites."""
+    prerequisites = item[1].get("prerequisites")
+    return isinstance(prerequisites, dict) and set(STAGES[:STAGES.index(item[0])]) <= set(prerequisites)
+
+
+def _certainly_before(left: _Attempt, right: _Attempt) -> bool:
+    """Order two attempts by what the run enforces, not by the clock, which can be set back.
+
+    A passed stage never runs again, so all its attempts precede a later stage that started normally.
     """
     if left[0] == right[0]:
         return left[1]["attempt"] < right[1]["attempt"]
-    ended = left[1].get("finished_at_ms")
-    # An attempt without an end was still running after its start.
-    other = right[1].get("finished_at_ms", right[1].get("started_at_ms"))
-    return ended is not None and other is not None and ended < other
+    return STAGES.index(left[0]) < STAGES.index(right[0]) and _started_normally(right)
 
 
-def _first_divergence(
-    entries: list[tuple[str, dict[str, Any]]]
-) -> tuple[tuple[str, dict[str, Any]] | None, list[dict[str, Any]], str]:
+def _clock_contradicts(entries: list[_Attempt]) -> bool:
+    latest = 0
+    for item in entries:
+        if _started_normally(item) and "started_at_ms" in item[1]:
+            if item[1]["started_at_ms"] < latest:
+                return True
+            latest = item[1].get("finished_at_ms", item[1]["started_at_ms"])
+    return False
+
+
+def _first_divergence(entries: list[_Attempt]) -> tuple[_Attempt | None, list[dict[str, Any]], str]:
     """Return the first attempt that is known to have diverged, what may precede it, and how sure that is."""
     diverged = [item for item in entries if item[1]["status"] != "passed" and _reason_is_saved(item[1])]
-    earliest = [item for item in diverged if not any(_certainly_before(other, item) for other in diverged)] or diverged
-    # Prefer an attempt that has a time. ``min`` keeps the saved order otherwise.
-    first = min(earliest, key=lambda item: item[1].get("finished_at_ms", float("inf")), default=None)
+    earliest = [item for item in diverged if not any(_certainly_before(other, item) for other in diverged)]
+    # Prefer an attempt whose place in the run is known.
+    first = min(earliest, key=lambda item: not _started_normally(item), default=None)
     unknown = []
     for item in entries:
         stage, entry = item
@@ -140,12 +154,13 @@ def _first_divergence(
         if not _reason_is_saved(entry):
             missing = "review_record" if entry["status"] in {"passed", "blocked"} else "failure_reason"
         elif entry["status"] != "passed":
-            missing = "attempt_time"
+            missing = "attempt_order"
         else:
             continue
         unknown.append({"stage": stage, "attempt": entry["attempt"], "status": entry["status"], "missing": missing})
     if first is not None:
-        return first, unknown, "first_that_can_be_confirmed" if unknown else "confirmed"
+        certain = not unknown and not _clock_contradicts(entries)
+        return first, unknown, "confirmed" if certain else "first_that_can_be_confirmed"
     return None, unknown, "undetermined" if unknown else "none"
 
 
@@ -295,7 +310,8 @@ def build(store: Any, run_id: str) -> dict[str, Any]:
                 })
 
     first, unknown, first_status = _first_divergence(entries)
-    divergence: dict[str, Any] = {"status": first_status, "unknown_before": unknown}
+    divergence: dict[str, Any] = {"status": first_status, "unknown_before": unknown,
+                                  "clock_contradicts_order": _clock_contradicts(entries)}
     if first is not None:
         stage, entry = first
         prerequisites = entry.get("prerequisites")
