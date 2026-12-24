@@ -1022,7 +1022,21 @@ class SplitTraceTests(unittest.TestCase):
             result = self.query(target, runs)
             self.assertEqual((result["status"], result["unrecorded_attempts"]),
                              ("complete", [{"run_id": retried, "attempts": 1}]))
+            self.assertTrue(result["summary"][0].endswith(" [1 attempt without saved results]"))
+            self.assertIn("1 other verification attempt at this commit did not", " ".join(result["summary"]))
             self.assertIn(retried, " ".join(result["summary"]))
+        original = Store.load
+
+        def load(store, name):
+            state = original(store, name)
+            history = state["stages"]["verify"]["history"]
+            if name == retried:
+                history.insert(0, dict(history[0]))
+            return state
+        with patch.object(Store, "load", load):
+            result = self.query(target, [good])
+        self.assertTrue(result["summary"][0].endswith(" [2 attempts without saved results]"))
+        self.assertIn("2 other verification attempts at this commit did not", " ".join(result["summary"]))
 
         # On its own candidate both failures are known. After the review, the pass of the retry counts.
         candidate = Store(Repository(self.root).state_dir).get_artifact(retried, "preview")["commit"]
@@ -1033,6 +1047,38 @@ class SplitTraceTests(unittest.TestCase):
         entries = [{"run_id": retried, "check_id": i, "confirmation": "reviewed"} for i in ("notice-sent", "report-page")]
         self.assertEqual(self.query(candidate, [retried], failure_confirmations=entries[1:])["status"], "incomplete")
         self.assertEqual(self.query(candidate, [retried], failure_confirmations=entries)["status"], "complete")
+
+    def test_a_retry_of_a_later_issue_that_never_checked_the_base_commit_is_not_mentioned(self):
+        target = self.only_notice()
+        good = self.verify_at(target, only=self.used)
+        plain = SnapshotDeployment._run_checks
+
+        def broken(deployment, checks):
+            return [dict(row, passed=False, exit_code=1) if row["id"] == "report-page" else row
+                    for row in plain(deployment, checks)]
+
+        with patch.object(SnapshotDeployment, "_run_checks", broken):
+            later = self.verify_at(target, number=91, only=set())
+        self.factory.run_stage(later, "verify", retry_reason="environment_recovered")
+        original = Store.load
+
+        def ask(**before):
+            """Let the first attempt have started from other artifacts."""
+            def load(store, name):
+                state = original(store, name)
+                if name == later:
+                    state["stages"]["verify"]["history"][0]["prerequisites"].update(before)
+                return state
+            with patch.object(Store, "load", load):
+                return self.query(target, [good])
+
+        # The specification fixes the recipe, so a new candidate of the same one changes nothing.
+        for before in ({}, {"implement": "0" * 64, "preview": "0" * 64}):
+            result = ask(**before)
+            self.assertEqual((result["status"], result["unrecorded_attempts"]), ("complete", []))
+            self.assertNotIn("attempt", " ".join(result["summary"]))
+        # Under another specification the recipe is unknown.
+        self.assertEqual(ask(spec="0" * 64)["unrecorded_attempts"], [{"run_id": later, "attempts": 1}])
 
     def test_evidence_without_an_image_is_never_taken_for_the_same_check(self):
         image = SnapshotDeployment.image
