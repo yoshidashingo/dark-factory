@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import branch, clarification, codekb_draft, delivery, evidence_learning, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
+from . import branch, clarification, codekb_draft, conditions, delivery, evidence_learning, expectations, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
 from .agents import (
     AgentError,
     AgentResponseContractError,
@@ -480,6 +480,11 @@ def _configured_acceptance_checks(recipe: dict[str, Any] | None) -> list[dict[st
                         "path": contract["path"],
                         "expected_format": contract["expected_format"],
                         "properties": list(contract["properties"]),
+                        **(
+                            {"conditions": copy.deepcopy(contract["conditions"])}
+                            if "conditions" in contract
+                            else {}
+                        ),
                     }
                 ),
             }
@@ -3139,6 +3144,8 @@ def _review_summary(
             "acceptance_mapping_status": artifact.get("acceptance_mapping_status"),
             "acceptance_plan_sha256": artifact.get("acceptance_plan_sha256"),
         }
+        if isinstance(artifact.get("condition_plan"), dict):
+            summary["condition_plan"] = artifact["condition_plan"]
         if isinstance(artifact.get("business_rule_bundle"), dict):
             summary["business_rule_bundle"] = artifact["business_rule_bundle"]
         return summary
@@ -3202,6 +3209,9 @@ def _review_summary(
             "checks": _model_safe_check_results(artifact.get("checks")),
             "coverage": artifact.get("coverage"),
         }
+        condition_observations = conditions.observations(artifact)
+        if condition_observations:
+            summary["condition_observations"] = condition_observations
         if isinstance(artifact.get("regression_evidence"), dict):
             summary["regression_evidence"] = artifact["regression_evidence"]
         if isinstance(artifact.get("change_risk"), dict):
@@ -3440,7 +3450,20 @@ class Factory:
             raise WorkflowError("Operator scenario is missing or differs from the approved specification")
         if scenario is not None and not isinstance(actual, str):
             raise WorkflowError("Operator scenario identity is invalid")
+        if expectations.plan(scenario) != (spec.get("expectation_plan") if isinstance(spec, dict) else None):
+            raise WorkflowError("Independent expectations differ from the approved specification")
+        expectations.require_approval(state)
         return scenario
+
+    def approve_expectations(self, run_id: str) -> dict[str, Any]:
+        """Fix the independent expectations of this run before its implementation starts."""
+        state = self.store.load(run_id)
+        self._check_self_host(state["revision"], state)
+        scenario = self._holdout_scenario
+        if expectations.plan(scenario) is None:
+            raise expectations.ExpectationError("Operator scenario has no independent expectations")
+        approved = self.store.approve_expectations(run_id, scenario["sha256"])
+        return expectations.public(expectations.report(approved)) or {}
 
     def _pinned_business_rule_bundle(
         self, state: dict[str, Any]
@@ -4045,6 +4068,9 @@ class Factory:
             and state["stages"]["requirements"].get("status") == "passed"
         ):
             self._pinned_business_rule_bundle(state)
+        if stage == "implement":
+            # Stop before an attempt starts, so a late approval is still possible.
+            expectations.require_approval(state)
         stage_index = STAGES.index(stage)
         prerequisites_ready = all(
             state.get("stages", {}).get(prior, {}).get("status") == "passed"
@@ -4659,6 +4685,8 @@ class Factory:
             "stages": stages,
             "stop_gate": stop_gate,
             "acceptance_mapping": acceptance_mapping,
+            "condition_evidence": conditions.report(state),
+            "independent_expectations": expectations.report(state),
             "checks": checks,
             "branch": (
                 {"name": preview_artifact.get("branch"), "commit": preview_artifact.get("commit")}
@@ -6054,6 +6082,10 @@ class Factory:
             else _issue_context(issue, intake_context)
         )
         requirements = state["stages"]["requirements"]["artifact"]
+        expectations.require_known_requirements(
+            self._holdout_scenario, requirements["requirements"]
+        )
+        expectation_plan = expectations.plan(self._holdout_scenario)
         recipe_snapshot, recipe_digest = self._current_recipe_snapshot()
         # Spec approval starts a new binding; keep the instance on this exact normalized copy.
         self.recipe = recipe_snapshot
@@ -6185,6 +6217,23 @@ class Factory:
                 "AC IDs. Case amounts are inputs only; do not include private expected outcomes or commands."
             )
         spec_instructions += self._add_codekb_reference(run_id, spec_data)
+        condition_references = conditions.references(recipe_snapshot)
+        if condition_references:
+            criterion_schema = spec_schema["properties"]["criteria"]["items"]
+            spec_schema["properties"]["criteria"]["items"] = _object(
+                {
+                    **criterion_schema["properties"],
+                    "condition_ids": _array(
+                        {"type": "string", "enum": condition_references}, len(condition_references)
+                    ),
+                }
+            )
+            spec_instructions += (
+                " acceptance_contract.conditions lists the separate conditions that a check can observe. In each "
+                "criterion's condition_ids, list as CHECK_ID:CONDITION_ID only the conditions of its mapped checks "
+                "whose given, when, observe, and then express that criterion. Leave condition_ids empty when no "
+                "declared condition does; that criterion is then shown as unverified."
+            )
         if run_id is not None:
             self._assert_issue_binding_current(
                 run_id, state, issue_binding, phase="specification worker"
@@ -6195,7 +6244,11 @@ class Factory:
             spec_data,
             spec_schema,
         )
-        criteria = response["criteria"]
+        criteria = [
+            {key: value for key, value in item.items() if key != "condition_ids"}
+            for item in response["criteria"]
+        ]
+        requested_conditions = [item.get("condition_ids", []) for item in response["criteria"]]
         requirement_ids = {item["id"] for item in requirements["requirements"]}
         criterion_ids = [item["id"] for item in criteria]
         if len(set(criterion_ids)) != len(criterion_ids) or any(
@@ -6238,6 +6291,17 @@ class Factory:
                         "check_ids": [plan["acceptance"]["check_id"]],
                     }
                 )
+        condition_plan = None
+        if condition_references:
+            try:
+                # Business rule criteria follow the candidate ones and declare no conditions.
+                condition_plan = conditions.build_plan(
+                    recipe_snapshot,
+                    criteria,
+                    {item["id"]: requested for item, requested in zip(criteria, requested_conditions)},
+                )
+            except conditions.ConditionError as exc:
+                raise AgentError(str(exc)) from exc
         artifact = {
             "summary": response["summary"],
             "criteria": criteria,
@@ -6254,6 +6318,10 @@ class Factory:
             "configured_acceptance_check_ids": sorted(acceptance_ids),
             "agent": worker,
         }
+        if condition_plan is not None:
+            artifact["condition_plan"] = condition_plan
+        if expectation_plan is not None:
+            artifact["expectation_plan"] = expectation_plan
         if business_rule_bundle is not None:
             artifact["business_rule_bundle"] = business_rule_bundle
         projection = spec_acceptance_mapping_projection(artifact, requirements)
@@ -7127,6 +7195,16 @@ class Factory:
                     "url_expires_when_stage_closes": True,
                 },
             }
+            expectation_evidence = expectations.evidence(
+                self.store,
+                state,
+                scenario,
+                scenario_results,
+                commit=branch_result["commit"],
+                snapshot_digest=snapshot_digest,
+            )
+            if expectation_evidence is not None:
+                artifact["expectation_evidence"] = expectation_evidence
             if business_rule_bundle is not None:
                 artifact["business_rule_plan_sha256"] = business_rule_bundle["plan_sha256"]
             if self._self_host_grant is not None:
@@ -7910,6 +7988,17 @@ class Factory:
         checks, coverage = self._check_coverage(
             spec, recipe, results, baseline_comparison=baseline_comparison
         )
+        conditions.attach(
+            checks,
+            raw_results,
+            spec,
+            {
+                "run_id": run_id,
+                "candidate_commit": pinned["commit"],
+                "snapshot_digest": pinned["snapshot_digest"],
+                "recipe_digest": recipe_digest,
+            },
+        )
         artifact = {
             "branch": pinned["branch"],
             "commit": pinned["commit"],
@@ -7931,6 +8020,16 @@ class Factory:
             "change_risk_digest": change_risk_sha256,
             "regression_evidence": regression_evidence,
         }
+        expectation_evidence = expectations.evidence(
+            self.store,
+            state,
+            scenario,
+            scenario_results,
+            commit=pinned["commit"],
+            snapshot_digest=pinned["snapshot_digest"],
+        )
+        if expectation_evidence is not None:
+            artifact["expectation_evidence"] = expectation_evidence
         if business_rule_bundle is not None:
             artifact["business_rule_plan_sha256"] = business_rule_bundle["plan_sha256"]
             artifact["business_rule_verification"] = {
@@ -9027,6 +9126,12 @@ class Factory:
                 "when no recipe is configured, the mapping must be marked unevaluated. Assess requirement coverage "
                 "independently from recipe mapping: a passed mapping does not excuse missing or weak criteria."
             )
+            if isinstance(artifact.get("condition_plan"), dict):
+                review_scope += (
+                    " condition_plan binds each operator-declared condition to criteria. BLOCK when a linked "
+                    "condition does not observe what its criterion requires. A condition or criterion without a "
+                    "link is allowed; Factory shows it as unverified."
+                )
             if spec_repair_projection is not None:
                 review_scope += (
                     " The current recipe-bound spec_repair_projection is a validated ID-only mapping from "
@@ -9774,6 +9879,14 @@ class Factory:
                 ),
                 *requirement_checks,
             ]
+            if conditions.declared(self.recipe) or "condition_plan" in artifact:
+                checks.append(
+                    _check_record(
+                        "condition_plan",
+                        conditions.plan_matches(artifact, self.recipe),
+                        "Declared acceptance conditions are frozen with their requirement mapping",
+                    )
+                )
             if required_bundle is not None or "business_rule_bundle" in artifact:
                 checks.append(
                     _check_record(
@@ -9880,6 +9993,12 @@ class Factory:
                     and [item.get("id") for item in scenario_results if isinstance(item, dict)] == expected_ids
                     and all(isinstance(item, dict) and item.get("passed") is True for item in scenario_results)
                 )
+            scenario_ok = scenario_ok and expectations.passes(
+                artifact.get("expectation_evidence"),
+                state,
+                commit=artifact.get("commit"),
+                snapshot_digest=artifact.get("snapshot_digest"),
+            )
             checks = [
                 _check_record(
                     "branch_parent",
@@ -9912,6 +10031,7 @@ class Factory:
                     "Preview uses the normalized recipe and approved requirement-to-check plan",
                 ),
             ]
+            expectations.attach(checks, artifact)
             required_bundle = state["stages"]["requirements"]["artifact"].get(
                 "business_rule_bundle"
             )
@@ -9991,6 +10111,12 @@ class Factory:
                     and [item.get("id") for item in scenario_results if isinstance(item, dict)] == expected_ids
                     and all(isinstance(item, dict) and item.get("passed") is True for item in scenario_results)
                 )
+            scenario_ok = scenario_ok and expectations.passes(
+                artifact.get("expectation_evidence"),
+                state,
+                commit=pinned_preview.get("commit"),
+                snapshot_digest=pinned_preview.get("snapshot_digest"),
+            )
             checks.extend(
                 [
                     _check_record(
@@ -10020,6 +10146,7 @@ class Factory:
                     ),
                 ]
             )
+            expectations.attach(checks, artifact)
             implementation = state["stages"]["implement"]["artifact"]
             change_risk = implementation.get("change_risk")
             change_risk_sha256 = risk.change_risk_digest(change_risk)
@@ -10329,6 +10456,8 @@ class Factory:
                 f"{'PASS' if item['passed'] else 'FAIL'} | {_markdown_cell(item['exit_code'])} | "
                 f"{_markdown_cell(item['duration_seconds'])} |"
             )
+        lines.extend(conditions.report_lines(state, _markdown_cell))
+        lines.extend(expectations.report_lines(state))
         if business_rule_bundle is not None:
             plans_by_binding = {
                 item["binding_id"]: item for item in business_rule_bundle["plans"]

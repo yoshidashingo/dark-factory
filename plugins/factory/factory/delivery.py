@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
-from . import preview, risk, sources
+from . import expectations, preview, risk, sources
 from .state import StateError, Store
 
 
@@ -238,7 +238,7 @@ def load_holdout_scenario(path: Path | str, repo_root: Path | str) -> dict[str, 
     normalized_checks: list[dict[str, Any]] = []
     check_ids: set[str] = set()
     for item in checks:
-        if not isinstance(item, dict) or set(item) - {"id", "category", "description", "file", "argv", "timeout_seconds"}:
+        if not isinstance(item, dict) or set(item) - {"id", "category", "description", "file", "argv", "timeout_seconds", "independent_expectation"}:
             raise DeliveryError("Operator scenario check is malformed")
         if not {"id", "category", "description", "file", "argv"}.issubset(item):
             raise DeliveryError("Operator scenario check is missing required fields")
@@ -301,6 +301,13 @@ def load_holdout_scenario(path: Path | str, repo_root: Path | str) -> dict[str, 
                 "timeout_seconds": checked["timeout_seconds"],
             }
         )
+        if "independent_expectation" in item:
+            try:
+                normalized_checks[-1]["independent_expectation"] = expectations.normalize(
+                    item["independent_expectation"]
+                )
+            except expectations.ExpectationError as exc:
+                raise DeliveryError(str(exc)) from exc
     normalized = {
         "schema_version": SCENARIO_VERSION,
         "files": sorted(normalized_files, key=lambda item: item["path"]),
@@ -353,6 +360,12 @@ def holdout_commands(scenario: dict[str, Any]) -> list[dict[str, Any]]:
             "description": item["description"],
             "argv": list(item["argv"]),
             "timeout_seconds": item["timeout_seconds"],
+            # Host-side comparison only: neither the command nor the container receives it.
+            **(
+                {"independent_expectation": item["independent_expectation"]["expected"]}
+                if "independent_expectation" in item
+                else {}
+            ),
         }
         for item in scenario["checks"]
     ]
@@ -670,6 +683,15 @@ def create_receipt(
     ref, commit, tree = _live_candidate(repo, run_id)
     if commit != pinned.get("commit") or tree != pinned.get("tree"):
         raise DeliveryError("Live candidate ref differs from the reviewed preview", reason_code="candidate_ref_changed")
+    try:
+        expectation_data = expectations.receipt(
+            state,
+            verified.get("expectation_evidence"),
+            commit=commit,
+            snapshot_digest=pinned.get("snapshot_digest"),
+        )
+    except expectations.ExpectationError as exc:
+        raise DeliveryError(str(exc)) from exc
     business_rule_data = _business_rule_receipt_data(
         repo,
         state,
@@ -792,6 +814,8 @@ def create_receipt(
     }
     if business_rule_data is not None:
         payload["business_rules"] = business_rule_data
+    if expectation_data is not None:
+        payload["independent_expectations"] = expectation_data
     payload["receipt_sha256"] = canonical_sha256(payload)
     try:
         receipt_bytes = json.dumps(
@@ -875,9 +899,10 @@ def verify_receipt(value: Any) -> dict[str, Any]:
     required_fields = {
         "schema_version", "kind", "identity", "verification", "provenance", "receipt_sha256"
     }
-    if not isinstance(value, dict) or frozenset(value) not in {
-        frozenset(required_fields), frozenset(required_fields | {"business_rules"})
-    }:
+    if (
+        not isinstance(value, dict)
+        or set(value) - {"business_rules", "independent_expectations"} != required_fields
+    ):
         raise DeliveryError("Receipt has an unsupported shape")
     if type(value.get("schema_version")) is not int or value["schema_version"] not in {1, RECEIPT_VERSION}:
         raise DeliveryError("Receipt version is unsupported")
@@ -955,6 +980,11 @@ def verify_receipt(value: Any) -> dict[str, Any]:
         _verify_receipt_change_risk(
             verification.get("change_risk"), identity, provenance
         )
+    if "independent_expectations" in value and (
+        identity["operator_scenario_sha256"] is None
+        or not expectations.valid_receipt(value["independent_expectations"])
+    ):
+        raise DeliveryError("Receipt independent expectation evidence is malformed")
     if "business_rules" in value:
         business = value.get("business_rules")
         if (
