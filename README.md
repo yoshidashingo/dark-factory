@@ -9,165 +9,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="README-ja.md">日本語</a>
 </p>
 
-## Domain knowledge and issue refinement
-
-Use [the domain workflow](docs/domain-workflow.md) to propose evidence-backed knowledge, approve its digest, and refine requests into dependent issues. The commands work locally and do not create remote issues.
-
-[The CodeKB guide](docs/codekb.md) describes how to generate, review, save and check evidence-backed documents about a repository. Saving them requires your own approval.
-
-## Install and try it
-
-Install Git and Python 3.11 or later on macOS or Linux (on Windows, use WSL; see [platforms](docs/runtime-controls.md#platforms)). Clone the public repository.
-
-```sh
-git clone https://github.com/yoshidashingo/dark-factory.git
-cd dark-factory
-python3 --version
-git --version
-```
-
-Start with the read-only workflow overview. It prints the stages and gates without accessing an application repository, run state, agents, GitHub, or Docker.
-
-```sh
-python3 plugins/factory/bin/factory workflow
-```
-
-### Repository knowledge
-
-Approved graph, issue and knowledge metadata is staged in the application
-repository for reuse. Factory never commits or pushes it automatically.
-Read committed metadata without a local run or private store.
-
-```sh
-python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
-python3 plugins/factory/bin/factory assets show --repo /path/to/application --issue-number 123
-python3 plugins/factory/bin/factory assets show --repo /path/to/application --system example-service
-```
-
-These views are informational and cannot authorize a run. New approvals can
-extend the committed catalog in a fresh clone without inheriting authorization.
-
-To use `factory:start` from Claude Code, Codex, or both, register this local checkout with each client you use.
-
-**Codex**
-
-```sh
-codex plugin marketplace add "$PWD"
-codex plugin add factory@dark-factory
-```
-
-**Claude Code**
-
-```sh
-claude plugin marketplace add "$PWD" --scope user
-claude plugin install factory@dark-factory --scope user --yes
-```
-
-Open the application repository you want to change, then choose one natural-language request in the client.
-
-- Run `factory:start` to analyze this application without an Issue and stop after the source graph.
-- Run `factory:start` with GitHub Issue `owner/repository#123` and proceed through requirements.
-- Run `factory:issue` to attach GitHub Issue `owner/repository#123` to waiting run `RUN_ID` and continue through requirements.
-
-Model-backed stages require your explicit consent to send bounded stage data. Both clients execute them through Codex CLI 0.162.1 by default. To run them with headless Claude Code (`claude -p`) instead, ask for the Claude Code runtime or pass `--agent-runtime claude-code`; Codex is then not needed. See [Runtime controls](docs/runtime-controls.md#agent-runtime).
-
-## Choose a starting point
-
-Use either the plugin prompts above or the CLI commands below. Run CLI commands from the dark-factory clone root and set `--repo` to the application checkout. Replace `RUN_ID` with the `run_id` returned by a command.
-
-### Start without an Issue
-
-`start` analyzes the application and builds its source graph, then stops before requirements.
-
-```sh
-python3 plugins/factory/bin/factory start \
-  --repo /path/to/application \
-  --through graph \
-  --allow-model-data
-```
-
-### Start from a GitHub Issue
-
-```sh
-python3 plugins/factory/bin/factory start \
-  --repo /path/to/application \
-  --issue "owner/repository#123" \
-  --through requirements \
-  --allow-model-data
-```
-
-Use `owner/repository#123`, the exact URL `https://github.com/owner/repository/issues/123`, or `#123` / `123` for the repository's `origin`.
-Live retrieval supports `github.com` only and requires a matching `origin` and authenticated `gh`.
-Factory reads the specified Issue and only comments you select.
-It does not write to GitHub or deploy to external review environments.
-Jira and Backlog cannot be read directly.
-Check the target application's Issue visibility before transferring anything.
-Copy only shareable requirements and acceptance criteria into a GitHub Issue.
-See [Issue intake](docs/issue-intake.md) for details.
-
-Issue triage is read-only.
-The assigned agent and an independent reviewer must both decide `adopt` before requirements proceed.
-`hold`, `reject`, or a missing or mismatched review stops the run.
-
-### Attach an Issue to a waiting run
-
-Omit `--through` to bind the Issue only. Add `--through requirements --allow-model-data` to continue in that command.
-
-```sh
-python3 plugins/factory/bin/factory issue \
-  --repo /path/to/application \
-  --run RUN_ID \
-  --issue "owner/repository#123" \
-  --through requirements \
-  --allow-model-data
-```
-
-### Resolve questions and resume
-
-Factory may ask up to six questions, one at a time, about detected material uncertainties. Each has choices, a recommendation, and its rationale. Minor uncertainties become assumptions, and some ambiguities may not be detected.
-
-After you answer, resume the same run with the same `--through` target and omit `--issue`. See [Clarification and resuming](docs/clarification.md) for the answer and resume commands.
-
-### Stop before implementation
-
-Set `--through spec` to review the specification first. Preview and verification require an operator-authored recipe outside the application repository. Provide it before `spec` to include its checks. Without a recipe, the test mapping is unevaluated. Adding a recipe after the specification requires a new run. See [Runtime controls](docs/runtime-controls.md) for details.
-
-After the specification gate passes, continue the same run through implementation.
-
-```sh
-python3 plugins/factory/bin/factory start \
-  --repo /path/to/application \
-  --run RUN_ID \
-  --through implement \
-  --allow-model-data
-```
-
-Add the same `--recipe /path/to/recipe.json` if one was bound. Implementation produces a proposed diff and risk assessment. `preview` creates the local review branch.
-
-Check a run without resuming it.
-
-```sh
-python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
-```
-
-## Requests during a run
-
-`factory:start` creates a run (as does `factory:stage` for `analyze` only); `factory:issue` binds an Issue to an existing run. For an existing run, you can also use these plugin requests.
-None of them bypass the run's gates. A request may report only a generic error when it stops or fails, so use `factory:status` to see the stop gate and next action, if any.
-
-- Run `factory:status` to show the state of run `RUN_ID`, with its stop gate and next action when present.
-- Run `factory:stage` to run only the `spec` stage of run `RUN_ID`.
-- Run `factory:graph` to find files and evidence related to `checkout` in the source graph of run `RUN_ID`.
-- Run `factory:serve` to open the verified preview of run `RUN_ID` locally.
-
-`status` is read-only; it never resumes or approves a run, and it does not show artifact or Issue bodies.
-`stage` runs exactly one stage, and the CLI enforces stage order and independent review.
-To rerun a stage whose previous attempt was `BLOCK` after changing its artifact, pass a reason code with `--retry-reason`.
-`graph` returns only committed files as evidence, and can also export the reviewed graph as JSON.
-`serve` requires an approved recipe and starts a read-only, loopback-only preview.
-For CLI examples, see [Runtime controls](docs/runtime-controls.md).
-
-## Workflow
+dark-factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code or Codex.
 
 ```mermaid
 flowchart TB
@@ -189,60 +31,193 @@ flowchart TB
   linkStyle default stroke:#64748b
 ```
 
-| Stages | What you get |
+- **You get** a local branch named `factory/<RUN_ID>` and a `report.md` with the review decisions and check results.
+- **It does not** push, open pull requests, deploy or write to GitHub. It cannot start from an existing pull request or branch ([entry points](docs/entry-points.md)).
+- **You still decide.** Reviews and checks can miss problems. Have a person confirm the behavior against real-world examples.
+
+Three terms appear throughout. A **run** is one pass through these stages, pinned to one commit. A **gate** is a condition that must pass before the next stage. A **recipe** is a JSON file you write that says how to preview and test your application in Docker.
+
+## Before you start
+
+| To do this | You need |
 | --- | --- |
-| Analyze and source graph | Definitions, references, and dependencies traced from a pinned commit |
-| Requirements | Requirements and acceptance criteria, with one recommended question at a time when a material decision is needed |
-| Specification | A mapping from requirements and acceptance criteria to tests |
-| Implementation | A proposed diff and change-risk assessment |
-| Preview | A local review branch and Docker preview using the operator recipe |
-| Verification | Test results using the same recipe |
-| Report | Run state, review decisions, and check results |
+| Look around | Git and Python 3.11 or later |
+| Analyze an application | One signed-in model CLI: Codex CLI 0.162.1 (default), or Claude Code 2.1.351 or later 2.x |
+| Read a GitHub Issue | `gh`, signed in, and an application whose `origin` is the Issue's `github.com` repository |
+| Preview, verify and serve | A local Docker Engine, a recipe, and the image it names already on your computer |
 
-An independent reviewer evaluates each stage output, and the required checks run before the next stage. Human approval stays explicit where a gate requires it: stage approvals (`approval approve`), issue HOLD releases, clarification answers and saving domain knowledge ask for a one-time code on the person's own interactive terminal, so a model-driven client running them cannot complete them. This is a procedural control, not authentication: a process that deliberately drives a pseudo-terminal could still answer it (see [runtime controls](docs/runtime-controls.md)). High or unknown risk requires two independent reviews and rollback approval; changes to tests, test and check configuration, recognized CI configuration and agent instruction files such as `SKILL.md` are treated as high risk ([list](docs/change-risk.md)). After a review BLOCK, the next reviewer must clear each earlier finding by ID before a retry can pass. Medium, high, and unknown-risk changes require a mapping from affected files to acceptance tests.
+The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-Reviews and checks can miss problems. Have a person confirm expected behavior against real-world examples.
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 has been tested only on Linux ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
-## Read status and next steps
+## Quick start
 
-`status.acceptance_mapping` contains the requirement-to-test mapping and its plan binding. When `plan_status` is `bound`, specification and verification use the same plan. `plan_sha256` identifies the plan derived from requirements, acceptance criteria, and test IDs.
+Clone the repository, show the stages and check your tools. These commands send nothing to a model.
 
-| Mapping status | Meaning and next step |
+```sh
+git clone https://github.com/yoshidashingo/dark-factory.git
+cd dark-factory
+python3 plugins/factory/bin/factory workflow
+python3 scripts/factory_doctor.py --json
+```
+
+Next, analyze an application. Run every command in this README from the dark-factory clone, and point `--repo` at the application.
+
+> **`--allow-model-data` is your consent to send data to a model.** The data can include committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application --through graph --allow-model-data
+```
+
+This builds a graph of definitions, references and dependencies, then stops. It also stages `.dark-factory/graphs/graph.json` in the application repository. Search the graph with the `run_id` from the output.
+
+```sh
+python3 plugins/factory/bin/factory graph query \
+  --repo /path/to/application --run RUN_ID checkout
+```
+
+## From an Issue to a report
+
+**1. Write a recipe.** Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json`, which tests dark-factory itself.
+
+For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [acceptance checks and affected files](docs/change-risk.md).
+
+```sh
+python3 scripts/factory_recipe_check.py \
+  --repo /path/to/application --recipe /path/to/recipe.json
+```
+
+**2. Create the specification.** Pass the recipe now: a run whose specification passed without one cannot reach preview.
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application --issue "owner/repository#123" \
+  --recipe /path/to/recipe.json --through spec --allow-model-data
+```
+
+To continue the run from the quick start, use `issue --run RUN_ID` in place of `start`. You can also give the Issue as its exact URL, or as `#123` for the repository in `origin`.
+
+An agent and an independent reviewer must both decide `adopt`; otherwise the run stops. Factory reads only that Issue and the comments you select. It cannot read Jira or Backlog. Before you copy anything into an Issue, check who can see it, and copy only what may be shared. See [Issue intake](docs/issue-intake.md).
+
+**3. Implement.** Read the specification result, then continue the same run without `--issue`. This produces a proposed diff and a risk assessment.
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application --run RUN_ID \
+  --recipe /path/to/recipe.json --through implement --allow-model-data
+```
+
+**4. Approve a high-risk change.** Skip this step unless `status` reports that rollback approval is required. A person runs it in their own terminal and types the code shown there. See [change risk](docs/change-risk.md) for what the plan must say. If it reports only `recipe_required`, go to step 5, which supplies the recipe.
+
+```sh
+cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
+  --repo /path/to/application --run RUN_ID --stage implement \
+  --recipe /path/to/recipe.json --rollback-plan -
+```
+
+**5. Preview, verify and report.** This creates the review branch, runs the recipe's checks in Docker and writes the report.
+
+```sh
+python3 plugins/factory/bin/factory start \
+  --repo /path/to/application --run RUN_ID \
+  --recipe /path/to/recipe.json --through report --allow-model-data
+```
+
+**6. Look at the result.** `status` prints the location of the report as `report_path`. `serve` opens the preview on your computer only and stops after one hour by default.
+
+```sh
+python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
+git -C /path/to/application show factory/RUN_ID
+python3 plugins/factory/bin/factory serve \
+  --repo /path/to/application --run RUN_ID --recipe /path/to/recipe.json
+```
+
+To change a result that has already passed review, edit the Issue and start a new run.
+
+## Use it from Claude Code or Codex
+
+Register the clone with the client you use.
+
+**Claude Code**
+
+```sh
+claude plugin marketplace add "$PWD" --scope user
+claude plugin install factory@dark-factory --scope user --yes
+```
+
+**Codex**
+
+```sh
+codex plugin marketplace add "$PWD"
+codex plugin add factory@dark-factory
+```
+
+Open the application repository and ask in plain language. Both clients run the stages through Codex CLI unless you ask for the Claude Code runtime.
+
+| Skill | Example request |
 | --- | --- |
-| `approved` | The mapping is approved. |
-| `proposed` | Specification was blocked. Resolve its findings and reevaluate this unapproved proposal. |
-| `unevaluated` | The requirement-to-test mapping has not been evaluated. |
-| `unavailable` | Read `status.acceptance_mapping.reason`. Follow `stop_gate.next_action` only when present. |
+| `factory:start` | Analyze this application without an Issue and stop after the source graph. |
+| `factory:issue` | Attach `owner/repository#123` to run `RUN_ID` and continue through requirements. |
+| `factory:status` | Show why run `RUN_ID` stopped and what to do next. |
+| `factory:stage` | Run only the `spec` stage of run `RUN_ID`. |
+| `factory:graph` | Find files related to `checkout` in run `RUN_ID`. |
+| `factory:serve` | Open the verified preview of run `RUN_ID`. |
+| `factory:issue-refine` | Split this request into small, dependent Issue proposals. |
+| `factory:knowledge-update` | Propose domain knowledge from this document. |
 
-If `stop_gate` appears, `reason` explains why the run stopped. Follow `next_action` only when present. A status check never resumes a run or grants approval.
+## When a run stops
 
-## Local issue queue
+Start with `status`. `stop_gate.reason` says why the run stopped, and `next_action`, when present, says what to do. `status` only reads; it never resumes or approves a run.
 
-Add pinned issues with `factory queue add`, inspect them with `factory queue list`, and run a bounded batch with `factory queue run --allow-model-data`. Model data consent and normal human approvals remain required. Stopped runs are held for inspection and independent entries can continue. See the [queue guide](docs/issue-intake.md#automatic-dispatch).
+- **A question is waiting.** Factory asks up to six per run, one at a time, each with choices and a recommendation. It records minor uncertainties as assumptions and may miss some ambiguities. Answer, then resume with `start --run RUN_ID`, using the same `--through`, `--recipe` and other options but no `--issue` ([clarification](docs/clarification.md)).
+- **A review returned `BLOCK`.** Fix the cause, then rerun that stage with `stage` and a `--retry-reason`. The next reviewer must clear every earlier finding. A stage has three attempts per run ([retries](docs/runtime-controls.md#timeouts-attempts-and-progress)).
+- **The Issue was put on `hold`.** A person can release it with `issue-release`, then request a new decision; the release alone does not continue the run ([Issue intake](docs/issue-intake.md)).
+- **The application changed.** A run stays on its original commit. Start a new run to use a newer one.
 
-## Runtime requirements
+`status.acceptance_mapping` shows which tests cover each requirement: `approved`, `proposed` (the specification was blocked), `unevaluated` (for example, no recipe) or `unavailable` (see its `reason`).
 
-| Operation | Requirement |
+## Safety and approvals
+
+- **Independent review.** A separate reviewer evaluates every stage, and the required checks run before the next stage.
+- **Human approval.** Actions such as stage approval, `hold` release, answers and saving knowledge require a one-time code typed in a person's own terminal. This is a procedural control, not authentication: a process that drives a pseudo-terminal could answer it. Do not let an agent run these commands.
+- **Risk.** Medium risk and above requires acceptance tests mapped to every affected file. High risk also requires two independent reviews and rollback approval. It includes changes to payments, authentication, databases, tests, check or CI configuration and agent instructions. `unknown` risk stops before preview, and approval cannot waive it. Detection is heuristic, so a lower rating does not mean a change is safe ([change risk](docs/change-risk.md)).
+- **Model tools.** With Codex, Factory confirms that prohibited tools are disabled before it sends data. With Claude Code, it requests a session without tools and rejects the response if one was used.
+- **Credentials.** The credential check knows only common forms. It is not a complete secret scan.
+- **Docker.** Previews run without network access, as a non-root user, on a read-only copy. Factory never pulls images or connects to a remote Docker.
+
+## What Factory writes
+
+| Default location | Contents |
 | --- | --- |
-| Model-backed stages | Codex CLI 0.162.1 (default), or Claude Code 2.1.351 or later 2.x with `--agent-runtime claude-code` |
-| Live GitHub Issues | Authenticated `gh` for read-only Issue and comment access |
-| Preview, verify, or serve | Local Docker Engine and an existing immutable image named by the recipe |
-| Formal checks | Lean 4.31.0 |
-| Claude Code plugin install or smoke check | Claude Code CLI |
+| `.dark-factory/` in the application | Approved graph, Issue and knowledge metadata, staged but never committed or pushed |
+| `dark-factory/` in the application's Git directory | Run history and reports, under `runs/<RUN_ID>/` |
+| `~/.local/state/dark-factory/snapshots` (Linux), `~/Library/Application Support/dark-factory/snapshots` (macOS) | Preview copies of the code |
+| `~/.config/dark-factory/runtime-auth.key` | Key that protects preview records |
 
-Factory verifies that prohibited tools are disabled before model requests. Use `--allow-model-data` only after explicit user consent. Factory records model names and reasoning effort only when the provider returns them.
+Review `.dark-factory/` before you commit it, because anyone who can read the repository can then read it. Committed metadata is for reference and never authorizes a run. To search it:
 
-Keep operator recipes outside the application repository. Use the same recipe for preview, verify, and serve. Docker preview uses a read-only snapshot, no network, and a non-root user. Factory does not pull images or connect to remote Docker.
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+```
+
+## More features
+
+- [Domain knowledge](docs/domain-workflow.md): save evidence-backed terms and rules, and refine a request into dependent Issue proposals. It creates nothing on GitHub.
+- [CodeKB](docs/codekb.md): generate, review and save documents that explain a repository, and check whether they are current.
+- [Local queue](docs/issue-intake.md#automatic-dispatch): process several Issues in dependency order. A stopped run is held for inspection while independent entries continue. Model-data consent and human approvals still apply.
 
 ## Guides
 
+Most guides are in Japanese. **(EN)** marks those in English. The [prototype-to-production guide](docs/prototype-to-production/README.md) is a hands-on exercise written for version 0.14.11.
+
 | Planning and intake | Operation and delivery | Verification and release |
 | --- | --- | --- |
-| [Source graph and tools](docs/source-tools.md) | [Operator commands](docs/operator-tools.md) | [Evaluation corpus](docs/evaluation.md) |
-| [Issue intake](docs/issue-intake.md) | [Runtime controls](docs/runtime-controls.md) | [Issue implementation coverage](docs/issue-coverage.md) |
+| [Source graph and tools](docs/source-tools.md) (EN) | [Operator commands](docs/operator-tools.md) | [Evaluation corpus](docs/evaluation.md) |
+| [Issue intake](docs/issue-intake.md) (EN) | [Runtime controls](docs/runtime-controls.md) (EN) | [Issue implementation coverage](docs/issue-coverage.md) |
 | [Clarification and resuming](docs/clarification.md) | [Self-host operations](docs/self-hosting.md) | [Verification scope](docs/verification.md) |
-| [Business rules](docs/business-rules.md) | [Self-host migration](docs/self-host-migration.md) | [Lean model boundary](docs/lean.md) |
-| [Evidence prefetch](docs/evidence-learning.md) | [Delivery records](docs/delivery.md) | [Packaging](docs/packaging.md) |
-| [Change risk and gates](docs/change-risk.md) | [Local CI contract](docs/local-ci-contract.md) | [Release versioning](docs/release-versioning.md) |
+| [Business rules](docs/business-rules.md) | [Self-host migration](docs/self-host-migration.md) | [Lean model boundary](docs/lean.md) (needs Lean 4.31.0) |
+| [Evidence prefetch](docs/evidence-learning.md) (EN) | [Delivery records](docs/delivery.md) (EN) | [Packaging](docs/packaging.md) (EN) |
+| [Change risk and gates](docs/change-risk.md) | [Local CI contract](docs/local-ci-contract.md) | [Release versioning](docs/release-versioning.md) (EN) |
 | [Acceptance evidence](docs/acceptance-evidence.md) | [Traceability queries](docs/traceability.md) | [Run review and improvements](docs/run-review.md) |
 | [CodeKB](docs/codekb.md) | [Entry points](docs/entry-points.md) | [Compatibility results](docs/compatibility.md) |
