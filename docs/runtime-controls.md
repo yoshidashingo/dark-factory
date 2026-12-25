@@ -64,11 +64,17 @@ Sign in with `claude` first, or set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TO
 
 ## Timeouts, attempts, and progress
 
-Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
+Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 7200 seconds:
 
 ```text
 factory stage implement --repo . --run <RUN_ID> --agent-timeout implement:worker=300 --allow-model-data
 ```
+
+`queue run` takes the same option. It applies to every entry of that batch and is not saved with the entries, so give it again when you continue a held run by hand. `codekb draft` takes one number for all its model calls, for example `--agent-timeout 7200`. Issue triage always uses 1800 seconds.
+
+A longer limit also means a longer wait when a model CLI does not answer: with 7200 seconds, three attempts of one call can take six hours.
+
+The `v0.15.0` release and earlier accept at most 1800 seconds and refuse to read a run that contains a call with a longer limit. A later build can also report version `0.15.0`, so compare the source commit, not only the version. Finish such a run with a build that accepts 7200 seconds. The older build does not change the saved run.
 
 Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. This prevents an intervening completion or failure from turning an old timeout into retry authorization.
 
@@ -94,7 +100,7 @@ A default `SIGTERM` or `SIGHUP` to Factory during a preview, `serve` included, s
 
 ### Synthetic and real-time lease checks
 
-The normal tests are synthetic. They move a controlled clock through 1800 seconds, so a stage outlives its initial 180-second lease and renews it 60 times within a moment. This shows that the rules are right. It does not show how a computer behaves over that time, for example under load or during sleep.
+The normal tests are synthetic. They move a controlled clock through 7200 seconds, so a stage outlives its initial 180-second lease and renews it 240 times within a moment. This shows that the rules are right. It does not show how a computer behaves over that time, for example under load or during sleep.
 
 The real-time check is skipped unless you ask for it. It runs a local child process that only waits; it calls no model and starts no container. Choose from 181 through 1800 seconds:
 
@@ -105,7 +111,7 @@ FACTORY_TEST_SOAK_SECONDS=240 PYTHONPATH=plugins/factory python3 -m pytest -s \
 
 It prints one JSON line with the elapsed time, the number of renewals and failed renewals, and the smallest time that was left on the lease at a renewal. Report the two kinds of result separately: a skipped real-time check is not a pass, and a result covers only the duration and the computer it ran on.
 
-Measured on 2026-12-24 on one Linux x86_64 container with Python 3.13.18, at commit `433d12f`: a worker of 1800 seconds outlived its initial lease of 180 seconds with 59 renewals, no failed renewal, and at least 150 seconds left at each renewal. The worker was synthetic; no real model call of that length was run.
+Measured on 2026-12-24 on one Linux x86_64 container with Python 3.13.18, at commit `433d12f`: a worker of 1800 seconds outlived its initial lease of 180 seconds with 59 renewals, no failed renewal, and at least 150 seconds left at each renewal. The worker was synthetic; no real model call of that length was run. Real-time lease behavior beyond 1800 seconds has not been measured.
 
 Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
 
