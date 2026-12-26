@@ -516,6 +516,20 @@ def _rollback_plan_input(value: str) -> str:
     return value
 
 
+def _within(value: str, maximum: int) -> int:
+    if re.fullmatch(r"[0-9]{1,6}", value) is None or not 1 <= int(value) <= maximum:
+        raise argparse.ArgumentTypeError(f"must be a whole number from 1 through {maximum}")
+    return int(value)
+
+
+def _codekb_parallel(value: str) -> int:
+    return _within(value, codekb_draft.MAX_PARALLEL)
+
+
+def _codekb_minutes(value: str) -> int:
+    return _within(value, codekb_draft.MAX_MINUTES)
+
+
 def _agent_timeout(value: str) -> tuple[tuple[str, str], int]:
     match = _AGENT_TIMEOUT_RE.fullmatch(value)
     if match is None or match.group("stage") not in STAGES:
@@ -863,11 +877,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
     codekb_write = codekb_actions.add_parser("draft", help="write and review a draft without saving it")
     _add_repo(codekb_write)
-    codekb_write.add_argument("--language", required=True, choices=codekb.LANGUAGES, help="language of the documents")
+    codekb_write.add_argument("--language", choices=codekb.LANGUAGES,
+                              help="language of the documents; needed unless a draft is continued")
     _add_consent(codekb_write)
     _add_agent_runtime(codekb_write)
     codekb_write.add_argument("--restart", action="store_true",
                               help="discard the answers that an interrupted run of this draft kept")
+    codekb_write.add_argument("--continue-draft", metavar="ID",
+                              help="repair a blocked draft for more review rounds and store the result as a new draft")
+    codekb_write.add_argument("--parallel", type=_codekb_parallel, default=3, metavar="N",
+                              help=f"model calls at the same time, from 1 to {codekb_draft.MAX_PARALLEL} (default 3)")
+    codekb_write.add_argument("--max-minutes", type=_codekb_minutes, metavar="M",
+                              help="stop the command after this time, from 1 to "
+                                   f"{codekb_draft.MAX_MINUTES} minutes, and keep the finished answers")
     for action, text in (("show", "print a whole draft"), ("save", "approve a reviewed draft and save it")):
         operation = codekb_actions.add_parser(action, help=text)
         _add_repo(operation)
@@ -3898,9 +3920,13 @@ def _dispatch(
                 _emit(codekb.check(Repository(args.repo), candidate))
             elif args.codekb_action == "draft":
                 agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
-                result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
-                                            allow_model_data=args.allow_model_data, restart=args.restart,
-                                            progress=_codekb_progress)
+                try:
+                    result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
+                                                allow_model_data=args.allow_model_data, restart=args.restart,
+                                                progress=_codekb_progress, parallel=args.parallel,
+                                                max_minutes=args.max_minutes, continue_draft=args.continue_draft)
+                except KeyboardInterrupt:  # the draft already said what is kept, so no traceback follows
+                    raise SystemExit(130) from None
                 _emit(result)
                 return 0 if result["status"] == "ready_for_approval" else 1
             elif args.codekb_action == "show":
