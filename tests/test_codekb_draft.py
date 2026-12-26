@@ -2585,6 +2585,30 @@ class ParallelTests(DraftCase):
                 self.assertEqual(stopped, [True])
                 self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+    def test_only_the_first_interrupt_is_raised(self):
+        numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        for number, handler in zip(numbers, (signal.default_int_handler, signal.SIG_DFL, signal.SIG_DFL), strict=True):
+            self.addCleanup(signal.signal, number, signal.signal(number, handler))
+        before = [signal.getsignal(number) for number in numbers]
+        for final in (False, True):
+            with self.subTest(final=final):
+                with codekb_draft.Interrupts(final=final):
+                    pass
+                self.assertEqual([signal.getsignal(number) for number in numbers], before)
+                ended = []
+                with self.assertRaises(SystemExit) as caught, codekb_draft.Interrupts(final=final):
+                    try:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        time.sleep(5)
+                    finally:
+                        for number in reversed(numbers):
+                            os.kill(os.getpid(), number)
+                        ended.append(True)
+                self.assertEqual((caught.exception.code, ended), (128 + signal.SIGTERM, [True]))
+                # A process that is about to end keeps ignoring them, or a late one would change its exit code.
+                self.assertEqual([signal.getsignal(number) for number in numbers],
+                                 [signal.SIG_IGN] * 3 if final else before)
+
     def test_a_handler_of_the_host_process_is_called_at_once(self):
         """It may only take a note. The draft then goes on, and every signal is passed on."""
         notes, fake = [], FakeAgents(self.candidate())
