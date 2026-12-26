@@ -13,26 +13,36 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
+import threading
 import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import clarification, codekb, sources
 from .agents import (
-    DEFAULT_TIMEOUT, AgentError, AgentRuntimeError, _defer_interrupts, _exit_on_termination, _matches_schema,
+    DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema,
 )
 from .codekb import CodeKBError
 from .domain_knowledge import _BLANK
 
 STAGE = "codekb"
+# Attempts to pass the mechanical check, before the first review.
 MAX_ATTEMPTS = 3
-# One batch is one survey call and, per attempt, one review call. Together with
-# up to eight writing calls per attempt, one for each document, a draft makes at
-# most 72 model calls. One call for all documents took longer than an adapter allows.
+# Review rounds of one run. There is one repair before each round but the first.
+MAX_ROUNDS = 5
+MAX_PARALLEL = 6
+MAX_MINUTES = 1_440
+# One batch is one survey call and, per round, at most one review and one repair
+# call. Together with up to eight writing calls per attempt, one for each document,
+# that is at most 144 calls. A document that takes too long is asked section by section,
+# and then at most 203 calls are made.
 MAX_BATCHES = 12
 MAX_BATCH_BYTES = 160_000
 MAX_BATCH_FACTS = 1_000
@@ -41,7 +51,9 @@ MAX_BATCH_FACTS = 1_000
 MAX_REVIEW_REQUEST_BYTES = 1024 * 1024
 MAX_WRITE_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_FINDINGS = 40
+MAX_FINDING_EVIDENCE = 4
 MAX_ITEMS = 60
+MAX_EDITS = 500
 # confirm_on_terminal refuses more than 60,000 characters at once.
 CONFIRM_CHARS = 50_000
 MAX_RECORD_BYTES = 32 * 1024 * 1024
@@ -52,6 +64,71 @@ MAX_UNFINISHED_DRAFTS = 4
 
 _ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _TOPICS = tuple(f"{name}/{section}" for name, (_, layout) in codekb._LAYOUT.items() for section in layout)
+
+
+# --- interrupts ------------------------------------------------------------
+
+
+class Interrupts:
+    """Let the first Ctrl-C, SIGTERM or SIGHUP end the work, and ignore the ones after it.
+
+    A second one would skip what the first still has to do, such as stopping the
+    model CLIs, which lead their own sessions. A handler of the host process is
+    still called, and counts when it raises. With ``final`` the process ends
+    after an interrupt, so later ones stay ignored until then.
+    """
+
+    def __init__(self, *, final: bool = False):
+        self._final = final
+        self._previous: dict[int, Any] = {}
+        self._holding = False
+        self.stopped: BaseException | None = None
+
+    def __enter__(self) -> Interrupts:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                number = getattr(signal, name, None)
+                handler = signal.getsignal(number) if number is not None else None
+                # An ignored signal keeps its meaning, for the child processes too.
+                if callable(handler) or handler is signal.SIG_DFL and name != "SIGINT":
+                    self._previous[number] = handler
+                    signal.signal(number, self._receive)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        late: BaseException | None = None
+        for number, handler in self._previous.items():
+            while signal.getsignal(number) == self._receive:
+                try:
+                    signal.signal(number, signal.SIG_IGN if self._final and self.stopped is not None else handler)
+                except BaseException as exc:  # another signal arrived; the others must still get their handler back
+                    late = exc
+        if late is not None:
+            raise late
+
+    def _receive(self, number: int, frame: Any) -> None:
+        if self.stopped is not None:
+            return
+        handler = self._previous[number]
+        try:
+            if handler is signal.SIG_DFL:
+                raise SystemExit(128 + number)
+            handler(number, frame)
+        except BaseException as exc:
+            self.stopped = exc
+            if not self._holding:
+                raise
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        """Raise an interrupt only when the block ends. The block can look at ``stopped``."""
+        self._holding = True
+        try:
+            yield
+        finally:
+            self._holding = False
+            if self.stopped is not None:
+                raise self.stopped
 
 
 # --- private records -------------------------------------------------------
@@ -178,8 +255,9 @@ class _Answers:
     """Finished answers of one draft, kept so that the same draft can continue.
 
     ``job`` names everything that is fixed before the first call. Each answer
-    also names its exact request and the answer before it. An answer is used
-    again only in its old place, after the same answers, for the same request.
+    also names its exact request and all answers of the step before. An answer is
+    used again only in its old place, after the same answers, for the same request.
+    A writing call that timed out is kept too, without a session and a response.
     """
 
     _START = frozenset({"schema_version", "job", "created_at"})
@@ -188,11 +266,13 @@ class _Answers:
     def __init__(self, repo: sources.Repository, job: str, restart: bool):
         self._repo, self._job, self._kind = repo, job, f"answers/{job}"
         self._bytes = 0
+        self._step: dict[int, str] = {}
         self._reading = self._writing = True
         self._run = uuid.uuid4().hex
         self.earlier_runs: set[str] = set()
-        self.saved = 0
+        self._timeouts = 0
         self.unusable = self.stuck = False
+        self.draft: str | None = None  # the finished draft that these answers led to
         directory = self._claim(self._kind, create=True)
         if directory is None:
             raise CodeKBError("draft_already_running")
@@ -220,6 +300,12 @@ class _Answers:
         if self._directory != -1:
             os.close(self._directory)  # also releases the lock
             self._directory = -1
+
+    @property
+    def saved(self) -> int:
+        """Return how many finished answers the next run can use."""
+        names = os.listdir(self._directory)
+        return sum(name[0].isdigit() for name in names) - self._timeouts if "start.json" in names else 0
 
     def _claim(self, kind: str, *, create: bool = False) -> int | None:
         """Open and lock the folder of one draft, or return None when another process uses it."""
@@ -295,31 +381,51 @@ class _Answers:
             raise CodeKBError("saved_answer_changed")
         return value
 
-    def reuse(self, number: int, role: str, request: str) -> dict[str, Any] | None:
-        """Return the saved answer for this place. The first one that does not fit ends the reuse."""
-        if not self._reading:
-            return None
-        value = self._read(f"{number:02d}", self._ANSWER)
-        if value is None or (value["previous"], value["role"], value["request"]) != (self._previous, role, request):
-            self._reading = False
-            kept = {"start.json", *(f"{earlier:02d}.json" for earlier in range(1, number))}
-            _empty(self._directory, kept.__contains__)
-            return None
-        if not isinstance(value["run"], str) or not _ID_RE.fullmatch(value["run"]):
-            raise CodeKBError("saved_answer_changed")
-        self.earlier_runs.add(value["run"])
-        self._previous = _digest(value)
-        self._bytes += len(_json(value))
-        self.saved = number
-        return value
+    def reuse(self, first: int, wanted: list[tuple[str, str]]) -> list[dict[str, Any] | None]:
+        """Begin a step and return its saved answers. ``wanted`` holds (role, request) of each place.
 
-    def keep(self, number: int, role: str, request: str, session: str, response: dict[str, Any]) -> bool:
+        Calls of one step run at the same time, so an answer may be missing before
+        a finished one. After that, and after an answer that does not fit, none is used.
+        """
+        found: list[dict[str, Any] | None] = [None] * len(wanted)
+        self._step = {}
+        if not self._reading:
+            return found
+        last = first + len(wanted) - 1
+        for number, expected in enumerate(wanted, first):
+            value = self._read(f"{number:02d}", self._ANSWER)
+            if value is None:
+                self._reading = False
+                continue
+            if (value["previous"], value["role"], value["request"]) != (self._previous, *expected):
+                self._reading, last = False, number - 1
+                break
+            if not isinstance(value["run"], str) or not _ID_RE.fullmatch(value["run"]):
+                raise CodeKBError("saved_answer_changed")
+            self.earlier_runs.add(value["run"])
+            self._step[number] = _digest(value)
+            self._bytes += len(_json(value))
+            self._timeouts += value["response"] is None
+            found[number - first] = value
+        if not self._reading:
+            kept = {"start.json", *(f"{number:02d}.json" for number in range(1, last + 1))}
+            _empty(self._directory, kept.__contains__)
+        return found
+
+    def end_step(self) -> None:
+        """Bind the next step to every answer of this one."""
+        self._previous = _digest([self._step[number] for number in sorted(self._step)])
+
+    def keep(self, number: int, role: str, request: str, session: str | None,
+             response: dict[str, Any] | None) -> bool:
         """Save an answer. One that cannot be saved makes the earlier ones unusable too.
 
         Otherwise a person who stops after an unwelcome review could ask for
         another one of the same candidate, again and again. The caller shows
         nothing about the answer before this returns.
         """
+        if self.stuck:  # the earlier answers can still be read, so nothing may be shown
+            raise CodeKBError("saved_answers_not_deleted")
         if not self._writing:
             return False
         value = {"schema_version": 1, "job": self._job, "previous": self._previous, "run": self._run, "role": role,
@@ -330,13 +436,12 @@ class _Answers:
                 and not any(map(sources._contains_obvious_secret, _strings(response))))
         if fits:
             try:
-                self._previous = self._write(f"{number:02d}", value)
-                self.saved = number
+                self._step[number] = self._write(f"{number:02d}", value)
+                self._timeouts += response is None
                 return True
             except OSError:
                 pass  # such as a full disk; the draft itself can go on
         self._writing = False
-        self.saved = 0
         try:
             os.unlink("start.json", dir_fd=self._directory)
             os.fsync(self._directory)
@@ -353,7 +458,6 @@ class _Answers:
 
     def discard(self) -> bool:
         """Delete everything that this draft kept."""
-        self.saved = 0
         self._reading = self._writing = False
         try:
             self._remove(self._job, self._directory)
@@ -362,13 +466,13 @@ class _Answers:
         return True
 
 
-def _job(before: dict[str, Any], language: str, agents: Any) -> str:
+def _job(before: dict[str, Any], language: str, agents: Any, continues: str | None) -> str:
     """Name a draft by what decides its answers, including the code that builds requests and checks answers."""
     code = {name: hashlib.sha256(Path(__file__).with_name(f"{name}.py").read_bytes()).hexdigest()
             for name in ("agents", "codekb", "codekb_draft", "domain_knowledge", "knowledge", "runtime_profile",
                          "sources")}
     runtime = {name: getattr(agents, name, None) for name in ("executor_kind", "protocol", "model", "effort")}
-    return _digest({"code": code, "runtime": runtime, "language": language, "before": before})
+    return _digest({"code": code, "runtime": runtime, "language": language, "before": before, "continues": continues})
 
 
 # --- reading the source ----------------------------------------------------
@@ -456,6 +560,11 @@ class _Source:
         return [{"fact": kind, "path": path, "line": line, "target_path": target, "target_name": name}
                 for kind, path, line, target, name in found if path in self.files and target in self.files]
 
+    def layout(self) -> str:
+        """Name the batches, so that a later run can tell whether it reads the same ones."""
+        return _digest([[[part[key] for key in ("path", "first_line", "last_line")] for part in batch]
+                        for batch in self.batches])
+
     def batch_data(self, index: int) -> dict[str, Any]:
         paths = {part["path"] for part in self.batches[index]}
         facts = [fact for fact in self.facts if fact["path"] in paths]
@@ -468,6 +577,14 @@ class _Source:
                    for part in batch if part["path"] == path]
         return next((index for index, part in holding if part["first_line"] <= line <= part["last_line"]),
                     holding[0][0])
+
+    def judges(self, claim: dict[str, Any], index: int) -> bool:
+        """Tell whether a batch has to judge a claim.
+
+        Every batch can contradict "nothing found". Any other claim is judged
+        once, beside the file that its first evidence comes from.
+        """
+        return "cited" not in claim or self.batch_of(claim["cited"][0]["path"], claim["cited"][0]["start"]) == index
 
     def evidence(self, raw: Any) -> None:
         codekb._check_evidence(raw, "evidence", self.files, self.classes, self.blobs)
@@ -514,7 +631,7 @@ _CLASSIFICATION = {"type": "string", "enum": ["fact", "inferred"]}
 _TOPIC = {"type": "string", "enum": list(_TOPICS)}
 _FINDINGS_SCHEMA = _object(findings=_array(_object(
     topic=_TOPIC, name={"type": ["string", "null"], "maxLength": 200}, text=_string(500),
-    classification=_CLASSIFICATION, evidence=_EVIDENCE), MAX_FINDINGS))
+    classification=_CLASSIFICATION, evidence=_array(_EVIDENCE, MAX_FINDING_EVIDENCE, 1)), MAX_FINDINGS))
 
 
 def _section_schema(extras: frozenset[str]) -> dict[str, Any]:
@@ -538,6 +655,18 @@ _DOCUMENT_SCHEMAS = {
         section: _section_schema(extras) for section, (_, extras, _) in layout.items()}))
     for name, (_, layout) in codekb._LAYOUT.items()
 }
+# A strict schema cannot leave a field out, so what an action does not use is null.
+_REPAIR_SCHEMA = _object(edits=_array(_object(
+    problem=_string(16), action={"type": "string", "enum": ["cite", "revise", "remove", "add"]},
+    text={"type": ["string", "null"], "maxLength": codekb.MAX_TEXT_CHARS},
+    classification={"anyOf": [_CLASSIFICATION, {"type": "null"}]},
+    evidence={"anyOf": [_array(_EVIDENCE, codekb.MAX_ITEM_EVIDENCE, 1), {"type": "null"}]},
+    name={"type": ["string", "null"], "maxLength": 200},
+    version={"type": ["string", "null"], "maxLength": 200},
+    depends_on={"anyOf": [_array(_string(200), codekb.MAX_SECTION_ITEMS), {"type": "null"}]},
+    diagram={"type": ["string", "null"], "maxLength": codekb.MAX_DIAGRAM_CHARS},
+    note={"type": ["string", "null"], "maxLength": codekb.MAX_TEXT_CHARS},
+    searched={"anyOf": [_array(_string(4_096), codekb.MAX_SEARCHED, 1), {"type": "null"}]}), MAX_EDITS))
 _REVIEW_SCHEMA = _object(
     verdict={"type": "string", "enum": ["PASS", "BLOCK"]},
     claims=_array(_object(
@@ -566,10 +695,13 @@ _SURVEY = (
     "Read one part of a repository and record what a newcomer must know about it. "
     + _DATA_RULE + _SOURCE_RULE + _CLAIM_RULE +
     "Return the most important findings for the listed topics: purpose and capabilities, components and how they call "
-    "each other, data flow, modules, file roles, patterns, external and internal APIs, endpoints, contracts, languages, "
-    "frameworks, libraries and versions, dependencies, tests, lint, CI, documentation and debt. Each finding needs one "
-    "evidence entry with an exact path, first and last line, and a quote copied exactly from inside one of those lines "
-    "without the line prefix. Skip what the shown text does not support. "
+    "each other, data flow, modules, file roles, patterns, external and internal APIs, endpoints, contracts, "
+    "languages, frameworks, libraries and versions, dependencies, tests, lint, CI, documentation and debt. Each "
+    "finding needs one "
+    f"to {MAX_FINDING_EVIDENCE} evidence entries, each with an exact path, first and last line, and a quote copied "
+    "exactly from inside one of those lines without the line prefix. The ranges together must contain every line that "
+    "the statement needs, such as the definition, the call and the value, and not only a title or a name. Skip what "
+    "the shown text does not support. "
 )
 _WRITE = (
     "Write one of the eight documents that explain a repository from the findings: the one that document names. "
@@ -577,139 +709,300 @@ _WRITE = (
     + _DATA_RULE + _CLAIM_RULE +
     "findings were recorded for this document and other_findings for the others. All writers get the same ones, so use "
     "the names of components, packages and products exactly as they stand there. Use other_findings where a section of "
-    "this document needs them, and do not repeat what belongs to another document. "
-    "Use only these findings and, on a retry, the evidence in problems. Copy each evidence entry unchanged from there; "
-    "never invent a path, line or quote. In every section return either items or not_found. Use not_found when no "
-    "finding fits, with a note and the searched paths taken from readable_paths; './' is allowed only when "
-    "everything_was_read is true. Components listed in depends_on must be names in the same list, and names there are "
-    "unique. A version is null when no finding gives it. A diagram is Mermaid that starts with flowchart, graph or "
-    "sequenceDiagram, without links, styles, HTML, '//', '&', '#' or backslashes; text must say in words everything "
-    "that the diagram shows. In architecture.md, components and interactions need at least one diagram when they have "
-    "items. "
-    "Merge duplicates, keep important details, and write no heading or list markup. When problems is not null, change "
-    "previous_document so that every listed problem is solved, keep the rest, and return the whole document again. When "
-    "its check says review_too_large, too_much_evidence or document_too_large, the documents are too large: "
-    "cite fewer and shorter line ranges and merge statements. Write text, note and "
-    "diagram labels in the requested language, without invisible or private-use characters or emoji variation "
-    "selectors. "
+    "this document needs them, and do not repeat what belongs to another document. Use only these findings. Each item "
+    "states one thing and never says more than the evidence of the findings that it uses shows. An item that merges "
+    "findings cites all evidence that its statement needs. Copy each evidence entry unchanged; never invent a path, "
+    "line or quote. In every section return either items or not_found. Use not_found when no finding fits, with a note "
+    "and the searched paths taken from readable_paths; './' is allowed only when everything_was_read is true. "
+    "Components listed in depends_on must be names in the same list, and names there are unique. A version is null "
+    "when no finding gives it. A diagram is Mermaid that starts with flowchart, graph or sequenceDiagram, without "
+    "links, styles, HTML, '//', '&', '#' or backslashes; text must say in words everything that the diagram shows. In "
+    "architecture.md, components and interactions need at least one diagram when they have items. Merge duplicates, "
+    "keep important details, and write no heading or list markup. When problems is not null, change previous_document "
+    "so that the refusal in its check is solved, keep the rest, and answer in full again. When the check says "
+    "review_too_large, too_much_evidence or document_too_large, the documents are too large: cite fewer and shorter "
+    "line ranges and merge statements. Write text, note and diagram labels in the requested language, without "
+    "invisible or private-use characters or emoji variation selectors. "
 )
-_REVIEW = (
+_WRITE_SECTION = _WRITE + (
+    "This time write only the section that section names. The other sections of the document are written separately. "
+)
+_REPAIR = (
+    "Repair single statements of documents that explain a repository. Independent reviewers raised problems. "
+    + _DATA_RULE + _SOURCE_RULE + _CLAIM_RULE +
+    "claims holds the statements that the problems name, with their evidence, and cited_files the cited lines that "
+    "source_files does not show. other_claims are the other statements of the same topics, only for context. For every "
+    "entry of problems return edits that name its id in problem. The claim_id of a problem names its statement in "
+    "claims; claim is the statement as it was refused. check says why Factory did not use your last edit for the "
+    "problem. Actions: cite keeps the statement and replaces its evidence and classification: give the complete new "
+    "evidence. Use it when the statement is true and only cites too little or is misclassified. revise replaces the "
+    "statement: give all of its fields. remove deletes it. add writes a new statement in the topic of the problem. "
+    "When claim_id is null, only add is possible. When the statement is a not_found, use revise with a new note, and "
+    "searched if it changes, or add, which replaces it. When remove deletes the last statement of a section, also give "
+    "note and searched, which then say that nothing was found. Set every field that the action does not use to null. "
+    "Read source_files before you decide, and solve the cause: correct what is wrong and cite what is missing. One "
+    "statement says one thing and never more than its cited lines show. Each evidence entry needs an exact path, first "
+    "and last line, and a quote copied exactly from inside one of those lines without the line prefix. The ranges "
+    "together must contain every line that the statement needs. An unchanged statement is not reviewed again, and "
+    "neither is one that was refused before. name is needed in the topics whose statements have one, and version and "
+    "depends_on likewise; version stays null when it is unknown, and depends_on lists names of the same topic only. A "
+    "diagram is possible only in architecture.md, except in overview. It is Mermaid that starts with flowchart, graph "
+    "or sequenceDiagram, without links, styles, HTML, '//', '&', '#' or backslashes, and text says in words everything "
+    "that it shows. Paths in searched come from readable_paths; './' is allowed only when everything_was_read is true. "
+    "Write text, note and diagram labels in the requested language, without invisible or private-use characters or "
+    "emoji variation selectors. "
+)
+_REVIEW_RULES = (
     "Independently review documents that explain a repository against its source. "
     + _DATA_RULE + _SOURCE_RULE +
     "Answer for every entry of claims exactly once, using its id. Return supported only when the cited lines show the "
-    "whole statement, including its name, version, dependencies and diagram, and the diagram says the same as the text. "
-    "cited names the lines by path, start and end. Each of them is in source_files or in cited_files, which holds, in "
-    "the same form, the cited lines that source_files does not show. Return misclassified when fact and inferred are confused, and unsupported "
-    "otherwise. A claim with not_found is supported when nothing in source_files contradicts it. "
+    "whole statement, including its name, version, dependencies and diagram, and the diagram says the same as the "
+    "text. cited names the lines by path, start and end. Each of them is in source_files or in cited_files, which "
+    "holds, in the same form, the cited lines that source_files does not show. Return misclassified when fact and "
+    "inferred are confused, and unsupported otherwise. A claim with not_found is supported when nothing in "
+    "source_files contradicts it. previous is a claim before its last change; judge only the claim itself. Answer "
+    "every entry of prior exactly once: cleared only when the current documents solve that earlier problem. claim is "
+    "what was refused, and current is what was written for the problem. A claim beside an empty current was removed. "
+    "The lines that previous and the claim of a prior entry cite may be missing here. An unexplained_block is an "
+    "earlier BLOCK without a reason; it is cleared when you can judge everything here and name every problem. Return "
+    "BLOCK when any claim is not supported, an omission is listed or a prior problem is unresolved, and PASS "
+    "otherwise. "
+)
+_REVIEW = _REVIEW_RULES + (
     "In omissions, list what a reader must know from source_files and the documents do not say; other_claims shows the "
-    "statements that other reviews check. Give exact evidence for each omission. Answer every entry of prior exactly "
-    "once: cleared only when the current documents solve that earlier problem. Return BLOCK when any claim is not "
-    "supported, anything important is missing or a prior problem is unresolved, and PASS otherwise. "
+    "statements that other reviews check. Give exact evidence for each omission. "
+)
+_REVIEW_CHANGES = _REVIEW_RULES + (
+    "Earlier reviews of these documents searched for omissions and judged the statements in other_claims. Only the "
+    "entries of claims are new or changed. In omissions, list only what these changes removed or made untrue and a "
+    "reader must know, with exact evidence. Do not search for anything else that is missing. "
 )
 
 
-class _Calls:
-    """Ask models, and refuse a session that answers twice."""
+@dataclass(frozen=True)
+class _Request:
+    step: str
+    role: str
+    instructions: str
+    data: dict[str, Any]
+    schema: dict[str, Any]
+    # Refuses an answer that has the right form but cannot be used. It runs beside other calls.
+    check: Callable[[dict[str, Any]], None] = lambda response: None
+    # A timeout is then an outcome that is kept, and the answer is None.
+    may_time_out: bool = False
 
-    def __init__(self, agents: Any, progress: Callable[[str], None], batches: int, answers: _Answers):
+
+def _was_stopped(exc: BaseException | None) -> bool:
+    """Tell whether a call ended only because Factory stopped it. The adapters may wrap that error."""
+    while exc is not None and not isinstance(exc, AgentStoppedError):
+        exc = exc.__cause__
+    return exc is not None
+
+
+class _Calls:
+    """Ask models, several at a time, and refuse a session that answers twice."""
+
+    def __init__(
+        self, agents: Any, progress: Callable[[str], None], batches: int, answers: _Answers, interrupts: Interrupts,
+        *, parallel: int = 1, deadline: float | None = None, earlier: dict[str, list[str]] | None = None,
+    ):
         self._agents = agents
         self._answers = answers
+        self.interrupts = interrupts
         self._progress = progress
         self._batches = batches
+        self._parallel = parallel
+        self.executor = getattr(agents, "executor_kind", None)
+        self._deadline = deadline
+        # Set for the adapters too, which then stop the process group of their CLI.
+        self._stop = threading.Event()
+        # Held while an answer is recorded and saved, and while a line is shown.
+        self._lock = threading.RLock()
         written = len(_DOCUMENT_SCHEMAS)
-        self._maximum = batches + MAX_ATTEMPTS * (written + batches)
-        progress(f"{batches} batches, {2 * batches + written} to {self._maximum} model calls, one after another; "
+        least, most = 2 * batches + written, batches + MAX_ATTEMPTS * written + (2 * MAX_ROUNDS - 1) * batches
+        # Every section on its own in every attempt, after each whole document timed out once.
+        sections = most - (MAX_ATTEMPTS - 1) * written + MAX_ATTEMPTS * len(_TOPICS)
+        slow = f" (up to {sections} if documents take too long in one call)"
+        if earlier is not None:
+            least, most, slow = 1, 2 * MAX_ROUNDS * batches, ""
+        progress(f"{batches} batches, {least} to {most} model calls{slow}, up to {parallel} at the same time; "
                  f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
-        self._count = self._reused = 0
+        self._count = self._answered = self._reused = 0
         self._reported = False
-        self._seen: set[str] = set()
-        self.sessions: dict[str, list[str]] = {"worker": [], "reviewer": []}
+        self.sessions = {role: list((earlier or {}).get(role, [])) for role in ("worker", "reviewer")}
+        self._seen = {digest for digests in self.sessions.values() for digest in digests}
 
-    def step(self, phase: str, *, batch: int | None = None, attempt: int | None = None, document: str = "") -> str:
+    def step(self, phase: str, *, batch: int | None = None, attempt: int | None = None, turn: int | None = None,
+             document: str = "", section: str = "") -> str:
         """Name a step with fixed words and numbers only."""
         return ", ".join([phase, *([f"attempt {attempt} of {MAX_ATTEMPTS}"] if attempt else []),
+                          *([f"round {turn} of {MAX_ROUNDS}"] if turn else []),
                           *([f"batch {batch} of {self._batches}"] if batch else []),
-                          *([document] if document else [])])
+                          *filter(None, (document, section))])
 
-    def ask(
-        self, step: str, role: str, instructions: str, data: dict[str, Any], schema: dict[str, Any],
-        check: Callable[[dict[str, Any]], None] = lambda response: None,
-    ) -> dict[str, Any]:
-        """Return an answer that has the right form and passes ``check``. Only such an answer is saved."""
-        self._count += 1
-        request = _digest({"instructions": instructions, "data": data, "schema": schema})
-        saved = self._answers.reuse(self._count, role, request)
-        if saved is not None:
-            response, digest = saved["response"], saved["session"]
-            if (not _matches_schema(response, schema) or not isinstance(digest, str)
-                    or not codekb._SHA256_RE.fullmatch(digest)):
-                raise CodeKBError("saved_answer_changed")
-            try:
-                check(response)
-                self._record_session(role, digest)
-            except CodeKBError:  # refused before it was saved, so it was changed since
-                raise CodeKBError("saved_answer_changed") from None
-            self._reused += 1
-            self._progress(f"{step}: answer {self._count} reused from an earlier run")
-            return response
-        if self._reused:
+    def check_time(self) -> None:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise CodeKBError("time_limit_reached")
+
+    def ask(self, requests: list[_Request]) -> list[dict[str, Any] | None]:
+        """Return the answers of one step in the order of its requests, which do not depend on each other.
+
+        Each answer has the right form and passed its check. Only such an answer is saved.
+        """
+        self.check_time()
+        if not requests:
+            return []
+        first = self._count + 1
+        self._count += len(requests)
+        digests = [_digest({"instructions": request.instructions, "data": request.data, "schema": request.schema})
+                   for request in requests]
+        saved = self._answers.reuse(first, [(request.role, digest) for request, digest in zip(requests, digests)])
+        results = [None if value is None else self._restored(request, number, value)
+                   for number, (request, value) in enumerate(zip(requests, saved), first)]
+        missing = [place for place, result in enumerate(results) if result is None]
+        if missing and self._reused:
             self.report()
-        self._progress(f"{step}: model call {self._count} started")
+        for place, result in zip(missing, self._run([(requests[place], first + place, digests[place])
+                                                     for place in missing])):
+            results[place] = result
+        self._answers.end_step()
+        for request, (response, session) in zip(requests, results):
+            if response is not None:
+                self._answered += 1
+                self.sessions[request.role].append(session)
+        return [response for response, _ in results]
+
+    def _restored(self, request: _Request, number: int, saved: dict[str, Any]) -> tuple[Any, Any]:
+        response, session = saved["response"], saved["session"]
+        if response is None and session is None and request.may_time_out:
+            self._say(f"{request.step}: model call {number} timed out in an earlier run")
+            return None, None
+        if (not _matches_schema(response, request.schema) or not isinstance(session, str)
+                or not codekb._SHA256_RE.fullmatch(session)):
+            raise CodeKBError("saved_answer_changed")
+        try:
+            request.check(response)
+            self._record_session(session)
+        except CodeKBError:  # refused before it was saved, so it was changed since
+            raise CodeKBError("saved_answer_changed") from None
+        self._reused += 1
+        self._say(f"{request.step}: answer {number} reused from an earlier run")
+        return response, session
+
+    def _run(self, tasks: list[tuple[_Request, int, str]]) -> list[tuple[Any, Any]]:
+        """Make the calls in a pool of threads. This thread only waits, so that a signal reaches it."""
+        if not tasks:
+            return []
+        # Held back all the time: an interrupt that is raised in here could skip a part of the ending.
+        with self.interrupts.hold():
+            pool = ThreadPoolExecutor(max_workers=min(self._parallel, len(tasks)))
+            running = True
+            try:
+                futures = [pool.submit(self._task, *task) for task in tasks]
+                # The short wait lets a signal through that the system gave to another thread.
+                while running and self.interrupts.stopped is None:
+                    running = bool(wait(futures, timeout=0.2).not_done)
+                    if running:
+                        self.check_time()
+            finally:
+                if running:
+                    self._stop.set()
+                # No CLI may outlive this, and an answer that is being saved must be finished.
+                pool.shutdown(wait=True)
+        for future in futures:
+            error = future.exception()
+            if error is not None:
+                raise error
+        return [future.result() for future in futures]
+
+    def _task(self, request: _Request, number: int, digest: str) -> tuple[Any, Any] | None:
+        """Make one call. After a failure no other one starts, and those that run are stopped."""
+        if self._stop.is_set():
+            return None
+        STOP_REQUESTED.set(self._stop)  # for this thread only
+        try:
+            return self._call(request, number, digest)
+        except BaseException as exc:
+            if self._stop.is_set() and _was_stopped(exc):
+                return None  # the reason is the failure of another call, or the person
+            self._stop.set()
+            raise
+
+    def _call(self, request: _Request, number: int, digest: str) -> tuple[Any, Any]:
+        step = request.step
+        self._say(f"{step}: model call {number} started")
         started = time.monotonic()
         try:
-            response, metadata = self._agents.respond(STAGE, role, instructions, data, schema)
-        except AgentRuntimeError:
-            raise  # a fixed message that tells the person what to install or choose
+            response, metadata = self._agents.respond(
+                STAGE, request.role, request.instructions, request.data, request.schema)
         except AgentError as exc:
-            raise CodeKBError(getattr(exc, "factory_failure_class", "model_call_failed"), step) from None
+            if isinstance(exc, AgentRuntimeError) or _was_stopped(exc):
+                raise  # a fixed message that tells the person what to install or choose
+            failure = getattr(exc, "factory_failure_class", "model_call_failed")
+            if failure != "model_timeout" or not request.may_time_out:
+                raise CodeKBError(failure, step) from None
+            with self._lock:
+                kept = self._answers.keep(number, request.role, digest, None, None)
+                self._outcome(step, number, "timed out", kept)
+            return None, None
         elapsed = time.monotonic() - started
+        if not _matches_schema(response, request.schema):
+            raise CodeKBError("response_contract", step)
+        session = metadata.get("session_id") if isinstance(metadata, dict) else None
+        if not isinstance(session, str) or not session.strip():
+            raise CodeKBError("session_invalid")
+        response = json.loads(_json(response))  # the same key order as a saved answer
+        request.check(response)
+        name = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
         # Nothing about the answer is shown until it is saved or the saved ones are unusable.
-        with _defer_interrupts():
-            if not _matches_schema(response, schema):
-                raise CodeKBError("response_contract", step)
-            session = metadata.get("session_id") if isinstance(metadata, dict) else None
-            if not isinstance(session, str) or not session.strip():
-                raise CodeKBError("session_invalid")
-            response = json.loads(_json(response))  # the same key order as a saved answer
-            check(response)
-            digest = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
-            self._record_session(role, digest)
-            kept = self._answers.keep(self._count, role, request, digest, response)
-        self._progress(f"{step}: model call {self._count} answered after {elapsed:.0f} s")
-        if not kept:
-            self._progress(f"{step}: answer {self._count} is not kept, so an interrupted draft will begin again")
-        return response
+        with self._lock:
+            self._record_session(name)
+            kept = self._answers.keep(number, request.role, digest, name, response)
+            self._outcome(step, number, f"answered after {elapsed:.0f} s", kept)
+        return response, name
 
-    def _record_session(self, role: str, digest: str) -> None:
+    def _outcome(self, step: str, number: int, text: str, kept: bool) -> None:
+        self._say(f"{step}: model call {number} {text}")
+        if not kept:
+            self._say(f"{step}: answer {number} is not kept, so an interrupted draft will begin again")
+
+    def _say(self, line: str) -> None:
+        with self._lock:
+            self._progress(line)
+
+    def _record_session(self, digest: str) -> None:
         if digest in self._seen:
             raise CodeKBError("session_reused")
         self._seen.add(digest)
-        self.sessions[role].append(digest)
 
     def report(self) -> None:
         """Say once how many answers were reused."""
         if not self._reported:
             self._reported = True
-            self._progress(f"{self._reused} answers of an earlier run reused")
+            self._say(f"{self._reused} answers of an earlier run reused")
 
     def counts(self) -> dict[str, int]:
-        return {"answers": self._count, "reused_answers": self._reused,
+        return {"answers": self._answered, "reused_answers": self._reused,
                 "earlier_runs": len(self._answers.earlier_runs)}
 
 
 def _survey(calls: _Calls, source: _Source, language: str) -> tuple[list[dict[str, Any]], int]:
     """Return the findings whose evidence exists, and the count of the others."""
     findings, dropped = [], 0
-    for index, batch in enumerate(source.batches):
+    responses = calls.ask([
+        _Request(calls.step("survey", batch=index + 1), "worker", _SURVEY,
+                 {"language": language, **source.batch_data(index)}, _FINDINGS_SCHEMA)
+        for index in range(len(source.batches))])
+    for batch, response in zip(source.batches, responses):
         shown = {part["path"] for part in batch}
-        response = calls.ask(calls.step("survey", batch=index + 1), "worker", _SURVEY,
-                             {"language": language, **source.batch_data(index)}, _FINDINGS_SCHEMA)
         for raw in response["findings"]:
             try:
                 codekb._safe_text(raw["text"], 500, "finding")
-                source.evidence(raw["evidence"])
-                if raw["evidence"]["path"] not in shown:
-                    raise CodeKBError("evidence_path_not_in_source")
+                # Without one of its ranges, the statement would cite too little.
+                for entry in raw["evidence"]:
+                    source.evidence(entry)
+                    if entry["path"] not in shown:
+                        raise CodeKBError("evidence_path_not_in_source")
             except CodeKBError:
                 dropped += 1
                 continue
@@ -786,131 +1079,509 @@ def _candidate(written: dict[str, Any], revision: str, language: str, coverage: 
     # Done before anything is reviewed or hashed, so all later steps see the same text.
     documents = _written(documents, lambda value, where: _plain_spaces(value))
     return {"schema_version": codekb.SCHEMA_VERSION, "revision": revision, "language": language,
-            "coverage": coverage, "documents": documents}
+            "coverage": coverage, "documents": _without_duplicates(documents)}
 
 
-def _claims(candidate: dict[str, Any]) -> list[dict[str, Any]]:
-    """Give every statement an ID, and name the lines that it cites."""
-    claims = []
+def _without_duplicates(documents: dict[str, Any]) -> dict[str, Any]:
+    """Keep the first of equal statements in a section. Otherwise a verdict could not name one of them."""
+    result: dict[str, Any] = {}
+    for name, sections in documents.items():
+        result[name] = {}
+        for section, value in sections.items():
+            if "items" in value:
+                kept: dict[str, Any] = {}
+                for entry in value["items"]:
+                    kept.setdefault(_substance(_claim(f"{name}/{section}", entry)), entry)
+                value = {"items": list(kept.values())}
+            result[name][section] = value
+    return result
+
+
+def _entries(documents: dict[str, Any], topic: str) -> list[dict[str, Any]]:
+    """Return the statements of a section, or the section itself when it says that nothing was found."""
+    name, section = topic.split("/")
+    value = documents[name][section]
+    return value.get("items", [value])
+
+
+def _claim(topic: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """Return what a reviewer judges: a statement and the lines that it cites."""
+    claim = {"topic": topic, **{key: item for key, item in entry.items() if key != "evidence"}}
+    if "evidence" in entry:
+        claim["cited"] = [{key: item[key] for key in ("path", "start", "end")} for item in entry["evidence"]]
+    return claim
+
+
+def _claims(documents: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return {digest: claim with an ID}. An ID may change with a repair, but not the digest of a claim."""
+    claims: dict[str, dict[str, Any]] = {}
     for topic in _TOPICS:
-        name, section = topic.split("/")
-        value = candidate["documents"][name][section]
-        for entry in value.get("items", [value]):
-            claim = {"id": f"C-{len(claims) + 1:04d}", "topic": topic,
-                     **{key: item for key, item in entry.items() if key != "evidence"}}
-            if "evidence" in entry:
-                claim["cited"] = [{key: item[key] for key in ("path", "start", "end")} for item in entry["evidence"]]
-            claims.append(claim)
+        for entry in _entries(documents, topic):
+            claim = _claim(topic, entry)
+            claims[_digest(claim)] = {"id": f"C-{len(claims) + 1:04d}", **claim}
     return claims
+
+
+def _substance(claim: dict[str, Any]) -> str:
+    """Name a claim without what does not change it: spaces, and the order and split of the cited lines."""
+    def plain(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: plain(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return sorted(map(plain, value))
+        return " ".join(value.split()) if isinstance(value, str) else value
+
+    lines: list[list[Any]] = []
+    for path, start, end in sorted((entry["path"], entry["start"], entry["end"]) for entry in claim.get("cited", ())):
+        if lines and lines[-1][0] == path and start <= lines[-1][2] + 1:
+            lines[-1][2] = max(lines[-1][2], end)
+        else:
+            lines.append([path, start, end])
+    return _digest([plain({key: item for key, item in claim.items() if key not in ("id", "cited")}), lines])
 
 
 def _request_bytes(instructions: str, data: dict[str, Any]) -> int:
     return len(json.dumps([instructions, data], ensure_ascii=False).encode("utf-8", "surrogatepass"))
 
 
-def _review_requests(
-    source: _Source, candidate: dict[str, Any], prior: list[dict[str, Any]],
-) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
-    """Return (claims, earlier problems, data) of each batch, or refuse a candidate that is too large.
+@dataclass
+class _Changes:
+    """What one repair did. Claims are named by their digests, problems by their IDs."""
 
-    All requests are built before the first call. None of them leaves anything out.
+    previous: dict[str, dict[str, Any]] = field(default_factory=dict)  # new claim: the one that it replaced
+    # problem: claims written for it. Empty after its claim was removed, and None when it waits for a new repair.
+    made: dict[str, list[str] | None] = field(default_factory=dict)
+    target: dict[str, str | None] = field(default_factory=dict)  # problem: the claim that it is about now
+
+    def copy(self) -> _Changes:
+        return _Changes(dict(self.previous), dict(self.made), dict(self.target))
+
+
+@dataclass(frozen=True)
+class _Judgement:
+    """One review call: a batch, its claims by ID, its earlier problems by ID, and the request."""
+
+    batch: int
+    claims: dict[str, tuple[str, dict[str, Any]]]
+    prior: dict[str, dict[str, Any]]
+    full: bool
+    instructions: str
+    data: dict[str, Any]
+
+
+class _Review:
+    """What reviewers said about the claims so far. A PASS needs all of it.
+
+    A problem holds the claim that was refused and, in ``target``, the digest of
+    the claim that it is about now. Without a target it is an omission, or its
+    claim was removed. An ``unexplained_block`` is about a whole batch. ``again``
+    holds the claims written for a problem whose last answer did not count.
     """
-    claims = _claims(candidate)
-    requests = []
-    for index in range(len(source.batches)):
-        # Every batch can contradict "nothing found". Any other claim is judged
-        # once, beside the file that its first evidence comes from.
-        expected = {claim["id"]: claim for claim in claims if "cited" not in claim
-                    or source.batch_of(claim["cited"][0]["path"], claim["cited"][0]["start"]) == index}
-        earlier = {item["id"]: item for item in prior if item["batch"] == index}
-        data = {
-            **source.batch_data(index), "claims": list(expected.values()),
-            "cited_files": source.cited_files(list(expected.values()), index),
-            "other_claims": [{key: claim[key] for key in ("id", "topic", "name", "text") if key in claim}
-                             for claim in claims if claim["id"] not in expected],
-            "prior": [{key: item[key] for key in ("id", "kind", "topic", "claim", "detail")}
-                      for item in earlier.values()],
-        }
-        if _request_bytes(_REVIEW, data) > MAX_REVIEW_REQUEST_BYTES:
-            raise CodeKBError("review_too_large", "documents")
-        requests.append((expected, earlier, data))
-    return requests
 
+    def __init__(self, source: _Source):
+        self._source = source
+        self.problems: list[dict[str, Any]] = []
+        self.supported: set[tuple[int, str]] = set()  # (batch, digest of the claim)
+        self.searched: set[int] = set()  # batches whose whole review counts, with its search for omissions
+        # Substance of every claim that was ever refused, or that did not solve its problem. A repair changes no other
+        # statement, so one that went away cannot return as something new.
+        self.refused: set[str] = set()
+        self.number = 0
+        self.rounds: list[dict[str, int]] = []
 
-def _review(
-    calls: _Calls, source: _Source, requests: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
-    attempt: int,
-) -> list[dict[str, Any]]:
-    """Return the open problems. An answer that skips a claim or an earlier problem is refused."""
-    problems: list[dict[str, Any]] = []
+    @classmethod
+    def of_draft(cls, source: _Source, documents: dict[str, Any], record: dict[str, Any]) -> _Review:
+        """Take over a blocked draft. A claim that no problem names was supported by its reviewers."""
+        review, old = cls(source), record["review"]
+        claims = _claims(documents)
+        if record["schema_version"] == 1:
+            review.number = old["attempt"]
+            contents = {digest: _substance({key: item for key, item in claim.items() if key != "cited"})
+                        for digest, claim in claims.items()}
+            for problem in old["problems"]:
+                # Version 1 did not say which claim it meant, so equal ones all stay open.
+                refused = problem["claim"] and _substance({"topic": problem["topic"], **problem["claim"]})
+                found = [digest for digest, claim in claims.items()
+                         if contents[digest] == refused and source.judges(claim, problem["batch"])]
+                review.problems += [
+                    {**problem, "id": problem["id"] + (f"-{number}" if number > 1 else ""), "target": target,
+                     "check": None, "again": None} for number, target in enumerate(found or [None], 1)]
+            review.refused = {_substance({"topic": problem["topic"], **problem["claim"]})
+                              for problem in review.problems if problem["claim"] is not None}
+        else:
+            review.number, review.rounds = old["round"], list(old["rounds"])
+            review.problems, review.refused = [dict(problem) for problem in old["problems"]], set(old["refused"])
+            for problem in review.problems:
+                if problem["again"]:
+                    problem["again"] = [digest for digest in problem["again"] if digest in claims] or None
+        review.refused |= {_substance(claims[problem["target"]]) for problem in review.problems
+                           if problem["target"] and problem["again"] is None}
+        named = {problem["target"] for problem in review.problems} - {None}
+        batches = range(len(source.batches))
+        unexplained = {problem["batch"] for problem in review.problems if problem["kind"] == "unexplained_block"}
+        review.searched = set(batches) - unexplained
+        review.supported = {(index, digest) for digest, claim in claims.items() if digest not in named
+                            for index in review.searched if source.judges(claim, index)}
+        return review
 
-    def add(batch: int, kind: str, **fields: Any) -> None:
-        problem = {"claim": None, "topic": None, "detail": "", "evidence": None, **fields}
-        if sources._contains_obvious_secret(problem["detail"]):
-            problem["detail"] = ""
-        problems.append({"id": f"P-{attempt}-{len(problems) + 1:04d}", "batch": batch, "kind": kind, **problem})
+    def plan(self, documents: dict[str, Any], changes: _Changes) -> list[_Judgement]:
+        """Build all requests of the next round, or refuse a candidate that is too large.
 
-    for index, (expected, earlier, data) in enumerate(requests):
-        def complete(answer: dict[str, Any], expected: Any = expected, earlier: Any = earlier) -> None:
-            if sorted(item["id"] for item in answer["claims"]) != sorted(expected):
-                raise CodeKBError("review_incomplete", "claims")
-            if sorted(item["id"] for item in answer["prior"]) != sorted(earlier):
-                raise CodeKBError("review_incomplete", "prior")
+        A claim with an open problem is left out unless the repair changed it.
+        None of the requests leaves anything else out without saying so.
+        """
+        claims = _claims(documents)
+        # What was written for each problem that has to be judged again.
+        made = {problem["id"]: changes.made.get(problem["id"], problem["again"]) for problem in self.problems}
+        made = {name: digests for name, digests in made.items() if digests is not None}
+        held = {problem["target"] for problem in self.problems if problem["id"] not in made}
+        plan = []
+        for index in range(len(self._source.batches)):
+            full = index not in self.searched
+            expected = {claim["id"]: (digest, claim) for digest, claim in claims.items()
+                        if digest not in held and (full or (index, digest) not in self.supported)
+                        and self._source.judges(claim, index)}
+            prior = {problem["id"]: problem for problem in self.problems if problem["batch"] == index
+                     and (problem["id"] in made or problem["kind"] == "unexplained_block")}
+            if not full and not expected and not prior:
+                continue
+            current = {name: [claims[digest] for digest in made.get(name, ())] for name in prior}
+            shown = [claim for _, claim in expected.values()]
+            data = {
+                **self._source.batch_data(index),
+                "claims": [{**claim, **({"previous": changes.previous[digest]} if digest in changes.previous else {})}
+                           for digest, claim in expected.values()],
+                "cited_files": self._source.cited_files(shown + sum(current.values(), []), index),
+                "other_claims": [{key: claim[key] for key in ("id", "topic", "name", "text") if key in claim}
+                                 for claim in claims.values() if claim["id"] not in expected],
+                "prior": [{**{key: problem[key] for key in ("id", "kind", "topic", "claim", "detail")},
+                           "current": current[name]} for name, problem in prior.items()],
+            }
+            instructions = _REVIEW if full else _REVIEW_CHANGES
+            if _request_bytes(instructions, data) > MAX_REVIEW_REQUEST_BYTES:
+                raise CodeKBError("review_too_large", "documents")
+            plan.append(_Judgement(index, expected, prior, full, instructions, data))
+        return plan
 
-        response = calls.ask(calls.step("review", batch=index + 1, attempt=attempt), "reviewer", _REVIEW,
-                             data, _REVIEW_SCHEMA, complete)
-        before = len(problems)
-        for item in response["claims"]:
-            if item["verdict"] != "supported":
-                claim = expected[item["id"]]
-                add(index, item["verdict"], topic=claim["topic"], detail=item["reason"],
-                    claim={key: value for key, value in claim.items() if key not in ("id", "topic", "cited")})
-        for item in response["omissions"]:
+    def ask(self, calls: _Calls, plan: list[_Judgement], documents: dict[str, Any], changes: _Changes,
+            turn: int) -> None:
+        """Hold one round. An answer that skips a claim or an earlier problem is refused."""
+        def request(part: _Judgement) -> _Request:
+            def complete(answer: dict[str, Any]) -> None:
+                if sorted(item["id"] for item in answer["claims"]) != sorted(part.claims):
+                    raise CodeKBError("review_incomplete", "claims")
+                if sorted(item["id"] for item in answer["prior"]) != sorted(part.prior):
+                    raise CodeKBError("review_incomplete", "prior")
+
+            return _Request(calls.step("review", batch=part.batch + 1, turn=turn), "reviewer", part.instructions,
+                            part.data, _REVIEW_SCHEMA, complete)
+
+        answers = calls.ask([request(part) for part in plan])
+        self.number += 1
+        asked = {name for part in plan for name in part.prior}
+        cleared: set[str] = set()
+        again: set[str] = set()
+        new: list[dict[str, Any]] = []
+        for part, answer in zip(plan, answers):
+            counts, solved, found = self._judge(part, answer, len(new))
+            (cleared if counts else again).update(solved)
+            new += found
+        claims = _claims(documents)
+        self.problems = [
+            {**problem, "target": changes.target.get(problem["id"], problem["target"]),
+             "again": changes.made.get(problem["id"], problem["again"])
+             if problem["id"] in again or problem["id"] not in asked else None}
+            for problem in self.problems if problem["id"] not in cleared] + new
+        self.refused |= {_substance(claims[problem["target"]]) for problem in self.problems
+                         if problem["id"] in asked - again and problem["target"] in claims}
+        judged = {digest for part in plan for digest, _ in part.claims.values()}
+        named = {problem["target"] for problem in self.problems}
+        self.rounds.append({"round": self.number, "judged": len(judged), "open": len(self.problems),
+                            "accepted_earlier": len(set(claims) - judged - named)})
+
+    def _judge(
+        self, part: _Judgement, answer: dict[str, Any], count: int,
+    ) -> tuple[bool, set[str], list[dict[str, Any]]]:
+        """Record one answer. Return whether it counts, the problems that it calls solved, and the new ones."""
+        new: list[dict[str, Any]] = []
+
+        def add(kind: str, **fields: Any) -> None:
+            problem = {"claim": None, "topic": None, "detail": "", "evidence": None, "target": None, "check": None,
+                       "again": None, **fields}
+            if sources._contains_obvious_secret(problem["detail"]):
+                problem["detail"] = ""
+            new.append({"id": f"P-{self.number}-{count + len(new) + 1:04d}", "batch": part.batch, "kind": kind,
+                        **problem})
+
+        supported = set()
+        for item in answer["claims"]:
+            digest, claim = part.claims[item["id"]]
+            self.supported.discard((part.batch, digest))  # only the newest answer of a batch counts
+            if item["verdict"] == "supported":
+                supported.add((part.batch, digest))
+            else:
+                self.refused.add(_substance(claim))
+                add(item["verdict"], topic=claim["topic"], detail=item["reason"], target=digest,
+                    claim={key: value for key, value in claim.items() if key not in ("id", "topic")})
+        for item in answer["omissions"]:
             try:
-                source.evidence(item["evidence"])
+                self._source.evidence(item["evidence"])
                 evidence = item["evidence"]
             except CodeKBError:
                 evidence = None  # the objection still stands
-            add(index, "omission", topic=item["topic"], detail=item["detail"], evidence=evidence)
-        for item in response["prior"]:
-            if item["disposition"] != "cleared":
-                problems.append(earlier[item["id"]])
-        if response["verdict"] == "BLOCK" and len(problems) == before:
-            add(index, "unexplained_block")
-    return problems
+            add("omission", topic=item["topic"], detail=item["detail"], evidence=evidence)
+        cleared = {item["id"] for item in answer["prior"] if item["disposition"] == "cleared"}
+        still_open = [problem["kind"] for name, problem in part.prior.items() if name not in cleared]
+        if answer["verdict"] == "BLOCK" and not new and not set(still_open) - {"unexplained_block"}:
+            # Nobody can tell what was refused, so nothing in this answer counts.
+            self.searched.discard(part.batch)
+            if all(problem["kind"] != "unexplained_block" for problem in part.prior.values()):
+                add("unexplained_block")
+            return False, cleared, new
+        self.supported |= supported
+        if "unexplained_block" in still_open:
+            self.searched.discard(part.batch)
+        elif part.full:
+            self.searched.add(part.batch)
+        return True, cleared, new
+
+    def require_state(self, documents: dict[str, Any], changes: _Changes) -> None:
+        """Stop at an error of our own, before it is stored: every problem must name claims that are there."""
+        claims = _claims(documents)
+        for problem in self.problems:
+            target = changes.target.get(problem["id"], problem["target"])
+            written = changes.made.get(problem["id"], problem["again"]) or []
+            if not {*written, *([] if target is None else [target])} <= set(claims):
+                raise CodeKBError("review_state_invalid", "review")
+
+    def require_pass(self, documents: dict[str, Any], sessions: dict[str, list[str]]) -> None:
+        """Refuse a PASS unless every claim, exactly as it is now, was supported by the reviewers that must judge it."""
+        batches = set(range(len(self._source.batches)))
+        needed = {(index, digest) for digest, claim in _claims(documents).items()
+                  for index in batches if self._source.judges(claim, index)}
+        if (self.problems or self.searched != batches or not needed <= self.supported
+                or not sessions["reviewer"] or set(sessions["worker"]) & set(sessions["reviewer"])):
+            raise CodeKBError("review_incomplete", "documents")
+
+
+# --- repairs ----------------------------------------------------------------
+
+
+def _repaired_entry(topic: str, old: dict[str, Any] | None, edit: dict[str, Any]) -> dict[str, Any]:
+    """Return the statement that an edit writes. Only the fields of its action and its section are used."""
+    action = edit["action"]
+    if action == "remove" or old is not None and "not_found" in old and action == "revise":
+        searched = edit["searched"] or (old or {}).get("not_found", {}).get("searched")
+        if edit["note"] is None or searched is None:
+            raise CodeKBError("edit_incomplete" if action == "revise" else "section_would_be_empty")
+        entry: dict[str, Any] = {"not_found": {"note": edit["note"], "searched": searched}}
+    else:
+        if edit["evidence"] is None or edit["classification"] is None or action != "cite" and edit["text"] is None:
+            raise CodeKBError("edit_incomplete")
+        entry = {"classification": edit["classification"], "evidence": edit["evidence"]}
+        if action == "cite":
+            return {**(old or {}), **entry}
+        name, section = topic.split("/")
+        extras = codekb._LAYOUT[name][1][section][1]
+        entry = {"text": edit["text"], **entry,
+                 **{key: edit[key] for key in sorted(extras) if key != "diagram" or edit[key] is not None}}
+    return _written(entry, lambda value, where: _plain_spaces(value))
+
+
+def _edited(
+    documents: dict[str, Any], changes: _Changes, review: _Review, blank: set[str], problem: dict[str, Any],
+    edit: dict[str, Any],
+) -> tuple[dict[str, Any], _Changes]:
+    """Apply one edit to a copy, or refuse it.
+
+    An edit can change only the claim of its own problem, and that only once.
+    For an omission, or after its claim was removed, it can only add a claim.
+    The one other claim that may go is the "nothing found" that an added claim replaces.
+    ``blank`` names the claims of this kind before the repair.
+    """
+    action, topic, own = edit["action"], problem["topic"], problem["id"]
+    entries = _entries(documents, topic)
+    digests = [_digest(_claim(topic, entry)) for entry in entries]
+    target = changes.target.get(own, problem["target"])
+    empty = "not_found" in entries[0]
+    if problem["target"] is None:
+        allowed = {"add"}
+    elif problem["target"] in blank:
+        allowed = {"revise", "add"}
+    else:
+        allowed = {"cite", "revise", "remove"}
+    if action not in allowed:
+        raise CodeKBError("edit_not_allowed")
+    if own in changes.made and (action != "add" or target is not None):
+        raise CodeKBError("claim_already_changed")
+    place = None if target is None else digests.index(target)
+    old = None if place is None else entries[place]
+    if action == "add":
+        place, old = (0, None) if empty else (None, None)
+    last = action == "remove" and len(entries) == 1
+    new = None if action == "remove" and not last else _repaired_entry(topic, old, edit)
+    made = None if new is None else _digest(_claim(topic, new))
+    if new is not None:
+        substance = _substance(_claim(topic, new))
+        if old is not None and substance == _substance(_claim(topic, old)):
+            raise CodeKBError("content_unchanged")
+        if substance in review.refused:
+            raise CodeKBError("content_refused_before")
+        same = next((digest for digest, entry in zip(digests, entries) if entry is not old
+                     and _substance(_claim(topic, entry)) == substance), None)
+        if same is not None:
+            if action == "add":
+                raise CodeKBError("content_unchanged")
+            new, made = None, same  # the statement is there already, so this one only goes
+    # What another problem gets instead of a claim that goes. An omission needs something that was not there before.
+    instead = [] if new is None or "not_found" in new else [made]
+
+    changes = changes.copy()
+    gone = None if place is None else digests[place]
+    if gone is not None:
+        entries = [*entries[:place], *([] if new is None else [new]), *entries[place + 1:]]
+        # Every problem about this claim has to be judged again, whichever batch raised it.
+        for other in review.problems:
+            written = changes.made.get(other["id"], other["again"])
+            if changes.target.get(other["id"], other["target"]) == gone:
+                changes.target[other["id"]] = None if new is None or action == "add" else made
+                changes.made[other["id"]] = [] if made is None else [made]
+            elif written and gone in written:
+                # It was written for this problem too, which is still to be judged.
+                left = [item for digest in written for item in (instead if digest == gone else [digest])]
+                # With nothing left, only a problem whose own claim went in this repair can be judged.
+                changes.made[other["id"]] = left or (None if other["target"] is None else [])
+        if new is not None and action != "add":
+            changes.previous[made] = {key: item for key, item in _claim(topic, old).items() if key != "topic"}
+    else:
+        entries = [*entries, new]
+    if action == "add" and made not in (written := changes.made.get(own) or []):
+        changes.made[own] = [*written, made]
+    name, section = topic.split("/")
+    value = entries[0] if "not_found" in entries[0] else {"items": entries}
+    return {**documents, name: {**documents[name], section: value}}, changes
+
+
+def _repair(
+    calls: _Calls, source: _Source, review: _Review, candidate: dict[str, Any], turn: int,
+    check: Callable[[dict[str, Any], _Changes], Any],
+) -> tuple[dict[str, Any], _Changes]:
+    """Ask for edits of the claims with open problems, and return the documents with those that pass ``check``."""
+    documents = candidate["documents"]
+    claims = _claims(documents)
+    blank = {digest for digest, claim in claims.items() if "not_found" in claim}
+    entries = {_digest(_claim(topic, entry)): entry for topic in _TOPICS for entry in _entries(documents, topic)}
+    requests, asked = [], []
+    refused: dict[str, str] = {}
+    for index in range(len(source.batches)):
+        # An unexplained BLOCK names nothing that could be repaired, and a problem in ``again`` was repaired.
+        own = {problem["id"]: problem for problem in review.problems
+               if problem["batch"] == index and problem["topic"] is not None and problem["again"] is None}
+        if not own:
+            continue
+        named = {problem["target"] for problem in own.values()}
+        topics = {problem["topic"] for problem in own.values()}
+        affected = {digest: claim for digest, claim in claims.items() if digest in named}
+        data = {
+            "language": candidate["language"], **source.batch_data(index),
+            "claims": [{"id": claim["id"], "topic": claim["topic"], **entries[digest]}
+                       for digest, claim in affected.items()],
+            "cited_files": source.cited_files(list(affected.values()), index),
+            "problems": [{"claim_id": claims[problem["target"]]["id"] if problem["target"] else None,
+                          **{key: problem[key]
+                             for key in ("id", "kind", "topic", "claim", "detail", "evidence", "check")}}
+                         for problem in own.values()],
+            "other_claims": [{key: item for key, item in claim.items() if key != "cited"}
+                             for digest, claim in claims.items() if claim["topic"] in topics and digest not in named],
+            "readable_paths": source.readable, "everything_was_read": source.complete,
+        }
+        if _request_bytes(_REPAIR, data) > MAX_WRITE_REQUEST_BYTES:
+            refused.update(dict.fromkeys(own, "repair_request_too_large"))
+            continue
+        requests.append(_Request(calls.step("repair", batch=index + 1, turn=turn), "worker", _REPAIR, data,
+                                 _REPAIR_SCHEMA))
+        asked.append(own)
+    # The order of the batches and of the answers decides which edit of a claim comes first.
+    edits = [(own[edit["problem"]], edit) for own, answer in zip(asked, calls.ask(requests))
+             for edit in answer["edits"] if edit["problem"] in own]
+
+    def apply(each: bool) -> tuple[dict[str, Any], _Changes, dict[str, str]]:
+        result, changes, reasons = documents, _Changes(), {}
+        for problem, edit in edits:
+            try:
+                tried = _edited(result, changes, review, blank, problem, edit)
+                if each:
+                    calls.check_time()
+                    check(*tried)
+            except CodeKBError as exc:
+                if exc.reason_code == "time_limit_reached":
+                    raise
+                reasons.setdefault(problem["id"], exc.reason_code)
+            else:
+                result, changes = tried
+        return result, changes, reasons
+
+    result, changes, reasons = apply(False)
+    if changes.made:
+        try:
+            check(result, changes)
+        except CodeKBError:
+            result, changes, reasons = apply(True)
+    for problem in review.problems:
+        problem["check"] = None if changes.made.get(problem["id"]) is not None else (
+            refused.get(problem["id"]) or reasons.get(problem["id"], "no_edit"))
+    return result, changes
 
 
 # --- drafts ----------------------------------------------------------------
 
 
 def draft(
-    repo: sources.Repository, agents: Any, *, language: str, allow_model_data: bool,
-    progress: Callable[[str], None] = lambda line: None, restart: bool = False,
+    repo: sources.Repository, agents: Any, *, language: str | None = None, allow_model_data: bool,
+    progress: Callable[[str], None] = lambda line: None, restart: bool = False, parallel: int = 1,
+    max_minutes: float | None = None, continue_draft: str | None = None,
 ) -> dict[str, Any]:
     """Write and review a draft. Nothing is saved to the repository.
 
     When the same draft was interrupted before, its finished answers are used
-    again, unless ``restart`` is true. The attempts are counted from the first
+    again, unless ``restart`` is true. The rounds are counted from the first
     run, because every answer keeps its place.
 
+    ``continue_draft`` names a blocked draft. Its open problems are repaired and
+    judged for another set of rounds, and the result is a new draft. The language
+    is then the one of that draft. ``parallel`` is the largest number of model
+    calls at the same time. ``max_minutes`` limits the whole work.
+
     ``progress`` gets lines of fixed words and numbers, never repository text,
-    paths or model output.
+    paths or model output. Only the command that shows a finished draft, after an
+    interrupt, names the folder of the repository.
     """
     if allow_model_data is not True:
         raise CodeKBError("model_data_not_allowed")
-    if language not in codekb.LANGUAGES:
-        raise CodeKBError("unsupported_language")
-    before = codekb.snapshot(repo)
-    progress("reading the source")
-    source = _Source(repo, before["revision"])
+    if language not in codekb.LANGUAGES and (language is not None or continue_draft is None):
+        raise CodeKBError("unsupported_language" if language else "language_required")
+    if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
+        raise CodeKBError("parallel_out_of_range")
+    if max_minutes is not None and not 0 < max_minutes <= MAX_MINUTES:
+        raise CodeKBError("max_minutes_out_of_range")
+    deadline = None if max_minutes is None else time.monotonic() + 60 * max_minutes
     answers: _Answers | None = None
-    with _exit_on_termination():
+    with Interrupts() as interrupts:
         try:
-            answers = _Answers(repo, _job(before, language, agents), restart)
-            calls = _Calls(agents, progress, len(source.batches), answers)
-            return _draft(repo, calls, answers, source, before, language, progress)
+            before = codekb.snapshot(repo)
+            base = None if continue_draft is None else _base(repo, continue_draft, before, language)
+            if base is not None:
+                language = base["candidate"]["language"]
+            progress("reading the source")
+            source = _Source(repo, before["revision"])
+            review = None if base is None else _continued(source, base)
+            answers = _Answers(repo, _job(before, language, agents, base and base["digest"]), restart)
+            earlier = base and {role: base["review"][f"{role}_sessions"] for role in ("worker", "reviewer")}
+            calls = _Calls(agents, progress, len(source.batches), answers, interrupts, parallel=parallel,
+                           deadline=deadline, earlier=earlier)
+            return _draft(repo, calls, answers, source, before, language, progress, base, review)
         except BaseException as exc:
-            advice = _advice(exc, answers)
+            advice = _advice(repo, exc, answers)
             if advice:
                 progress(f"stopped; {advice}")
             raise
@@ -919,9 +1590,38 @@ def draft(
                 answers.close()
 
 
-def _advice(exc: BaseException, answers: _Answers | None) -> str:
+def _base(repo: sources.Repository, draft_id: str, before: dict[str, Any], language: str | None) -> dict[str, Any]:
+    """Return the blocked draft to continue, if it still describes the same source."""
+    record, _ = _load(repo, draft_id)
+    if record["review"]["verdict"] == "PASS":
+        raise CodeKBError("draft_already_passed")
+    if language not in (None, record["candidate"]["language"]):
+        raise CodeKBError("draft_language_differs")
+    for key, reason in (("source_fingerprint", "source_changed"), ("store", "store_changed")):
+        if before[key] != record["before"][key]:
+            raise CodeKBError(reason)
+    # The source is the same, but the commit may be a later one, which a save needs.
+    candidate = {**record["candidate"], "revision": before["revision"],
+                 "documents": _without_duplicates(record["candidate"]["documents"])}
+    return {**record, "candidate": candidate}
+
+
+def _continued(source: _Source, base: dict[str, Any]) -> _Review:
+    # Version 1 kept the number of the batches only.
+    if (base["reading"]["batches"] != len(source.batches) or base["candidate"]["coverage"] != source.coverage
+            or base["reading"].get("layout", source.layout()) != source.layout()):
+        raise CodeKBError("batches_changed")
+    return _Review.of_draft(source, base["candidate"]["documents"], base)
+
+
+def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | None) -> str:
     """Say what helps after a draft stopped."""
+    if answers is not None and answers.draft is not None:
+        return f"draft {answers.draft} is finished. Read it with: {_show_command(repo, answers.draft)}"
     reason = getattr(exc, "reason_code", "")
+    if reason == "review_state_invalid":
+        return ("this is an error in Factory, so the same command stops here again. Report it, "
+                "and add --restart to begin again")
     if reason == "record_too_large":
         return (f"the finished draft is larger than the {MAX_RECORD_BYTES // 1024 ** 2} MiB that can be stored, "
                 "so it was not saved. The same command begins a new draft")
@@ -935,80 +1635,140 @@ def _advice(exc: BaseException, answers: _Answers | None) -> str:
     if answers is not None and answers.saved:
         return (f"{answers.saved} finished answers are kept. Run the same command again to continue, "
                 "or add --restart to begin again")
+    if reason == "time_limit_reached" or not isinstance(exc, Exception):
+        kept = "0 finished answers" if answers is not None else "finished answers of an earlier run"
+        return f"{kept} are kept. Run the same command again to continue"
     return ""
 
 
-def _draft(
-    repo: sources.Repository, calls: _Calls, answers: _Answers, source: _Source, before: dict[str, Any],
-    language: str, progress: Callable[[str], None],
+def _write(
+    repo: sources.Repository, calls: _Calls, answers: _Answers, source: _Source, findings: list[dict[str, Any]],
+    before: dict[str, Any], language: str, progress: Callable[[str], None],
+    check: Callable[[dict[str, Any], _Changes], Any],
 ) -> dict[str, Any]:
-    created_at = answers.created_at
-    findings, dropped = _survey(calls, source, language)
+    """Return a candidate that passes the mechanical check, after at most three attempts."""
     written: dict[str, Any] = {}
     refused: dict[str, dict[str, str]] = {}
-    prior: list[dict[str, Any]] = []
-    failure: CodeKBError | None = None
+    slow: set[str] = set()  # documents that take too long in one call
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        requests = []
+        wanted = {}
         for name in _DOCUMENT_SCHEMAS:
-            # A problem without a topic can be about any document.
-            own = [item for item in prior if item["topic"] is None or item["topic"].split("/")[0] == name]
-            if attempt > 1 and name not in refused and not own:
-                continue  # it stays as it is, and is reviewed again with the others
-            data = {
+            if attempt > 1 and name not in refused:
+                continue
+            wanted[name] = {
                 "language": language, "document": name,
                 "findings": [item for item in findings if item["topic"].split("/")[0] == name],
                 "other_findings": [item for item in findings if item["topic"].split("/")[0] != name],
                 "readable_paths": source.readable, "everything_was_read": source.complete,
                 "previous_document": written.get(name),
-                "problems": {"check": refused.get(name), "review": own} if attempt > 1 else None,
+                "problems": {"check": refused[name]} if attempt > 1 else None,
             }
-            if _request_bytes(_WRITE, data) > MAX_WRITE_REQUEST_BYTES:
+            if _request_bytes(_WRITE, wanted[name]) > MAX_WRITE_REQUEST_BYTES:
                 answers.discard()  # a repeat would build the same request again
                 raise CodeKBError("write_request_too_large", name)
-            requests.append((name, data))
-        for name, data in requests:
-            written[name] = calls.ask(calls.step("write", attempt=attempt, document=name), "worker", _WRITE, data,
-                                      _DOCUMENT_SCHEMAS[name])["document"]
+        whole = [name for name in wanted if name not in slow]
+        for name, answer in zip(whole, calls.ask([
+                _Request(calls.step("write", attempt=attempt, document=name), "worker", _WRITE, wanted[name],
+                         _DOCUMENT_SCHEMAS[name], may_time_out=True) for name in whole])):
+            if answer is None:
+                slow.add(name)
+            else:
+                written[name] = answer["document"]
+        parts = [(name, section) for name in wanted if name in slow for section in codekb._LAYOUT[name][1]]
+        sections = calls.ask([
+            _Request(calls.step("write", attempt=attempt, document=name, section=section), "worker", _WRITE_SECTION,
+                     {**wanted[name], "section": section},
+                     _object(section=_DOCUMENT_SCHEMAS[name]["properties"]["document"]["properties"][section]))
+            for name, section in parts])
+        written.update({name: {} for name, _ in parts})
+        for (name, section), answer in zip(parts, sections):
+            written[name][section] = answer["section"]
         candidate = _candidate(written, before["revision"], language, source.coverage)
         progress(calls.step("check", attempt=attempt))
         try:
-            documents = _build(repo, candidate, created_at)
-            reviews = _review_requests(source, candidate, prior)
+            check(candidate["documents"], _Changes())
+            return candidate
         except CodeKBError as exc:
             failure = exc
-            # Problems that a reviewer raised before still have to be solved.
-            refused = _refused(repo, candidate, created_at, exc, source.readable[0])
-            for name, check in refused.items():
-                progress(f"{calls.step('check', attempt=attempt, document=name)}: refused, {check['reason_code']}")
-            continue
-        failure, refused = None, {}
-        prior = _review(calls, source, reviews, attempt)
-        progress(f"{calls.step('review', attempt=attempt)}: {len(prior)} open problems")
-        if not prior:
+        refused = _refused(repo, candidate, answers.created_at, failure, source.readable[0])
+        for name, reason in refused.items():
+            progress(f"{calls.step('check', attempt=attempt, document=name)}: refused, {reason['reason_code']}")
+    calls.report()
+    answers.discard()  # a repeat would only replay the three refused attempts
+    raise failure
+
+
+def _draft(
+    repo: sources.Repository, calls: _Calls, answers: _Answers, source: _Source, before: dict[str, Any],
+    language: str, progress: Callable[[str], None], base: dict[str, Any] | None, continued: _Review | None,
+) -> dict[str, Any]:
+    created_at = answers.created_at
+    review = continued or _Review(source)
+    header = {"schema_version": codekb.SCHEMA_VERSION, "revision": before["revision"], "language": language,
+              "coverage": source.coverage}
+
+    def check(documents: dict[str, Any], changes: _Changes) -> tuple[dict[str, bytes], list[_Judgement]]:
+        """Return the rendered documents and the next review, or refuse the candidate."""
+        return _build(repo, {**header, "documents": documents}, created_at), review.plan(documents, changes)
+
+    if base is None:
+        findings, dropped = _survey(calls, source, language)
+        found = {"findings": len(findings), "dropped_findings": dropped}
+        candidate = _write(repo, calls, answers, source, findings, before, language, progress, check)
+    else:
+        found = {key: base["reading"][key] for key in ("findings", "dropped_findings")}
+        candidate = base["candidate"]
+    for turn in range(1, MAX_ROUNDS + 1):
+        changes = _Changes()
+        if turn > 1 or base is not None:
+            documents, changes = _repair(calls, source, review, candidate, turn, check)
+            candidate = {**header, "documents": documents}
+            review.require_state(documents, changes)
+        try:
+            rendered, plan = check(candidate["documents"], changes)
+        except CodeKBError as exc:
+            if exc.reason_code != "review_too_large" or changes.made:
+                raise
+            # Only a repeated review of a whole batch can be too large now. The problems stay open.
+            rendered, plan = _build(repo, candidate, created_at), []
+        review.ask(calls, plan, candidate["documents"], changes, turn)
+        review.require_state(candidate["documents"], _Changes())
+        last = review.rounds[-1]
+        progress(f"{calls.step('review', turn=turn)}: {last['judged']} statements judged, "
+                 f"{last['accepted_earlier']} accepted earlier, {last['open']} open problems")
+        if not review.problems:
+            review.require_pass(candidate["documents"], calls.sessions)
             break
     calls.report()
-    if failure is not None:
-        answers.discard()  # a repeat would only replay the three refused attempts
-        raise failure
     record = {
-        "schema_version": 1, "id": uuid.uuid4().hex, "created_at": created_at, "before": before,
-        "candidate": candidate, "documents": {name: codekb._sha256(data) for name, data in documents.items()},
-        "review": {"verdict": "BLOCK" if prior else "PASS", "attempt": attempt, "problems": prior,
+        "schema_version": 2, "id": uuid.uuid4().hex, "created_at": created_at, "before": before,
+        "candidate": candidate, "documents": {name: codekb._sha256(data) for name, data in rendered.items()},
+        "review": {"verdict": "BLOCK" if review.problems else "PASS", "round": review.number, "rounds": review.rounds,
+                   "problems": review.problems, "refused": sorted(review.refused),
                    "worker_sessions": calls.sessions["worker"], "reviewer_sessions": calls.sessions["reviewer"]},
-        "reading": {"batches": len(source.batches), "findings": len(findings), "dropped_findings": dropped,
-                    **calls.counts()},
+        "reading": {"batches": len(source.batches), "layout": source.layout(), **found, **calls.counts()},
+        "continues": base and {"draft": base["id"], "digest": base["digest"]}, "executor": calls.executor,
     }
     record["digest"] = _digest(record)
-    try:
-        _write_record(repo, "drafts", record["id"], record)
-    except CodeKBError as exc:
-        if exc.reason_code == "record_too_large":
-            answers.discard()  # a repeat would build the same record again
-        raise
-    if not answers.discard():
-        progress("the answers of this draft could not be deleted")
-    return _summary(repo, record, documents)
+    if not _consistent(record):  # nobody could read or continue it
+        raise CodeKBError("review_state_invalid", "review")
+    # Held back, so that whoever interrupts this still learns the name of the draft.
+    with calls.interrupts.hold():
+        try:
+            _write_record(repo, "drafts", record["id"], record)
+        except CodeKBError as exc:
+            if exc.reason_code == "record_too_large":
+                answers.discard()  # a repeat would build the same record again
+            raise
+        answers.draft = record["id"]
+        progress(f"draft {record['id']} is stored")
+        if not answers.discard():
+            progress("the answers of this draft could not be deleted")
+    return _summary(repo, record, rendered)
+
+
+def _show_command(repo: sources.Repository, draft_id: str) -> str:
+    return shlex.join(["factory", "codekb", "show", "--repo", str(repo.root), "--draft", draft_id])
 
 
 def _summary(repo: sources.Repository, record: dict[str, Any], documents: dict[str, bytes]) -> dict[str, Any]:
@@ -1018,11 +1778,80 @@ def _summary(repo: sources.Repository, record: dict[str, Any], documents: dict[s
         "status": "ready_for_approval" if passed else "blocked", "saved": False, "draft": record["id"],
         "digest": record["digest"], "revision": record["before"]["revision"], "created_at": record["created_at"],
         "coverage": codekb._parse(documents)["coverage"], "reading": record["reading"], "review": record["review"],
-        "show_command": shlex.join(["factory", "codekb", "show", *options]),
+        "judged": _judged(record), "show_command": _show_command(repo, record["id"]),
     }
     if passed:
         result["save_command"] = shlex.join(["factory", "codekb", "save", *options, "--approve", record["digest"]])
+    else:
+        # Without the runtime, the source could go to another provider than before.
+        runtime = {"codex-cli": "codex", "claude-code": "claude-code"}.get(record.get("executor"))
+        result["continue_command"] = shlex.join([
+            "factory", "codekb", "draft", "--repo", str(repo.root), "--continue-draft", record["id"],
+            "--allow-model-data", *(["--agent-runtime", runtime] if runtime else [])])
     return result
+
+
+def _judged(record: dict[str, Any]) -> str:
+    """Say in few words how the statements of a draft were judged."""
+    review = record["review"]
+    if record["schema_version"] == 1:
+        return f"attempt {review['attempt']}, every statement judged in the last one"
+    last = review["rounds"][-1]
+    text = (f"round {last['round']}, {last['judged']} statements judged in it, {last['accepted_earlier']} accepted "
+            f"earlier, {last['open']} open problems")
+    return text + (f", continues draft {record['continues']['draft']}" if record["continues"] else "")
+
+
+def _record_schema(version: int) -> dict[str, Any]:
+    """Return the form of a stored draft. Its candidate is checked by building the documents again."""
+    text, count = {"type": "string"}, {"type": "integer", "minimum": 0}
+    texts, some = {"type": "array", "items": text}, {"type": ["object", "null"]}
+    text_or_null = {"type": ["string", "null"]}
+    new = version == 2
+    problem = _object(
+        id=text, batch=count, detail=text, claim=some, evidence=some, topic={"enum": [None, *_TOPICS]},
+        kind={"enum": ["unsupported", "misclassified", "omission", "unexplained_block"]},
+        **({"target": text_or_null, "check": text_or_null, "again": {**texts, "type": ["array", "null"]}}
+           if new else {}))
+    rounds = _object(round=count, judged=count, open=count, accepted_earlier=count)
+    return _object(
+        schema_version={"const": version}, id=text, created_at=text, digest=text, candidate={"type": "object"},
+        documents={"type": "object"}, before=_object(revision=text, source_fingerprint=text, store=text),
+        review=_object(
+            verdict={"enum": ["PASS", "BLOCK"]}, problems={"type": "array", "items": problem},
+            worker_sessions=texts, reviewer_sessions=texts,
+            **({"round": count, "rounds": {"type": "array", "items": rounds, "minItems": 1}, "refused": texts}
+               if new else {"attempt": count})),
+        reading=_object(batches=count, findings=count, dropped_findings=count, answers=count, reused_answers=count,
+                        earlier_runs=count, **({"layout": text} if new else {})),
+        **({"continues": {"anyOf": [{"type": "null"}, _object(draft=text, digest=text)]}, "executor": text_or_null}
+           if new else {}))
+
+
+def _consistent(record: dict[str, Any]) -> bool:
+    """Tell whether the review of a stored draft fits its documents and has the form of its version."""
+    if record["schema_version"] not in (1, 2) or not _matches_schema(record, _record_schema(record["schema_version"])):
+        return False
+    review, problems = record["review"], record["review"]["problems"]
+    if review["verdict"] != ("BLOCK" if problems else "PASS"):
+        return False
+    claims = _claims(record["candidate"]["documents"])
+    contents = {_substance(claim) for claim in claims.values()}
+    for problem in problems:
+        about_claim = problem["kind"] in ("unsupported", "misclassified")
+        if (problem["batch"] >= record["reading"]["batches"] or (problem["claim"] is not None) != about_claim
+                or (problem["topic"] is None) != (problem["kind"] == "unexplained_block")):
+            return False
+        refused = _substance({"topic": problem["topic"], **problem["claim"]}) if about_claim else None
+        if record["schema_version"] == 2:
+            target = problem["target"]
+            if target is not None and (target not in claims or not about_claim):
+                return False
+            # A refused claim that is still there must be named, or it would count as supported.
+            if target is None and refused in contents:
+                return False
+    last = review["rounds"][-1] if record["schema_version"] == 2 else None
+    return last is None or (last["round"], last["open"]) == (review["round"], len(problems))
 
 
 def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict[str, bytes]]:
@@ -1034,15 +1863,17 @@ def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict
         raise CodeKBError("draft_not_found")
     try:
         digest = record.pop("digest")
-        if (_digest(record) != digest or record["id"] != draft_id or record["schema_version"] != 1
-                or record["review"]["verdict"] != ("BLOCK" if record["review"]["problems"] else "PASS")):
+        if _digest(record) != digest or record["id"] != draft_id:
             raise ValueError
         documents = _build(repo, record["candidate"], record["created_at"])
         if {name: codekb._sha256(data) for name, data in documents.items()} != record["documents"]:
             raise ValueError
-    except (ValueError, TypeError, KeyError):  # a CodeKBError is a ValueError
+        record["digest"] = digest
+        if not _consistent(record):
+            raise ValueError
+    except (ValueError, TypeError, LookupError, AttributeError):  # a CodeKBError is a ValueError
         raise CodeKBError("draft_changed") from None
-    return {**record, "digest": digest}, documents
+    return record, documents
 
 
 def show(repo: sources.Repository, draft_id: str) -> dict[str, Any]:
@@ -1090,10 +1921,11 @@ def save(
     reading = record["reading"]
     answers = " ".join(str(reading.get(name, "unknown")) + text for name, text in (
         ("answers", ","), ("reused_answers", " reused from"), ("earlier_runs", " earlier runs")))
+    judged = _judged(record)
     for number, (name, piece) in enumerate(parts, 1):
         confirm(f"save CodeKB draft {draft_id}, part {number} of {len(parts)}",
                 f"approval digest: {approval}\ncommit: {record['before']['revision']}\n"
-                f"coverage: {coverage}\nmodel answers: {answers}\ndocument: {name}\n\n{piece}")
+                f"coverage: {coverage}\nmodel answers: {answers}\nreview: {judged}\ndocument: {name}\n\n{piece}")
     # Written first: a save that is killed can be completed later, and this only
     # says which exact bytes a person approved. It does not say that they were saved.
     store = codekb._store_digest(documents)
