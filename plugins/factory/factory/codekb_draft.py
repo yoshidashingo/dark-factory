@@ -1149,16 +1149,12 @@ class _Changes:
     """What one repair did. Claims are named by their digests, problems by their IDs."""
 
     previous: dict[str, dict[str, Any]] = field(default_factory=dict)  # new claim: the one that it replaced
-    made: dict[str, list[str]] = field(default_factory=dict)  # problem: claims written for it; none after a removal
+    # problem: claims written for it. Empty after its claim was removed, and None when it waits for a new repair.
+    made: dict[str, list[str] | None] = field(default_factory=dict)
     target: dict[str, str | None] = field(default_factory=dict)  # problem: the claim that it is about now
 
     def copy(self) -> _Changes:
-        return _Changes(dict(self.previous), {key: list(value) for key, value in self.made.items()}, dict(self.target))
-
-
-def _gone(written: list[str] | None, claims: dict[str, Any]) -> bool:
-    """Tell whether edits for other problems removed all that was written for one. It then needs a new repair."""
-    return bool(written) and not any(digest in claims for digest in written)
+        return _Changes(dict(self.previous), dict(self.made), dict(self.target))
 
 
 @dataclass(frozen=True)
@@ -1187,7 +1183,9 @@ class _Review:
         self.problems: list[dict[str, Any]] = []
         self.supported: set[tuple[int, str]] = set()  # (batch, digest of the claim)
         self.searched: set[int] = set()  # batches whose whole review counts, with its search for omissions
-        self.refused: set[str] = set()  # substance of every claim that was ever refused
+        # Substance of every claim that was ever refused, or that did not solve its problem. A repair changes no other
+        # statement, so one that went away cannot return as something new.
+        self.refused: set[str] = set()
         self.number = 0
         self.rounds: list[dict[str, int]] = []
 
@@ -1198,22 +1196,26 @@ class _Review:
         claims = _claims(documents)
         if record["schema_version"] == 1:
             review.number = old["attempt"]
+            contents = {digest: _substance({key: item for key, item in claim.items() if key != "cited"})
+                        for digest, claim in claims.items()}
             for problem in old["problems"]:
                 # Version 1 did not say which claim it meant, so equal ones all stay open.
+                refused = problem["claim"] and _substance({"topic": problem["topic"], **problem["claim"]})
                 found = [digest for digest, claim in claims.items()
-                         if problem["claim"] is not None and claim["topic"] == problem["topic"]
-                         and source.judges(claim, problem["batch"])
-                         and {key: claim[key] for key in claim if key not in ("id", "topic", "cited")}
-                         == problem["claim"]]
+                         if contents[digest] == refused and source.judges(claim, problem["batch"])]
                 review.problems += [
                     {**problem, "id": problem["id"] + (f"-{number}" if number > 1 else ""), "target": target,
                      "check": None, "again": None} for number, target in enumerate(found or [None], 1)]
-            review.refused = {_substance(claims[problem["target"]]) for problem in review.problems if problem["target"]}
-            review.refused |= {_substance({"topic": problem["topic"], **problem["claim"]})
-                               for problem in review.problems if problem["claim"] is not None}
+            review.refused = {_substance({"topic": problem["topic"], **problem["claim"]})
+                              for problem in review.problems if problem["claim"] is not None}
         else:
             review.number, review.rounds = old["round"], list(old["rounds"])
             review.problems, review.refused = [dict(problem) for problem in old["problems"]], set(old["refused"])
+            for problem in review.problems:
+                if problem["again"]:
+                    problem["again"] = [digest for digest in problem["again"] if digest in claims] or None
+        review.refused |= {_substance(claims[problem["target"]]) for problem in review.problems
+                           if problem["target"] and problem["again"] is None}
         named = {problem["target"] for problem in review.problems} - {None}
         batches = range(len(source.batches))
         unexplained = {problem["batch"] for problem in review.problems if problem["kind"] == "unexplained_block"}
@@ -1231,7 +1233,7 @@ class _Review:
         claims = _claims(documents)
         # What was written for each problem that has to be judged again.
         made = {problem["id"]: changes.made.get(problem["id"], problem["again"]) for problem in self.problems}
-        made = {name: digests for name, digests in made.items() if digests is not None and not _gone(digests, claims)}
+        made = {name: digests for name, digests in made.items() if digests is not None}
         held = {problem["target"] for problem in self.problems if problem["id"] not in made}
         plan = []
         for index in range(len(self._source.batches)):
@@ -1243,8 +1245,7 @@ class _Review:
                      and (problem["id"] in made or problem["kind"] == "unexplained_block")}
             if not full and not expected and not prior:
                 continue
-            current = {name: [claims[digest] for digest in made.get(name, ()) if digest in claims]
-                       for name in prior}
+            current = {name: [claims[digest] for digest in made.get(name, ())] for name in prior}
             shown = [claim for _, claim in expected.values()]
             data = {
                 **self._source.batch_data(index),
@@ -1287,11 +1288,12 @@ class _Review:
             new += found
         claims = _claims(documents)
         self.problems = [
-            {**problem, "again": None if _gone(problem["again"], claims) else problem["again"]}
-            if problem["id"] not in asked else
             {**problem, "target": changes.target.get(problem["id"], problem["target"]),
-             "again": changes.made.get(problem["id"], problem["again"]) if problem["id"] in again else None}
+             "again": changes.made.get(problem["id"], problem["again"])
+             if problem["id"] in again or problem["id"] not in asked else None}
             for problem in self.problems if problem["id"] not in cleared] + new
+        self.refused |= {_substance(claims[problem["target"]]) for problem in self.problems
+                         if problem["id"] in asked - again and problem["target"] in claims}
         judged = {digest for part in plan for digest, _ in part.claims.values()}
         named = {problem["target"] for problem in self.problems}
         self.rounds.append({"round": self.number, "judged": len(judged), "open": len(self.problems),
@@ -1342,6 +1344,15 @@ class _Review:
         elif part.full:
             self.searched.add(part.batch)
         return True, cleared, new
+
+    def require_state(self, documents: dict[str, Any], changes: _Changes) -> None:
+        """Stop at an error of our own, before it is stored: every problem must name claims that are there."""
+        claims = _claims(documents)
+        for problem in self.problems:
+            target = changes.target.get(problem["id"], problem["target"])
+            written = changes.made.get(problem["id"], problem["again"]) or []
+            if not {*written, *([] if target is None else [target])} <= set(claims):
+                raise CodeKBError("review_state_invalid", "review")
 
     def require_pass(self, documents: dict[str, Any], sessions: dict[str, list[str]]) -> None:
         """Refuse a PASS unless every claim, exactly as it is now, was supported by the reviewers that must judge it."""
@@ -1422,6 +1433,8 @@ def _edited(
             if action == "add":
                 raise CodeKBError("content_unchanged")
             new, made = None, same  # the statement is there already, so this one only goes
+    # What another problem gets instead of a claim that goes. An omission needs something that was not there before.
+    instead = [] if new is None or "not_found" in new else [made]
 
     changes = changes.copy()
     gone = None if place is None else digests[place]
@@ -1429,18 +1442,21 @@ def _edited(
         entries = [*entries[:place], *([] if new is None else [new]), *entries[place + 1:]]
         # Every problem about this claim has to be judged again, whichever batch raised it.
         for other in review.problems:
+            written = changes.made.get(other["id"], other["again"])
             if changes.target.get(other["id"], other["target"]) == gone:
                 changes.target[other["id"]] = None if new is None or action == "add" else made
                 changes.made[other["id"]] = [] if made is None else [made]
-            elif made is not None and gone in (written := changes.made.get(other["id"], other["again"]) or ()):
-                # It was written for this problem, which is still to be judged, now with the new content.
-                changes.made[other["id"]] = list(dict.fromkeys(made if item == gone else item for item in written))
+            elif written and gone in written:
+                # It was written for this problem too, which is still to be judged.
+                left = [item for digest in written for item in (instead if digest == gone else [digest])]
+                # With nothing left, only a problem whose own claim went in this repair can be judged.
+                changes.made[other["id"]] = left or (None if other["target"] is None else [])
         if new is not None and action != "add":
             changes.previous[made] = {key: item for key, item in _claim(topic, old).items() if key != "topic"}
     else:
         entries = [*entries, new]
-    if action == "add" and made not in changes.made.setdefault(own, []):
-        changes.made[own].append(made)
+    if action == "add" and made not in (written := changes.made.get(own) or []):
+        changes.made[own] = [*written, made]
     name, section = topic.split("/")
     value = entries[0] if "not_found" in entries[0] else {"items": entries}
     return {**documents, name: {**documents[name], section: value}}, changes
@@ -1512,7 +1528,7 @@ def _repair(
         except CodeKBError:
             result, changes, reasons = apply(True)
     for problem in review.problems:
-        problem["check"] = None if problem["id"] in changes.made else (
+        problem["check"] = None if changes.made.get(problem["id"]) is not None else (
             refused.get(problem["id"]) or reasons.get(problem["id"], "no_edit"))
     return result, changes
 
@@ -1537,7 +1553,8 @@ def draft(
     calls at the same time. ``max_minutes`` limits the whole work.
 
     ``progress`` gets lines of fixed words and numbers, never repository text,
-    paths or model output.
+    paths or model output. Only the command that shows a finished draft, after an
+    interrupt, names the folder of the repository.
     """
     if allow_model_data is not True:
         raise CodeKBError("model_data_not_allowed")
@@ -1564,7 +1581,7 @@ def draft(
                            deadline=deadline, earlier=earlier)
             return _draft(repo, calls, answers, source, before, language, progress, base, review)
         except BaseException as exc:
-            advice = _advice(exc, answers)
+            advice = _advice(repo, exc, answers)
             if advice:
                 progress(f"stopped; {advice}")
             raise
@@ -1597,11 +1614,14 @@ def _continued(source: _Source, base: dict[str, Any]) -> _Review:
     return _Review.of_draft(source, base["candidate"]["documents"], base)
 
 
-def _advice(exc: BaseException, answers: _Answers | None) -> str:
+def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | None) -> str:
     """Say what helps after a draft stopped."""
     if answers is not None and answers.draft is not None:
-        return f"draft {answers.draft} is finished. Read it with factory codekb show --draft {answers.draft}"
+        return f"draft {answers.draft} is finished. Read it with: {_show_command(repo, answers.draft)}"
     reason = getattr(exc, "reason_code", "")
+    if reason == "review_state_invalid":
+        return ("this is an error in Factory, so the same command stops here again. Report it, "
+                "and add --restart to begin again")
     if reason == "record_too_large":
         return (f"the finished draft is larger than the {MAX_RECORD_BYTES // 1024 ** 2} MiB that can be stored, "
                 "so it was not saved. The same command begins a new draft")
@@ -1703,6 +1723,7 @@ def _draft(
         if turn > 1 or base is not None:
             documents, changes = _repair(calls, source, review, candidate, turn, check)
             candidate = {**header, "documents": documents}
+            review.require_state(documents, changes)
         try:
             rendered, plan = check(candidate["documents"], changes)
         except CodeKBError as exc:
@@ -1711,6 +1732,7 @@ def _draft(
             # Only a repeated review of a whole batch can be too large now. The problems stay open.
             rendered, plan = _build(repo, candidate, created_at), []
         review.ask(calls, plan, candidate["documents"], changes, turn)
+        review.require_state(candidate["documents"], _Changes())
         last = review.rounds[-1]
         progress(f"{calls.step('review', turn=turn)}: {last['judged']} statements judged, "
                  f"{last['accepted_earlier']} accepted earlier, {last['open']} open problems")
@@ -1728,6 +1750,8 @@ def _draft(
         "continues": base and {"draft": base["id"], "digest": base["digest"]}, "executor": calls.executor,
     }
     record["digest"] = _digest(record)
+    if not _consistent(record):  # nobody could read or continue it
+        raise CodeKBError("review_state_invalid", "review")
     # Held back, so that whoever interrupts this still learns the name of the draft.
     with calls.interrupts.hold():
         try:
@@ -1743,6 +1767,10 @@ def _draft(
     return _summary(repo, record, rendered)
 
 
+def _show_command(repo: sources.Repository, draft_id: str) -> str:
+    return shlex.join(["factory", "codekb", "show", "--repo", str(repo.root), "--draft", draft_id])
+
+
 def _summary(repo: sources.Repository, record: dict[str, Any], documents: dict[str, bytes]) -> dict[str, Any]:
     passed = record["review"]["verdict"] == "PASS"
     options = ["--repo", str(repo.root), "--draft", record["id"]]
@@ -1750,7 +1778,7 @@ def _summary(repo: sources.Repository, record: dict[str, Any], documents: dict[s
         "status": "ready_for_approval" if passed else "blocked", "saved": False, "draft": record["id"],
         "digest": record["digest"], "revision": record["before"]["revision"], "created_at": record["created_at"],
         "coverage": codekb._parse(documents)["coverage"], "reading": record["reading"], "review": record["review"],
-        "judged": _judged(record), "show_command": shlex.join(["factory", "codekb", "show", *options]),
+        "judged": _judged(record), "show_command": _show_command(repo, record["id"]),
     }
     if passed:
         result["save_command"] = shlex.join(["factory", "codekb", "save", *options, "--approve", record["digest"]])
@@ -1814,13 +1842,13 @@ def _consistent(record: dict[str, Any]) -> bool:
         if (problem["batch"] >= record["reading"]["batches"] or (problem["claim"] is not None) != about_claim
                 or (problem["topic"] is None) != (problem["kind"] == "unexplained_block")):
             return False
+        refused = _substance({"topic": problem["topic"], **problem["claim"]}) if about_claim else None
         if record["schema_version"] == 2:
             target = problem["target"]
             if target is not None and (target not in claims or not about_claim):
                 return False
             # A refused claim that is still there must be named, or it would count as supported.
-            if about_claim and target is None and _substance(
-                    {"topic": problem["topic"], **problem["claim"]}) in contents:
+            if target is None and refused in contents:
                 return False
     last = review["rounds"][-1] if record["schema_version"] == 2 else None
     return last is None or (last["round"], last["open"]) == (review["round"], len(problems))

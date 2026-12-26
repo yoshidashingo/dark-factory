@@ -4566,7 +4566,11 @@ def _dispatch(
                 "error": "codekb_operation_failed",
                 "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
                 "where": getattr(exc, "where", ""),
-                "message": "Nothing was saved. Check the candidate against the CodeKB guide.",
+                "message": (
+                    "The time limit was reached. Finished answers are kept as the line above says. "
+                    "Run the same command again to continue."
+                    if getattr(exc, "reason_code", "") == "time_limit_reached" else
+                    "Nothing was saved. Check the candidate against the CodeKB guide."),
                 "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1

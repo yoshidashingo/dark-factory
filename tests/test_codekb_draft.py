@@ -1,4 +1,5 @@
 import contextlib
+import collections
 import copy
 import io
 import json
@@ -1763,7 +1764,7 @@ class RepairTests(DraftCase):
     def test_an_omission_is_not_judged_after_another_edit_removed_what_was_added_for_it(self):
         """The answer about the added claim did not count, so the omission is still to be judged."""
         topic, name = "component-inventory.md/components", "added"
-        for action in ("remove", "revise"):
+        for action in ("remove", "revise", "merge"):
             with self.subTest(action=action):
                 self.write("zz/other.txt", f"other line {action}\n" * 40)
                 self.commit("other")
@@ -1784,8 +1785,10 @@ class RepairTests(DraftCase):
 
                 def repair(answer, data, turn):
                     if turn == 2:
-                        return {"edits": [{**change, "action": action, "text": "other words"}
-                                          for change in answer["edits"]]}
+                        old = self.candidate()["documents"]["component-inventory.md"]["components"]["items"][0]
+                        return {"edits": [
+                            {**change, "action": "revise", **old} if action == "merge" else
+                            {**change, "action": action, "text": "other words"} for change in answer["edits"]]}
                     return {"edits": [{**change, "name": name} for change in answer["edits"]]}
 
                 def remember(*args):
@@ -1803,9 +1806,121 @@ class RepairTests(DraftCase):
                 self.assertEqual(result["status"], "ready_for_approval")
                 self.assertEqual(len(omissions), 2)
                 self.assertTrue(all(omissions))  # never judged with nothing added
-                # A changed statement is judged with its new words, and a removed one needs a new repair.
+                # A changed statement is judged with its new words. After it was removed, or became one that was there
+                # before, the omission needs a new repair.
                 self.assertEqual((omissions[1] == ["other words"], result["review"]["round"]),
                                  (True, 3) if action == "revise" else (False, 4))
+
+    def test_an_omission_is_not_solved_when_the_section_is_empty_again(self):
+        topic = "code-quality-assessment.md/tests"
+        note = self.candidate()["documents"]["code-quality-assessment.md"]["tests"]["not_found"]["note"]
+        self.write("zz/other.txt", "other line\n" * 60)
+        self.commit("other")
+        self.repo = Repository(self.root)
+
+        def review(answer, data, turn):
+            first = data["source_files"][0]["path"] != "zz/other.txt"
+            if turn == 1:
+                return answer if first else self.omit(topic)(answer, data, turn)
+            for claim, item in zip(data["claims"], answer["claims"], strict=True):
+                if claim["topic"] == topic and "text" in claim:
+                    item.update(verdict="unsupported", reason="x")
+            return answer if first else {**answer, "verdict": "BLOCK"}
+
+        def repair(answer, data, turn):
+            if turn == 1:
+                return answer
+            return {"edits": [edit(problem["id"], "remove", note=note, searched=["./"])
+                              for problem in data["problems"] if problem["claim_id"]]}
+
+        fake = FakeAgents(self.candidate(), review=review, repair=repair)
+        with patch.object(codekb_draft, "MAX_BATCH_BYTES", 1_100):
+            result = self.draft(fake)
+        self.assertIn("not_found", self.section(result, topic))
+        self.assertIn("omission", [problem["kind"] for problem in result["review"]["problems"]])
+        omissions = [problem for data in fake.of("reviewer", "prior") for problem in data["prior"]
+                     if problem["kind"] == "omission"]
+        self.assertEqual([len(problem["current"]) for problem in omissions], [1])  # only the added statement
+
+    def test_a_statement_can_become_another_one_that_is_removed_then(self):
+        """Both had a problem that their first repair did not solve."""
+        candidate = self.candidate()
+        items = candidate["documents"]["dependencies.md"]["internal"]["items"]
+        items[:] = [{**items[0], "text": text} for text in ("one", "two", "three")]
+
+        def review(answer, data, turn):
+            for claim, item in zip(data["claims"], answer["claims"], strict=True):
+                if claim.get("text") in ("one", "two"):
+                    item.update(verdict="unsupported", reason="x")
+            for item in answer["prior"] if turn == 2 else ():
+                item["disposition"] = "unresolved"
+            return answer
+
+        def repair(answer, data, turn):
+            ids = {problem["claim"]["text"]: problem["id"] for problem in data["problems"]}
+            if turn == 1:
+                return {"edits": [edit(ids[name], "revise", **{**items[0], "text": f"new {name}"}) for name in ids]}
+            if turn == 2:
+                return {"edits": [edit(ids["one"], "revise", **{**items[0], "text": "new two"}),
+                                  edit(ids["two"], "remove")]}
+            return answer
+
+        make = codekb_draft._Review.__init__
+
+        class Forgetful(set):
+            def __contains__(self, value):
+                return False
+
+            def __ior__(self, other):
+                return self
+
+        def forget(value, source):
+            make(value, source)
+            value.refused = Forgetful()
+
+        for strict in (True, False):
+            # A statement that did not solve its problem counts as refused, so no other one can become it. Without
+            # that rule, the first problem follows its statement into the other one, and then loses it.
+            for rounds in (3, 5):
+                with self.subTest(strict=strict, rounds=rounds), \
+                        patch.object(codekb_draft._Review, "__init__", make if strict else forget), \
+                        patch.object(codekb_draft, "MAX_ROUNDS", rounds):
+                    result = self.draft(FakeAgents(candidate, review=review, repair=repair))
+                    self.assertEqual(result["status"],
+                                     "blocked" if strict and rounds == 3 else "ready_for_approval")
+                    self.assertEqual(codekb_draft.show(self.repo, result["draft"])["digest"], result["digest"])
+
+    def test_a_problem_that_is_not_asked_about_follows_its_claim_too(self):
+        class NoCalls:
+            step = staticmethod(lambda *args, **fields: "review")
+            ask = staticmethod(lambda requests: [])
+
+        documents = codekb_draft._without_duplicates(self.candidate()["documents"])
+        old, new = list(codekb_draft._claims(documents))[:2]
+        for target in (None, new):
+            review = codekb_draft._Review(None)
+            review.problems = [{"id": "P-1-0001", "target": old, "again": None}]
+            review.ask(NoCalls, [], documents, codekb_draft._Changes(target={"P-1-0001": target}), 2)
+            self.assertEqual(review.problems[0]["target"], target)
+
+    def test_an_inconsistent_state_is_never_stored(self):
+        repair, lines = codekb_draft._repair, []
+
+        def broken(calls, source, review, *rest):
+            result = repair(calls, source, review, *rest)
+            result[1].target[review.problems[0]["id"]] = "0" * 64
+            return result
+
+        def run():
+            fake = FakeAgents(self.candidate(), review=self.refuse([self.TOPIC]),
+                              sessions=lambda number, role: f"{name}-{number}")
+            codekb_draft.draft(self.repo, fake, language="ja", allow_model_data=True, progress=lines.append)
+
+        for name, value in (("_repair", broken), ("_consistent", lambda record: False)):
+            with self.subTest(name=name), patch.object(codekb_draft, name, value):
+                self.refused("review_state_invalid", run)
+                self.assertIn("error in Factory", lines[-1])
+                self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
 
     def test_an_omission_is_judged_again_only_after_something_was_added(self):
         result, fake = self.run_edits(self.omit(self.TOPIC), rounds=5)
@@ -1924,45 +2039,69 @@ class RepairTests(DraftCase):
         self.assertEqual((result["status"], fake.repairs(), result["review"]["problems"][0]["check"]),
                          ("blocked", [], "repair_request_too_large"))
 
-    def test_misbehaving_models_cannot_break_the_rules(self):
-        """Play many drafts with random verdicts and edits, and keep separate books of what was judged."""
+    def chains(self, seeds):
+        """Play whole chains of drafts, one for each seed, and return how often each thing happened."""
         self.write("zz/other.txt", "other line\n" * 60)
+        self.write("zz/third.txt", "third line\n" * 30)
         self.commit("other")
         self.repo = Repository(self.root)
-        outcomes = set()
+        events = collections.Counter()
         with patch.object(codekb_draft, "MAX_BATCH_BYTES", 1_100):
             source = codekb_draft._Source(self.repo, self.repo.revision)
-            self.assertEqual(len(source.batches), 2)
-            for seed in range(30):
+            self.assertEqual(len(source.batches), 3)
+            for seed in seeds:
                 with self.subTest(seed=seed):
-                    outcomes.add(self.play(source, random.Random(seed)))
-        self.assertEqual(outcomes, {"ready_for_approval", "blocked"})
+                    self.play(source, random.Random(seed), events)
+        return events
 
-    def play(self, source, dice):
-        supported, refused, searched, may_change = {}, {}, set(), set()  # by content; the round of each refusal
-        strict = dice.choice((0.02, 0.1, 0.3))
+    def test_misbehaving_models_cannot_break_the_rules(self):
+        """Random verdicts and edits, and separate books of what was judged. Thousands more were run once by hand."""
+        events = self.chains(range(25))
+        for event in ("ready_for_approval", "blocked", "continued from 1", "continued from 2", "merged", "removed",
+                      "unexplained", "unresolved", "omission judged again", "merged claim removed"):
+            self.assertGreater(events[event], 0, event)
+
+    def play(self, source, dice, events):
+        """Write one draft, and continue it while it is blocked and the dice say so."""
+        count = len(source.batches)
+        # By content: who supported it, and the round of its refusal.
+        supported, refused, searched, may_change = {}, {}, set(), set()
+        # By problem: the statements that were there when it was raised or last answered, without "nothing found".
+        known, present, clock = {}, set(), [0]
+        strict, sloppy = dice.choice((0.02, 0.1, 0.3)), dice.choice((0.05, 0.3))
+
+        def statements(documents):
+            return {content(claim) for claim in codekb_draft._claims(documents).values() if "text" in claim}
 
         def review(answer, data, turn):
-            batch = next(index for index in range(2) if source.batches[index] == data["source_files"])
+            batch = next(index for index in range(count) if source.batches[index] == data["source_files"])
             full = "Do not search for anything else" not in fake.calls[-1][1]
-            explained, good = False, []
+            explained, good, solved = False, [], []
             for claim, item in zip(data["claims"], answer["claims"], strict=True):
                 name = content(claim)
                 # R2: a refused claim never comes back in a later round.
-                self.assertEqual(refused.get(name, turn), turn)
-                if dice.random() < strict / turn:
+                self.assertEqual(refused.get(name, clock[0]), clock[0])
+                # A statement that another one became is judged again only in a second full review.
+                if dice.random() < (0.5 if name in merged else strict / turn):
                     item.update(verdict=dice.choice(("unsupported", "misclassified")), reason="x")
-                    refused[name], explained = turn, True
+                    refused[name], explained = clock[0], True
                     may_change.add(name)
                 else:
                     good.append(name)
             for problem, item in zip(data["prior"], answer["prior"], strict=True):
+                current = {content(claim) for claim in problem["current"]}
                 if problem["kind"] == "omission":
-                    self.assertTrue(problem["current"])  # R2: only after something was added
-                if dice.random() < strict:
+                    # R2: only after something was added that was not there when it was raised or last answered.
+                    self.assertTrue({name for name in current if "text" in json.loads(name)} - known[problem["id"]])
+                    events["omission judged again"] += problem["id"] in known
+                if problem["kind"] in ("unsupported", "misclassified"):
+                    self.assertNotIn(content({"topic": problem["topic"], **problem["claim"]}), present)
+                if dice.random() < sloppy:
                     item["disposition"] = "unresolved"
                     explained |= problem["kind"] != "unexplained_block"
-                    may_change.update(content(claim) for claim in problem["current"])
+                    events["unresolved"] += 1
+                    may_change.update(current)
+                    solved.append(problem["id"])
             if dice.random() < strict:
                 topic = dice.choice(codekb_draft._TOPICS)
                 answer["omissions"] = [{"topic": topic, "detail": "x", "evidence": store_tests.cite(
@@ -1970,12 +2109,15 @@ class RepairTests(DraftCase):
                 explained = True
                 name, section = topic.split("/")
                 may_change.add(f"nothing found in {name}/{section}")
-            answer["verdict"] = "BLOCK" if explained or dice.random() < strict else "PASS"
+            answer["verdict"] = "BLOCK" if explained or dice.random() < sloppy else "PASS"
             if explained or answer["verdict"] == "PASS":
+                known.update(dict.fromkeys(solved, set(present)))
                 for name in good:
                     supported.setdefault(name, set()).add(batch)
                 if full:
                     searched.add(batch)
+            else:
+                events["unexplained"] += 1
             return answer
 
         def repair(answer, data, turn):
@@ -1983,10 +2125,11 @@ class RepairTests(DraftCase):
             others = [claim for claim in data["claims"] + data["other_claims"] if "text" in claim]
             edits = []
             for change in answer["edits"]:
-                kind = dice.randrange(9)
+                kind = dice.randrange(13)
                 own = next((claim for claim in data["claims"]
                             if claim["id"] == next(problem["claim_id"] for problem in data["problems"]
                                                    if problem["id"] == change["problem"])), {})
+                topic = next(problem["topic"] for problem in data["problems"] if problem["id"] == change["problem"])
                 if kind == 0:
                     change["problem"] = dice.choice(ids)
                 elif kind == 1 and own.get("evidence"):  # the same again, only told differently
@@ -2002,37 +2145,115 @@ class RepairTests(DraftCase):
                 elif kind == 6 and refused:
                     old = json.loads(dice.choice(sorted(refused)))  # an earlier refused text
                     change.update(text=old.get("text"), note=old.get("not_found", {}).get("note"))
+                elif kind in (7, 8, 9):  # exactly a statement of this section
+                    name, section = topic.split("/")
+                    items = documents[0][name][section].get("items")
+                    if items:
+                        change.update(dice.choice(items))
+                elif kind in (10, 11):
+                    change.update(action="remove", note=dice.choice((None, "x", "y")), searched=["./"])
                 edits += [change] * dice.choice((1, 1, 2))
             dice.shuffle(edits)
             return {"edits": edits}
 
-        fake = FakeAgents(self.candidate(), review=review, repair=repair)
-        real = codekb_draft._repair
+        documents, merged = [None], set()
+        real, edited, ask = codekb_draft._repair, codekb_draft._edited, codekb_draft._Review.ask
 
         def watched(calls, source_, review_, candidate, *rest):
-            allowed = set(may_change)
-            documents, changes = real(calls, source_, review_, candidate, *rest)
+            documents[0], allowed = candidate["documents"], set(may_change)
+            # A problem whose claim is gone can only be solved by an added one, just like an omission.
+            allowed |= {f"nothing found in {problem['topic']}" for problem in review_.problems
+                        if problem["target"] is None}
+            result, changes = real(calls, source_, review_, candidate, *rest)
             entries = [[(topic, entry) for topic in codekb_draft._TOPICS
                         for entry in codekb_draft._entries(value, topic)]
-                       for value in (candidate["documents"], documents)]
+                       for value in (candidate["documents"], result)]
             for topic, entry in entries[0]:
                 if (topic, entry) not in entries[1]:  # R3: also the quotes stay
                     name = content(codekb_draft._claim(topic, entry))
                     self.assertTrue(name in allowed or "not_found" in entry and f"nothing found in {topic}" in allowed,
                                     (topic, entry))
-            return documents, changes
+            return result, changes
 
-        with patch.object(codekb_draft, "_repair", watched):
-            result = self.draft(fake)
+        def counted(before, changes, review_, blank, problem, edit_):
+            after, result = edited(before, changes, review_, blank, problem, edit_)
+            topic = problem["topic"]
+            now, then = ({content(codekb_draft._claim(topic, entry)) for entry in codekb_draft._entries(value, topic)}
+                         for value in (after, before))
+            if len(now) < len(then) and edit_["action"] != "remove":
+                events["merged"] += 1
+                merged.update(content(claim) for digest, claim in codekb_draft._claims(after).items()
+                              if digest in result.made[problem["id"]])
+            elif edit_["action"] == "remove":
+                events["removed"] += 1
+                events["merged claim removed"] += bool((then - now) & merged)
+            return after, result
+
+        def asked(review_, calls, plan, value, *rest):
+            clock[0] += 1
+            present.clear()
+            present.update(statements(value))
+            old = {problem["id"] for problem in review_.problems}
+            ask(review_, calls, plan, value, *rest)
+            known.update({problem["id"]: set(present) for problem in review_.problems if problem["id"] not in old})
+
+        result = None
+        with patch.object(codekb_draft, "_repair", watched), patch.object(codekb_draft, "_edited", counted), \
+                patch.object(codekb_draft._Review, "ask", asked), \
+                patch.object(codekb_draft, "MAX_ROUNDS", dice.choice((2, 3, 5))):
+            for run in range(4):
+                fake = FakeAgents(self.candidate(), review=review, repair=repair,
+                                  sessions=lambda number, role, run=run: f"{run}-{number}")
+                result = codekb_draft.draft(self.repo, fake, language="ja", allow_model_data=True, restart=True,
+                                            continue_draft=result and result["draft"])
+                # Whatever is stored can be read again.
+                self.assertEqual(codekb_draft.show(self.repo, result["draft"])["digest"], result["digest"])
+                events[result["status"]] += 1
+                if result["status"] == "ready_for_approval" or run == 3 or dice.random() < 0.2:
+                    break
+                version = dice.choice((1, 2))
+                events[f"continued from {version}"] += 1
+                if version == 1:
+                    self.forget(result, dice, refused, may_change)
+                    for name in known:  # it did not say what was there before its last round either
+                        known[name] = known[name] & present
         if result["status"] == "ready_for_approval":  # R1
-            self.assertEqual(searched, {0, 1})
+            self.assertEqual(searched, set(range(count)))
             for claim in codekb_draft._claims(self.documents_of(result)).values():
                 name = content(claim)
                 self.assertNotIn(name, refused)
-                needed = {index for index in (0, 1) if source.judges(claim, index)}
-                self.assertEqual(len(needed), 2 if "not_found" in claim else 1)
+                needed = {index for index in range(count) if source.judges(claim, index)}
+                self.assertEqual(len(needed), count if "not_found" in claim else 1)
                 self.assertLessEqual(needed, supported.get(name, set()))
-        return result["status"]
+
+    def forget(self, result, dice, refused, may_change):
+        """Turn the draft into one of 0.15.0, which kept less, and take the same out of the books."""
+        ContinueTests.as_version_1(self, result)
+
+        def told_differently(record):
+            record["review"]["attempt"] = result["review"]["round"]  # the names of later problems begin with it
+            for problem in record["review"]["problems"]:
+                claim = problem["claim"]
+                if claim and dice.random() < 0.5:  # 0.15.0 asked for the whole document again
+                    if "text" in claim:
+                        claim["text"] = claim["text"].replace(" ", "  ") + " "
+                    else:
+                        claim["not_found"]["searched"].reverse()
+                        claim["not_found"]["note"] += "\n"
+
+        self.rewrite(result, told_differently, digest=True)
+
+        def words(topic, claim):
+            return topic, " ".join((claim.get("text") or claim["not_found"]["note"]).split())
+
+        named = {words(problem["topic"], problem["claim"])
+                 for problem in codekb_draft._load(self.repo, result["draft"])[0]["review"]["problems"]
+                 if problem["claim"]}
+        still = {content(claim) for claim in codekb_draft._claims(self.documents_of(result)).values()
+                 if words(claim["topic"], claim) in named}
+        for name in set(refused) - still:
+            del refused[name]
+        may_change |= still  # it did not keep the cited lines, so every claim with these words is meant
 
 
 class ContinueTests(DraftCase):
@@ -2197,6 +2418,49 @@ class ContinueTests(DraftCase):
                          ("blocked", {"content_refused_before"}))
         self.assertEqual(len(fake.of("reviewer", "claims")), 1)
 
+    def test_a_refused_claim_of_version_1_is_found_although_it_is_told_differently(self):
+        """0.15.0 wrote the whole document again, perhaps with other spaces or another order of the paths."""
+        topic = "code-quality-assessment.md/tests"
+        candidate = self.candidate()
+        empty = candidate["documents"]["code-quality-assessment.md"]["tests"]["not_found"]
+        empty.update(note="not found", searched=["app/orders.py", "web/server.ts"])
+
+        def told_differently(record):
+            for problem in record["review"]["problems"]:
+                if "text" in problem["claim"]:
+                    problem["claim"]["text"] += " "
+                else:
+                    problem["claim"]["not_found"] = {"note": "not  found", "searched": empty["searched"][::-1]}
+
+        nothing = {"repair": lambda answer, data, turn: {"edits": []}}
+        old = self.draft(FakeAgents(candidate, review=self.refuse([self.TOPIC, topic], 9), **nothing))
+        self.as_version_1(old)
+        self.rewrite(old, told_differently, digest=True)
+        fake = FakeAgents(candidate, sessions=lambda number, role: f"second-{number}", **nothing)
+        result = self.go_on(old, fake)
+        self.assertEqual((result["status"], fake.of("reviewer", "claims")), ("blocked", []))
+        self.assertEqual(len(fake.repairs()[0]["claims"]), 2)
+        self.assertTrue(all(problem["target"] for problem in result["review"]["problems"]))
+        self.assertEqual(codekb_draft.show(self.repo, result["draft"])["digest"], result["digest"])
+
+    def test_an_unsolved_statement_of_the_old_draft_cannot_be_copied(self):
+        """Also when the old draft does not list it as refused."""
+        candidate = self.candidate()
+        items = candidate["documents"]["dependencies.md"]["internal"]["items"]
+        items[:] = [{**items[0], "text": text} for text in ("one", "two")]
+        refuse = self.refuse([self.TOPIC], 9)
+        old = self.draft(FakeAgents(candidate, review=refuse, repair=lambda answer, data, turn: {"edits": []}))
+        self.rewrite(old, lambda record: record["review"].update(refused=[]), digest=True)
+
+        def repair(answer, data, turn):
+            name = next(problem["id"] for problem in data["problems"] if problem["claim"]["text"] == "one")
+            return {"edits": [edit(name, "revise", **items[1])]}
+
+        fake = FakeAgents(candidate, repair=repair, sessions=lambda number, role: f"second-{number}")
+        result = self.go_on(old, fake)
+        self.assertEqual([problem["check"] for problem in result["review"]["problems"]],
+                         ["content_refused_before", "no_edit"])
+
     def test_a_malformed_record_is_refused_as_changed(self):
         """Whoever changes a record can also compute its digest."""
         old = self.blocked()
@@ -2246,6 +2510,7 @@ class ContinueTests(DraftCase):
                     tried += 1
                     refused(change(where, new), (version, where, new))
             refused(lambda record: record.update(schema_version=3 - version), "the other version")
+            refused(lambda record: record["review"]["problems"][0]["claim"].update(text=[1, "x"]), "claim")
             refused(lambda record: record.update(candidate=[]), "candidate")
             refused(lambda record: record.update(documents=[]), "documents")
         self.assertGreater(tried, 150)
@@ -2641,7 +2906,8 @@ class ParallelTests(DraftCase):
         draft = next((self.repo.state_dir / "codekb" / "drafts").iterdir()).stem
         self.assertEqual(self.lines[-2:], [
             f"draft {draft} is stored",
-            f"stopped; draft {draft} is finished. Read it with factory codekb show --draft {draft}"])
+            f"stopped; draft {draft} is finished. "
+            f"Read it with: factory codekb show --repo {self.repo.root} --draft {draft}"])
         self.assertEqual(self.saved(), [])
         self.assertEqual(codekb_draft.show(self.repo, draft)["status"], "ready_for_approval")
 
@@ -2771,6 +3037,29 @@ class ParallelTests(DraftCase):
         # The limit is not part of the draft, so another one continues it.
         result = self.run_draft(FakeAgents(self.candidate()), max_minutes=1)
         self.assertEqual(result["status"], "ready_for_approval")
+
+    def test_the_command_says_that_the_time_limit_was_reached(self):
+        fake = FakeAgents(self.candidate())
+        late = [0]
+        clock = type("Clock", (), {"monotonic": staticmethod(lambda: time.monotonic() + late[0])})
+        out, err = io.StringIO(), io.StringIO()
+        with self.around(fake, after=lambda step: step == "architecture.md" and late.__setitem__(0, 60 * 5)), \
+                patch.object(codekb_draft, "time", clock), patch.object(cli, "create_agents", return_value=fake), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["codekb", "draft", "--repo", str(self.root), "--language", "ja", "--allow-model-data",
+                             "--parallel", "1", "--max-minutes", "5"])
+        self.assertEqual((code, out.getvalue()), (1, ""))
+        lines, error = err.getvalue().split("{", 1)
+        kept = len(self.saved()) - 1
+        self.assertGreater(kept, 1)
+        self.assertIn(f"stopped; {kept} finished answers are kept. Run the same command", lines.splitlines()[-1])
+        error = json.loads("{" + error)
+        self.assertEqual((error["reason_code"], error["error"]), ("time_limit_reached", "codekb_operation_failed"))
+        self.assertIn("time limit was reached", error["message"])
+        self.assertIn("Run the same command again", error["message"])
+        self.assertNotIn("Nothing was saved", error["message"])
+        result = self.run_draft(fake)
+        self.assertEqual((result["status"], result["reading"]["reused_answers"]), ("ready_for_approval", kept))
 
     def test_the_command_checks_its_numbers(self):
         for option, values in (("--parallel", ("0", "7", "x")), ("--max-minutes", ("0", "1441", "1.5"))):
