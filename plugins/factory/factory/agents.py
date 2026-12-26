@@ -134,6 +134,10 @@ class AgentTimeoutError(AgentError):
     factory_failure_class = "model_timeout"
 
 
+class AgentStoppedError(AgentError):
+    """Raised when the owner of a request set ``STOP_REQUESTED``."""
+
+
 class AgentResponseContractError(AgentError):
     """Raised when a decoded agent response fails its declared schema."""
 
@@ -807,7 +811,7 @@ def _run_bounded_process(
         raise AgentError(f"{label} timeout is outside the configured limit")
     stop = STOP_REQUESTED.get()
     if stop is not None and stop.is_set():
-        raise AgentError(f"{label} request was not started because the stage lost its ownership")
+        raise AgentStoppedError(f"{label} request was not started because the stage lost its ownership")
     process: Any = None
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     limits = {"stdout": MAX_EVENT_BYTES if stdout_limit is None else stdout_limit, "stderr": MAX_STDERR_BYTES}
@@ -939,7 +943,7 @@ def _run_bounded_process(
         # A leftover child still holds the CLI's pipes.
         kill()
     if stopped:
-        raise AgentError(f"{label} request was stopped because the stage lost its ownership")
+        raise AgentStoppedError(f"{label} request was stopped because the stage lost its ownership")
     if timed_out:
         raise AgentTimeoutError(f"{label} request timed out")
     if overflow.is_set():
