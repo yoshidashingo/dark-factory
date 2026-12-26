@@ -934,8 +934,9 @@ class DraftTests(DraftCase):
         fake = FakeAgents(self.candidate())
         with patch.object(cli, "create_agents", return_value=fake) as create:
             code, result, _ = self.command("draft", "--language", "ja", "--allow-model-data",
-                                           "--agent-runtime", "claude-code")
-        create.assert_called_once_with(True, runtime="claude-code")
+                                           "--agent-runtime", "claude-code", "--agent-timeout", "7200")
+        create.assert_called_once_with(True, runtime="claude-code", timeout_overrides={
+            ("codekb", "worker"): 7200, ("codekb", "reviewer"): 7200})
         self.assertEqual(code, 0)
         self.assertIn(result["digest"], result["save_command"])
         self.assertEqual(self.command("show", "--draft", result["draft"])[1]["digest"], result["digest"])
@@ -949,8 +950,9 @@ class DraftTests(DraftCase):
         self.assertEqual(self.command(*save, confirm=lambda action, details: None)[1]["status"], "saved")
 
         block = FakeAgents(self.candidate(), review=lambda answer, data, attempt: {**answer, "verdict": "BLOCK"})
-        with patch.object(cli, "create_agents", return_value=block):
+        with patch.object(cli, "create_agents", return_value=block) as create:
             code, result, _ = self.command("draft", "--language", "ja", "--allow-model-data")
+        create.assert_called_once_with(True, runtime=None, timeout_overrides=None)
         self.assertEqual((code, result["status"]), (1, "blocked"))
         with patch.object(cli, "create_agents", side_effect=agents.AgentRuntimeError("Install the CLI")):
             code, _, error = self.command("draft", "--language", "ja", "--allow-model-data")
@@ -1008,6 +1010,15 @@ class ResumeTests(DraftCase):
         if attempt == 1:
             answer["claims"][0].update(verdict="unsupported", reason="no line says so")
         return answer
+
+    def test_another_time_limit_keeps_the_saved_answers(self):
+        fake = FakeAgents(self.candidate())
+        self.stop_at(fake, 3)
+        self.assertIn("each call may take up to 1800 seconds", "\n".join(self.lines))
+        fake.timeout_overrides = {("codekb", "worker"): 7200, ("codekb", "reviewer"): 7200}
+        result = self.run_draft(fake)
+        self.assertIn("each call may take up to 7200 seconds", "\n".join(self.lines))
+        self.assertEqual(result["reading"]["reused_answers"], 2)
 
     def test_a_second_run_makes_only_the_remaining_calls(self):
         with patch.object(codekb, "_now", return_value="2026-01-01T00:00:00Z"):

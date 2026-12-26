@@ -27,7 +27,7 @@ run indexはrun ID、issue番号、現在のstage、`PASS` / `WAIT` / `BLOCK` / 
 
 ## Timeout、再試行、イベント
 
-`start`、`stage`、`issue` で `--agent-timeout STAGE:ROLE=SECONDS` を指定できます。stageは組み込みstage名、roleは `worker` または `reviewer`、秒数は30〜1800です。指定しない場合は1800秒です。同じstage/roleを複数回指定するとCLIは停止します。実行履歴ではrequested timeout、effective timeout、観測した経過時間を分けて保存します。
+`start`、`stage`、`issue`、`queue run` で `--agent-timeout STAGE:ROLE=SECONDS` を指定できます。stageは組み込みstage名、roleは `worker` または `reviewer`、秒数は30〜7200です。指定しない場合は1800秒です。同じstage/roleを複数回指定するとCLIは停止します。実行履歴ではrequested timeout、effective timeout、観測した経過時間を分けて保存します。
 
 再試行の対象は、保存済みattemptで明示された `model_timeout` に限られます。拒否、応答契約違反、reviewerの `BLOCK` は自動再試行しません。stageのattempt上限はresumeをまたいで保存され、1 stageあたり合計3回です。上限に達したrunは新しいrunまたは人間による明示操作が必要です。
 

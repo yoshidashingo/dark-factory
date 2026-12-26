@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 from contextlib import closing
+import io
 import json
 import os
 from pathlib import Path
@@ -73,7 +75,7 @@ class QueueDispatchTests(unittest.TestCase):
         self.add(1)
         self.add(2)
         calls = []
-        def execute(repo, item, store, agent_runtime):
+        def execute(repo, item, store, agent_runtime, agent_timeout):
             calls.append(item["issue"])
             if item["issue"].endswith("#1"):
                 raise RuntimeError("untrusted diagnostic")
@@ -91,6 +93,34 @@ class QueueDispatchTests(unittest.TestCase):
         with patch.object(queue, "_execute") as execute:
             queue.run(self.repo, allow_model_data=True, batch=2)
             execute.assert_not_called()
+
+    def test_timeout_reaches_the_adapter_and_is_checked_before_a_claim(self):
+        from factory import cli
+        entry = self.add(1)
+        config = self.stored_config(entry["queue_id"])
+        key = ("implement", "worker")
+        for wrong in ([(key, 60), (key, 90)], [(key, 7201)], [(key, 29)]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                queue.run(self.repo, allow_model_data=True, agent_timeout=wrong)
+            row = queue.list_items(self.repo)[0]
+            self.assertEqual((row["status"], row["attempts"]), ("queued", 0))
+        limits = []
+
+        def create(_consent, *, runtime, timeout_overrides):
+            limits.append(timeout_overrides)
+            raise RuntimeError("stop before any run")
+
+        with patch.object(cli, "create_agents", side_effect=create):
+            for option in (["--agent-timeout", "implement:worker=7200"], []):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = cli.main(["queue", "run", "--repo", str(self.root), "--allow-model-data", *option])
+                self.assertEqual(code, 0)
+        self.assertEqual(limits, [{key: 7200}, {}])
+        self.assertEqual(self.stored_config(entry["queue_id"]), config)
+
+    def stored_config(self, queue_id):
+        with closing(self.store._connect()) as db:
+            return db.execute("SELECT config FROM intake_dispatch WHERE queue_id=?", (queue_id,)).fetchone()[0]
 
     def test_dependencies_wait_and_no_fake_completion(self):
         self.add(1)
