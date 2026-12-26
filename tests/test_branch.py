@@ -440,6 +440,40 @@ class BranchTests(unittest.TestCase):
         ]
         self.assertEqual(blob_reads, [])
 
+    def test_snapshot_capacity_does_not_bypass_sensitive_path_and_content_checks(self):
+        # Capacity is based on the whole tree. Even a small tree must still
+        # pass the existing path and content checks before export.
+        for name, content, message in (
+            (".env", "ordinary fixture content\n", "sensitive-looking path"),
+            ("notes.txt", "pass" + 'word = "synthetic-secret-value"\n', "secret pattern"),
+        ):
+            with self.subTest(name=name):
+                self.write(name, content)
+                self.git("add", "--", name)
+                self.git("commit", "-m", "unsafe synthetic fixture")
+                revision = self.git_text("rev-parse", "HEAD")
+                self.assertEqual(branch_module.check_snapshot_capacity(self.repo, revision)["total_files"], 3)
+                destination = self.temp_root / "unsafe-export"
+                with self.assertRaisesRegex(BranchError, message):
+                    branch_module.export_revision_snapshot(self.repo, revision, destination)
+                self.assertFalse(destination.exists())
+                self.git("rm", "--", name)
+                self.git("commit", "-m", "remove synthetic fixture")
+
+    def test_preview_can_export_a_candidate_that_reduces_an_oversized_base(self):
+        # A direct preview may shrink a legacy base into the byte limit.
+        with patch.object(branch_module, "MAX_SNAPSHOT_TOTAL_BYTES", 20):
+            with self.assertRaises(branch_module.SnapshotCapacityError):
+                branch_module.check_snapshot_capacity(self.repo, self.base)
+            branch_module.check_snapshot_file_count(self.repo, self.base)
+            candidate = create_review_branch(
+                self.repo, self.base, "e" * 32,
+                [{"path": "app.py", "content": "x\n"}], snapshot_preflight=True,
+            )
+            exported = export_snapshot(self.repo, candidate, self.temp_root / "smaller-snapshot")
+        self.assertEqual((exported / "app.py").read_bytes(), b"x\n")
+        self.assertEqual((exported / "README.md").read_bytes(), b"base README\n")
+
     def test_external_grant_is_pinned_and_rejects_stale_paths_and_unsafe_files(self):
         grant_path = self.write_grant(["README.md"])
         grant = load_grant(grant_path, self.repo)

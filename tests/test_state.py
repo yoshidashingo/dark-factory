@@ -1672,5 +1672,87 @@ class SpecRepairStatePersistenceTests(unittest.TestCase):
                 store._validate_state(review_history_mismatch, run_id)
 
 
+class ScopeDiagnosticSafetyTests(unittest.TestCase):
+    def diagnostic(self, **updates):
+        return {
+            "reason_code": "context_limit",
+            "matched_count": 3,
+            "omitted_count": 2,
+            "omitted_paths": ["src/one.py", "src/two.py"],
+        } | updates
+
+    def test_invalid_types_and_counts_are_rejected(self):
+        for update in (
+            {"reason_code": []}, {"reason_code": "unexpected"},
+            {"matched_count": True}, {"omitted_count": False},
+            {"matched_count": -1}, {"omitted_count": -1},
+            {"matched_count": 1}, {"omitted_count": 2.0},
+            {"matched_count": 2**31}, {"omitted_paths": "src/file.py"},
+            {"omitted_paths": ["src/a", "src/b", "src/c"]},
+        ):
+            with self.subTest(update=update):
+                self.assertIsNone(state_module.bounded_scope_diagnostic(self.diagnostic(**update)))
+        for value in (None, [], "secret", {}):
+            self.assertIsNone(state_module.bounded_scope_diagnostic(value))
+
+    def test_untrusted_fields_paths_and_grant_names_are_withheld(self):
+        secret = "ghp_" + "A" * 32
+        paths = [
+            "src/ok.py", "../outside", "/absolute", "src/../file",
+            "src/.env", "secrets/config", "src/" + secret,
+            "src/line\nbreak", "src/CON.txt", "src/\u200bhidden",
+            "src/file.py", "src/file.py", ".aws/config", ".docker/config.json",
+            ".git/config", {"name": "other"},
+        ]
+        projected = state_module.bounded_scope_diagnostic(self.diagnostic(
+            matched_count=20, omitted_count=15, omitted_paths=paths, extra=secret,
+        ))
+        self.assertEqual(projected["omitted_paths"], ["src/ok.py", "src/file.py"])
+        self.assertEqual(set(projected), {"reason_code", "matched_count", "omitted_count", "omitted_paths"})
+        self.assertNotIn(secret, json.dumps(projected))
+        grant = state_module.bounded_scope_diagnostic(self.diagnostic(
+            reason_code="grant_boundary", omitted_paths=["private/outside.py"],
+        ))
+        self.assertEqual(grant["omitted_paths"], [])
+        self.assertEqual(grant["omitted_count"], 2)
+
+    def test_limits_and_wrapped_errors_do_not_expose_details(self):
+        class ScopeError(Exception):
+            factory_failure_class = "issue_scope_incomplete"
+
+        error = ScopeError("private raw error")
+        error.scope_diagnostic = self.diagnostic(
+            matched_count=30, omitted_count=25,
+            omitted_paths=[f"src/file{i}.py" for i in range(25)],
+        )
+        wrapper = RuntimeError("untrusted detail")
+        wrapper.__cause__ = error
+        scope = state_module.scope_diagnostic_from_error(wrapper)
+        self.assertEqual(len(scope["omitted_paths"]), 20)
+        self.assertEqual(state_module._failure_class(wrapper), "issue_scope_incomplete")
+        self.assertEqual(state_module._cause(wrapper), {
+            "type": "IssueScopeIncompleteError", "message": "Issue file scope is incomplete",
+        })
+        error.scope_diagnostic["matched_count"] = True
+        self.assertIsNone(state_module.scope_diagnostic_from_error(wrapper))
+        self.assertEqual(state_module._failure_class(error), "unknown")
+        self.assertEqual(state_module._cause(wrapper)["message"], "Issue file scope is incomplete")
+
+    def test_record_attempt_rejects_noncanonical_or_wrong_stage_diagnostics(self):
+        state = {"stages": {"requirements": {"attempts": 0, "history": []}}}
+        for diagnostic in (
+            self.diagnostic(extra="untrusted"),
+            self.diagnostic(matched_count=True),
+            self.diagnostic(omitted_paths=["../outside"]),
+            self.diagnostic(reason_code="grant_boundary"),
+        ):
+            with self.subTest(diagnostic=diagnostic), self.assertRaises(StateError):
+                Store._record_attempt(state, "requirements", "failed", cause={"type": "test", "message": "test"},
+                                      failure_class="issue_scope_incomplete", scope_diagnostic=diagnostic)
+        with self.assertRaises(StateError):
+            Store._record_attempt(state, "analyze", "failed", failure_class="issue_scope_incomplete",
+                                  scope_diagnostic=self.diagnostic())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,7 @@ from .agents import (
     require_same_agent_runtime,
 )
 from . import (
+    branch,
     clarification,
     codekb,
     codekb_draft,
@@ -45,6 +46,7 @@ from .runtime_profile import project_call_records
 from .sources import Repository
 from .state import (
     FAILURE_CLASS_CODES,
+    snapshot_capacity_record,
     MAX_REQUIREMENT_EVIDENCE_IDS,
     MAX_REQUIREMENT_REPAIR_FINDINGS,
     MAX_REVIEW_CHECK_IDS,
@@ -54,8 +56,10 @@ from .state import (
     RETRY_REASON_CODES,
     STAGES,
     Store,
+    bounded_scope_diagnostic,
     normalize_requirement_repair,
     safe_spec_repair_context,
+    scope_diagnostic_from_error,
 )
 
 
@@ -145,6 +149,11 @@ _VERIFICATION_RECOVERY_ACTIONS = {
 }
 _MAX_SENSITIVE_FILES = 20
 _MAX_SENSITIVE_PATH_CHARS = 200
+_SCOPE_NEXT_ACTION = (
+    "Review scope_diagnostic and the listed paths. Correct the issue's directory or pattern declarations, "
+    "or split the issue into smaller independently scoped issues so every required file fits within the "
+    "documented bounds. Commit the corrected inputs and start a fresh run. Do not bypass path or approval gates."
+)
 _SENSITIVE_SOURCE_ACTION = (
     "Open the committed version of each listed file first; the working copy may differ. "
     "If it holds or may hold a real credential, remove the file or the value from Git, "
@@ -2289,6 +2298,14 @@ def _safe_status(value: Any) -> dict[str, Any]:
     revision = value.get("revision")
     if isinstance(revision, str) and not _OBJECT_ID_RE.fullmatch(revision):
         summary.pop("revision", None)
+    preflight = value.get("snapshot_preflight")
+    if isinstance(preflight, dict) and preflight.get("failure_class") == "snapshot_capacity_exceeded":
+        capacity = snapshot_capacity_record(preflight.get("snapshot_capacity"))
+        if capacity is not None:
+            summary["snapshot_preflight"] = {
+                "failure_class": "snapshot_capacity_exceeded",
+                "snapshot_capacity": capacity,
+            }
     raw_worktree_head = value.get("worktree_head")
     worktree_head = (
         raw_worktree_head
@@ -2566,6 +2583,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
                     else "unknown"
                 )
+                if failure_class == "snapshot_capacity_exceeded":
+                    capacity = snapshot_capacity_record(stage.get("snapshot_capacity"))
+                    if capacity is not None:
+                        safe_stage["snapshot_capacity"] = capacity
             review = stage.get("review")
             if isinstance(review, dict):
                 safe_review: dict[str, Any] = {}
@@ -2672,6 +2693,14 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             and failure_class in FAILURE_CLASS_CODES
                             else "unknown"
                         )
+                        if failure_class == "snapshot_capacity_exceeded":
+                            capacity = snapshot_capacity_record(entry.get("snapshot_capacity"))
+                            if capacity is not None:
+                                safe_attempt["snapshot_capacity"] = capacity
+                        if name in {"requirements", "implement"} and failure_class == "issue_scope_incomplete":
+                            scope = bounded_scope_diagnostic(entry.get("scope_diagnostic"))
+                            if scope is not None:
+                                safe_attempt["scope_diagnostic"] = scope
                     raw_reviewer = entry.get("reviewer_verdict")
                     raw_checks = entry.get("checks_verdict")
                     raw_source = entry.get("stop_source")
@@ -2854,6 +2883,17 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             safe_attempt["requirement_repair"] = requirement_repair
                     safe_history.append(safe_attempt)
                 safe_stage["history"] = safe_history
+                if (
+                    name in {"requirements", "implement"}
+                    and status == "failed"
+                    and safe_stage.get("failure_class") == "issue_scope_incomplete"
+                    and safe_history
+                    and safe_history[-1].get("status") == "failed"
+                    and safe_history[-1].get("failure_class") == "issue_scope_incomplete"
+                ):
+                    scope = safe_history[-1].get("scope_diagnostic")
+                    if scope is not None and bounded_scope_diagnostic(stage.get("scope_diagnostic")) == scope:
+                        safe_stage["scope_diagnostic"] = scope
             if safe_stage:
                 safe_stages[name] = safe_stage
         summary["stages"] = safe_stages
@@ -3174,6 +3214,11 @@ def _safe_status(value: Any) -> dict[str, Any]:
                                 "reference using saved bounded diagnostics before an explicit retry; do not resend "
                                 "the unchanged requirements request."
                             )
+                        elif failure_class == "issue_scope_incomplete":
+                            safe_stage = summary.get("stages", {}).get(stage, {})
+                            if "scope_diagnostic" in safe_stage:
+                                safe_gate["guidance_code"] = failure_class
+                                cause_action = _SCOPE_NEXT_ACTION
                         elif failure_class == "model_timeout":
                             safe_gate["guidance_code"] = failure_class
                             cause_action = (
@@ -4201,6 +4246,8 @@ def _dispatch(
             through = args.through or ("report" if (args.issue or bound_before) else "graph")
             if (args.issue or bound_before) and _STAGE_INDEX[through] >= _STAGE_INDEX["preview"] and recipe is None:
                 raise ValueError("--recipe is required when running through preview or later")
+            if recipe is not None:
+                factory.preflight_snapshot_capacity(run_id)
             analyze_result = _run_stage(factory, run_id, "analyze", event_sink)
             if _is_clarification_wait(analyze_result):
                 _emit_clarification_wait(factory, run_id, analyze_result)
@@ -4309,6 +4356,9 @@ def _dispatch(
 
         if args.command == "issue":
             current_stage = "issue"
+            if (args.through is not None and _STAGE_INDEX[args.through] >= _STAGE_INDEX["preview"]
+                    and recipe is not None):
+                factory.preflight_snapshot_capacity(run_id)
             factory.bind_issue(run_id, args.issue, args.issue_fixture)
             if args.through is None:
                 issue_status = factory.status(run_id)
@@ -4588,6 +4638,23 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
+        capacity_error = (
+            exc if isinstance(exc, branch.SnapshotCapacityError)
+            else exc.__cause__ if isinstance(exc.__cause__, branch.SnapshotCapacityError)
+            else None
+        )
+        if capacity_error is not None:
+            diagnostic.update({
+                "error": "snapshot_capacity_exceeded",
+                "failure_class": "snapshot_capacity_exceeded",
+                "reason_code": "snapshot_capacity_exceeded",
+                "snapshot_capacity": capacity_error.snapshot_capacity,
+                "message": str(capacity_error),
+                "next_action": (
+                    "Reduce the tracked snapshot size or file count, then start a fresh run "
+                    "from the intended commit."
+                ),
+            })
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
@@ -4608,8 +4675,17 @@ def _dispatch(
             else:
                 diagnostic["error"] = "asset_publication_failed"
                 diagnostic["message"] = "Check approval and directory conflicts, then run assets materialize for this run."
-        if args.command in {"start", "stage"}:
+        if args.command in {"start", "stage", "issue"}:
             diagnostic.update(_sensitive_source_files(exc))
+            scope = scope_diagnostic_from_error(exc)
+            if scope is not None:
+                diagnostic.update({
+                    "error": "issue_scope_incomplete",
+                    "reason_code": "issue_scope_incomplete",
+                    "message": "The declared issue file scope is incomplete. No model was called for this stage.",
+                    "scope_diagnostic": scope,
+                    "next_action": _SCOPE_NEXT_ACTION,
+                })
         if isinstance(exc, RecipeError):
             # The text is fixed apart from field names, positions and limits; see RecipeError.
             diagnostic.update(
@@ -4643,7 +4719,11 @@ def _dispatch(
             )
         if run_id is not None and not (args.command == "start" and not run_initialized):
             diagnostic["run_id"] = run_id
-        if current_stage is not None and not (args.command == "start" and not run_initialized):
+        if (
+            current_stage is not None
+            and not (args.command == "start" and not run_initialized)
+            and not (isinstance(exc, branch.SnapshotCapacityError) and exc.preflight)
+        ):
             diagnostic["stage"] = current_stage
         leftover = _preview_leftover(exc)
         if leftover is not None:
