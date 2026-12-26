@@ -7,9 +7,11 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents, branch, cli, issue_intake, preview, retry_policy, workflow
+from factory import state as state_module
 from factory.state import (
     FAILURE_CLASS_CODES,
     MAX_STAGE_ATTEMPTS,
@@ -63,18 +65,58 @@ class FailureClassificationTests(unittest.TestCase):
         factory = object.__new__(workflow.Factory)
         factory.store = self.store
         factory.recipe = None
+        factory.repo = SimpleNamespace(root=Path(self.temporary.name), state_dir=self.store.state_dir)
         return factory
 
-    def fail_attempt(self, run_id, error):
+    def fail_attempt(self, run_id, error, stage="analyze"):
         def fail(_state):
             raise error
 
         with self.assertRaises(StateError):
             self.store.run_stage(
                 run_id,
-                "analyze",
+                stage,
                 fail,
                 lambda _artifact, _state: self.fail("review should not run"),
+            )
+
+    def prepare_stage(self, run_id, target):
+        for stage in workflow.STAGES[:workflow.STAGES.index(target)]:
+            if stage == "graph":
+                self.store.bind_issue(run_id, {
+                    "number": 1, "title": "Synthetic issue", "body": "Synthetic body",
+                    "url": "https://github.com/example/repo/issues/1",
+                    "repository": "example/repo", "state": "OPEN",
+                })
+            def produce(state):
+                if stage == "spec":
+                    return {"recipe_digest": None, "acceptance_mapping_status": "unevaluated"}
+                if stage == "implement":
+                    edits = [{"path": "README.md", "content": "Synthetic documentation.\n"}]
+                    graph_digest = state_module._digest(state["stages"]["graph"]["artifact"])
+                    edit_digest = state_module._digest(edits)
+                    recipe_digest = state_module._digest(None)
+                    report = {
+                        "schema_version": 1, "band": "low", "reasons": ["inert_document_only"],
+                        "base_revision": state["revision"], "graph_digest": graph_digest,
+                        "edit_digest": edit_digest, "recipe_digest": recipe_digest,
+                        "changed_paths": ["README.md"], "affected_paths": ["README.md"],
+                        "omissions": [], "investigation": {
+                            "initial_reasons": [], "final_reasons": [], "reread_paths": [],
+                        },
+                    }
+                    return {
+                        "base_revision": state["revision"], "edits": edits, "graph_digest": graph_digest,
+                        "edit_digest": edit_digest, "recipe_digest": recipe_digest, "change_risk": report,
+                    }
+                return {}
+
+            self.store.run_stage(
+                run_id, stage, produce,
+                lambda _artifact, _state: {
+                    "verdict": "PASS", "session_id": "fixture-review",
+                    "evidence": ["reviewed"], "checks": [],
+                },
             )
 
     @staticmethod
@@ -96,6 +138,8 @@ class FailureClassificationTests(unittest.TestCase):
             ),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
+            (branch.SnapshotCapacityError, "snapshot_capacity_exceeded"),
+            (workflow.IssueScopeIncompleteError, "issue_scope_incomplete"),
             (BlockedArtifactReplayError, "blocked_artifact_replay"),
             (RetryReasonRequiredError, "retry_reason_required"),
             (agents.AgentError, "unknown"),
@@ -110,7 +154,20 @@ class FailureClassificationTests(unittest.TestCase):
         for number, (error_type, expected) in enumerate(cases):
             with self.subTest(error=error_type.__name__):
                 run_id = self.store.create(f"{number + 1:040x}")
-                if error_type is workflow.UnknownCheckIdError:
+                stage = (
+                    "preview" if error_type is branch.SnapshotCapacityError
+                    else "requirements" if error_type is workflow.IssueScopeIncompleteError
+                    else "analyze"
+                )
+                if stage != "analyze":
+                    self.prepare_stage(run_id, stage)
+                if error_type is branch.SnapshotCapacityError:
+                    error = error_type({
+                        "total_bytes": 11, "limit_bytes": 10, "total_files": 2, "limit_files": 3,
+                    })
+                elif error_type is workflow.IssueScopeIncompleteError:
+                    error = error_type("context_limit", 9, 2, ["docs/omitted.md", ".env"])
+                elif error_type is workflow.UnknownCheckIdError:
                     error = error_type(["REQ-001"])
                 elif error_type is workflow.EditRejectedError:
                     error = error_type(
@@ -123,16 +180,73 @@ class FailureClassificationTests(unittest.TestCase):
                     error = error_type()
                 else:
                     error = error_type(RAW)
+                self.fail_attempt(run_id, error, stage)
+                state = self.store.load(run_id)
+                attempt = state["stages"][stage]["history"][-1]
+                self.assertEqual(attempt["failure_class"], expected)
+                status = self.factory().status(run_id)
+                self.assertEqual(status["stages"][stage]["status"], "failed")
+                self.assertEqual(status["stages"][stage]["failure_class"], expected)
+                safe = cli._safe_status(status)
+                self.assertEqual(safe["stages"][stage]["failure_class"], expected)
+                for projection in (status, safe):
+                    history = projection["stages"][stage]["history"][-1]
+                    self.assertEqual(history["failure_class"], expected)
+                    if expected == "snapshot_capacity_exceeded":
+                        self.assertEqual(history["snapshot_capacity"], error.snapshot_capacity)
+                        self.assertNotIn("scope_diagnostic", history)
+                    if expected == "issue_scope_incomplete":
+                        self.assertEqual(history["scope_diagnostic"], {
+                            "reason_code": "context_limit", "matched_count": 9,
+                            "omitted_count": 2, "omitted_paths": ["docs/omitted.md"],
+                        })
+                        self.assertNotIn("snapshot_capacity", history)
+                self.assertNotIn(RAW, json.dumps([status, safe]))
+
+    def test_scoped_errors_in_wrong_stage_do_not_corrupt_persisted_state(self):
+        errors = (
+            branch.SnapshotCapacityError({
+                "total_bytes": 11, "limit_bytes": 10, "total_files": 2, "limit_files": 3,
+            }),
+            workflow.IssueScopeIncompleteError("context_limit", 9, 1, ["docs/omitted.md"]),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                run_id = self.store.create(REVISION)
                 self.fail_attempt(run_id, error)
                 state = self.store.load(run_id)
                 attempt = state["stages"]["analyze"]["history"][-1]
+                self.assertEqual(attempt["failure_class"], "unknown")
+                self.assertNotIn("snapshot_capacity", attempt)
+                self.assertNotIn("scope_diagnostic", attempt)
+                self.assertEqual(cli._safe_status(self.factory().status(run_id))[
+                    "stages"]["analyze"]["history"][-1]["failure_class"], "unknown")
+
+    def test_record_failure_uses_the_same_stage_and_evidence_rules(self):
+        capacity = branch.SnapshotCapacityError({
+            "total_bytes": 11, "limit_bytes": 10, "total_files": 2, "limit_files": 3,
+        })
+        scope = workflow.IssueScopeIncompleteError("context_limit", 9, 1, ["docs/omitted.md"])
+        malformed = branch.SnapshotCapacityError({
+            "total_bytes": 11, "limit_bytes": 10, "total_files": 2, "limit_files": 3,
+        })
+        malformed.snapshot_capacity["total_bytes"] = True
+        for stage, error, expected, evidence_key in (
+            ("preview", capacity, "snapshot_capacity_exceeded", "snapshot_capacity"),
+            ("implement", scope, "issue_scope_incomplete", "scope_diagnostic"),
+            ("analyze", capacity, "unknown", None),
+            ("analyze", scope, "unknown", None),
+            ("preview", malformed, "unknown", None),
+        ):
+            with self.subTest(stage=stage, error=type(error).__name__, expected=expected):
+                state = self.store.load(self.store.create(REVISION))
+                self.store._record_failure(state, stage, error)
+                attempt = state["stages"][stage]["history"][-1]
                 self.assertEqual(attempt["failure_class"], expected)
-                status = self.factory().status(run_id)
-                self.assertEqual(status["stages"]["analyze"]["status"], "failed")
-                self.assertEqual(status["stages"]["analyze"]["failure_class"], expected)
-                safe = cli._safe_status(status)
-                self.assertEqual(safe["stages"]["analyze"]["failure_class"], expected)
-                self.assertNotIn(RAW, json.dumps([status, safe]))
+                self.assertEqual(
+                    {key for key in ("snapshot_capacity", "scope_diagnostic") if key in attempt},
+                    {evidence_key} if evidence_key else set(),
+                )
 
     def test_invalid_requirement_evidence_path_is_typed_private_and_not_retryable(self):
         factory = object.__new__(workflow.Factory)

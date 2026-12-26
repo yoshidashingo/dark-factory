@@ -147,3 +147,50 @@ Run the focused local tests with:
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory /opt/homebrew/bin/python3.14 \
   -W error::ResourceWarning -m unittest discover -s tests -p test_issue_intake.py
 ```
+
+## Declared repository file scope
+
+For ordinary software changes, name repository-relative directories or globs
+in the issue title or body using backticks. A trailing slash selects all tracked files below a
+directory. A glob uses `*` and `?` within one path component and `**` for
+zero or more directory levels. For example, use `docs/knowledge/`, `src/**/*.py`, or `src/module?.py`. Overlapping
+declarations select each file once, in deterministic path order.
+
+Selection uses the run's pinned Git revision. Dirty and untracked files are
+excluded. The requirements and implementation workers and their independent
+reviewers receive the same selected file contents. This scope does not grant
+edit permission or override path, secret, approval, or self-host restrictions.
+
+The ordinary source context remains limited to eight files and 256,000 bytes of
+serialized UTF-8 JSON. All declared files and mandatory business-rule sources
+must fit together. Unmatched declarations, inaccessible or unsafe files, and
+incomplete selections stop requirements before its model call with
+`issue_scope_incomplete`. The CLI and run status provide a bounded reason,
+counts, and safe path names when available. Sensitive names and contents are
+withheld. An existing run cannot bypass this check by starting implementation
+directly. Split the issue into smaller independently scoped changes, correct
+unmatched paths, or use the approved self-host process where applicable. Bind
+the corrected issue in a fresh run and repeat triage and review.
+
+The scope parser uses the selected issue text. When a declaration falls outside
+the selected body ranges, select the relevant range and repeat the reviewed
+intake before starting requirements. URLs and ordinary prose do not grant scope.
+
+The supported syntax is a repository-relative directory ending in `/`, or a
+glob containing `*` or `?` and a path separator or filename suffix. Standalone
+file names and newly created files are outside this enumeration. Use backticks
+to make boundaries clear. References, excluded paths and URLs can be ambiguous
+in prose. The parser recognizes a limited set of English and Japanese
+expressions and cannot interpret arbitrary natural language. Prefer one explicit
+scope declaration per line and review the issue for completeness before running.
+
+The parser accepts up to 32 directory or glob mentions per issue before
+deduplication. Repeated and excluded mentions also count toward this limit.
+Exceeding it stops requirements with `invalid_declaration`. Consolidate the
+declarations or split the issue before starting a fresh run.
+
+Declaring `docs/` includes all matching tracked descendants. A prose exclusion
+such as “except `docs/old/`” does not subtract that subtree from the declared
+directory. List the needed child directories or patterns explicitly instead.
+Declared paths take priority in the source context. If slots remain, the
+existing ranking may include other related files.

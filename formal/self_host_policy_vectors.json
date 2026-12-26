@@ -11,6 +11,7 @@
     {"path": "tests/test_branch.py", "class": "verification", "hard_denied": false},
     {"path": "tests/test_business_rules.py", "class": "verification", "hard_denied": false},
     {"path": "tests/test_business_workflow.py", "class": "verification", "hard_denied": false},
+    {"path": "tests/test_issue_scope_workflow.py", "class": "verification", "hard_denied": false},
     {"path": "tests/test_change_risk.py", "class": "verification", "hard_denied": false},
     {"path": "tests/test_clarification.py", "class": "verification", "hard_denied": false},
     {"path": "tests/test_delivery.py", "class": "verification", "hard_denied": false},
