@@ -108,6 +108,11 @@ class SourceWorkflowTests(unittest.TestCase):
         )
         workflow._validate_graph_review_artifact(graph, analysis, repo.revision)
 
+        # Versions 1-3 predate full-file import records, so their analysis has none.
+        legacy_analysis = {**analysis, "files": [
+            {key: value for key, value in item.items() if key != "python_imports"}
+            for item in analysis["files"]
+        ]}
         for version in (1, 2, 3):
             legacy = json.loads(json.dumps(graph))
             legacy.pop("symbol_graph")
@@ -129,7 +134,9 @@ class SourceWorkflowTests(unittest.TestCase):
                     key: legacy["summary"][key]
                     for key in ("node_count", "edge_count", "omitted_edges", "python_omissions")
                 }
-            workflow._validate_graph_review_artifact(legacy, analysis, repo.revision)
+            workflow._validate_graph_review_artifact(legacy, legacy_analysis, repo.revision)
+            with self.assertRaisesRegex(workflow.WorkflowError, "schema version"):
+                workflow._validate_graph_review_artifact(legacy, analysis, repo.revision)
             exported = cli._safe_graph_export(legacy, "a" * 32)
             self.assertEqual(exported["graph_schema_version"], version)
             if version == 1:

@@ -989,6 +989,18 @@ class CliTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported graph schema"):
             cli._safe_graph_export(unsupported, RUN_ID)
 
+    def test_graph_export_and_query_accept_the_full_import_version(self):
+        graph = self.factory.export_graph(RUN_ID)
+        version = cli.sources.GRAPH_FULL_IMPORT_SCHEMA_VERSION
+        query = cli._safe_query({
+            "graph_schema_version": version,
+            "hits": [{"node": {"path": "src/app.py"}, "edges": graph["edges"]}],
+        })
+        self.assertEqual(query["graph_schema_version"], version)
+        self.assertEqual(
+            query["hits"][0]["edges"][0]["evidence"]["provenance"]["method"], "python-import"
+        )
+
     def test_graph_export_preserves_legacy_version_without_inventing_provenance(self):
         legacy = self.factory.export_graph(RUN_ID)
         legacy.pop("schema_version")

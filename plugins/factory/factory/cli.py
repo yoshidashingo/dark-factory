@@ -3214,7 +3214,7 @@ def _safe_query(value: Any) -> dict[str, Any]:
             result[key] = item
     graph_schema_version = value.get("graph_schema_version")
     if type(graph_schema_version) is int and graph_schema_version in {
-        1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+        1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS
     }:
         result["graph_schema_version"] = graph_schema_version
     hits = value.get("hits")
@@ -3248,7 +3248,7 @@ def _safe_query(value: Any) -> dict[str, Any]:
                         provenance = sources.graph_provenance(raw_provenance)
                         if (
                             result.get("graph_schema_version") in {
-                                2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+                                2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS
                             }
                             and provenance is not None
                             and set(raw_provenance) == {"classification", "method"}

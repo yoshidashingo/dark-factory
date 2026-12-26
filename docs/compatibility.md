@@ -71,6 +71,37 @@ macOSとWSLを確認していないのは、0.15.0の検証環境がLinuxのコ�
 - 0.15.0で動かした後に0.14.14へ戻さないでください。0.15.0で `implement` を始めたrun、CodeKBを使うrun、期待値を承認したrunは、0.14.14では読めません。0.14.14は処理を止めますが、表示は `operation_failed` と `StateError` だけで、版の違いが原因だとは分かりません。
 - 0.14.14で作ったrunは、新しい版で読み込んで続けられます。
 
+## ソースグラフの版5（4,000文字を超えるPythonファイルのimport）
+
+解析に4,000文字を超えるPythonファイルがあるrunは、ファイル全体から読んだ`import`を解析結果の`python_imports`に保存し、`schema_version` 5のグラフを作ります。ほかのrunは版4のままです。版4のグラフと、`python_imports`のない解析結果は、新しい版でも読めます。
+
+版5に対応する版から戻した場合、対応前の版は次のように動きます。
+
+| 対象 | 対応前の版の動き |
+|---|---|
+| 版5のグラフのレビュー、`graph export`、保存 | 拒否する |
+| グラフのレビューを通過し、`requirements`をまだ通過していないrunを再開する | `requirements`、`spec`、`implement`が止まる。表示は`operation_failed`と`ValueError`だけで、版の違いが原因だとは分からない |
+| `requirements`を通過した後のrunを再開する | 版を確かめずに、版5の`nodes`と`edges`を`spec`、`implement`、リスク判定で使う |
+| `analyze`の後で止めたrunを再開する | `python_imports`を無視して版4のグラフを作る |
+| コミット済みの版5の`.dark-factory/graphs/graph.json` | 保存と、保存済みの内容の表示が止まる |
+
+### 変更前後の件数
+
+このリポジトリのコミット`9207a0e`で数えた値です。確かめた環境はLinux x86_64（Ubuntu 24.04.5 LTSのコンテナ、Python 3.13.18、Git 2.43.0）だけで、実モデル、macOS、WSLでは確かめていません。
+
+| 項目 | 変更前 | 変更後 |
+|---|---|---|
+| `.py`ファイル / 抜粋が切れた`.py`ファイル | 118 / 101 | 118 / 101 |
+| `python_excerpt_truncated`による省略 | 101 | 0 |
+| ノード / 辺 | 188 / 61 | 188 / 290 |
+| `plugins/`から出る、文書参照ではない辺 | 1 | 226 |
+
+変更後の件数は、次のコマンドをリポジトリのルートで実行すると再現できます（版、ノード数、辺の数、省略理由の順に表示します）。
+
+```console
+PYTHONPATH=plugins/factory python3 -c 'from factory import sources; repo = sources.Repository("."); g = sources.build_graph(sources.analyze(repo, "9207a0e")); s = g["summary"]; print(g["schema_version"], s["node_count"], s["edge_count"], s["python_omissions"]["counts"])'
+```
+
 ## 確認を追加する手順
 
 macOSまたはWSLで確かめるときは、同じコミットから作った配布物で次を実行し、OS、Python、Git、CLIの版、ソースのコミットとともに結果を記録してください。

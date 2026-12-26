@@ -31,13 +31,17 @@ Graphs may include `evidence.provenance` with only these method/classification p
 
 `markdown-wiki-path` is `EXTRACTED` when a path with a Markdown extension resolves exactly relative to the linking file. `markdown-wiki-resolution` is `INFERRED` when an extensionless path has one candidate, or when an exact relative path misses and a bare filename has one match. An unresolved or ambiguous name produces no edge. The supported wiki syntax is limited to file links such as `[[path]]`, `[[path|alias]]`, and `[[path#fragment]]`; aliases and fragments map to the whole file. For legacy graphs, query keeps its original result shape and omits `graph_schema_version`, while export reports `graph_schema_version: 1`. Neither adds provenance that was not saved with the graph.
 
+## Python files longer than the excerpt limit
+
+Excerpts keep the first 4,000 characters. For a longer `.py`/`.pyi` file, analyze also reads the imports in the whole file and records only those that resolve to an included file, so the graph has `imports`/`tests` edges with line numbers past the excerpt. Such a graph has `schema_version` 5; a run whose analysis has no such record stays at 4. A file that cannot be read this way (syntax error, parser bound, or import limit) gets no import edges and a reason in `python_omissions`. The Python symbol graph still omits truncated files.
+
 ## Export reviewed graph metadata
 
 ```text
 python3 <plugin-root>/bin/factory graph export --repo <target-repository> --run <run-id>
 ```
 
-Export prints JSON schema version 1 and the underlying `graph_schema_version` (including legacy versions 1 and 2 and current version 4). It includes the run ID, pinned revision, typed graph counts, node IDs/kinds/relative paths/blob IDs/sizes, and edge IDs/kinds/endpoints/pinned locations with allowlisted provenance when present. It omits source excerpts, evidence text, issue/user/model fields, producer details, and other artifact fields. It requires the run's graph stage to have passed its approved chain and to match the pinned revision.
+Export prints JSON schema version 1 and the underlying `graph_schema_version` (including legacy versions 1 and 2 and current versions 4 and 5). It includes the run ID, pinned revision, typed graph counts, node IDs/kinds/relative paths/blob IDs/sizes, and edge IDs/kinds/endpoints/pinned locations with allowlisted provenance when present. It omits source excerpts, evidence text, issue/user/model fields, producer details, and other artifact fields. It requires the run's graph stage to have passed its approved chain and to match the pinned revision.
 
 ## Materialize reviewed graph metadata
 

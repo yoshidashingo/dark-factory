@@ -1867,6 +1867,60 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "endpoints or evidence"):
             workflow._validate_graph_review_artifact(bad_provenance, analysis, self.repo.revision)
 
+    def test_full_import_graph_fails_review_when_tampered_and_stays_out_of_model_data(self):
+        (self.repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (self.repo_root / "app.py").write_text(
+            "# " + "p" * 4_100 + "\nimport lib\n", encoding="utf-8"
+        )
+        self.git("add", "app.py", "lib.py")
+        self.git("commit", "-m", "add a large importer")
+        repo = Repository(self.repo_root)
+        factory = Factory(repo, self.agent, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        state = factory.store.load(run_id)
+        analysis = state["stages"]["analyze"]["artifact"]
+        graph = state["stages"]["graph"]["artifact"]
+        current = workflow.sources.GRAPH_FULL_IMPORT_SCHEMA_VERSION
+        self.assertEqual(graph["schema_version"], current)
+        workflow._validate_graph_review_artifact(graph, analysis, repo.revision)
+        self.assertEqual(
+            workflow._review_summary("graph", graph)["graph_schema_version"], current
+        )
+
+        tampered = copy.deepcopy(graph)
+        tampered["edges"][0]["evidence"]["line"] = 1
+        dropped = copy.deepcopy(graph)
+        dropped["edges"] = []
+        dropped["summary"]["edge_count"] = 0
+        for bad in (tampered, dropped):
+            with self.assertRaises(WorkflowError):
+                workflow._validate_graph_review_artifact(bad, analysis, repo.revision)
+
+        relabelled = {**graph, "schema_version": workflow.sources.GRAPH_SCHEMA_VERSION}
+        with self.assertRaisesRegex(WorkflowError, "schema version"):
+            workflow._validate_graph_review_artifact(relabelled, analysis, repo.revision)
+        old_analysis = copy.deepcopy(analysis)
+        for item in old_analysis["files"]:
+            item.pop("python_imports", None)
+        old_graph = workflow.sources.build_graph(old_analysis)
+        old_graph["producer"] = graph["producer"]
+        workflow._validate_graph_review_artifact(old_graph, old_analysis, repo.revision)
+        with self.assertRaisesRegex(WorkflowError, "schema version"):
+            workflow._validate_graph_review_artifact(
+                {**old_graph, "schema_version": current}, old_analysis, repo.revision
+            )
+
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        for stage in ("requirements", "spec", "implement"):
+            factory.run_stage(run_id, stage)
+        self.assertIn("implement", {call["stage"] for call in self.agent.calls})
+        self.assertNotIn("python_imports", json.dumps(
+            [[call["instructions"], call["data"]] for call in self.agent.calls]
+        ))
+
     def test_graph_export_requires_approved_chain_and_preserves_digest_approved_legacy_shape(self):
         (self.repo_root / "app.py").write_text("import lib\n", encoding="utf-8")
         (self.repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")

@@ -2844,22 +2844,28 @@ def _validate_graph_review_artifact(
     expected_keys = {"revision", "nodes", "edges", "summary", "producer"}
     if isinstance(artifact, dict) and "schema_version" in artifact:
         expected_keys.add("schema_version")
-    if version == sources.GRAPH_SCHEMA_VERSION:
+    if version in sources.SYMBOL_GRAPH_VERSIONS:
         expected_keys.add("symbol_graph")
     if (
         not isinstance(artifact, dict)
         or type(version) is not int
-        or version not in {1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}
+        or version not in {1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS}
         or artifact.get("revision") != pinned_revision
         or artifact.get("producer") != {"kind": "deterministic_source", "operation": "build_graph"}
         or set(artifact) != expected_keys
     ):
         raise WorkflowError("Graph artifact does not match the pinned revision")
     expected = sources.build_graph(analysis)
+    # A version 5 graph may not be relabelled as one that carries fewer imports.
+    if (
+        (version == sources.GRAPH_FULL_IMPORT_SCHEMA_VERSION)
+        != (expected["schema_version"] == sources.GRAPH_FULL_IMPORT_SCHEMA_VERSION)
+    ):
+        raise WorkflowError("Graph schema version does not match the pinned analysis")
     summary_keys = ["node_count", "edge_count", "omitted_edges"]
-    if version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+    if version in {sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS}:
         summary_keys.append("python_omissions")
-    if version == sources.GRAPH_SCHEMA_VERSION:
+    if version in sources.SYMBOL_GRAPH_VERSIONS:
         summary_keys.append("python_symbols")
     expected_summary = {key: expected["summary"][key] for key in summary_keys}
     expected_edges = expected["edges"]
@@ -2877,7 +2883,7 @@ def _validate_graph_review_artifact(
         raise WorkflowError("Graph nodes do not match the full pinned analysis")
     if artifact.get("edges") != expected_edges:
         raise WorkflowError("Graph endpoints or evidence do not match deterministic construction")
-    if version == sources.GRAPH_SCHEMA_VERSION and artifact.get("symbol_graph") != expected["symbol_graph"]:
+    if version in sources.SYMBOL_GRAPH_VERSIONS and artifact.get("symbol_graph") != expected["symbol_graph"]:
         raise WorkflowError("Python symbol graph does not match deterministic pinned parsing")
 
 
@@ -3110,7 +3116,7 @@ def _review_summary(
             symbol_review = None
         graph_schema_version = artifact.get("schema_version", 1)
         if type(graph_schema_version) is not int or graph_schema_version not in {
-            1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+            1, 2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS
         }:
             graph_schema_version = None
         return {
