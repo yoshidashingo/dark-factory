@@ -4567,8 +4567,8 @@ def _dispatch(
                 "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
                 "where": getattr(exc, "where", ""),
                 "message": (
-                    "The time limit was reached. Finished answers are kept as the line above says. "
-                    "Run the same command again to continue."
+                    "The time limit was reached. The stopped line above says whether finished answers are kept "
+                    "and what the same command does next."
                     if getattr(exc, "reason_code", "") == "time_limit_reached" else
                     "Nothing was saved. Check the candidate against the CodeKB guide."),
                 "error_type": type(exc).__name__,

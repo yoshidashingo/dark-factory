@@ -3038,8 +3038,8 @@ class ParallelTests(DraftCase):
         result = self.run_draft(FakeAgents(self.candidate()), max_minutes=1)
         self.assertEqual(result["status"], "ready_for_approval")
 
-    def test_the_command_says_that_the_time_limit_was_reached(self):
-        fake = FakeAgents(self.candidate())
+    def time_out(self, fake):
+        """Run the command until its time limit, and return the last progress line and the error."""
         late = [0]
         clock = type("Clock", (), {"monotonic": staticmethod(lambda: time.monotonic() + late[0])})
         out, err = io.StringIO(), io.StringIO()
@@ -3050,14 +3050,24 @@ class ParallelTests(DraftCase):
                              "--parallel", "1", "--max-minutes", "5"])
         self.assertEqual((code, out.getvalue()), (1, ""))
         lines, error = err.getvalue().split("{", 1)
-        kept = len(self.saved()) - 1
-        self.assertGreater(kept, 1)
-        self.assertIn(f"stopped; {kept} finished answers are kept. Run the same command", lines.splitlines()[-1])
         error = json.loads("{" + error)
         self.assertEqual((error["reason_code"], error["error"]), ("time_limit_reached", "codekb_operation_failed"))
-        self.assertIn("time limit was reached", error["message"])
-        self.assertIn("Run the same command again", error["message"])
-        self.assertNotIn("Nothing was saved", error["message"])
+        # Only the line before it knows what was kept, so the message must not say more.
+        self.assertEqual(error["message"], "The time limit was reached. The stopped line above says whether finished "
+                                           "answers are kept and what the same command does next.")
+        return lines.splitlines()[-1]
+
+    def test_the_command_says_that_the_time_limit_was_reached(self):
+        fake = FakeAgents(self.candidate())
+        with patch.object(codekb_draft, "MAX_ANSWER_BYTES", 10):
+            self.assertIn("stopped; an answer could not be kept, so the same command begins a new draft",
+                          self.time_out(fake))
+        self.assertEqual(self.saved(), [])
+        fake = FakeAgents(self.candidate())
+        last = self.time_out(fake)
+        kept = len(self.saved()) - 1
+        self.assertGreater(kept, 1)
+        self.assertIn(f"stopped; {kept} finished answers are kept. Run the same command", last)
         result = self.run_draft(fake)
         self.assertEqual((result["status"], result["reading"]["reused_answers"]), ("ready_for_approval", kept))
 
