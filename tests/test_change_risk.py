@@ -704,6 +704,41 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(report["investigation"]["final_reasons"], [])
         self.assertEqual(report["omissions"], [])
 
+    def test_imports_past_the_excerpt_limit_never_lower_change_risk(self) -> None:
+        self.write(
+            "src/long_consumer.py",
+            "# padding " + ("x" * 6_000) + "\nfrom src.payments import refund\n",
+        )
+        self.write("src/outer.py", "from src.long_consumer import refund\n")
+        self.git("add", "--", "src/long_consumer.py", "src/outer.py")
+        self.git("commit", "-m", "add late import consumer")
+        self.refresh()
+        full_graph = self.graph
+        old_graph = sources.build_graph({**self.analysis, "files": [
+            {key: value for key, value in item.items() if key != "python_imports"}
+            for item in self.analysis["files"]
+        ]})
+        old_graph["producer"] = full_graph["producer"]
+        self.assertGreater(len(full_graph["edges"]), len(old_graph["edges"]))
+        order = ["low", "medium", "high", "unknown"]
+        for edits in (
+            [{"path": "src/payments.py", "content": "def refund(amount_minor):\n    return 0\n"}],
+            [{"path": "src/long_consumer.py", "content": "VALUE = 1\n"}],
+            [{"path": "src/payments.py", "content": None}],
+        ):
+            with self.subTest(edits=edits):
+                self.graph = old_graph
+                old = self.assess(edits, repo=self.repo)
+                self.graph = full_graph
+                new = self.assess(edits, repo=self.repo)
+                self.assertGreaterEqual(order.index(new["band"]), order.index(old["band"]))
+                self.assertLessEqual(set(old["affected_paths"]), set(new["affected_paths"]))
+                with patch.object(risk, "MAX_AFFECTED_PATHS", 1):
+                    limited = self.assess(edits, repo=self.repo)
+                if len(new["affected_paths"]) > 1:
+                    self.assertEqual(limited["band"], "unknown")
+                    self.assertIn("affected_path_limit", limited["reasons"])
+
     def test_truncated_python_dependency_tail_triggers_sensitive_signal(self) -> None:
         self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")
         self.write(

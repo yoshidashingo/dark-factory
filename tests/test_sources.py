@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from factory import knowledge
 from factory.sources import (
     CorruptGitHead,
+    GRAPH_FULL_IMPORT_SCHEMA_VERSION,
     GRAPH_SCHEMA_VERSION,
     InitialCommitRequired,
     NotGitRepository,
@@ -598,6 +600,215 @@ and closes` then [[Other]]
             any(edge["evidence"]["path"] == "README.md" for edge in graph["edges"]),
             "a complete-looking token at the excerpt cutoff must not create evidence from a partial line",
         )
+
+    PADDING = "# " + "p" * 4_100 + "\n"
+
+    def large_python_analysis(self, files):
+        self.write("pkg/__init__.py", "")
+        self.write("pkg/dep.py", "VALUE = 1\n")
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit_all()
+        return analyze(self.repo, "HEAD")
+
+    @staticmethod
+    def entry(analysis, path):
+        return next(item for item in analysis["files"] if item["path"] == path)
+
+    @staticmethod
+    def evidence(graph, path):
+        return [
+            (edge["kind"], edge["target"], edge["evidence"]["line"], edge["evidence"]["text"])
+            for edge in graph["edges"] if edge["evidence"]["path"] == path
+        ]
+
+    @staticmethod
+    def without_full_imports(analysis):
+        return {**analysis, "files": [
+            {key: value for key, value in item.items() if key != "python_imports"}
+            for item in analysis["files"]
+        ]}
+
+    def test_imports_past_the_excerpt_limit_keep_their_line_and_text(self):
+        head = "def noop():\n    return None\n" + self.PADDING
+        analysis = self.large_python_analysis({
+            "app.py": head + "import pkg.dep\n",
+            "pkg/relative.py": head + "from . import dep\n",
+            "tests/test_dep.py": head + "from pkg.dep import VALUE\n",
+            "multi.py": head + "from pkg import (\n    dep,\n)\n",
+        })
+        graph = build_graph(analysis)
+
+        self.assertEqual(graph["schema_version"], GRAPH_FULL_IMPORT_SCHEMA_VERSION)
+        dep = "file:pkg/dep.py"
+        self.assertEqual(self.evidence(graph, "app.py"), [("imports", dep, 4, "import pkg.dep")])
+        self.assertIn(("imports", dep, 4, "from . import dep"), self.evidence(graph, "pkg/relative.py"))
+        self.assertEqual(
+            self.evidence(graph, "tests/test_dep.py"), [("tests", dep, 4, "from pkg.dep import VALUE")]
+        )
+        self.assertIn(("imports", dep, 4, "from pkg import ("), self.evidence(graph, "multi.py"))
+        self.assertEqual(graph["summary"]["python_omissions"]["total"], 0)
+        app = self.entry(analysis, "app.py")
+        self.assertEqual(app["excerpt"], (head + "import pkg.dep\n")[:4_000])
+        self.assertEqual(app["excerpt_lines"], app["excerpt"].count("\n") + 1)
+        self.assertNotIn("python_imports", self.entry(analysis, "pkg/dep.py"))
+        hit = query_graph(graph, "app.py")
+        self.assertEqual(hit["graph_schema_version"], GRAPH_FULL_IMPORT_SCHEMA_VERSION)
+
+    def test_imports_past_the_excerpt_limit_count_cr_lines_and_cross_the_cut(self):
+        filler = "x = 1\r\n" * 700
+        statement = "import pkg.dep"
+        straddling = "#" * (4_000 - 8) + "\n" + statement + "\n"
+        analysis = self.large_python_analysis({
+            "crlf.py": filler + statement + "\r\n",
+            "cr.py": filler.replace("\r\n", "\r") + statement + "\r",
+            "straddle.py": straddling,
+        })
+        graph = build_graph(analysis)
+
+        for path, line in (("crlf.py", 701), ("cr.py", 701), ("straddle.py", 2)):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.evidence(graph, path), [("imports", "file:pkg/dep.py", line, statement)]
+                )
+        self.assertNotIn(statement, self.entry(analysis, "straddle.py")["excerpt"])
+
+    def test_only_resolvable_import_facts_and_names_are_stored(self):
+        analysis = self.large_python_analysis({
+            "app.py": self.PADDING + "import os, pkg.dep\nfrom pkg import dep, absent\nfrom nowhere import x\n",
+            "plain.py": self.PADDING + "import os\n",
+        })
+        record = self.entry(analysis, "app.py")["python_imports"]
+        self.assertEqual(
+            [(fact["module"], fact["names"], fact["line"]) for fact in record["facts"]],
+            [("pkg.dep", ["pkg.dep"], 2), ("pkg", ["dep"], 3)],
+        )
+        self.assertEqual(self.entry(analysis, "plain.py")["python_imports"], {"line_count": 3, "facts": []})
+        self.assertEqual(build_graph(analysis)["summary"]["python_omissions"]["total"], 0)
+
+    def test_secret_past_the_excerpt_limit_still_omits_the_file(self):
+        analysis = self.large_python_analysis(
+            {"app.py": self.PADDING + 'import pkg.dep\npass' + 'word = "hunter2-hunter2"\n'}
+        )
+        self.assertNotIn("app.py", {item["path"] for item in analysis["files"]})
+        self.assertEqual(analysis["summary"]["omissions"]["obvious_secret_content"], 1)
+
+    def test_unreadable_or_over_limit_imports_give_a_reason_and_no_partial_edges(self):
+        names = ", ".join(f"dep as d{index}" for index in range(257))
+        analysis = self.large_python_analysis({
+            "broken.py": self.PADDING + "import pkg.dep\ndef (:\n",
+            "deep.py": self.PADDING + "import pkg.dep\nx = " + "a" + ".b" * 5_000 + "\n",
+            "nested.py": self.PADDING + "import pkg.dep\nx = " + "[" * 80 + "]" * 80 + "\n",
+            "names.py": self.PADDING + f"import pkg.dep\nfrom pkg import {names}\n",
+            "facts.py": self.PADDING + "import pkg.dep\n" * 257,
+        })
+        graph = build_graph(analysis)
+
+        expected = {
+            "broken.py": "python_syntax_error",
+            "deep.py": "python_ast_resource_limit",
+            "nested.py": "python_ast_depth_limit",
+            "names.py": "python_import_limit",
+            "facts.py": "python_import_limit",
+        }
+        self.assertEqual(
+            {item["path"]: item["reason"] for item in graph["summary"]["python_omissions"]["details"]},
+            expected,
+        )
+        for path, reason in expected.items():
+            with self.subTest(path=path):
+                self.assertEqual(self.entry(analysis, path)["python_imports"]["omission"], reason)
+                self.assertEqual(self.evidence(graph, path), [])
+
+    def test_analysis_wide_import_caps_omit_later_files_by_path(self):
+        files = {name: self.PADDING + "import pkg.dep\n" for name in ("a.py", "b.py")}
+        self.large_python_analysis(files)
+        one = len(json.dumps(
+            self.entry(analyze(self.repo, "HEAD"), "a.py")["python_imports"]["facts"],
+            sort_keys=True, separators=(",", ":"),
+        ))
+        for name, value in (("MAX_IMPORT_FACTS_TOTAL", 1), ("MAX_IMPORT_FACT_BYTES", one)):
+            with self.subTest(cap=name), patch(f"factory.sources.{name}", value):
+                analysis = analyze(self.repo, "HEAD")
+                self.assertIn("facts", self.entry(analysis, "a.py")["python_imports"])
+                self.assertEqual(
+                    self.entry(analysis, "b.py")["python_imports"]["omission"], "python_import_limit"
+                )
+                self.assertEqual(self.evidence(build_graph(analysis), "b.py"), [])
+
+    def test_graph_rejects_malformed_full_import_evidence(self):
+        analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"})
+        record = self.entry(analysis, "app.py")["python_imports"]
+        fact = record["facts"][0]
+        bad_records = [
+            None,
+            {"line_count": record["line_count"]},
+            {**record, "extra": 1},
+            {**record, "line_count": 0},
+            {**record, "line_count": 10_000_000},
+            {**record, "line_count": True},
+            {"line_count": record["line_count"], "omission": "python_other"},
+            {**record, "facts": [{**fact, "line": record["line_count"] + 1}]},
+            {**record, "facts": [{**fact, "text": "x" * 501}]},
+            {**record, "facts": [{**fact, "module": None}]},
+            {**record, "facts": [{**fact, "kind": []}]},
+            {**record, "facts": [{**fact, "names": ["a"] * 257}]},
+            {**record, "facts": [{key: value for key, value in fact.items() if key != "text"}]},
+            {**record, "facts": [fact] * 257},
+        ]
+        for bad in bad_records:
+            with self.subTest(bad=str(bad)[:80]), self.assertRaises(SourceError):
+                build_graph({**analysis, "files": [
+                    {**item, "python_imports": bad} if item["path"] == "app.py" else item
+                    for item in analysis["files"]
+                ]})
+        with self.assertRaises(SourceError):
+            build_graph({**analysis, "files": [
+                {**item, "python_imports": record} if item["path"] == "pkg/dep.py" else item
+                for item in analysis["files"]
+            ]})
+
+    def test_analysis_without_full_imports_rebuilds_the_version_four_graph(self):
+        analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"})
+        graph = build_graph(self.without_full_imports(analysis))
+
+        self.assertEqual(graph["schema_version"], GRAPH_SCHEMA_VERSION)
+        self.assertEqual(self.evidence(graph, "app.py"), [])
+        self.assertEqual(
+            graph["summary"]["python_omissions"]["counts"], {"python_excerpt_truncated": 1}
+        )
+        small = analyze(self.repo, self.repo.revision)
+        self.assertEqual(build_graph(small)["schema_version"], GRAPH_SCHEMA_VERSION)
+
+    def test_edge_limit_keeps_every_edge_found_without_full_imports(self):
+        analysis = self.large_python_analysis({
+            "a_large.py": self.PADDING + "import pkg.dep\n",
+            "z_small.py": "import pkg.dep\n",
+            "z.md": "[dep](pkg/dep.py)\n",
+        })
+        with patch("factory.sources.MAX_GRAPH_EDGES", 2):
+            old = build_graph(self.without_full_imports(analysis))
+            new = build_graph(analysis)
+        self.assertEqual(len(old["edges"]), 2)
+        self.assertEqual(new["edges"], old["edges"])
+        self.assertEqual(new["summary"]["omitted_edges"], 1)
+
+    def test_version_five_graph_exports_and_replaces_a_committed_version_four_graph(self):
+        analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"})
+        run_id = "a" * 32
+        producer = {"kind": "deterministic_source", "operation": "build_graph"}
+        old = {**build_graph(self.without_full_imports(analysis)), "producer": producer}
+        new = {**build_graph(analysis), "producer": producer}
+        committed = self.root / ".dark-factory/graphs/graph.json"
+        for graph, version in ((old, GRAPH_SCHEMA_VERSION), (new, GRAPH_FULL_IMPORT_SCHEMA_VERSION)):
+            exported = knowledge._safe_graph_export(graph, run_id)
+            self.assertEqual(exported["graph_schema_version"], version)
+            self.assertIn("symbol_graph", exported)
+            knowledge.materialize_graph(self.root, run_id, graph)
+            saved = knowledge._read_history(committed.read_bytes())
+            self.assertEqual(saved["graph_schema_version"], version)
+            self.git("commit", "-m", f"graph {version}")
+        self.assertEqual(len(saved["edges"]), 1)
 
     def test_revision_is_captured_and_bad_revision_is_not_interpreted_by_shell(self):
         initial = self.repo.revision
