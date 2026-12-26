@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
 import threading
 import time
@@ -26,8 +27,7 @@ from typing import Any
 
 from . import clarification, codekb, sources
 from .agents import (
-    DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _defer_interrupts,
-    _exit_on_termination, _matches_schema,
+    DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema,
 )
 from .codekb import CodeKBError
 from .domain_knowledge import _BLANK
@@ -41,7 +41,8 @@ MAX_PARALLEL = 6
 MAX_MINUTES = 1_440
 # One batch is one survey call and, per round, at most one review and one repair
 # call. Together with up to eight writing calls per attempt, one for each document,
-# that is at most 144 calls. A document that takes too long is asked section by section.
+# that is at most 144 calls. A document that takes too long is asked section by section,
+# and then at most 203 calls are made.
 MAX_BATCHES = 12
 MAX_BATCH_BYTES = 160_000
 MAX_BATCH_FACTS = 1_000
@@ -63,6 +64,71 @@ MAX_UNFINISHED_DRAFTS = 4
 
 _ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 _TOPICS = tuple(f"{name}/{section}" for name, (_, layout) in codekb._LAYOUT.items() for section in layout)
+
+
+# --- interrupts ------------------------------------------------------------
+
+
+class Interrupts:
+    """Let the first Ctrl-C, SIGTERM or SIGHUP end the work, and ignore the ones after it.
+
+    A second one would skip what the first still has to do, such as stopping the
+    model CLIs, which lead their own sessions. A handler of the host process is
+    still called, and counts when it raises. With ``final`` the process ends
+    after an interrupt, so later ones stay ignored until then.
+    """
+
+    def __init__(self, *, final: bool = False):
+        self._final = final
+        self._previous: dict[int, Any] = {}
+        self._holding = False
+        self.stopped: BaseException | None = None
+
+    def __enter__(self) -> Interrupts:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                number = getattr(signal, name, None)
+                handler = signal.getsignal(number) if number is not None else None
+                # An ignored signal keeps its meaning, for the child processes too.
+                if callable(handler) or handler is signal.SIG_DFL and name != "SIGINT":
+                    self._previous[number] = handler
+                    signal.signal(number, self._receive)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        late: BaseException | None = None
+        for number, handler in self._previous.items():
+            while signal.getsignal(number) == self._receive:
+                try:
+                    signal.signal(number, signal.SIG_IGN if self._final and self.stopped is not None else handler)
+                except BaseException as exc:  # another signal arrived; the others must still get their handler back
+                    late = exc
+        if late is not None:
+            raise late
+
+    def _receive(self, number: int, frame: Any) -> None:
+        if self.stopped is not None:
+            return
+        handler = self._previous[number]
+        try:
+            if handler is signal.SIG_DFL:
+                raise SystemExit(128 + number)
+            handler(number, frame)
+        except BaseException as exc:
+            self.stopped = exc
+            if not self._holding:
+                raise
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        """Raise an interrupt only when the block ends. The block can look at ``stopped``."""
+        self._holding = True
+        try:
+            yield
+        finally:
+            self._holding = False
+            if self.stopped is not None:
+                raise self.stopped
 
 
 # --- private records -------------------------------------------------------
@@ -206,6 +272,7 @@ class _Answers:
         self.earlier_runs: set[str] = set()
         self._timeouts = 0
         self.unusable = self.stuck = False
+        self.draft: str | None = None  # the finished draft that these answers led to
         directory = self._claim(self._kind, create=True)
         if directory is None:
             raise CodeKBError("draft_already_running")
@@ -736,11 +803,12 @@ class _Calls:
     """Ask models, several at a time, and refuse a session that answers twice."""
 
     def __init__(
-        self, agents: Any, progress: Callable[[str], None], batches: int, answers: _Answers, *, parallel: int = 1,
-        deadline: float | None = None, earlier: dict[str, list[str]] | None = None,
+        self, agents: Any, progress: Callable[[str], None], batches: int, answers: _Answers, interrupts: Interrupts,
+        *, parallel: int = 1, deadline: float | None = None, earlier: dict[str, list[str]] | None = None,
     ):
         self._agents = agents
         self._answers = answers
+        self.interrupts = interrupts
         self._progress = progress
         self._batches = batches
         self._parallel = parallel
@@ -752,9 +820,12 @@ class _Calls:
         self._lock = threading.RLock()
         written = len(_DOCUMENT_SCHEMAS)
         least, most = 2 * batches + written, batches + MAX_ATTEMPTS * written + (2 * MAX_ROUNDS - 1) * batches
+        # Every section on its own in every attempt, after each whole document timed out once.
+        sections = most - (MAX_ATTEMPTS - 1) * written + MAX_ATTEMPTS * len(_TOPICS)
+        slow = f" (up to {sections} if documents take too long in one call)"
         if earlier is not None:
-            least, most = 1, 2 * MAX_ROUNDS * batches
-        progress(f"{batches} batches, {least} to {most} model calls, up to {parallel} at the same time; "
+            least, most, slow = 1, 2 * MAX_ROUNDS * batches, ""
+        progress(f"{batches} batches, {least} to {most} model calls{slow}, up to {parallel} at the same time; "
                  f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
         self._count = self._answered = self._reused = 0
         self._reported = False
@@ -822,20 +893,21 @@ class _Calls:
         """Make the calls in a pool of threads. This thread only waits, so that a signal reaches it."""
         if not tasks:
             return []
-        pool = ThreadPoolExecutor(max_workers=min(self._parallel, len(tasks)))
-        try:
-            # An interrupt while a thread starts would leave one that the pool does not know.
-            with _defer_interrupts():
+        # Held back all the time: an interrupt that is raised in here could skip a part of the ending.
+        with self.interrupts.hold():
+            pool = ThreadPoolExecutor(max_workers=min(self._parallel, len(tasks)))
+            running = True
+            try:
                 futures = [pool.submit(self._task, *task) for task in tasks]
-            # The short wait lets a signal through that the system gave to another thread.
-            while wait(futures, timeout=0.2).not_done:
-                self.check_time()
-        except BaseException:
-            self._stop.set()
-            raise
-        finally:
-            # No CLI may outlive this, and an answer that is being saved must be finished.
-            with _defer_interrupts():
+                # The short wait lets a signal through that the system gave to another thread.
+                while running and self.interrupts.stopped is None:
+                    running = bool(wait(futures, timeout=0.2).not_done)
+                    if running:
+                        self.check_time()
+            finally:
+                if running:
+                    self._stop.set()
+                # No CLI may outlive this, and an answer that is being saved must be finished.
                 pool.shutdown(wait=True)
         for future in futures:
             error = future.exception()
@@ -1084,6 +1156,11 @@ class _Changes:
         return _Changes(dict(self.previous), {key: list(value) for key, value in self.made.items()}, dict(self.target))
 
 
+def _gone(written: list[str] | None, claims: dict[str, Any]) -> bool:
+    """Tell whether edits for other problems removed all that was written for one. It then needs a new repair."""
+    return bool(written) and not any(digest in claims for digest in written)
+
+
 @dataclass(frozen=True)
 class _Judgement:
     """One review call: a batch, its claims by ID, its earlier problems by ID, and the request."""
@@ -1132,13 +1209,13 @@ class _Review:
                     {**problem, "id": problem["id"] + (f"-{number}" if number > 1 else ""), "target": target,
                      "check": None, "again": None} for number, target in enumerate(found or [None], 1)]
             review.refused = {_substance(claims[problem["target"]]) for problem in review.problems if problem["target"]}
+            review.refused |= {_substance({"topic": problem["topic"], **problem["claim"]})
+                               for problem in review.problems if problem["claim"] is not None}
         else:
             review.number, review.rounds = old["round"], list(old["rounds"])
             review.problems, review.refused = [dict(problem) for problem in old["problems"]], set(old["refused"])
         named = {problem["target"] for problem in review.problems} - {None}
         batches = range(len(source.batches))
-        if not named <= set(claims) or not all(problem["batch"] in batches for problem in review.problems):
-            raise ValueError
         unexplained = {problem["batch"] for problem in review.problems if problem["kind"] == "unexplained_block"}
         review.searched = set(batches) - unexplained
         review.supported = {(index, digest) for digest, claim in claims.items() if digest not in named
@@ -1154,7 +1231,7 @@ class _Review:
         claims = _claims(documents)
         # What was written for each problem that has to be judged again.
         made = {problem["id"]: changes.made.get(problem["id"], problem["again"]) for problem in self.problems}
-        made = {name: digests for name, digests in made.items() if digests is not None}
+        made = {name: digests for name, digests in made.items() if digests is not None and not _gone(digests, claims)}
         held = {problem["target"] for problem in self.problems if problem["id"] not in made}
         plan = []
         for index in range(len(self._source.batches)):
@@ -1208,15 +1285,17 @@ class _Review:
             counts, solved, found = self._judge(part, answer, len(new))
             (cleared if counts else again).update(solved)
             new += found
+        claims = _claims(documents)
         self.problems = [
-            problem if problem["id"] not in asked else
+            {**problem, "again": None if _gone(problem["again"], claims) else problem["again"]}
+            if problem["id"] not in asked else
             {**problem, "target": changes.target.get(problem["id"], problem["target"]),
              "again": changes.made.get(problem["id"], problem["again"]) if problem["id"] in again else None}
             for problem in self.problems if problem["id"] not in cleared] + new
         judged = {digest for part in plan for digest, _ in part.claims.values()}
         named = {problem["target"] for problem in self.problems}
         self.rounds.append({"round": self.number, "judged": len(judged), "open": len(self.problems),
-                            "accepted_earlier": len(set(_claims(documents)) - judged - named)})
+                            "accepted_earlier": len(set(claims) - judged - named)})
 
     def _judge(
         self, part: _Judgement, answer: dict[str, Any], count: int,
@@ -1353,6 +1432,9 @@ def _edited(
             if changes.target.get(other["id"], other["target"]) == gone:
                 changes.target[other["id"]] = None if new is None or action == "add" else made
                 changes.made[other["id"]] = [] if made is None else [made]
+            elif made is not None and gone in (written := changes.made.get(other["id"], other["again"]) or ()):
+                # It was written for this problem, which is still to be judged, now with the new content.
+                changes.made[other["id"]] = list(dict.fromkeys(made if item == gone else item for item in written))
         if new is not None and action != "add":
             changes.previous[made] = {key: item for key, item in _claim(topic, old).items() if key != "topic"}
     else:
@@ -1467,7 +1549,7 @@ def draft(
         raise CodeKBError("max_minutes_out_of_range")
     deadline = None if max_minutes is None else time.monotonic() + 60 * max_minutes
     answers: _Answers | None = None
-    with _exit_on_termination():
+    with Interrupts() as interrupts:
         try:
             before = codekb.snapshot(repo)
             base = None if continue_draft is None else _base(repo, continue_draft, before, language)
@@ -1478,8 +1560,8 @@ def draft(
             review = None if base is None else _continued(source, base)
             answers = _Answers(repo, _job(before, language, agents, base and base["digest"]), restart)
             earlier = base and {role: base["review"][f"{role}_sessions"] for role in ("worker", "reviewer")}
-            calls = _Calls(agents, progress, len(source.batches), answers, parallel=parallel, deadline=deadline,
-                           earlier=earlier)
+            calls = _Calls(agents, progress, len(source.batches), answers, interrupts, parallel=parallel,
+                           deadline=deadline, earlier=earlier)
             return _draft(repo, calls, answers, source, before, language, progress, base, review)
         except BaseException as exc:
             advice = _advice(exc, answers)
@@ -1512,14 +1594,13 @@ def _continued(source: _Source, base: dict[str, Any]) -> _Review:
     if (base["reading"]["batches"] != len(source.batches) or base["candidate"]["coverage"] != source.coverage
             or base["reading"].get("layout", source.layout()) != source.layout()):
         raise CodeKBError("batches_changed")
-    try:
-        return _Review.of_draft(source, base["candidate"]["documents"], base)
-    except (ValueError, TypeError, KeyError):
-        raise CodeKBError("draft_changed") from None
+    return _Review.of_draft(source, base["candidate"]["documents"], base)
 
 
 def _advice(exc: BaseException, answers: _Answers | None) -> str:
     """Say what helps after a draft stopped."""
+    if answers is not None and answers.draft is not None:
+        return f"draft {answers.draft} is finished. Read it with factory codekb show --draft {answers.draft}"
     reason = getattr(exc, "reason_code", "")
     if reason == "record_too_large":
         return (f"the finished draft is larger than the {MAX_RECORD_BYTES // 1024 ** 2} MiB that can be stored, "
@@ -1647,14 +1728,18 @@ def _draft(
         "continues": base and {"draft": base["id"], "digest": base["digest"]}, "executor": calls.executor,
     }
     record["digest"] = _digest(record)
-    try:
-        _write_record(repo, "drafts", record["id"], record)
-    except CodeKBError as exc:
-        if exc.reason_code == "record_too_large":
-            answers.discard()  # a repeat would build the same record again
-        raise
-    if not answers.discard():
-        progress("the answers of this draft could not be deleted")
+    # Held back, so that whoever interrupts this still learns the name of the draft.
+    with calls.interrupts.hold():
+        try:
+            _write_record(repo, "drafts", record["id"], record)
+        except CodeKBError as exc:
+            if exc.reason_code == "record_too_large":
+                answers.discard()  # a repeat would build the same record again
+            raise
+        answers.draft = record["id"]
+        progress(f"draft {record['id']} is stored")
+        if not answers.discard():
+            progress("the answers of this draft could not be deleted")
     return _summary(repo, record, rendered)
 
 
@@ -1689,6 +1774,58 @@ def _judged(record: dict[str, Any]) -> str:
     return text + (f", continues draft {record['continues']['draft']}" if record["continues"] else "")
 
 
+def _record_schema(version: int) -> dict[str, Any]:
+    """Return the form of a stored draft. Its candidate is checked by building the documents again."""
+    text, count = {"type": "string"}, {"type": "integer", "minimum": 0}
+    texts, some = {"type": "array", "items": text}, {"type": ["object", "null"]}
+    text_or_null = {"type": ["string", "null"]}
+    new = version == 2
+    problem = _object(
+        id=text, batch=count, detail=text, claim=some, evidence=some, topic={"enum": [None, *_TOPICS]},
+        kind={"enum": ["unsupported", "misclassified", "omission", "unexplained_block"]},
+        **({"target": text_or_null, "check": text_or_null, "again": {**texts, "type": ["array", "null"]}}
+           if new else {}))
+    rounds = _object(round=count, judged=count, open=count, accepted_earlier=count)
+    return _object(
+        schema_version={"const": version}, id=text, created_at=text, digest=text, candidate={"type": "object"},
+        documents={"type": "object"}, before=_object(revision=text, source_fingerprint=text, store=text),
+        review=_object(
+            verdict={"enum": ["PASS", "BLOCK"]}, problems={"type": "array", "items": problem},
+            worker_sessions=texts, reviewer_sessions=texts,
+            **({"round": count, "rounds": {"type": "array", "items": rounds, "minItems": 1}, "refused": texts}
+               if new else {"attempt": count})),
+        reading=_object(batches=count, findings=count, dropped_findings=count, answers=count, reused_answers=count,
+                        earlier_runs=count, **({"layout": text} if new else {})),
+        **({"continues": {"anyOf": [{"type": "null"}, _object(draft=text, digest=text)]}, "executor": text_or_null}
+           if new else {}))
+
+
+def _consistent(record: dict[str, Any]) -> bool:
+    """Tell whether the review of a stored draft fits its documents and has the form of its version."""
+    if record["schema_version"] not in (1, 2) or not _matches_schema(record, _record_schema(record["schema_version"])):
+        return False
+    review, problems = record["review"], record["review"]["problems"]
+    if review["verdict"] != ("BLOCK" if problems else "PASS"):
+        return False
+    claims = _claims(record["candidate"]["documents"])
+    contents = {_substance(claim) for claim in claims.values()}
+    for problem in problems:
+        about_claim = problem["kind"] in ("unsupported", "misclassified")
+        if (problem["batch"] >= record["reading"]["batches"] or (problem["claim"] is not None) != about_claim
+                or (problem["topic"] is None) != (problem["kind"] == "unexplained_block")):
+            return False
+        if record["schema_version"] == 2:
+            target = problem["target"]
+            if target is not None and (target not in claims or not about_claim):
+                return False
+            # A refused claim that is still there must be named, or it would count as supported.
+            if about_claim and target is None and _substance(
+                    {"topic": problem["topic"], **problem["claim"]}) in contents:
+                return False
+    last = review["rounds"][-1] if record["schema_version"] == 2 else None
+    return last is None or (last["round"], last["open"]) == (review["round"], len(problems))
+
+
 def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Read a draft and rebuild its documents. Any difference refuses it."""
     if not isinstance(draft_id, str) or not _ID_RE.fullmatch(draft_id):
@@ -1698,15 +1835,17 @@ def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict
         raise CodeKBError("draft_not_found")
     try:
         digest = record.pop("digest")
-        if (_digest(record) != digest or record["id"] != draft_id or record["schema_version"] not in (1, 2)
-                or record["review"]["verdict"] != ("BLOCK" if record["review"]["problems"] else "PASS")):
+        if _digest(record) != digest or record["id"] != draft_id:
             raise ValueError
         documents = _build(repo, record["candidate"], record["created_at"])
         if {name: codekb._sha256(data) for name, data in documents.items()} != record["documents"]:
             raise ValueError
-    except (ValueError, TypeError, KeyError):  # a CodeKBError is a ValueError
+        record["digest"] = digest
+        if not _consistent(record):
+            raise ValueError
+    except (ValueError, TypeError, LookupError, AttributeError):  # a CodeKBError is a ValueError
         raise CodeKBError("draft_changed") from None
-    return {**record, "digest": digest}, documents
+    return record, documents
 
 
 def show(repo: sources.Repository, draft_id: str) -> dict[str, Any]:

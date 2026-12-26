@@ -3919,15 +3919,16 @@ def _dispatch(
                 candidate = _domain_payload(_MAX_CODEKB_INPUT_BYTES)
                 _emit(codekb.check(Repository(args.repo), candidate))
             elif args.codekb_action == "draft":
-                agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
-                try:
-                    result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
-                                                allow_model_data=args.allow_model_data, restart=args.restart,
-                                                progress=_codekb_progress, parallel=args.parallel,
-                                                max_minutes=args.max_minutes, continue_draft=args.continue_draft)
-                except KeyboardInterrupt:  # the draft already said what is kept, so no traceback follows
-                    raise SystemExit(130) from None
-                _emit(result)
+                with codekb_draft.Interrupts(final=True):
+                    try:
+                        agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
+                        result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
+                                                    allow_model_data=args.allow_model_data, restart=args.restart,
+                                                    progress=_codekb_progress, parallel=args.parallel,
+                                                    max_minutes=args.max_minutes, continue_draft=args.continue_draft)
+                        _emit(result)
+                    except KeyboardInterrupt:  # the draft already said what is kept, so no traceback follows
+                        raise SystemExit(130) from None
                 return 0 if result["status"] == "ready_for_approval" else 1
             elif args.codekb_action == "show":
                 _emit(codekb_draft.show(Repository(args.repo), args.draft))

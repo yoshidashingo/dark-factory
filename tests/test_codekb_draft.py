@@ -911,7 +911,8 @@ class DraftTests(DraftCase):
         self.assertEqual(sum("started" in line for line in lines), len(fake.calls))
         self.assertEqual(sum("answered after" in line for line in lines), len(fake.calls))
         text = "\n".join(lines)
-        for expected in (f"{count} batches, {2 * count + 8} to {10 * count + 24} model calls, up to 1 at the same time",
+        for expected in (f"{count} batches, {2 * count + 8} to {10 * count + 24} model calls (up to {10 * count + 83} if documents "
+                         "take too long in one call), up to 1 at the same time",
                          f"survey, batch {count} of {count}: model call {count} started",
                          "write, attempt 2 of 3, business-overview.md: model call",
                          "check, attempt 1 of 3, business-overview.md: refused, evidence_quote_not_found",
@@ -920,7 +921,7 @@ class DraftTests(DraftCase):
                          f"statements judged, 0 accepted earlier, {count} open problems",
                          "review, round 2 of 5: 2 statements judged, "):
             self.assertIn(expected, text)
-        self.assertEqual(10 * codekb_draft.MAX_BATCHES + 24, 144)
+        self.assertEqual((10 * codekb_draft.MAX_BATCHES + 24, 10 * codekb_draft.MAX_BATCHES + 83), (144, 203))
         for private in ("private", "README", "app/", "web/", "注文", str(self.root)):
             self.assertNotIn(private, text)
 
@@ -1437,6 +1438,21 @@ class ResumeTests(DraftCase):
                     self.assertEqual((result["reading"]["reused_answers"], len(again.calls)),
                                      (0, 2 * result["reading"]["batches"] + WRITTEN))
 
+    def test_the_size_limit_counts_all_answers(self):
+        """Also those of an earlier run."""
+        fake = FakeAgents(self.candidate())
+        self.stop_at(fake, 3)
+        sizes = [path.stat().st_size for path in self.answers.glob("*/0*.json")]
+        self.assertEqual(len(sizes), 2)
+        with patch.object(codekb_draft, "MAX_ANSWERS_BYTES", sum(sizes) + 100):
+            self.stop_at(fake, 4)
+            self.assertEqual(self.saved(), [])
+            fake = FakeAgents(self.candidate())
+            self.stop_at(fake, 3)
+            self.assertEqual(self.saved(), ["01.json", "02.json", "start.json"])
+            self.stop_at(fake, 4)
+        self.assertEqual(self.saved(), [])
+
     def test_a_draft_stops_when_it_cannot_delete_the_answers(self):
         fake, place, limits = self.unkept("secret")
         unlink = os.unlink
@@ -1712,6 +1728,84 @@ class RepairTests(DraftCase):
         self.assertEqual((result["status"], {item["check"] for item in result["review"]["problems"]}),
                          ("blocked", {"content_refused_before"}))
         self.assertEqual(len(fake.of("reviewer", "claims")), 2)
+
+    def test_the_first_edit_of_a_statement_counts(self):
+        old = self.candidate()["documents"]["dependencies.md"]["internal"]["items"][0]
+        first, second = (edit(None, "revise", **{**old, "text": text}) for text in ("first", "second"))
+        result, _ = self.run_edits(self.refuse([self.TOPIC]), first, second, edit(None, "remove", note="x",
+                                                                                 searched=["./"]))
+        self.assertEqual((result["status"], [item["text"] for item in self.section(result, self.TOPIC)["items"]]),
+                         ("ready_for_approval", ["first"]))
+
+    def test_a_worker_cannot_edit_for_a_problem_of_another_batch(self):
+        self.write("zz/other.txt", "other line\n" * 60)
+        self.commit("other")
+        self.repo = Repository(self.root)
+        topics, asked = ("dependencies.md/internal", "architecture.md/components"), []
+
+        def review(answer, data, turn):
+            # One problem in each batch: an omission needs no claim there.
+            return self.omit(topics[len(asked) % 2])(answer, data, turn)
+
+        def repair(answer, data, turn):
+            asked.append([problem["id"] for problem in data["problems"]])
+            return {"edits": [] if len(asked) == 1 else [
+                edit(name, "add", text=f"for {name}", name=name, classification="fact", depends_on=[],
+                     evidence=store_tests.cite("app/orders.py", 1, "import json")) for name in sum(asked, [])]}
+
+        with patch.object(codekb_draft, "MAX_BATCH_BYTES", 1_100), patch.object(codekb_draft, "MAX_ROUNDS", 2):
+            result = self.draft(FakeAgents(self.candidate(), review=review, repair=repair))
+        self.assertEqual([len(ids) for ids in asked], [1, 1])
+        self.assertEqual([(item["id"], item["check"]) for item in result["review"]["problems"]],
+                         [(asked[0][0], "no_edit")])
+        self.assertNotIn(f"for {asked[0][0]}", json.dumps(self.documents_of(result)))
+
+    def test_an_omission_is_not_judged_after_another_edit_removed_what_was_added_for_it(self):
+        """The answer about the added claim did not count, so the omission is still to be judged."""
+        topic, name = "component-inventory.md/components", "added"
+        for action in ("remove", "revise"):
+            with self.subTest(action=action):
+                self.write("zz/other.txt", f"other line {action}\n" * 40)
+                self.commit("other")
+                self.repo = Repository(self.root)
+                source = codekb_draft._Source
+                batches = []
+
+                def review(answer, data, turn):
+                    batch = next(index for index, parts in enumerate(batches) if parts == data["source_files"])
+                    if turn == 1 and batch == 1:
+                        return self.omit(topic)(answer, data, turn)
+                    for claim, item in zip(data["claims"], answer["claims"], strict=True):
+                        if turn == 2 and claim.get("name") == name:
+                            item.update(verdict="unsupported", reason="x")
+                    if turn == 2 and batch == 1:
+                        answer["verdict"] = "BLOCK"  # and no reason
+                    return answer
+
+                def repair(answer, data, turn):
+                    if turn == 2:
+                        return {"edits": [{**change, "action": action, "text": "other words"}
+                                          for change in answer["edits"]]}
+                    return {"edits": [{**change, "name": name} for change in answer["edits"]]}
+
+                def remember(*args):
+                    made = source(*args)
+                    batches[:] = made.batches
+                    return made
+
+                fake = FakeAgents(self.candidate(), review=review, repair=repair)
+                with patch.object(codekb_draft, "MAX_BATCH_BYTES", 1_100), \
+                        patch.object(codekb_draft, "_Source", remember):
+                    result = self.draft(fake)
+                self.assertEqual(len(batches), 2)
+                omissions = [[claim["text"] for claim in problem["current"]] for data in fake.of("reviewer", "prior") for problem in data["prior"]
+                             if problem["kind"] == "omission"]
+                self.assertEqual(result["status"], "ready_for_approval")
+                self.assertEqual(len(omissions), 2)
+                self.assertTrue(all(omissions))  # never judged with nothing added
+                # A changed statement is judged with its new words, and a removed one needs a new repair.
+                self.assertEqual((omissions[1] == ["other words"], result["review"]["round"]),
+                                 (True, 3) if action == "revise" else (False, 4))
 
     def test_an_omission_is_judged_again_only_after_something_was_added(self):
         result, fake = self.run_edits(self.omit(self.TOPIC), rounds=5)
@@ -2088,6 +2182,81 @@ class ContinueTests(DraftCase):
         self.assertEqual(result["status"], "ready_for_approval")
         self.assertEqual(len(self.documents_of(result)["dependencies.md"]["internal"]["items"]), 3)
 
+    def test_a_refused_statement_of_version_1_cannot_return(self):
+        old = self.blocked()
+        self.as_version_1(old)
+        claim = old["review"]["problems"][0]["claim"]
+
+        def repair(answer, data, turn):
+            return {"edits": [{**change, "text": claim["text"] if turn else "other"} for change in answer["edits"]]}
+
+        fake = FakeAgents(self.candidate(), review=self.refuse([self.TOPIC], 9), repair=repair,
+                          sessions=lambda number, role: f"second-{number}")
+        result = self.go_on(old, fake)
+        self.assertEqual((result["status"], {item["check"] for item in result["review"]["problems"]}),
+                         ("blocked", {"content_refused_before"}))
+        self.assertEqual(len(fake.of("reviewer", "claims")), 1)
+
+    def test_a_malformed_record_is_refused_as_changed(self):
+        """Whoever changes a record can also compute its digest."""
+        old = self.blocked()
+        path = self.record_path(old)
+        original = path.read_bytes()
+        fake = FakeAgents(self.candidate(), sessions=lambda number, role: f"second-{number}")
+
+        def places(value, where=()):
+            if isinstance(value, (dict, list)) and where[:1] not in (("candidate",), ("documents",)):
+                for key in value if isinstance(value, dict) else range(len(value)):
+                    yield (*where, key)
+                    yield from places(value[key], (*where, key))
+
+        def change(where, new):
+            def apply(record):
+                *parents, last = where
+                for key in parents:
+                    record = record[key]
+                if new is KeyError:
+                    del record[last]
+                else:
+                    record[last] = new
+            return apply
+
+        def refused(apply, message):
+            path.write_bytes(original)
+            self.rewrite(old, apply, digest=True)
+            for function in (codekb_draft.show, lambda repo, name: self.go_on({"draft": name}, fake)):
+                with self.subTest(change=message):
+                    self.refused("draft_changed", function, self.repo, old["draft"])
+
+        tried = 0
+        for version in (2, 1):
+            if version == 1:
+                path.write_bytes(original)
+                self.as_version_1(old)
+                original = path.read_bytes()
+            record = json.loads(original)
+            del record["digest"]
+            for where in places(record):
+                if "claim" in where[:-1]:
+                    continue  # its content is free
+                for new in (KeyError, [], 1.5):
+                    if new is KeyError and isinstance(where[-1], int) or new == [] and where[-1] in (
+                            "worker_sessions", "reviewer_sessions", "refused", "again"):
+                        continue  # a list of another length has the right form
+                    tried += 1
+                    refused(change(where, new), (version, where, new))
+            refused(lambda record: record.update(schema_version=3 - version), "the other version")
+            refused(lambda record: record.update(candidate=[]), "candidate")
+            refused(lambda record: record.update(documents=[]), "documents")
+        self.assertGreater(tried, 150)
+        self.assertEqual(fake.calls, [])
+
+    def test_a_refused_claim_must_stay_named(self):
+        old = self.blocked()
+        for value in (None, "0" * 64):
+            self.rewrite(old, lambda record: record["review"]["problems"][0].update(target=value), digest=True)
+            self.refused("draft_changed", codekb_draft.show, self.repo, old["draft"])
+
     def test_what_cannot_be_continued(self):
         passed = self.draft()
         self.refused("draft_already_passed", self.go_on, passed)
@@ -2160,7 +2329,8 @@ class ContinueTests(DraftCase):
         self.assertEqual(json.loads(out.getvalue())["status"], "ready_for_approval")
 
 
-# Stands in for ``claude``. It answers the survey. Any other call starts a child, reports both and hangs.
+# Stands in for ``claude``. It answers the survey. Any other call starts a child, reports both and hangs. It ends
+# at last and says so, because a draft that does not stop it must fail a test, not hang it.
 _HANGING_CLAUDE = """#!{python}
 import json, os, subprocess, sys, time, uuid
 folder = os.path.dirname(os.path.abspath(__file__))
@@ -2182,9 +2352,13 @@ child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
 name = os.path.join(folder, uuid.uuid4().hex)
 open(name, "w").write(f"{{os.getpid()}} {{child.pid}}")
 os.rename(name, name + ".pids")
+end = time.monotonic() + {lifetime}
 while not (os.path.exists(os.path.join(folder, "fail")) and data["document"] == "architecture.md"
            and sum(entry.endswith(".pids") for entry in os.listdir(folder)) == 3):
     time.sleep(0.05)
+    if time.monotonic() > end:
+        open(os.path.join(folder, "nobody-stopped-it"), "w").close()
+        break
 child.kill()
 raise SystemExit(1)
 """
@@ -2378,6 +2552,109 @@ class ParallelTests(DraftCase):
         self.assertEqual(ended, ["business-overview.md"])
         self.assertEqual(self.saved(), ["01.json", "02.json", "start.json"])  # and its answer is kept
 
+    def test_a_second_interrupt_cannot_prevent_the_stop(self):
+        """It arrives while the first one, or the time limit, is about to stop the calls."""
+        for first in ("interrupt", "time limit"):
+            with self.subTest(first=first):
+                stopped, fake = [], FakeAgents(self.candidate())
+
+                def before(step):
+                    if step != "business-overview.md":
+                        return
+                    stop = agents.STOP_REQUESTED.get()
+                    really = stop.set
+
+                    def interrupted():
+                        if threading.current_thread() is threading.main_thread():
+                            for _ in range(3):
+                                os.kill(os.getpid(), signal.SIGINT)
+                        really()
+
+                    with patch.object(stop, "set", interrupted):
+                        if first == "interrupt":
+                            os.kill(os.getpid(), signal.SIGINT)
+                        else:
+                            late[0] = 60 * 5
+                        stopped.append(stop.wait(5))
+
+                late = [0]
+                clock = type("Clock", (), {"monotonic": staticmethod(lambda: time.monotonic() + late[0])})
+                with self.around(fake, before), patch.object(codekb_draft, "time", clock), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.run_draft(fake, max_minutes=5, restart=True)
+                self.assertEqual(stopped, [True])
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_a_handler_of_the_host_process_is_called_at_once(self):
+        """It may only take a note. The draft then goes on, and every signal is passed on."""
+        notes, fake = [], FakeAgents(self.candidate())
+
+        def before(step):
+            if step == "business-overview.md":
+                for count in (1, 2):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    deadline = time.monotonic() + 5
+                    while len(notes) < count and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                notes.append("answered")
+
+        old = signal.signal(signal.SIGTERM, lambda number, frame: notes.append(number))
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        with self.around(fake, before):
+            self.assertEqual(self.run_draft(fake)["status"], "ready_for_approval")
+        self.assertEqual(notes, [signal.SIGTERM, signal.SIGTERM, "answered"])
+
+    def test_an_interrupt_after_the_draft_is_stored_names_it(self):
+        write = codekb_draft._write_record
+
+        def interrupted(repo, kind, *args):
+            write(repo, kind, *args)
+            if kind == "drafts":
+                os.kill(os.getpid(), signal.SIGINT)
+
+        with patch.object(codekb_draft, "_write_record", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.run_draft(FakeAgents(self.candidate()))
+        draft = next((self.repo.state_dir / "codekb" / "drafts").iterdir()).stem
+        self.assertEqual(self.lines[-2:], [
+            f"draft {draft} is stored",
+            f"stopped; draft {draft} is finished. Read it with factory codekb show --draft {draft}"])
+        self.assertEqual(self.saved(), [])
+        self.assertEqual(codekb_draft.show(self.repo, draft)["status"], "ready_for_approval")
+
+    def test_only_one_answer_is_recorded_at_a_time(self):
+        keep, running, most = codekb_draft._Answers.keep, [], []
+
+        def slow_keep(answers, *args):
+            running.append(1)
+            most.append(len(running))
+            time.sleep(0.02)
+            try:
+                return keep(answers, *args)
+            finally:
+                running.pop()
+
+        with patch.object(codekb_draft._Answers, "keep", slow_keep):
+            self.run_draft(FakeAgents(self.candidate()), parallel=6)
+        self.assertEqual(set(most), {1})
+
+        class SlowSet(set):
+            def __contains__(self, value):
+                found = super().__contains__(value)
+                time.sleep(0.05)
+                return found
+
+        make = codekb_draft._Calls.__init__
+
+        def slow(calls, *args, **kwargs):
+            make(calls, *args, **kwargs)
+            calls._seen = SlowSet()
+
+        fake = FakeAgents(self.candidate(), sessions=lambda number, role: f"session-{min(number, 3)}")
+        both = threading.Barrier(2)
+        with patch.object(codekb_draft._Calls, "__init__", slow), \
+                self.around(fake, after=lambda step: step in ("architecture.md", "code-structure.md") and both.wait(10)):
+            self.refused("session_reused", lambda: self.run_draft(fake, parallel=3, restart=True))
+
     # --- real processes
 
     def install(self):
@@ -2385,10 +2662,14 @@ class ParallelTests(DraftCase):
         self.addCleanup(folder.cleanup)
         self.bin = Path(folder.name).resolve()
         script = self.bin / "claude"
-        script.write_text(_HANGING_CLAUDE.format(python=sys.executable, model=agents.CLAUDE_MODEL,
+        script.write_text(_HANGING_CLAUDE.format(python=sys.executable, model=agents.CLAUDE_MODEL, lifetime=20,
                                                  options=" ".join(agents._REQUIRED_CLAUDE_HELP_OPTIONS)))
         script.chmod(0o700)
         return {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.bin)}
+
+    def assert_all_stopped(self, running):
+        self.assert_stopped(running)
+        self.assertFalse((self.bin / "nobody-stopped-it").exists())
 
     def processes(self):
         """Wait until three calls run, and return their processes and children."""
@@ -2399,27 +2680,31 @@ class ParallelTests(DraftCase):
         self.assertEqual(len(found), 3)
         return [int(pid) for path in found for pid in path.read_text().split()]
 
-    def test_a_signal_stops_every_cli_and_leaves_one_line(self):
+    def test_signals_stop_every_cli_and_leave_one_line(self):
         # The test run itself may ignore a signal, for example under nohup.
         code = ("import signal, sys\nfrom factory import cli\n"
                 "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
                 "for number in (signal.SIGTERM, signal.SIGHUP): signal.signal(number, signal.SIG_DFL)\n"
                 "raise SystemExit(cli.main(sys.argv[1:]))")
         environment = {**self.install(), "PYTHONPATH": os.pathsep.join(sys.path)}
-        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(signal=number):
+        interrupt, terminate, hang_up = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
+        for numbers in ((interrupt,), (terminate,), (hang_up,), (terminate, hang_up), (interrupt, terminate),
+                        (interrupt, interrupt, terminate, hang_up) * 3):
+            with self.subTest(signals=numbers):
                 process = subprocess.Popen(
                     [sys.executable, "-c", code, "codekb", "draft", "--repo", str(self.root), "--language", "ja",
                      "--allow-model-data", "--agent-runtime", "claude-code"],
                     env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
                     running = self.processes()  # three calls at once is the default of the command
-                    process.send_signal(number)
+                    for number in numbers:
+                        process.send_signal(number)
                     out, err = process.communicate(timeout=30)
                 finally:
                     process.kill()
-                self.assert_stopped(running)
-                self.assertEqual((process.returncode, out), (128 + number, ""))
+                self.assert_all_stopped(running)
+                self.assertIn(process.returncode, {128 + number for number in numbers})
+                self.assertEqual(out, "")
                 lines = err.splitlines()
                 self.assertTrue(all(line.startswith("codekb draft: ") for line in lines), err)
                 self.assertEqual(lines[-1], "codekb draft: stopped; 1 finished answers are kept. Run the same command "
@@ -2434,7 +2719,7 @@ class ParallelTests(DraftCase):
         with patch.dict(os.environ, environment):
             error = self.refused("model_call_failed", lambda: self.run_draft(agents.ClaudeAgents(True), parallel=3))
         self.assertEqual(error.where, "write, attempt 1 of 3, architecture.md")
-        self.assert_stopped(self.processes())
+        self.assert_all_stopped(self.processes())
         self.assertEqual(self.saved(), ["01.json", "start.json"])
 
     def test_the_time_limit_stops_every_cli(self):
@@ -2457,7 +2742,7 @@ class ParallelTests(DraftCase):
             self.refused("time_limit_reached",
                          lambda: self.run_draft(agents.ClaudeAgents(True), parallel=3, max_minutes=5))
         waiting.join()
-        self.assert_stopped(self.processes())
+        self.assert_all_stopped(self.processes())
         self.assertIn("stopped; 1 finished answers are kept", self.lines[-1])
         # The limit is not part of the draft, so another one continues it.
         result = self.run_draft(FakeAgents(self.candidate()), max_minutes=1)
