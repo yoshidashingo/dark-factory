@@ -31,6 +31,9 @@ from .runtime_profile import (
     RuntimeProfileError,
     CLAUDE_EFFORT,
     CLAUDE_MODEL,
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
     claude_version_supported,
     is_claude_model,
     make_call_record,
@@ -41,9 +44,9 @@ from .runtime_profile import (
 
 MODEL = "gpt-6-luna"
 EFFORT = "max"
-DEFAULT_TIMEOUT = 1800.0
-MIN_TIMEOUT = 30
-MAX_TIMEOUT = 1_800
+DEFAULT_TIMEOUT = float(DEFAULT_TIMEOUT_SECONDS)
+MIN_TIMEOUT = MIN_TIMEOUT_SECONDS
+MAX_TIMEOUT = MAX_TIMEOUT_SECONDS
 SUPPORTED_CODEX_VERSION = "0.162.1"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = 256 * 1024
@@ -132,6 +135,10 @@ class AgentTimeoutError(AgentError):
     """Raised only when the bounded Codex adapter call times out."""
 
     factory_failure_class = "model_timeout"
+
+
+class AgentStoppedError(AgentError):
+    """Raised when the owner of a request set ``STOP_REQUESTED``."""
 
 
 class AgentResponseContractError(AgentError):
@@ -807,7 +814,7 @@ def _run_bounded_process(
         raise AgentError(f"{label} timeout is outside the configured limit")
     stop = STOP_REQUESTED.get()
     if stop is not None and stop.is_set():
-        raise AgentError(f"{label} request was not started because the stage lost its ownership")
+        raise AgentStoppedError(f"{label} request was not started because the stage lost its ownership")
     process: Any = None
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     limits = {"stdout": MAX_EVENT_BYTES if stdout_limit is None else stdout_limit, "stderr": MAX_STDERR_BYTES}
@@ -939,7 +946,7 @@ def _run_bounded_process(
         # A leftover child still holds the CLI's pipes.
         kill()
     if stopped:
-        raise AgentError(f"{label} request was stopped because the stage lost its ownership")
+        raise AgentStoppedError(f"{label} request was stopped because the stage lost its ownership")
     if timed_out:
         raise AgentTimeoutError(f"{label} request timed out")
     if overflow.is_set():

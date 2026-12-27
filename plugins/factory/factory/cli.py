@@ -42,7 +42,12 @@ from . import (
 from .knowledge import _safe_graph_export
 from .events import make_event, write_event
 from .preview import RecipeError, load_recipe, safe_check_metadata, safe_diagnostic_fields
-from .runtime_profile import project_call_records
+from .runtime_profile import (
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
+    project_call_records,
+)
 from .sources import Repository
 from .state import (
     FAILURE_CLASS_CODES,
@@ -525,16 +530,35 @@ def _rollback_plan_input(value: str) -> str:
     return value
 
 
+def _within(value: str, maximum: int) -> int:
+    if re.fullmatch(r"[0-9]{1,6}", value) is None or not 1 <= int(value) <= maximum:
+        raise argparse.ArgumentTypeError(f"must be a whole number from 1 through {maximum}")
+    return int(value)
+
+
+def _codekb_parallel(value: str) -> int:
+    return _within(value, codekb_draft.MAX_PARALLEL)
+
+
+def _codekb_minutes(value: str) -> int:
+    return _within(value, codekb_draft.MAX_MINUTES)
+
+
+def _timeout_seconds(value: str) -> int:
+    if re.fullmatch(r"[0-9]{1,9}", value) is None or not MIN_TIMEOUT_SECONDS <= int(value) <= MAX_TIMEOUT_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"agent timeout must be from {MIN_TIMEOUT_SECONDS} through {MAX_TIMEOUT_SECONDS} seconds"
+        )
+    return int(value)
+
+
 def _agent_timeout(value: str) -> tuple[tuple[str, str], int]:
     match = _AGENT_TIMEOUT_RE.fullmatch(value)
     if match is None or match.group("stage") not in STAGES:
         raise argparse.ArgumentTypeError(
             "agent timeout must be STAGE:ROLE=SECONDS for a built-in stage and worker/reviewer"
         )
-    seconds = int(match.group("seconds"), 10)
-    if not 30 <= seconds <= 1_800:
-        raise argparse.ArgumentTypeError("agent timeout must be from 30 through 1800 seconds")
-    return (match.group("stage"), match.group("role")), seconds
+    return (match.group("stage"), match.group("role")), _timeout_seconds(match.group("seconds"))
 
 
 def _issue_body_range(value: str) -> tuple[int, int]:
@@ -647,16 +671,23 @@ def _add_agent_runtime(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
-    _add_agent_runtime(parser)
+def _add_agent_timeout(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--agent-timeout",
         action="append",
         type=_agent_timeout,
         default=[],
         metavar="STAGE:ROLE=SECONDS",
-        help="operator timeout override from 30 to 1800 seconds (default 1800); repeat per stage/role",
+        help=(
+            f"operator timeout override from {MIN_TIMEOUT_SECONDS} to {MAX_TIMEOUT_SECONDS} seconds "
+            f"(default {DEFAULT_TIMEOUT_SECONDS}); repeat per stage/role"
+        ),
     )
+
+
+def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
+    _add_agent_runtime(parser)
+    _add_agent_timeout(parser)
     parser.add_argument(
         "--events",
         action="store_true",
@@ -752,6 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(queue_run)
     _add_consent(queue_run)
     _add_agent_runtime(queue_run)
+    _add_agent_timeout(queue_run)
     queue_run.add_argument("--batch", type=int, default=1)
     queue_run.add_argument("--parallel-width", type=int, default=1)
     queue_reconcile = queue_actions.add_parser("reconcile", help="check a manually resumed saved run")
@@ -872,11 +904,24 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(codekb_actions.add_parser("check", help="check a JSON candidate from stdin without saving it"))
     codekb_write = codekb_actions.add_parser("draft", help="write and review a draft without saving it")
     _add_repo(codekb_write)
-    codekb_write.add_argument("--language", required=True, choices=codekb.LANGUAGES, help="language of the documents")
+    codekb_write.add_argument("--language", choices=codekb.LANGUAGES,
+                              help="language of the documents; needed unless a draft is continued")
     _add_consent(codekb_write)
     _add_agent_runtime(codekb_write)
+    codekb_write.add_argument(
+        "--agent-timeout", type=_timeout_seconds, metavar="SECONDS",
+        help=f"time limit of each model call from {MIN_TIMEOUT_SECONDS} to {MAX_TIMEOUT_SECONDS} seconds "
+             f"(default {DEFAULT_TIMEOUT_SECONDS})",
+    )
     codekb_write.add_argument("--restart", action="store_true",
                               help="discard the answers that an interrupted run of this draft kept")
+    codekb_write.add_argument("--continue-draft", metavar="ID",
+                              help="repair a blocked draft for more review rounds and store the result as a new draft")
+    codekb_write.add_argument("--parallel", type=_codekb_parallel, default=3, metavar="N",
+                              help=f"model calls at the same time, from 1 to {codekb_draft.MAX_PARALLEL} (default 3)")
+    codekb_write.add_argument("--max-minutes", type=_codekb_minutes, metavar="M",
+                              help="stop the command after this time, from 1 to "
+                                   f"{codekb_draft.MAX_MINUTES} minutes, and keep the finished answers")
     for action, text in (("show", "print a whole draft"), ("save", "approve a reviewed draft and save it")):
         operation = codekb_actions.add_parser(action, help=text)
         _add_repo(operation)
@@ -1073,6 +1118,15 @@ def _load_inputs(
     return repo, recipe
 
 
+def _timeout_overrides(pairs: Any) -> dict[tuple[str, str], int]:
+    result: dict[tuple[str, str], int] = {}
+    for key, seconds in pairs or ():
+        if key in result:
+            raise ValueError("Agent timeout for a stage/role may be specified only once")
+        result[key] = seconds
+    return result
+
+
 def _factory(
     args: argparse.Namespace,
     repo: Repository,
@@ -1082,11 +1136,7 @@ def _factory(
     holdout_scenario: dict[str, Any] | None = None,
 ) -> Any:
     builder = factory_factory or _default_factory_factory
-    timeout_overrides: dict[tuple[str, str], int] = {}
-    for key, seconds in getattr(args, "agent_timeout", []) or []:
-        if key in timeout_overrides:
-            raise ValueError("Agent timeout for a stage/role may be specified only once")
-        timeout_overrides[key] = seconds
+    timeout_overrides = _timeout_overrides(getattr(args, "agent_timeout", None))
     allow_model_data = bool(getattr(args, "allow_model_data", False))
     agents = create_agents(
         allow_model_data,
@@ -3942,11 +3992,19 @@ def _dispatch(
                 candidate = _domain_payload(_MAX_CODEKB_INPUT_BYTES)
                 _emit(codekb.check(Repository(args.repo), candidate))
             elif args.codekb_action == "draft":
-                agents = create_agents(args.allow_model_data, runtime=args.agent_runtime)
-                result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
-                                            allow_model_data=args.allow_model_data, restart=args.restart,
-                                            progress=_codekb_progress)
-                _emit(result)
+                with codekb_draft.Interrupts(final=True):
+                    try:
+                        overrides = None if args.agent_timeout is None else {
+                            (codekb_draft.STAGE, role): args.agent_timeout for role in ("worker", "reviewer")}
+                        agents = create_agents(args.allow_model_data, runtime=args.agent_runtime,
+                                               timeout_overrides=overrides)
+                        result = codekb_draft.draft(Repository(args.repo), agents, language=args.language,
+                                                    allow_model_data=args.allow_model_data, restart=args.restart,
+                                                    progress=_codekb_progress, parallel=args.parallel,
+                                                    max_minutes=args.max_minutes, continue_draft=args.continue_draft)
+                        _emit(result)
+                    except KeyboardInterrupt:  # the draft already said what is kept, so no traceback follows
+                        raise SystemExit(130) from None
                 return 0 if result["status"] == "ready_for_approval" else 1
             elif args.codekb_action == "show":
                 _emit(codekb_draft.show(Repository(args.repo), args.draft))
@@ -3987,7 +4045,8 @@ def _dispatch(
             else:
                 result = queue_dispatch.run(repo, allow_model_data=args.allow_model_data,
                                             batch=args.batch, parallel_width=args.parallel_width,
-                                            agent_runtime=args.agent_runtime)
+                                            agent_runtime=args.agent_runtime,
+                                            agent_timeout=args.agent_timeout)
             _emit({"queue": result})
             return 0
 
@@ -4589,7 +4648,11 @@ def _dispatch(
                 "error": "codekb_operation_failed",
                 "reason_code": getattr(exc, "reason_code", "invalid_input_or_repository"),
                 "where": getattr(exc, "where", ""),
-                "message": "Nothing was saved. Check the candidate against the CodeKB guide.",
+                "message": (
+                    "The time limit was reached. The stopped line above says whether finished answers are kept "
+                    "and what the same command does next."
+                    if getattr(exc, "reason_code", "") == "time_limit_reached" else
+                    "Nothing was saved. Check the candidate against the CodeKB guide."),
                 "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1

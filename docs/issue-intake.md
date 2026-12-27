@@ -127,7 +127,7 @@ factory queue add --repo /path/to/repo --issue example/project#13 --depends-on e
 factory queue run --repo /path/to/repo --batch 4 --allow-model-data
 ```
 
-Adding and listing are local. Running requires explicit consent to send bounded stage data to the configured model. A batch runs sequentially. The width limits simultaneous claims across dispatcher processes and manual claims in the same queue. The batch and width are bounded to 1–64.
+Adding and listing are local. Running requires explicit consent to send bounded stage data to the configured model. A batch runs sequentially. The width limits simultaneous claims across dispatcher processes and manual claims in the same queue. The batch and width are bounded to 1–64. `--agent-timeout STAGE:ROLE=SECONDS` changes the time limit of the model calls of that stage and role for this batch only; see [timeouts](runtime-controls.md#timeouts-attempts-and-progress).
 
 The ordinary Factory issue decision, independent reviews, clarification and operator approvals remain in force. A stopped run is held with a reason and its run ID. Independent entries can continue. Only failures before a run ID is bound are retried automatically in later batches, up to `--max-attempts` (default 3). A run with uncertain execution is never automatically restarted. An interrupted dispatcher is detected by its process lock on the next queue run and held for inspection. A surviving child may still be running.
 
