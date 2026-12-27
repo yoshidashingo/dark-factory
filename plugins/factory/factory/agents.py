@@ -1604,13 +1604,18 @@ class ClaudeAgents(CodexAgents):
                 raise
             # The CLI lets the model answer again after a refused answer. A BLOCK among
             # them stands, whatever came later.
+            answers = _claude_answers(event_bytes)
             block = next(
                 (
                     found
-                    for answer in reversed(_claude_answers(event_bytes))
+                    for answer in reversed(answers)
                     if (found := rejected_block(answer, schema)) is not None
                 ),
                 None,
+            )
+            # Other reviews have no form to record it in, but must not turn it into a PASS.
+            said_block = "verdict" in schema.get("properties", {}) and any(
+                isinstance(answer, dict) and answer.get("verdict") == "BLOCK" for answer in answers
             )
             if exhausted:
                 if block is not None:
@@ -1631,7 +1636,7 @@ class ClaudeAgents(CodexAgents):
             if (
                 not isinstance(response, dict)
                 or not _matches_schema(response, schema)
-                or (block is not None and response["verdict"] != "BLOCK")
+                or (said_block and response.get("verdict") != "BLOCK")
             ):
                 failure = AgentWireResponseContractError(
                     "Claude Code response did not match the response schema",

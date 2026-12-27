@@ -13,7 +13,7 @@ import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, cli, issue_intake, queue_dispatch, workflow
+from factory import agents, cli, codekb_draft, issue_intake, queue_dispatch, workflow
 from factory.agents import AgentError, ClaudeAgents, CodexAgents
 from factory.sources import Repository
 from factory.state import Store
@@ -1387,6 +1387,39 @@ class ClaudeAgentsTests(unittest.TestCase):
         self.put("exit", "0")
         self.put_events(*self.events(answer=passed, extra=self.events(answer=passed)[4:6]))
         self.assertEqual(respond()[0], passed)
+
+    def test_a_refused_block_does_not_become_a_pass_in_any_review(self):
+        """These reviews cannot record such a BLOCK, so the call fails."""
+        passed = {
+            "CodeKB": (codekb_draft._REVIEW_SCHEMA,
+                       {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}),
+            "Issue triage": (issue_intake._REVIEW_SCHEMA,
+                             {"verdict": "PASS", "decision": "adopt", "rationale": "ok"}),
+            "clarification": (workflow._CLARIFICATION_REVIEW_SCHEMA, {
+                "verdict": "PASS", "materiality": "material", "necessity_after_evidence": "necessary",
+                "evidence_accuracy": "accurate", "conflict_accuracy": "accurate",
+                "recommendation": "justified", "typed_rule_consistency": "consistent",
+                "evidence": ["ok"]}),
+        }
+        for name, (schema, answer) in passed.items():
+            blocked = {**answer, "verdict": "BLOCK"}
+            refused = self.events(answer={**blocked, "extra": "UNTRUSTED"})[4:6]
+
+            def respond():
+                return ClaudeAgents(True).respond("analyze", "reviewer", "Review.", {}, schema)
+
+            self.put_events(*self.events(answer=answer, extra=refused))
+            with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
+                respond()
+            self.assertNotIn("UNTRUSTED", str(caught.exception))
+            # Only a stage review can use this form of a BLOCK.
+            self.assertIsNone(caught.exception.rejected_block)
+            # A usable BLOCK, and a PASS after a refused PASS, are still answers.
+            self.put_events(*self.events(answer=blocked, extra=refused))
+            self.assertEqual(respond()[0], blocked)
+            self.put_events(*self.events(
+                answer=answer, extra=self.events(answer={**answer, "extra": 1})[4:6]))
+            self.assertEqual(respond()[0], answer)
 
     def test_default_and_limit_timeouts_reach_the_process(self):
         waited = []
