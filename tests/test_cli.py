@@ -2197,15 +2197,91 @@ class SnapshotCapacityCliTests(unittest.TestCase):
         self.repo.mkdir()
         self.project = Path(__file__).resolve().parents[1]
         self.recipe = self.project / "examples" / "cli-preview-recipe.json"
+        # Git and the public launcher must never inherit a caller's index,
+        # worktree, configuration, templates, hooks, or credential environment.
+        template = self.root / "empty-git-template"
+        template.mkdir()
+        self.git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "TMPDIR": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_TEMPLATE_DIR": str(template),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.git_environment = patch.dict(os.environ, self.git_env, clear=True)
+        self.git_environment.start()
+        self.addCleanup(self.git_environment.stop)
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.name", "Capacity Fixture")
         self.git("config", "user.email", "capacity@example.invalid")
 
     def git(self, *args, data=None):
         return subprocess.run(
             ["git", "-C", str(self.repo), *args], input=data,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=self.git_env,
         ).stdout
+
+    @unittest.skipUnless(os.name == "posix", "the isolated launcher requires POSIX")
+    def test_fixture_and_launcher_do_not_inherit_foreign_git_state(self):
+        self.commit_tree([1])
+        foreign_index = self.repo / ".git" / "index"
+        before = foreign_index.read_bytes()
+        foreign_head = self.git("rev-parse", "HEAD")
+        foreign_template = self.root / "foreign-template"
+        foreign_template.mkdir()
+        hooks = foreign_template / "hooks"
+        hooks.mkdir()
+        marker = self.root / "foreign-hook-called"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n", encoding="utf-8")
+        hook.chmod(0o755)
+        poison = {
+            "GIT_INDEX_FILE": str(foreign_index), "GIT_DIR": str(self.repo / ".git"),
+            "GIT_WORK_TREE": str(self.repo), "GIT_TEMPLATE_DIR": str(foreign_template),
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name",
+            "GIT_CONFIG_VALUE_0": "Foreign Identity", "HOME": str(self.repo),
+        }
+        # Construct a second fixture exactly as unittest does, with a foreign
+        # index and configuration present at entry. Restore the outer fixture
+        # environment before checking its synthetic index.
+        with patch.dict(os.environ, poison):
+            fixture = SnapshotCapacityCliTests("test_count_limit_and_exact_boundaries_reach_stage_only_when_allowed")
+            try:
+                fixture.setUp()
+                self.assertNotIn("GIT_INDEX_FILE", os.environ)
+                self.assertNotIn("GIT_DIR", os.environ)
+                self.assertNotIn("GIT_WORK_TREE", os.environ)
+                self.assertEqual(fixture.git("config", "--get", "user.name").strip(), b"Capacity Fixture")
+                fixture.commit_tree([2])
+                # Exercise the helper after setup as well. If it inherits
+                # GIT_INDEX_FILE, read-tree would empty the foreign index.
+                with patch.dict(os.environ, {"GIT_INDEX_FILE": str(foreign_index)}):
+                    fixture.git("read-tree", "--empty")
+                self.assertEqual(foreign_index.read_bytes(), before)
+                self.assertEqual(fixture.git("ls-files", "-z"), b"")
+                fixture.git("read-tree", "HEAD")
+                self.assertNotEqual(fixture.git("rev-parse", "HEAD"), foreign_head)
+                with patch.object(Store, "run_stage", return_value={}):
+                    code, output, error = fixture.start()
+                self.assertEqual((code, error), (0, None))
+                launcher = [sys.executable, "-I", "-S", "-B", str(fixture.project / "plugins/factory/bin/factory")]
+                status = subprocess.run([
+                    *launcher, "status", "--repo", str(fixture.repo), "--run", output["run_id"],
+                ], env=fixture.git_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                self.assertEqual(json.loads(status.stdout)["status"]["revision"],
+                                 fixture.git("rev-parse", "HEAD").decode().strip())
+            finally:
+                fixture.doCleanups()
+        self.assertEqual(foreign_index.read_bytes(), before)
+        self.assertEqual(self.git("rev-parse", "HEAD"), foreign_head)
+        self.assertFalse(marker.exists(), "foreign Git hook was invoked")
 
     def commit_tree(self, sizes):
         # Reuse blob IDs to check that capacity counts paths, even for identical content.

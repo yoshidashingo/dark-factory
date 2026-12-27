@@ -23,6 +23,7 @@ from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
 from factory.workflow import Factory, WorkflowError
+from test_branch import isolate_git_environment
 
 
 _IMAGE_ID = "sha256:" + "a" * 64
@@ -418,12 +419,13 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        template = isolate_git_environment(self, self.root)
         FakeDeployment.instances = []
         FakeDeployment.checks_pass = True
         self.preview_patch = patch("factory.workflow.preview.deployment", FakeDeployment)
         self.preview_patch.start()
         self.addCleanup(self.preview_patch.stop)
-        self.root = Path(self.temporary.name)
         self.snapshot_root_patch = patch(
             "factory.workflow._default_snapshot_root",
             return_value=self.root / "persistent-snapshots",
@@ -445,6 +447,7 @@ class WorkflowTests(unittest.TestCase):
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.email", "factory-tests@example.invalid")
         self.git("config", "user.name", "Factory Tests")
         (self.repo_root / "index.html").write_text("<h1>Checkout</h1>\n", encoding="utf-8")

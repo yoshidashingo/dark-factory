@@ -163,7 +163,10 @@ edit permission or override path, secret, approval, or self-host restrictions.
 
 The ordinary source context remains limited to eight files and 256,000 bytes of
 serialized UTF-8 JSON. All declared files and mandatory business-rule sources
-must fit together. Unmatched declarations, inaccessible or unsafe files, and
+must fit together. An approved self-host grant has its own existing exact-path
+scope of up to 12 paths and its existing byte limits. The ordinary eight-file
+selection limit does not replace the grant's scope or its safety restrictions.
+Unmatched declarations, inaccessible or unsafe files, and
 incomplete selections stop requirements before its model call with
 `issue_scope_incomplete`. The CLI and run status provide a bounded reason,
 counts, and safe path names when available. Sensitive names and contents are
@@ -172,9 +175,15 @@ directly. Split the issue into smaller independently scoped changes, correct
 unmatched paths, or use the approved self-host process where applicable. Bind
 the corrected issue in a fresh run and repeat triage and review.
 
-The scope parser uses the selected issue text. When a declaration falls outside
-the selected body ranges, select the relevant range and repeat the reviewed
-intake before starting requirements. URLs and ordinary prose do not grant scope.
+The scope parser uses the selected issue text. Select all needed body ranges
+before the first triage. For a long body, the default prefix is included and
+additional ranges may be supplied with `--issue-body-range START:END`. Each
+declaration must fit completely within a selected contiguous range. Overlapping
+or adjacent ranges are merged. Once `adopt` is recorded, retrying triage with
+additional ranges reuses the saved decision and does not change its selection.
+If a needed declaration was omitted, start a fresh run, bind the issue, and
+include the corrected ranges in the initial triage and independent review
+before starting requirements. URLs and ordinary prose do not grant scope.
 
 The supported syntax is a repository-relative directory ending in `/`, or a
 glob containing `*` or `?` and a path separator or filename suffix. Standalone

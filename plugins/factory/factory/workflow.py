@@ -2313,82 +2313,126 @@ _SCOPE_JAPANESE_ENDING = re.compile(r"^\s*(?:です|である|とする|とし�
 
 
 def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[str]:
-    """Find explicit path declarations, refusing declarations outside approved text."""
+    """Find declarations using qualifiers only within the same approved span."""
     title, body = issue.get("title", ""), issue.get("body") or ""
-    if not isinstance(title, str) or not isinstance(body, str):
-        raise IssueScopeIncompleteError("invalid_declaration")
+    selected_title = context.get("title", "")
     ranges = context.get("body_included_ranges", [])
-    if not isinstance(ranges, list):
+    if (not isinstance(title, str) or not isinstance(body, str)
+            or not isinstance(selected_title, str) or not title.startswith(selected_title)
+            or not isinstance(ranges, list)):
         raise IssueScopeIncompleteError("invalid_declaration")
-    approved = [
-        (r["start"], r["end"]) for r in ranges
-        if isinstance(r, dict) and type(r.get("start")) is int
-        and type(r.get("end")) is int and 0 <= r["start"] <= r["end"] <= len(body)
-    ]
+    approved: list[tuple[int, int]] = []
+    for item in ranges:
+        if (not isinstance(item, dict) or type(item.get("start")) is not int
+                or type(item.get("end")) is not int
+                or not 0 <= item["start"] <= item["end"] <= len(body)):
+            raise IssueScopeIncompleteError("invalid_declaration")
+        if item["start"] < item["end"]:
+            approved.append((item["start"], item["end"]))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(approved):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+
+    def spans(length: int, selected: list[tuple[int, int]]) -> list[tuple[int, int, bool]]:
+        result = []
+        cursor = 0
+        for start, end in selected:
+            if cursor < start:
+                result.append((cursor, start, False))
+            result.append((start, end, True))
+            cursor = end
+        if cursor < length:
+            result.append((cursor, length, False))
+        return result
+
+    def mask_references(line: str) -> str:
+        line = re.sub(r"\[[^\]\n]*\]\([^)]*\)", lambda m: " " * len(m.group()), line)
+        return _SCOPE_URLS.sub(lambda m: " " * len(m.group()), line)
+
+    def scope_token(match: re.Match[str], line: str) -> str | None:
+        raw = match.group("code") or match.group("plain")
+        if raw is None:
+            return None
+        token = raw.rstrip(".,;:、。")
+        if (match.group("plain") and token.endswith("/")
+                and match.end() < len(line)
+                and "\u3040" <= line[match.end()] <= "\u9fff"
+                and not line[match.end():].startswith(("に", "を", "の", "で", "へ", "は", "が", "内", "から"))):
+            raise IssueScopeIncompleteError("invalid_declaration")
+        is_glob = any(c in token for c in "*?[]") and ("/" in token or "." in token)
+        return token if token and (token.endswith("/") or is_glob) else None
+
     result: list[str] = []
     declaration_count = 0
-    for is_title, original in ((True, title), (False, body)):
+    title_ranges = [(0, len(selected_title))] if selected_title else []
+    boundary = r"[,;、。()（）]|[.!?](?=\s|$)|\bbut\b"
+    for original, selected in ((title, title_ranges), (body, merged)):
+        segments = spans(len(original), selected)
+        # Detect paths split by an approval boundary. Scan the original lines
+        # once, advancing through the ordered spans as token offsets increase.
+        segment_index = 0
         offset = 0
-        excluded_section = False
         for line in original.splitlines(keepends=True):
-            stripped = line.strip()
-            if re.match(r"^#{1,6}\s", stripped):
-                excluded_section = bool(_SCOPE_EXCLUDED_HEADING.fullmatch(stripped))
-            if excluded_section:
-                offset += len(line)
-                continue
-            # URLs and Markdown links are references, never scopes.
-            masked = re.sub(r"\[[^\]\n]*\]\([^)]*\)", lambda m: " " * len(m.group()), line)
-            masked = _SCOPE_URLS.sub(lambda m: " " * len(m.group()), masked)
+            masked = mask_references(line)
             for match in _SCOPE_TOKENS.finditer(masked):
-                raw = match.group("code") or match.group("plain")
-                if raw is None:
-                    continue
-                token = raw.rstrip(".,;:、。")
-                if (match.group("plain") and token.endswith("/")
-                        and match.end() < len(masked)
-                        and "\u3040" <= masked[match.end()] <= "\u9fff"
-                        and not masked[match.end():].startswith(("に", "を", "の", "で", "へ", "は", "が", "内", "から"))):
-                    # A partial Unicode path must never widen to its parent.
-                    raise IssueScopeIncompleteError("invalid_declaration")
-                # Ignore ordinary filenames, version numbers and punctuation.
-                # A wildcard needs a path or filename suffix to be a glob.
-                is_glob = any(c in token for c in "*?[]") and ("/" in token or "." in token)
-                if not token or not (token.endswith("/") or is_glob):
-                    continue
-                declaration_count += 1
-                if declaration_count > 32:
-                    raise IssueScopeIncompleteError("invalid_declaration")
-                # A qualifier applies only to its adjacent path. Parentheses
-                # and sentence boundaries separate unrelated instructions.
-                boundary = r"[,;、。()（）]|[.!?](?=\s|$)|\bbut\b"
-                before = re.split(boundary, masked[:match.start()])[-1]
-                after = re.split(boundary, masked[match.end():])[0]
-                # A qualifier also applies to a list of paths joined by
-                # and/or after a negative prefix. Suffix qualifiers apply
-                # only to the immediately preceding path.
-                before = re.sub(r"\b(?:and|or)\b", " ", _SCOPE_TOKENS.sub(" ", before), flags=re.I)
-                prefix = _SCOPE_EXCLUDED_PREFIX.search(before)
-                suffix = _SCOPE_EXCLUDED_SUFFIX.search(after)
-                # A negated exclusion is not permission to omit a path. Treat
-                # it as in scope, including when the wording is ambiguous.
-                excluded_prefix = prefix and not _SCOPE_NEGATED_PREFIX.search(before[:prefix.start()])
-                excluded_suffix = suffix and (
-                    not re.search(r"[\u3040-\u9fff]", suffix.group())
-                    or _SCOPE_JAPANESE_ENDING.fullmatch(after[suffix.end():])
-                )
-                if (excluded_prefix or excluded_suffix or _SCOPE_REFERENCE_PREFIX.search(before)):
-                    continue
-                if is_title:
-                    selected = match.end() <= len(context.get("title", ""))
-                else:
-                    start, end = offset + match.start(), offset + match.end()
-                    selected = any(a <= start and end <= b for a, b in approved)
-                if not selected:
+                start, end = offset + match.start(), offset + match.end()
+                while segment_index < len(segments) and segments[segment_index][1] <= start:
+                    segment_index += 1
+                if (segment_index < len(segments) and end > segments[segment_index][1]
+                        and scope_token(match, masked) is not None):
                     raise IssueScopeIncompleteError("unselected_declaration")
-                if token not in result:
-                    result.append(token)
             offset += len(line)
+
+        # Parse each contiguous span independently. In particular, Markdown
+        # delimiters, qualifiers and excluded headings cannot cross a gap.
+        for start, end, is_selected in segments:
+            excluded = False
+            offset = start
+            for line in original[start:end].splitlines(keepends=True):
+                line_end = offset + len(line)
+                complete_start = offset == 0 or original[offset - 1] in "\r\n"
+                complete_end = line_end == len(original) or line.endswith(("\r", "\n"))
+                stripped = line.strip()
+                if complete_start and complete_end and re.match(r"^#{1,6}\s", stripped):
+                    excluded = bool(_SCOPE_EXCLUDED_HEADING.fullmatch(stripped))
+                if excluded:
+                    offset = line_end
+                    continue
+                masked = mask_references(line)
+                for match in _SCOPE_TOKENS.finditer(masked):
+                    token = scope_token(match, masked)
+                    if token is None:
+                        continue
+                    declaration_count += 1
+                    if declaration_count > 32:
+                        raise IssueScopeIncompleteError("invalid_declaration")
+                    before = re.split(boundary, masked[:match.start()])[-1]
+                    after_parts = re.split(boundary, masked[match.end():], maxsplit=1)
+                    after = after_parts[0]
+                    before = re.sub(r"\b(?:and|or)\b", " ", _SCOPE_TOKENS.sub(" ", before), flags=re.I)
+                    prefix = _SCOPE_EXCLUDED_PREFIX.search(before)
+                    suffix = _SCOPE_EXCLUDED_SUFFIX.search(after)
+                    # A partial line may have lost a negation or other
+                    # qualifier at either edge. Conservatively retain scope.
+                    prefix_complete = complete_start or len(re.split(boundary, masked[:match.start()])) > 1
+                    suffix_complete = complete_end or len(after_parts) > 1
+                    excluded_prefix = (prefix_complete and prefix
+                        and not _SCOPE_NEGATED_PREFIX.search(before[:prefix.start()]))
+                    excluded_suffix = suffix_complete and suffix and (
+                        not re.search(r"[\u3040-\u9fff]", suffix.group())
+                        or _SCOPE_JAPANESE_ENDING.fullmatch(after[suffix.end():])
+                    )
+                    reference = prefix_complete and _SCOPE_REFERENCE_PREFIX.search(before)
+                    if excluded_prefix or excluded_suffix or reference:
+                        continue
+                    if not is_selected:
+                        raise IssueScopeIncompleteError("unselected_declaration")
+                    if token not in result:
+                        result.append(token)
+                offset = line_end
     return result
 
 
@@ -2502,6 +2546,7 @@ def _source_context(
     issue: dict[str, Any] | None,
     *,
     preferred_paths: list[str] | None = None,
+    required_paths: list[str] | None = None,
     max_bytes: int = MAX_SOURCE_CONTEXT_JSON_BYTES,
 ) -> list[dict[str, Any]]:
     """Read complete selected files from the approved pinned Git revision.
@@ -2676,32 +2721,25 @@ def _source_context(
     if set(tree_records) != set(approved):
         raise WorkflowError("Pinned tree does not contain the exact selected source paths")
 
-    context = [
-        {
-            "path": item["path"],
-            "blob": item["blob"],
-            "size": item["size"],
+    def omitted_record(path: str) -> dict[str, Any]:
+        metadata = tree_records[path]
+        return {
+            **metadata,
             "content": None,
             "omission_reason": "serialized_source_context_byte_limit",
         }
-        for item in (tree_records[path] for path in approved)
-    ]
-    if len(_json_text(context).encode("utf-8", "strict")) > max_bytes:
-        raise WorkflowError("Selected source metadata exceeds the serialized context byte limit")
 
-    for index, item in enumerate(context):
-        metadata = tree_records[item["path"]]
-        # A blob larger than the entire serialized-context budget cannot fit;
-        # skip cat-file and continue so a later smaller document can be sent.
+    def complete_record(path: str) -> dict[str, Any]:
+        metadata = tree_records[path]
         if metadata["size"] > max_bytes:
-            continue
+            return omitted_record(path)
         try:
             raw = sources.git_run(repo.root, "cat-file", "blob", metadata["blob"]).stdout
         except sources.SourceError as exc:
             raise WorkflowError("Selected pinned source blob could not be read") from exc
         if len(raw) != metadata["size"]:
             raise WorkflowError("Selected pinned source blob size does not match its tree entry")
-        if b"\0" in raw or sources._is_sensitive_path(metadata["path"]):
+        if b"\0" in raw or sources._is_sensitive_path(path):
             raise WorkflowError("Selected pinned source is binary or has a sensitive path")
         try:
             content = raw.decode("utf-8", "strict")
@@ -2709,19 +2747,58 @@ def _source_context(
             raise WorkflowError("Selected pinned source is not strict UTF-8 text") from exc
         if sources._contains_obvious_secret(content):
             raise WorkflowError("Selected pinned source contains obvious secret material")
+        return {**metadata, "content": content}
 
-        complete = {
-            "path": metadata["path"],
-            "blob": metadata["blob"],
-            "size": metadata["size"],
-            "content": content,
-        }
+    def serialized_size(items: list[dict[str, Any]]) -> int:
+        return len(_json_text(items).encode("utf-8", "strict"))
+
+    if required_paths is not None:
+        if (not isinstance(required_paths, list)
+                or any(not isinstance(path, str) for path in required_paths)
+                or len(set(required_paths)) != len(required_paths)
+                or not set(required_paths).issubset(approved)):
+            raise WorkflowError("Required source paths are invalid")
+        # Measure the complete mandatory union before allocating any space
+        # to optional files or their omission metadata.
+        complete = {path: complete_record(path) for path in required_paths}
+        context = [complete[path] for path in required_paths]
+        if serialized_size(context) > max_bytes:
+            # Start with each record's smaller representation. This matters
+            # for short files whose omission record is larger than the file.
+            context = [
+                min((complete[path], omitted_record(path)),
+                    key=lambda item: serialized_size([item]))
+                for path in required_paths
+            ]
+            if serialized_size(context) > max_bytes:
+                raise WorkflowError("Required source metadata exceeds the serialized context byte limit")
+            for index, path in enumerate(required_paths):
+                candidate = [*context]
+                candidate[index] = complete[path]
+                if serialized_size(candidate) <= max_bytes:
+                    context = candidate
+            return context
+        for path in approved:
+            if path in complete:
+                continue
+            item = complete_record(path)
+            if serialized_size([*context, item]) <= max_bytes:
+                context.append(item)
+            else:
+                omitted = omitted_record(path)
+                if serialized_size([*context, omitted]) <= max_bytes:
+                    context.append(omitted)
+        return context
+
+    context = [omitted_record(path) for path in approved]
+    if serialized_size(context) > max_bytes:
+        raise WorkflowError("Selected source metadata exceeds the serialized context byte limit")
+    for index, path in enumerate(approved):
         previous = context[index]
-        context[index] = complete
-        if len(_json_text(context).encode("utf-8", "strict")) > max_bytes:
+        context[index] = complete_record(path)
+        if serialized_size(context) > max_bytes:
             context[index] = previous
-
-    if len(_json_text(context).encode("utf-8", "strict")) > max_bytes:
+    if serialized_size(context) > max_bytes:
         raise WorkflowError("Source context exceeds its serialized byte limit")
     return context
 
@@ -6622,7 +6699,7 @@ class Factory:
         )
         business_paths = self._business_rule_source_paths(business_rule_bundle)
         preferred = list(dict.fromkeys([*business_paths, *required]))
-        if required and len(preferred) > MAX_CONTEXT_FILES:
+        if grant is None and required and len(preferred) > MAX_CONTEXT_FILES:
             omitted = [path for path in required if path not in preferred[:MAX_CONTEXT_FILES]]
             raise IssueScopeIncompleteError("context_limit", len(required), len(omitted), omitted)
         if grant is not None:
@@ -6640,6 +6717,7 @@ class Factory:
             context = _source_context(
                 self.repo, state["revision"], analysis, approved_issue,
                 preferred_paths=preferred or None,
+                required_paths=preferred or None,
             )
         if required:
             supplied = {

@@ -333,6 +333,180 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         self.assertEqual(diagnostic["omitted_count"], 2)
         self.assertEqual(len(agents.calls), before)
 
+    def test_self_host_grant_allows_nine_and_twelve_exact_paths(self):
+        from factory import self_host
+
+        paths = [
+            "docs/acceptance.md", "docs/business-rules.md", "docs/codekb.md",
+            "docs/acceptance-evidence.md", "docs/compatibility.md", "docs/entry-points.md",
+            "docs/traceability.md", "docs/delivery.md", "docs/evidence-learning.md",
+            "docs/issue-intake.md", "docs/software-factory-definition.md", "docs/operator-tools.md",
+            "docs/packaging.md",
+        ]
+        for count in (9, 12):
+            with self.subTest(count=count):
+                factory, agents, _ = self.prepare(
+                    {path: f"Fixture {index}\n" for index, path in enumerate(paths[:count])},
+                    "Update all files under `docs/`.",
+                )
+                repo = factory.repo
+                issue = {"number": 7, "title": "Update documentation",
+                         "body": "Update all files under `docs/`.",
+                         "state": "OPEN", "url": "https://github.com/example/project/issues/7",
+                         "repository": "example/project"}
+                scoped_recipe = recipe()
+                scoped_recipe["image"] = "sha256:" + "a" * 64
+                grant_path = self.root / "grant.json"
+                grant_path.write_text(json.dumps({
+                    "schema_version": 1, "repo_root": str(repo.root),
+                    "git_common_dir": str(repo.state_dir.parent), "base_revision": repo.revision,
+                    "issue": "example/project#7", "issue_sha256": self_host.issue_digest(issue, repo.revision),
+                    "paths": paths[:count], "runner_sha256": self_host.runner_sha256(),
+                    "recipe_sha256": self_host.recipe_digest(scoped_recipe),
+                    "image_id": scoped_recipe["image"],
+                }), encoding="utf-8")
+                grant_path.chmod(0o600)
+                grant = self_host.load_grant(grant_path, repo)
+                agents.scoped_source_path = paths[0]
+                scoped = Factory(repo, agents, scoped_recipe, self_host=grant)
+                run_id = scoped.new_run()
+                scoped.run_stage(run_id, "analyze")
+                scoped.run_stage(run_id, "graph")
+                scoped.bind_issue(run_id, "example/project#7", self.root / "issue.json")
+                scoped.triage_issue_intake(run_id)
+                for stage in ("requirements", "spec", "implement"):
+                    code, stdout, stderr = self.stage(scoped, run_id, stage)
+                    self.assertEqual(code, 0, (stdout, stderr))
+                for stage, role, key in (
+                    ("requirements", "worker", "source_files"),
+                    ("requirements", "reviewer", "pinned_source_files"),
+                    ("implement", "worker", "source_files"),
+                    ("implement", "reviewer", "pinned_source_files"),
+                ):
+                    call = next(c for c in agents.calls if c["stage"] == stage and c["role"] == role)
+                    data = call["data"] if role == "worker" else call["data"]["prerequisites"]
+                    self.assertEqual([item["path"] for item in data[key]], sorted(paths[:count]))
+                    self.assertTrue(all(isinstance(item["content"], str) for item in data[key]))
+                grant_path.write_text(json.dumps({**json.loads(grant_path.read_text()),
+                                                  "paths": paths}), encoding="utf-8")
+                with self.assertRaises(self_host.SelfHostError):
+                    self_host.load_grant(grant_path, repo)
+
+    def test_qualifiers_cannot_cross_approval_gaps_or_hide_selected_paths(self):
+        cases = (
+            ("## Out of scope\n", "gap\n", "Update `docs/knowledge/`."),
+            ("Do not modify ", "", "`docs/knowledge/`."),
+            ("See ", "", "`docs/knowledge/`."),
+            ("", "", "`docs/knowledge/` is out of scope."),
+            ("## Out of scope", " ignored", "\nUpdate `docs/knowledge/`."),
+            ("`unclosed ", "", "docs/knowledge/"),
+            ("[unclosed ", "", "`docs/knowledge/`"),
+        )
+        for prefix, gap, tail in cases:
+            with self.subTest(prefix=prefix, gap=gap, tail=tail):
+                body = prefix + gap + tail
+                start = len(prefix + gap)
+                ranges = [{"start": start, "end": len(body)}]
+                if gap:
+                    ranges.insert(0, {"start": 0, "end": len(prefix)})
+                # Any qualifier outside the selected span cannot suppress it.
+                if tail.endswith(" is out of scope."):
+                    ranges[0]["end"] = start + len("`docs/knowledge/`")
+                self.assertEqual(workflow._scope_declarations(
+                    {"title": "Fixture", "body": body},
+                    {"title": "Fixture", "body_included_ranges": ranges},
+                ), ["docs/knowledge/"])
+
+    def test_partial_negation_and_reference_cannot_hide_selected_declaration(self):
+        for prefix, selected in (("Do not ", "exclude `docs/knowledge/`."),
+                                 ("Do not ", "see `docs/knowledge/`."),
+                                 ("", "`docs/knowledge/` is excluded")):
+            with self.subTest(prefix=prefix, selected=selected):
+                body = prefix + selected + (" not really." if not prefix else "")
+                end = len(prefix + selected)
+                self.assertEqual(workflow._scope_declarations(
+                    {"title": "Fixture", "body": body},
+                    {"title": "Fixture", "body_included_ranges": [{"start": len(prefix), "end": end}]},
+                ), ["docs/knowledge/"])
+
+    def test_scoped_selection_is_enforced_against_saved_intake(self):
+        body = "## Out of scope\n" + "x" * 5000 + "\nUpdate all files under `docs/knowledge/`."
+        start = body.index("Update")
+        factory, agents, run_id = self.prepare(
+            self.files(9), body, body_ranges=[(0, len("## Out of scope\n")), (start, len(body))]
+        )
+        before = len(agents.calls)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements", "--issue-body-range", f"{start}:{len(body)}")
+        self.assertEqual(code, 1, (stdout, stderr))
+        self.assertEqual(json.loads(stderr)["scope_diagnostic"]["reason_code"], "context_limit")
+        self.assertEqual(len(agents.calls), before)
+
+    def test_unselected_middle_heading_cannot_hide_selected_tail(self):
+        heading = "## Out of scope\n"
+        body = "x" * 4500 + "\n" + heading + "x" * 5000 + "\nUpdate all files under `docs/knowledge/`."
+        start = body.index("Update")
+        factory, agents, run_id = self.prepare(
+            self.files(9), body, body_ranges=[(start, len(body))]
+        )
+        selected = workflow._issue_context(factory.store.load(run_id)["issue"],
+                                           factory._issue_intake_context(run_id, factory.store.load(run_id)["issue"]))
+        self.assertEqual(selected["body_included_ranges"],
+                         [{"start": 0, "end": 4000}, {"start": start, "end": len(body)}])
+        before = len(agents.calls)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        self.assertEqual(code, 1, (stdout, stderr))
+        self.assertEqual(json.loads(stderr)["scope_diagnostic"]["reason_code"], "context_limit")
+        self.assertEqual(json.loads(stderr)["scope_diagnostic"]["matched_count"], 9)
+        self.assertEqual(len(agents.calls), before)
+
+    def test_large_single_required_file_reaches_worker_and_reviewer_before_optional_metadata(self):
+        path = "docs/knowledge/file_00.md"
+        content = "x" * 255_000
+        files = {path: content}
+        files.update({f"noise/{'n' * 160}_{i}.txt": "optional" for i in range(7)})
+        factory, agents, run_id = self.prepare(files, "Update all files under `docs/knowledge/`.")
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        self.assertEqual(code, 0, (stdout, stderr))
+        worker = next(c for c in agents.calls if c["stage"] == "requirements" and c["role"] == "worker")
+        reviewer = next(c for c in agents.calls if c["stage"] == "requirements" and c["role"] == "reviewer")
+        sources = worker["data"]["source_files"]
+        self.assertEqual(sources, reviewer["data"]["prerequisites"]["pinned_source_files"])
+        self.assertEqual(next(item["content"] for item in sources if item["path"] == path), content)
+        self.assertLessEqual(len(workflow._json_text(sources).encode("utf-8")), 256_000)
+
+    def test_required_union_measured_before_optional_metadata_at_exact_json_limit(self):
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                paths = ["docs/knowledge/file_00.md", "policy.md"]
+                records = [
+                    {"path": paths[0], "blob": "a" * 40, "size": 1, "content": "x"},
+                    {"path": paths[1], "blob": "b" * 40, "size": 255_000, "content": "y" * 255_000},
+                ]
+                size = 255_000
+                for _ in range(5):
+                    records[1].update(size=size, content="y" * size)
+                    measured = len(workflow._json_text(records).encode("utf-8"))
+                    size += 256_000 + extra - measured
+                files = {paths[0]: "x", paths[1]: "y" * size}
+                files.update({f"noise/file_{i}.txt": "optional" for i in range(8)})
+                factory, agents, run_id = self.prepare(files, "Update `docs/knowledge/`.")
+                state = factory.store.load(run_id)
+                bundle = {"plans": [{"binding": {"origin": {"path": "policy.md"}, "dependency_paths": []}}]}
+                context = workflow._source_context(
+                    factory.repo, state["revision"], state["stages"]["analyze"]["artifact"],
+                    {"title": "Fixture", "body": ""}, preferred_paths=paths, required_paths=paths,
+                )
+                supplied = {item["path"]: item for item in context if isinstance(item.get("content"), str)}
+                if extra == 0:
+                    self.assertEqual(set(supplied), set(paths))
+                    self.assertEqual(len(workflow._json_text(context).encode("utf-8")), 256_000)
+                    actual = factory._issue_source_context(run_id, state, workflow._issue_context(state["issue"]), bundle)
+                    self.assertEqual({item["path"] for item in actual if isinstance(item.get("content"), str)}, set(paths))
+                else:
+                    self.assertLess(len(supplied), 2)
+                    with self.assertRaises(workflow.WorkflowError):
+                        factory._issue_source_context(run_id, state, workflow._issue_context(state["issue"]), bundle)
+
     def test_legacy_run_cannot_start_implementation_with_incomplete_scope(self):
         factory, agents, run_id = self.prepare(
             self.files(9), "Update all files under `docs/knowledge/`."
@@ -353,6 +527,14 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         factory, agents, run_id = self.prepare(self.files(2), body, body_ranges=[(4000, 6000)])
         before = len(agents.calls)
         code, stdout, stderr = self.stage(factory, run_id, "requirements", "--issue-body-range", "4000:6000")
+        self.assertEqual(code, 1, (stdout, stderr))
+        self.assertEqual(json.loads(stderr)["scope_diagnostic"]["reason_code"], "unselected_declaration")
+        self.assertEqual(len(agents.calls), before)
+        # A later stage invocation cannot replace the ranges bound by ADOPT.
+        start = body.index("Update")
+        code, stdout, stderr = self.stage(
+            factory, run_id, "requirements", "--issue-body-range", f"{start}:{len(body)}"
+        )
         self.assertEqual(code, 1, (stdout, stderr))
         self.assertEqual(json.loads(stderr)["scope_diagnostic"]["reason_code"], "unselected_declaration")
         self.assertEqual(len(agents.calls), before)

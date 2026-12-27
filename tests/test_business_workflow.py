@@ -16,6 +16,7 @@ from factory import branch, business_rules, delivery, knowledge, preview, source
 from factory.sources import Repository
 from factory.state import STAGES
 from factory.workflow import Factory, WorkflowError
+from test_branch import isolate_git_environment
 
 
 _ISSUE = {
@@ -236,9 +237,12 @@ class BusinessWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name) / "repo"
+        temporary_root = Path(self.temporary.name)
+        template = isolate_git_environment(self, temporary_root)
+        self.root = temporary_root / "repo"
         self.root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.email", "business-workflow@example.invalid")
         self.git("config", "user.name", "Business Workflow Fixture")
         self.git("remote", "add", "origin", "https://github.com/example/rules.git")
