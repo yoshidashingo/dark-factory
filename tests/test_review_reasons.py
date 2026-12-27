@@ -2115,6 +2115,31 @@ class ReviewReasonContractTests(unittest.TestCase):
                 missing_state["reviews"]["requirements"]["feedback_ids"], []
             )
 
+    def test_requirements_block_without_a_known_reason_keeps_the_earlier_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            factory, agent = self._factory(_repository(Path(td)), "BLOCK", "requirement_mismatch")
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "requirements")
+            self._run_blocked(factory, agent, run_id, "requirements", _requirements(("REQ-001",)))
+            agent.reason_code = "UNTRUSTED_REASON"
+            agent.feedback_ids = ["REQ-002"]
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                factory.store.run_stage(
+                    run_id,
+                    "requirements",
+                    lambda _state: _requirements(("REQ-002",)),
+                    lambda candidate, state: factory._review("requirements", candidate, state, run_id),
+                    retry_reason="independent_evidence_added",
+                )
+            state = factory.store.load(run_id)
+            entry = state["stages"]["requirements"]["history"][-1]
+            self.assertEqual(entry["reason_code"], "requirement_mismatch")
+            self.assertEqual(entry["feedback_ids"], ["REQ-002"])
+            self.assertEqual(entry["requirement_repair"]["findings"], [])
+            self.assertNotIn("UNTRUSTED_REASON", json.dumps(state))
+            code, _stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+
     def test_requirements_mismatch_rejects_approved_ids_collisions_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _repository(Path(td))
