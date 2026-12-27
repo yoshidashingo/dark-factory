@@ -270,7 +270,6 @@ class _Answers:
         self._reading = self._writing = True
         self._run = uuid.uuid4().hex
         self.earlier_runs: set[str] = set()
-        self._timeouts = 0
         self.unusable = self.stuck = False
         self.draft: str | None = None  # the finished draft that these answers led to
         directory = self._claim(self._kind, create=True)
@@ -303,9 +302,15 @@ class _Answers:
 
     @property
     def saved(self) -> int:
-        """Return how many finished answers the next run can use."""
+        """Return how many finished answers the next run can use. A saved timeout is not one."""
         names = os.listdir(self._directory)
-        return sum(name[0].isdigit() for name in names) - self._timeouts if "start.json" in names else 0
+        count = 0
+        for name in names if "start.json" in names else ():
+            # Read, because this run may stop before it reaches a record of an earlier one.
+            with contextlib.suppress(CodeKBError, OSError):
+                value = self._read(name.removesuffix(".json"), self._ANSWER) if name[0].isdigit() else None
+                count += value is not None and value["response"] is not None
+        return count
 
     def _claim(self, kind: str, *, create: bool = False) -> int | None:
         """Open and lock the folder of one draft, or return None when another process uses it."""
@@ -405,7 +410,6 @@ class _Answers:
             self.earlier_runs.add(value["run"])
             self._step[number] = _digest(value)
             self._bytes += len(_json(value))
-            self._timeouts += value["response"] is None
             found[number - first] = value
         if not self._reading:
             kept = {"start.json", *(f"{number:02d}.json" for number in range(1, last + 1))}
@@ -437,7 +441,6 @@ class _Answers:
         if fits:
             try:
                 self._step[number] = self._write(f"{number:02d}", value)
-                self._timeouts += response is None
                 return True
             except OSError:
                 pass  # such as a full disk; the draft itself can go on
@@ -478,11 +481,17 @@ def _job(before: dict[str, Any], language: str, agents: Any, continues: str | No
 # --- reading the source ----------------------------------------------------
 
 
+def _check_time(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CodeKBError("time_limit_reached")
+
+
 class _Source:
     """The pinned files, split into the batches that the models read."""
 
-    def __init__(self, repo: sources.Repository, revision: str):
+    def __init__(self, repo: sources.Repository, revision: str, deadline: float | None = None):
         self.files, omitted, submodule = codekb._source_files(repo, revision)
+        _check_time(deadline)
         analysis = sources.analyze(repo, revision)
         self.blobs = codekb._Blobs(repo)
         self.batches: list[list[dict[str, Any]]] = [[]]
@@ -494,6 +503,7 @@ class _Source:
         if sum(item["size"] for item in analysis["files"]) > MAX_BATCHES * MAX_BATCH_BYTES // 2:
             order.sort(key=lambda path: (path.count("/"), path))
         for path in order:
+            _check_time(deadline)
             try:
                 # The excerpts of sources.analyze stop at 4,000 characters. This is the whole file.
                 text = sources.read_pinned_blob(repo, revision, path, expected_blob=self.files[path])["content"]
@@ -843,8 +853,7 @@ class _Calls:
                           *filter(None, (document, section))])
 
     def check_time(self) -> None:
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            raise CodeKBError("time_limit_reached")
+        _check_time(self._deadline)
 
     def ask(self, requests: list[_Request]) -> list[dict[str, Any] | None]:
         """Return the answers of one step in the order of its requests, which do not depend on each other.
@@ -1575,7 +1584,7 @@ def draft(
             if base is not None:
                 language = base["candidate"]["language"]
             progress("reading the source")
-            source = _Source(repo, before["revision"])
+            source = _Source(repo, before["revision"], deadline)
             review = None if base is None else _continued(source, base)
             answers = _Answers(repo, _job(before, language, agents, base and base["digest"]), restart)
             earlier = base and {role: base["review"][f"{role}_sessions"] for role in ("worker", "reviewer")}
@@ -1619,7 +1628,11 @@ def _continued(source: _Source, base: dict[str, Any]) -> _Review:
 def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | None) -> str:
     """Say what helps after a draft stopped."""
     if answers is not None and answers.draft is not None:
-        return f"draft {answers.draft} is finished. Read it with: {_show_command(repo, answers.draft)}"
+        finished = f"draft {answers.draft} is finished. Read it with: "
+        if any(_hidden(character) or character == "\n" for character in str(repo.root)):
+            return (f"{finished}factory codekb show --draft {answers.draft} --repo, followed by the folder of the "
+                    "repository. Its path is left out here, because it holds characters that cannot be shown")
+        return finished + _show_command(repo, answers.draft)
     reason = getattr(exc, "reason_code", "")
     if reason == "review_state_invalid":
         return ("this is an error in Factory, so the same command stops here again. Report it, "
@@ -1634,12 +1647,16 @@ def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | No
                 "then add --restart to begin again")
     if answers is not None and answers.unusable:
         return "an answer could not be kept, so the same command begins a new draft"
-    if answers is not None and answers.saved:
-        return (f"{answers.saved} finished answers are kept. Run the same command again to continue, "
+    saved = answers.saved if answers is not None else 0
+    if saved:
+        return (f"{saved} finished answers are kept. Run the same command again to continue, "
                 "or add --restart to begin again")
+    if answers is None and reason == "time_limit_reached":
+        return ("no model was called, because reading the source took all the time. Answers of an earlier run, if any, "
+                "are kept. Run the command again with a higher --max-minutes")
     if reason == "time_limit_reached" or not isinstance(exc, Exception):
-        kept = "0 finished answers" if answers is not None else "finished answers of an earlier run"
-        return f"{kept} are kept. Run the same command again to continue"
+        kept = "0 finished answers are" if answers is not None else "finished answers of an earlier run, if any, are"
+        return f"{kept} kept. Run the same command again to continue"
     return ""
 
 

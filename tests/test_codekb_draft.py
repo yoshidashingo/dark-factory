@@ -1380,6 +1380,33 @@ class ResumeTests(DraftCase):
             self.assertEqual(self.run_draft(fake)["status"], "ready_for_approval")
         self.assertEqual(asked, [None, *["modules", "files", "patterns"] * 2])
 
+    def test_a_saved_timeout_is_not_counted_before_it_is_used_again(self):
+        fake = FakeAgents(self.candidate())
+        original = fake.respond
+
+        def respond(stage, role, instructions, data, schema):
+            if data.get("document") == "code-structure.md":
+                if data.get("section") == "files":
+                    raise KeyboardInterrupt
+                if "section" not in data:
+                    raise agents.AgentTimeoutError("private")
+            return original(stage, role, instructions, data, schema)
+
+        with patch.object(fake, "respond", respond), self.assertRaises(KeyboardInterrupt):
+            self.run_draft(fake)
+        kept = len(self.saved()) - 2  # without start.json and the timeout
+        self.assertIn(f"stopped; {kept} finished answers are kept", self.lines[-1])
+
+        def stop(line):
+            self.lines.append(line)
+            if "model calls" in line:  # before the first saved answer is read
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_draft(fake, progress=stop)
+        self.assertIn(f"stopped; {kept} finished answers are kept", self.lines[-1])
+        self.assertEqual(self.run_draft(fake)["reading"]["reused_answers"], kept)
+
     def test_an_incomplete_review_is_asked_again(self):
         batches = len(codekb_draft._Source(self.repo, self.repo.revision).batches)
 
@@ -2930,6 +2957,18 @@ class ParallelTests(DraftCase):
         self.assertEqual(self.saved(), [])
         self.assertEqual(codekb_draft.show(self.repo, draft)["status"], "ready_for_approval")
 
+        # A folder name must not reach the terminal as control characters, or as a command that names another folder.
+        for name in ("a \ttab", "red \x1b[31m", "turned \u202e"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as parent:
+                self.repo = Repository(shutil.copytree(self.root, Path(parent) / name))
+                with patch.object(codekb_draft, "_write_record", interrupted), self.assertRaises(KeyboardInterrupt):
+                    self.run_draft(FakeAgents(self.candidate()))
+                draft = self.lines[-2].split()[1]
+                self.assertEqual(self.lines[-1], (
+                    f"stopped; draft {draft} is finished. Read it with: factory codekb show --draft {draft} --repo, "
+                    "followed by the folder of the repository. Its path is left out here, because it holds characters "
+                    "that cannot be shown"))
+
     def test_only_one_answer_is_recorded_at_a_time(self):
         keep, running, most = codekb_draft._Answers.keep, [], []
 
@@ -3058,6 +3097,32 @@ class ParallelTests(DraftCase):
         # The limit is not part of the draft, so another one continues it.
         result = self.run_draft(FakeAgents(self.candidate()), max_minutes=1)
         self.assertEqual(result["status"], "ready_for_approval")
+
+    def test_the_time_limit_holds_while_the_source_is_read(self):
+        late, read, original = [0], [], sources.read_pinned_blob
+        clock = type("Clock", (), {"monotonic": staticmethod(lambda: time.monotonic() + late[0])})
+
+        def slow(repo, revision, path, **changes):
+            read.append(path)
+            late[0] += 60 * 3
+            return original(repo, revision, path, **changes)
+
+        def stopped():
+            read.clear()
+            late[0] = 0
+            with patch.object(codekb_draft, "time", clock), patch.object(sources, "read_pinned_blob", slow):
+                self.refused("time_limit_reached", lambda: self.run_draft(fake, max_minutes=5))
+            self.assertEqual(len(read), 2)
+            self.assertEqual(self.lines, ["reading the source", (
+                "stopped; no model was called, because reading the source took all the time. Answers of an earlier "
+                "run, if any, are kept. Run the command again with a higher --max-minutes")])
+
+        fake = FakeAgents(self.candidate())
+        stopped()
+        self.assertEqual((fake.calls, self.saved()), ([], []))
+        ResumeTests.stop_at(self, fake, 3)
+        stopped()
+        self.assertEqual(self.run_draft(fake)["reading"]["reused_answers"], 2)
 
     def time_out(self, fake):
         """Run the command until its time limit, and return the last progress line and the error."""
