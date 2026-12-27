@@ -816,6 +816,7 @@ def _run_bounded_process(
     if stop is not None and stop.is_set():
         raise AgentStoppedError(f"{label} request was not started because the stage lost its ownership")
     process: Any = None
+    owned_pipes: set[int] = set()
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     limits = {"stdout": MAX_EVENT_BYTES if stdout_limit is None else stdout_limit, "stderr": MAX_STDERR_BYTES}
     overflow = threading.Event()
@@ -916,8 +917,17 @@ def _run_bounded_process(
             threading.Thread(target=drain, args=("stderr", process.stderr), daemon=True),
         ]
         writer = threading.Thread(target=send, daemon=True)
-        for thread in (*readers, writer):
-            thread.start()
+        for thread, stream in zip(
+            (*readers, writer), (process.stdout, process.stderr, process.stdin), strict=True
+        ):
+            # A signal may arrive after start but before ownership is recorded.
+            with _defer_interrupts():
+                try:
+                    thread.start()
+                finally:
+                    # start can also raise after the native thread has started.
+                    if thread.ident is not None:
+                        owned_pipes.add(id(stream))
         try:
             returncode = wait()
         except subprocess.TimeoutExpired:
@@ -934,12 +944,24 @@ def _run_bounded_process(
     except BaseException:
         # The CLI runs in its own session, so a terminal interrupt does not
         # reach it. Stop it before the interrupted attempt is recorded.
-        kill()
-        if process is not None:
+        with _defer_interrupts():
             try:
-                process.wait(timeout=5)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+                kill()
+                if process is not None:
+                    try:
+                        process.wait(timeout=5)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+            finally:
+                if process is not None:
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        # A started worker closes its own pipe. Closing it here
+                        # could block on that worker's buffered I/O lock.
+                        if stream is not None and id(stream) not in owned_pipes:
+                            try:
+                                stream.close()
+                            except (OSError, ValueError):
+                                pass
         raise
     threads_stuck = any(thread.is_alive() for thread in (*readers, writer))
     if threads_stuck:

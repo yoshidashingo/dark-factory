@@ -241,10 +241,87 @@ class ModelProcessStopTests(unittest.TestCase):
 
                 with patch.object(subprocess, "Popen", popen), self.assertRaises(expected):
                     self.run_worker(30)
-                for stream in (started[0].stdin, started[0].stdout, started[0].stderr):
-                    stream.close()
+                streams = (started[0].stdin, started[0].stdout, started[0].stderr)
+                try:
+                    self.assertTrue(all(stream.closed for stream in streams))
+                finally:
+                    for stream in streams:
+                        if not stream.closed:
+                            stream.close()
                 self.assertIs(signal.getsignal(number), handler)
                 self.assert_stopped(self.pids())
+
+    def test_thread_start_failure_closes_only_unclaimed_pipes(self):
+        real_popen = subprocess.Popen
+        real_start = threading.Thread.start
+
+        class ObservedPipe:
+            def __init__(self, pipe):
+                self.pipe = pipe
+                self.closed_by = []
+
+            def __getattr__(self, name):
+                return getattr(self.pipe, name)
+
+            def close(self):
+                self.closed_by.append(threading.current_thread())
+                self.pipe.close()
+
+        for index in range(3):
+            for after_start in (False, True):
+                with self.subTest(index=index, after_start=after_start):
+                    processes = []
+                    started_threads = []
+                    calls = 0
+
+                    def popen(*args, **kwargs):
+                        process = real_popen(*args, **kwargs)
+                        for name in ("stdin", "stdout", "stderr"):
+                            setattr(process, name, ObservedPipe(getattr(process, name)))
+                        processes.append(process)
+                        return process
+
+                    def start(thread):
+                        nonlocal calls
+                        current = calls
+                        calls += 1
+                        if current == index and not after_start:
+                            raise RuntimeError("synthetic start failure")
+                        real_start(thread)
+                        started_threads.append(thread)
+                        if current == index:
+                            raise RuntimeError("synthetic start failure")
+
+                    try:
+                        with (
+                            patch.object(subprocess, "Popen", popen),
+                            patch.object(threading.Thread, "start", start),
+                            self.assertRaisesRegex(RuntimeError, "synthetic start failure"),
+                        ):
+                            agents._run_bounded(
+                                [sys.executable, "-c", "import time; time.sleep(60)"],
+                                cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                                request=b"", timeout_seconds=10,
+                            )
+                        self.assertIsNotNone(processes[0].poll())
+                        for thread in started_threads:
+                            thread.join(timeout=5)
+                            self.assertFalse(thread.is_alive())
+                        streams = (processes[0].stdin, processes[0].stdout, processes[0].stderr)
+                        self.assertTrue(all(stream.closed for stream in streams))
+                        for stream in streams:
+                            owner = threading.current_thread()
+                            for thread, candidate in zip(
+                                started_threads, (streams[1], streams[2], streams[0])
+                            ):
+                                if stream is candidate:
+                                    owner = thread
+                            self.assertEqual(stream.closed_by, [owner])
+                    finally:
+                        for process in processes:
+                            for stream in (process.stdin, process.stdout, process.stderr):
+                                if not stream.closed:
+                                    stream.close()
 
     def test_child_that_keeps_the_pipes_open_is_stopped(self):
         script = (
