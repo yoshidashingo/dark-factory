@@ -604,7 +604,9 @@ class WorkflowTests(unittest.TestCase):
         entry = status["stages"]["analyze"]["history"][-1]
         self.assertEqual((entry.get("review_unread"), entry.get("review_blocked")), (True, None))
         gate = json.dumps(status)
-        self.assertIn("start a new run", gate)
+        self.assertIn("This run stays stopped", gate)
+        self.assertIn("takes over neither", gate)
+        self.assertNotIn("start a new run", gate)
         self.assertNotIn("attempts remain in this run", gate)
 
     def test_a_second_signal_cannot_end_the_process_before_an_attempt_is_saved(self):

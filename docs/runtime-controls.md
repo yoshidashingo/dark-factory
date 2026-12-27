@@ -167,11 +167,13 @@ If the BLOCK had arrived when Ctrl-C, `SIGTERM` or `SIGHUP` stopped the review, 
 
 After a model call is stopped or fails, Factory waits up to one second for the output that is still in the pipe. If the pipe is not at its end by then, for example because a process outside the group of the CLI holds it, the verdict is unknown unless a BLOCK was already read. Factory does not guess it:
 
-- The attempt of a stage is saved as `failed` or `interrupted`, and `status` shows `review_unread: true` with the reason. This run cannot run the stage again: nothing can show what the review said, and a later PASS would hide it. Start a new run.
-- Issue triage saves the decision as `provisional` without a verdict, and `status` shows `review_unread: true` in `issue_intake`. The same run does not ask again. Start a new run.
+- The attempt of a stage is saved as `failed` or `interrupted`, and `status` shows `review_unread: true` with the reason. This run cannot run the stage again: nothing can show what the review said, and a later PASS would hide it.
+- Issue triage saves the decision as `provisional` without a verdict, and `status` shows `review_unread: true` in `issue_intake`. The same run does not ask again, with one exception: if the author of the decision chose `hold`, an operator can still release it with `factory issue-release`, and the run then asks for a new decision that is not told about the unknown verdict. That release does not settle the unread review either.
 - A CodeKB draft stops with `review_unread` when the same command runs again. `--restart` discards the saved answers and begins a new draft.
 
-The first Ctrl-C, `SIGTERM` or `SIGHUP` during a stage or Issue triage ends it. Factory ignores the ones after it until the result is saved. If the result cannot be saved, the exit code stays that of the signal, and a message on stderr asks you to start a new run.
+The run or the draft stays stopped. A new run, or a new draft with `--restart`, is separate work: it takes over neither the unknown verdict nor any obligation. It does not settle that review, and it can bypass this stop, so do not treat it as a safe recovery. This version has no way to lift the stop with evidence.
+
+The first Ctrl-C, `SIGTERM` or `SIGHUP` during a stage or Issue triage ends it. Factory ignores the ones after it until the result is saved. If the result cannot be saved, the exit code stays that of the signal, and a message on stderr says so. A review may then have said BLOCK without any record of it. Neither the next review in this run nor a new run is told, so do not take a later PASS as an answer to it.
 
 A review whose text contains a lone surrogate (half of a UTF-16 pair, such as `\ud800`) cannot be saved as UTF-8. If it says BLOCK, Factory records the BLOCK without that text, as for any other BLOCK that breaks its contract.
 

@@ -117,6 +117,13 @@ _REQUIRED_EXEC_HELP_OPTIONS = (
 )
 
 
+# Every message about an unread review says this, so that a fresh start does not look like a way to settle it.
+UNREAD_NOT_SETTLED = (
+    "is separate work: it takes over neither the unknown verdict nor any obligation, so it does not settle "
+    "that review and can bypass this stop. This version has no way to lift the stop with evidence."
+)
+
+
 class AgentError(ValueError):
     """Raised when a Codex request or its response cannot be trusted."""
 

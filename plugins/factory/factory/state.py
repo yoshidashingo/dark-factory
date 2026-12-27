@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources
-from .agents import STOP_REQUESTED
+from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
 
 
 STAGES = (
@@ -224,7 +224,7 @@ class ReviewUnreadError(StateError):
     def __init__(self, stage: str):
         super().__init__(
             f"The answer of an earlier {stage} review could not be read in full. Its verdict is unknown and may "
-            "have been BLOCK, so this run cannot continue; start a new run")
+            f"have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}")
 
 
 class RetryReasonRequiredError(StateError):

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -404,6 +405,22 @@ class IssueIntakeTests(unittest.TestCase):
                 self.assertIs(cli._safe_issue_triage(
                     store.read_only_status(run_id, canonical_sha256(issue))).get("review_unread"), True)
 
+    def test_the_next_step_after_an_unread_review_offers_no_way_past_the_stop(self):
+        for number, outcome in enumerate(("adopt", "hold", "reject")):
+            with self.subTest(outcome):
+                store, issue, run_id = IssueIntakeStore(self.base / f"next-{number}"), self.issue(), "4" * 32
+                error = agents.AgentTimeoutError("fixed")
+                error.unread_output = True
+                triage_and_record(store, run_id, issue, FixtureAgents([decision(outcome)], [error]))
+                saved = triage_and_record(store, run_id, issue, NoCallAgents())
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    cli._pause_for_issue_triage(
+                        saved, SimpleNamespace(root=self.base), run_id, SimpleNamespace(status=lambda _run: {}), None)
+                step = json.loads(stdout.getvalue())["next_step"]
+                self.assertEqual(list(step), ["action"])
+                self.assertIn("This run stays stopped", step["action"])
+
     def _stop_after_a_block(self, store, save):
         interrupt = SystemExit(143)
         interrupt.refused_block = {"session_id": "review-session"}
@@ -428,6 +445,7 @@ class IssueIntakeTests(unittest.TestCase):
             cli.main(["status", "--repo", str(self.base), "--run", "4" * 32])
         self.assertEqual(caught.exception.code, 143)
         self.assertIn("could not be saved", stderr.getvalue())
+        self.assertIn("A new run is not told either", stderr.getvalue())
 
     def test_an_interrupt_without_a_block_saves_nothing(self):
         store, issue = IssueIntakeStore(self.base / "state"), self.issue()

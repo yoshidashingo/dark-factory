@@ -29,6 +29,7 @@ from . import clarification, codekb, sources
 from .agents import (
     DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema,
     mentions_block,
+    UNREAD_NOT_SETTLED,
 )
 from .codekb import CodeKBError
 from .domain_knowledge import _BLANK
@@ -1683,7 +1684,7 @@ def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | No
         return "a saved answer was changed. Add --restart to discard the saved answers and begin again"
     if reason == "review_unread":
         return ("an earlier review could not be read in full, so its verdict is unknown and may have been BLOCK. "
-                "Add --restart to begin again")
+                f"This draft stays stopped. A new draft with --restart {UNREAD_NOT_SETTLED}")
     if reason == "private_storage_unsafe" or answers is not None and answers.stuck:
         return ("check the permissions and links of the private CodeKB folder that the guide names, "
                 "then add --restart to begin again")

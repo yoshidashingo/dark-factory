@@ -21,6 +21,7 @@ from .agents import (
     CodexAgents,
     create_agents,
     require_same_agent_runtime,
+    UNREAD_NOT_SETTLED,
 )
 from . import (
     clarification,
@@ -3264,7 +3265,7 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     safe_gate["attempts_remaining"] = 0
                     safe_gate["next_action"] = (
                         "The answer of a review could not be read in full, so its verdict is unknown and may have "
-                        "been BLOCK. This run cannot continue; start a new run."
+                        f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
                     )
                 elif cause_action is not None:
                     if attempt_disposition == "limit":
@@ -3722,7 +3723,10 @@ def _pause_for_issue_triage(
         if isinstance(getattr(factory, "agents", None), ClaudeAgents)
         else []
     )
-    if result.get("decision") == "hold" and result.get("decision_id"):
+    if safe_result.get("review_unread") is True:
+        next_step = {"action": "The answer of the reviewer could not be read in full, so its verdict is unknown and "
+                               f"may have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"}
+    elif result.get("decision") == "hold" and result.get("decision_id"):
         release_command = " ".join(
             shlex.quote(item)
             for item in (
@@ -3807,9 +3811,6 @@ def _pause_for_issue_triage(
         }
     elif result.get("decision") == "reject":
         next_step = {"action": "review the recorded reasons, then use a fresh run if the scope changes"}
-    elif result.get("review_unread") is True:
-        next_step = {"action": "the answer of the reviewer could not be read in full, so its verdict is unknown; "
-                               "start a new run"}
     else:
         next_step = {"action": "review the provisional evidence; a new run is required for a new decision"}
     progress = factory.status(run_id)
@@ -4765,7 +4766,8 @@ def main(
         if getattr(exc, "unsaved_result", False) is True:
             details["message"] = (
                 "The result of the interrupted work could not be saved. A review may have said BLOCK, and the "
-                "next one will not be told. Start a new run."
+                "next one in this run will not be told, so do not take its PASS as an answer to that. "
+                "A new run is not told either."
             )
         if details:
             try:

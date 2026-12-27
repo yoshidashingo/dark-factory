@@ -1164,7 +1164,9 @@ class ResumeTests(DraftCase):
         again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
         self.refused("review_unread", self.run_draft, again)
         self.assertFalse([call for call in again.calls if call[0] == "reviewer"])
-        self.assertIn("--restart", self.lines[-1])
+        self.assertIn("This draft stays stopped", self.lines[-1])
+        self.assertIn("takes over neither", self.lines[-1])
+        self.assertNotIn("begin again", self.lines[-1])
         self.assertEqual(self.run_draft(again, restart=True)["status"], "ready_for_approval")
 
     @staticmethod
