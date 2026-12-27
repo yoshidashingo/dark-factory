@@ -2491,6 +2491,17 @@ class RejectedBlockTests(unittest.TestCase):
                     self.assertEqual(final["stages"]["analyze"]["status"], "passed")
                     self.assert_no_untrusted_text([first, final, data, message])
 
+    def test_a_block_received_before_a_timeout_is_recorded(self):
+        def timed_out(payload):
+            error = agents.AgentTimeoutError("fixed")
+            error.refused_block = {"session_id": "timed-out-session"}
+            raise error
+
+        message, first, _final, _data = self.run_attempt(timed_out)
+        self.assertIn("blocked by review", message)
+        entry = first["stages"]["analyze"]["history"][-1]
+        self.assertEqual((entry["status"], entry["reviewer_verdict"]), ("blocked", "BLOCK"))
+
     def test_a_block_with_a_lone_surrogate_is_recorded(self):
         for adapter in (False, True):
             with self.subTest(adapter=adapter):

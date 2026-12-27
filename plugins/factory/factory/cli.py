@@ -2722,6 +2722,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             and failure_class in FAILURE_CLASS_CODES
                             else "unknown"
                         )
+                        if entry.get("clarification_review_blocked") is True:
+                            safe_attempt["clarification_review_blocked"] = True
                     raw_reviewer = entry.get("reviewer_verdict")
                     raw_checks = entry.get("checks_verdict")
                     raw_source = entry.get("stop_source")
@@ -3224,12 +3226,12 @@ def _safe_status(value: Any) -> dict[str, Any]:
                                 "reference using saved bounded diagnostics before an explicit retry; do not resend "
                                 "the unchanged requirements request."
                             )
-                        elif failure_class == "clarification_review_blocked":
-                            safe_gate["guidance_code"] = failure_class
+                        elif latest_attempt.get("clarification_review_blocked"):
+                            safe_gate["guidance_code"] = "clarification_review_blocked"
                             cause_action = (
                                 "The independent review of the requirements candidate or its question said BLOCK. "
                                 "Its reason is not kept. Check the issue and its evidence before an explicit retry; "
-                                "the next review is told about the BLOCK."
+                                "the next review of this stage is told that this happened."
                             )
                         elif failure_class == "model_timeout":
                             safe_gate["guidance_code"] = failure_class

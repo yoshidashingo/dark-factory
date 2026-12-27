@@ -242,6 +242,8 @@ def _status_attempt(
             if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
             else "unknown"
         )
+        if _clarification_review_blocked(entry):
+            result["clarification_review_blocked"] = True
     if entry["status"] == "interrupted":
         cause_code = entry.get("cause_code")
         result["interruption_reason"] = (
@@ -405,9 +407,31 @@ _CLARIFICATION_BLOCKED = "Independent requirements clarification review blocked 
 
 
 class ClarificationReviewBlockedError(AgentError):
-    """Raised when the review of a requirements candidate or question said BLOCK."""
+    """Raised when the review of a requirements candidate or question said BLOCK.
 
-    factory_failure_class = "clarification_review_blocked"
+    A run keeps it as the type of the cause, because 0.15.0 refuses a run with an unknown failure class.
+    """
+
+
+def _clarification_review_blocked(entry: dict[str, Any]) -> bool:
+    cause = entry.get("cause")
+    return isinstance(cause, dict) and cause.get("type") == ClarificationReviewBlockedError.__name__
+
+
+def _add_earlier_blocks(state: dict[str, Any], data: dict[str, Any]) -> str:
+    """Tell a requirements review about earlier BLOCKs that no reason code can carry to it."""
+    count = sum(
+        _clarification_review_blocked(entry)
+        for entry in state.get("stages", {}).get("requirements", {}).get("history", [])
+    )
+    if not count:
+        return ""
+    data["earlier_blocked_reviews"] = count
+    return (
+        " earlier_blocked_reviews counts earlier reviews of a requirements candidate or its question that said "
+        "BLOCK in this run. Their reasons were not kept, and the candidate may be unchanged. Judge the whole "
+        "candidate anew against every condition, and return PASS only when you find each of them met."
+    )
 
 
 class EditRejectedError(WorkflowError):
@@ -5706,7 +5730,7 @@ class Factory:
         question: dict[str, Any] | None,
         business_rule_bundle: dict[str, Any] | None,
         worker: dict[str, Any],
-        earlier_blocks: int,
+        state: dict[str, Any],
     ) -> None:
         """Require an independent, bounded review before a question can be shown."""
         evidence_context: list[dict[str, Any]] = []
@@ -5789,13 +5813,7 @@ class Factory:
             "or broadens a typed rule. Return uncertain or conflict if any comparison is unresolved. When no "
             "typed rules are present, return not_applicable for typed_rule_consistency. Do not quote source text."
         )
-        if earlier_blocks:
-            data["earlier_blocked_reviews"] = earlier_blocks
-            instructions += (
-                " earlier_blocked_reviews counts earlier reviews of this stage that said BLOCK in this run. Their "
-                "reasons were not kept, and the candidate may be unchanged. Check every condition anew, and return "
-                "PASS only when you find each of them met."
-            )
+        instructions += _add_earlier_blocks(state, data)
         instructions += self._add_codekb_reference(binding["run_id"], data)
         try:
             response, reviewer = self._respond(
@@ -5928,10 +5946,6 @@ class Factory:
                 ),
             ),
         }
-        earlier_blocks = sum(
-            entry.get("failure_class") == ClarificationReviewBlockedError.factory_failure_class
-            for entry in state.get("stages", {}).get("requirements", {}).get("history", [])
-        )
         if _cited_unapproved_path_last_time(state):
             # Without this, every retry sends the request that just failed.
             worker_data["prior_attempt_feedback"] = {
@@ -6100,7 +6114,7 @@ class Factory:
                 question=open_questions[0],
                 business_rule_bundle=business_rule_bundle,
                 worker=worker,
-                earlier_blocks=earlier_blocks,
+                state=state,
             )
             raise clarification.ClarificationRequest(
                 binding=binding,
@@ -6126,7 +6140,7 @@ class Factory:
                 question=None,
                 business_rule_bundle=business_rule_bundle,
                 worker=worker,
-                earlier_blocks=earlier_blocks,
+                state=state,
             )
         requirement_ids = {item["id"] for item in requirements}
         try:
@@ -9394,6 +9408,8 @@ class Factory:
                         "means the host could not compare them. Do not clear a finding because its old "
                         "ID now names different text."
                     )
+        if stage == "requirements":
+            base_instructions += _add_earlier_blocks(state, data)
         base_instructions += self._add_codekb_reference(run_id, data)
         prior_block_audit: dict[str, Any] | None = None
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data

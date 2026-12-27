@@ -2439,6 +2439,19 @@ class ContinueTests(DraftCase):
 
         return {**result, "digest": self.rewrite(result, change, digest=True)}
 
+    def test_an_open_block_without_a_reason_of_version_1_stays_open(self):
+        old = self.as_version_1(self.blocked(review=lambda answer, data, turn: {**answer, "verdict": "BLOCK"}))
+
+        def unresolved(answer, data, turn):
+            answer["prior"] = [{**item, "disposition": "unresolved"} for item in answer["prior"]]
+            return answer
+
+        result = self.go_on(old, FakeAgents(
+            self.candidate(), review=unresolved, sessions=lambda number, role: f"second-{number}"))
+        self.assertEqual((result["status"], [item["kind"] for item in result["review"]["problems"]]),
+                         ("blocked", ["unexplained_block"]))
+        self.assertEqual(codekb_draft.show(self.repo, result["draft"])["review"], result["review"])
+
     def test_a_blocked_draft_can_be_continued_to_a_pass(self):
         for version in (2, 1):
             with self.subTest(version=version):

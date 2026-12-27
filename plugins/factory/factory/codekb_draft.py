@@ -1914,7 +1914,8 @@ def _consistent(record: dict[str, Any]) -> bool:
         and (last["round"], last["open"]) == (review["round"], len(problems))
         # Such an answer leaves a problem open, and nothing else makes this kind of problem.
         and all(item["unexplained"] <= min(item["open"], record["reading"]["batches"]) for item in rounds)
-        and (any(item["unexplained"] for item in rounds)
+        # Version 1 did not count them, so such a problem may come from the draft that this one continues.
+        and (rounds[0]["round"] > 1 or any(item["unexplained"] for item in rounds)
              or all(problem["kind"] != "unexplained_block" for problem in problems))
     )
 

@@ -1084,6 +1084,27 @@ class CodexAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentError, "did not match"):
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, schema)
 
+    def test_a_block_of_a_session_that_then_failed_is_named(self):
+        answer = {"verdict": "BLOCK", "claims": [], "omissions": [], "prior": []}
+        started = b'{"type":"thread.started","thread_id":"thread-1"}\n'
+        message = json.dumps({"type": "item.completed", "item": {
+            "id": "item_0", "type": "agent_message", "text": json.dumps(answer)}}).encode() + b"\n"
+        tool = b'{"type":"item.completed","item":{"id":"item_1","type":"command_execution"}}\n'
+        written = json.dumps(answer).encode()
+        for name, options, named in (
+            ("timeout after the file", {"timeout": True, "stdout": started, "response": written}, True),
+            ("timeout after the message", {"timeout": True, "stdout": started + message, "write_response": False}, True),
+            ("failed CLI", {"returncode": 1, "stdout": started, "response": written}, True),
+            ("PASS", {"timeout": True, "stdout": started,
+                      "response": written.replace(b"BLOCK", b"PASS")}, False),
+            ("forbidden tool", {"timeout": True, "stdout": started + tool, "response": written}, False),
+        ):
+            factory, _instances = self.fake_process(**options)
+            with self.subTest(name), patch.object(agents.subprocess, "Popen", side_effect=factory), \
+                    self.assertRaises(AgentError) as caught:
+                CodexAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+
     def test_a_block_over_the_response_limit_is_named(self):
         for verdict, named in (("BLOCK", True), ("PASS", False)):
             answer = {"verdict": verdict, "claims": [], "omissions": [], "prior": []}
@@ -1136,6 +1157,9 @@ else:
     if (here / "hang").exists():
         time.sleep(60)
     sys.stdout.write((here / "events").read_text())
+    sys.stdout.flush()
+    if (here / "hang-after").exists():
+        time.sleep(60)
     sys.exit(int((here / "exit").read_text()))
 """
 
@@ -1541,6 +1565,40 @@ class ClaudeAgentsTests(unittest.TestCase):
         self.assertEqual(
             caught.exception.runtime_record["observed"]["executor"]["kind"], "claude-code"
         )
+
+    def test_a_block_received_before_a_timeout_or_a_stop_is_named(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        original = agents._run_bounded
+        self.put("hang-after", "")
+
+        def shorten(argv, **kwargs):
+            if "--print" in argv:
+                kwargs["timeout_seconds"] = 3
+            return original(argv, **kwargs)
+
+        def session(verdict, tail=""):
+            events = self.events(answer={**passed, "verdict": verdict})[:-1]
+            return "".join(json.dumps(event) + "\n" for event in events) + tail
+
+        for name, text, error, named in (
+            ("BLOCK", session("BLOCK"), agents.AgentTimeoutError, True),
+            ("a cut line after it", session("BLOCK", '{"type":"assis'), agents.AgentTimeoutError, True),
+            ("PASS", session("PASS"), agents.AgentTimeoutError, False),
+            ("stopped", session("BLOCK"), agents.AgentStoppedError, True),
+        ):
+            stop = threading.Event()
+            token = agents.STOP_REQUESTED.set(stop) if name == "stopped" else None
+            if token is not None:
+                threading.Timer(2, stop.set).start()
+            self.put("events", text)
+            try:
+                with self.subTest(name), patch.object(agents, "_run_bounded", side_effect=shorten), \
+                        self.assertRaises(error) as caught:
+                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                self.assertEqual(caught.exception.refused_block is not None, named)
+            finally:
+                if token is not None:
+                    agents.STOP_REQUESTED.reset(token)
 
     def test_missing_cli_does_not_switch_to_codex(self):
         (self.bin / "claude").unlink()

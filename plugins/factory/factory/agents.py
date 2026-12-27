@@ -123,6 +123,8 @@ class AgentError(ValueError):
     runtime_record: dict[str, Any] | None = None
     # Set by an adapter for every review: session metadata of an unusable answer that says BLOCK.
     refused_block: dict[str, Any] | None = None
+    # Set by _run_bounded: the complete lines that a CLI wrote before its call failed.
+    received: bytes = b""
 
 
 class AgentRuntimeError(AgentError):
@@ -705,7 +707,26 @@ def _forbidden_event(event: dict[str, Any]) -> bool:
     return False
 
 
-def _read_events(raw: bytes) -> dict[str, Any]:
+def _note_refused_codex_block(exc: AgentError, output_path: Path, schema: dict[str, Any]) -> None:
+    """Attach a BLOCK that Codex gave before its call failed. A session with a forbidden event has none."""
+    try:
+        metadata = _read_events(exc.received, failed=True)
+        answers = []
+        for line in exc.received.splitlines():
+            item = _decode_json(line).get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                answers.append(item.get("text"))  # mentions_block reads JSON text
+        if output_path.is_file() and not output_path.is_symlink():
+            with output_path.open("rb") as handle:
+                answers.append(_decode_json(handle.read(MAX_CLAUDE_EVENT_BYTES + 1)))
+    except (AgentError, OSError):
+        return
+    if any(_refuses(answer, schema) for answer in answers):
+        exc.refused_block = metadata
+
+
+def _read_events(raw: bytes, *, failed: bool = False) -> dict[str, Any]:
+    """Return session metadata. ``failed`` reads a session that may not have completed a turn."""
     if not raw or len(raw) > MAX_EVENT_BYTES:
         raise AgentError("Codex returned invalid session events")
     lines = raw.splitlines()
@@ -754,12 +775,12 @@ def _read_events(raw: bytes) -> dict[str, Any]:
             completed_turns += 1
             if completed_turns > 1:
                 raise AgentError("Codex returned multiple completed turns")
-        elif event_type == "turn.failed":
+        elif event_type == "turn.failed" and not failed:
             raise AgentError("Codex turn failed")
 
     if session_id is None:
         raise AgentError("Codex did not return one valid session identity")
-    if completed_turns != 1:
+    if completed_turns != 1 and not failed:
         raise AgentError("Codex did not complete a valid session")
     result = {
         "session_id": session_id,
@@ -1038,19 +1059,24 @@ def _run_bounded_process(
     if threads_stuck:
         # A leftover child still holds the CLI's pipes.
         kill()
+    failure: AgentError | None = None
     if stopped:
-        raise AgentStoppedError(f"{label} request was stopped because the stage lost its ownership")
-    if timed_out:
-        raise AgentTimeoutError(f"{label} request timed out")
-    if overflow.is_set():
-        raise AgentError(f"{label} output exceeded the configured limit")
-    if stream_failure.is_set() or threads_stuck:
-        raise AgentError(f"{label} output could not be read safely")
-    if input_failure.is_set():
-        raise AgentError(f"{label} request input could not be delivered")
-    if check and returncode != 0:
-        raise AgentError(f"{label} CLI returned an unsuccessful status")
-    return returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"])
+        failure = AgentStoppedError(f"{label} request was stopped because the stage lost its ownership")
+    elif timed_out:
+        failure = AgentTimeoutError(f"{label} request timed out")
+    elif overflow.is_set():
+        failure = AgentError(f"{label} output exceeded the configured limit")
+    elif stream_failure.is_set() or threads_stuck:
+        failure = AgentError(f"{label} output could not be read safely")
+    elif input_failure.is_set():
+        failure = AgentError(f"{label} request input could not be delivered")
+    elif check and returncode != 0:
+        failure = AgentError(f"{label} CLI returned an unsuccessful status")
+    output = bytes(buffers["stdout"])
+    if failure is not None:
+        failure.received = output[: output.rfind(b"\n") + 1]
+        raise failure
+    return returncode, output, bytes(buffers["stderr"])
 
 
 class CodexAgents:
@@ -1189,14 +1215,20 @@ class CodexAgents:
                     "-",
                 ]
                 call_started = time.monotonic()
-                _returncode, event_bytes, _stderr = _run_bounded(
-                    argv,
-                    cwd=directory,
-                    environment=environment,
-                    request=request,
-                    timeout_seconds=float(timeout_seconds),
-                )
-                metadata = _read_events(event_bytes)
+                event_bytes = b""
+                try:
+                    _returncode, event_bytes, _stderr = _run_bounded(
+                        argv,
+                        cwd=directory,
+                        environment=environment,
+                        request=request,
+                        timeout_seconds=float(timeout_seconds),
+                    )
+                    metadata = _read_events(event_bytes)
+                except AgentError as exc:
+                    exc.received = exc.received or event_bytes
+                    _note_refused_codex_block(exc, output_path, schema)
+                    raise
                 session_sha256: str | None = None
                 try:
                     session_sha256 = hashlib.sha256(
@@ -1701,8 +1733,8 @@ class ClaudeAgents(CodexAgents):
             )
             return response, metadata
         except AgentError as exc:
-            if event_bytes is not None:
-                _note_refused_block(exc, event_bytes, schema)
+            if call_started is not None:
+                _note_refused_block(exc, exc.received if event_bytes is None else event_bytes, schema)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )
