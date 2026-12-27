@@ -3126,6 +3126,162 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("rechecked_feedback", analyze_review["schema"]["properties"])
         self.assertNotIn("recheck_feedback_ids", analyze_review["instructions"])
 
+    @staticmethod
+    def _registry_graph(edge_count, node_count=30):
+        nodes = [
+            {"id": f"file:m{index}.py", "kind": "file", "path": f"m{index}.py",
+             "blob": "a" * 40, "size": 1}
+            for index in range(node_count)
+        ]
+        edges = [
+            {"id": f"edge:{index:024x}", "kind": "imports",
+             "source": nodes[index % node_count]["id"],
+             "target": nodes[(index + 1) % node_count]["id"]}
+            for index in range(edge_count)
+        ]
+        return {"revision": "b" * 40, "nodes": nodes, "edges": edges, "summary": {}}
+
+    @staticmethod
+    def _graph_registry(graph, *, older=False, state=None, checks=None):
+        # Older versions cut the sorted list, which is still the result without a summary.
+        summary = {} if older else {"graph_summary": workflow._review_summary("graph", graph)}
+        return workflow._review_feedback_registry(
+            "graph",
+            state or {"stages": {}},
+            graph,
+            checks or [{"id": "graph_revision"}],
+            [],
+            **summary,
+        )
+
+    def _commit_over_cap_graph(self):
+        for index in range(16):
+            (self.repo_root / f"lib{index}.py").write_text(f"VALUE = {index}\n", encoding="utf-8")
+        imports = "".join(f"import lib{index}\n" for index in range(16))
+        for index in range(20):
+            (self.repo_root / f"app{index}.py").write_text(imports, encoding="utf-8")
+        self.git("add", "--", "*.py")
+        self.git("commit", "-m", "add a graph with more than 256 edges")
+        self.repo = Repository(self.repo_root)
+        graph = workflow.sources.build_graph(
+            workflow.sources.analyze(self.repo, self.repo.revision)
+        )
+        self.assertGreater(len(graph["edges"]), workflow.MAX_REVIEW_CHECK_IDS)
+        return graph
+
+    def test_feedback_registry_under_the_cap_matches_the_older_bytes(self):
+        graph = self._registry_graph(2, node_count=3)
+        registry = workflow._review_feedback_registry(
+            "graph", {"stages": {}}, graph,
+            [{"id": "graph_revision"}, {"id": "test:unit"}], [{"id": "ev-1"}],
+            graph_summary=workflow._review_summary("graph", graph),
+        )
+        # Digest recorded from the code before graph IDs were ranked.
+        self.assertEqual(
+            workflow._canonical_digest(registry),
+            "56b94af2fdea56166c91812da07fb6fee174cc9739b11cec22fdea2006344116",
+        )
+        full = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 31)
+        self.assertEqual(len(self._graph_registry(full)), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertEqual(self._graph_registry(full), self._graph_registry(full, older=True))
+        over = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 30)
+        self.assertEqual(len(self._graph_registry(over)), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertNotEqual(self._graph_registry(over), self._graph_registry(over, older=True))
+
+    def test_feedback_registry_over_the_cap_keeps_checks_requirements_and_shown_graph_ids(self):
+        graph = self._registry_graph(400)
+        # The last edge in ID order is the first one shown to the reviewer.
+        graph["edges"].reverse()
+        state = {"stages": {
+            "requirements": {"artifact": {"requirements": [{"id": "REQ-001"}]}},
+            "spec": {"artifact": {"criteria": [
+                {"id": "AC-001", "requirement_id": "REQ-001", "check_ids": ["unit"]}
+            ]}},
+        }}
+        checks = [{"id": "graph_revision"}, {"id": "test:unit"}]
+        registry = self._graph_registry(graph, state=state, checks=checks)
+        self.assertEqual(state_module._feedback_registry_record(registry, "graph"), registry)
+        self.assertEqual(len(registry), workflow.MAX_REVIEW_CHECK_IDS)
+        ids = {item["id"] for item in registry}
+        summary = workflow._review_summary("graph", graph)
+        self.assertTrue(summary["edges"]["items"])
+        shown = {
+            item["id"]
+            for name in ("nodes", "edges", "node_inventory") for item in summary[name]["items"]
+        }
+        self.assertLessEqual(
+            shown | {"graph_revision", "test:unit", "unit", "REQ-001", "AC-001"}, ids
+        )
+        other_edges = sorted({item["id"] for item in graph["edges"]} - shown)
+        kept = sorted(ids.intersection(other_edges))
+        self.assertTrue(kept)
+        self.assertEqual(kept, other_edges[:len(kept)])
+
+    def test_graph_over_the_cap_can_recheck_a_deterministic_check_id(self):
+        self._commit_over_cap_graph()
+        finding = {
+            "verdict": "PASS", "evidence": ["A check needs another look."],
+            "reason_code": "none", "feedback_ids": ["graph_revision"],
+        }
+        cleared = {
+            "verdict": "PASS", "evidence": ["The revisions match."],
+            "reason_code": "none", "feedback_ids": [],
+            "rechecked_feedback": [{
+                "id": "graph_revision", "disposition": "cleared",
+                "evidence": "The graph revision matches the approved analysis.",
+            }],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([finding, cleared])
+        factory.run_stage(run_id, "graph")
+        state = factory.store.load(run_id)
+        self.assertEqual(state["stages"]["graph"]["status"], "passed")
+        data = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ][0]["data"]
+        registered = {item["id"] for item in data["feedback_registry"]}
+        for name in ("nodes", "edges"):
+            self.assertLessEqual({item["id"] for item in data["artifact"][name]["items"]}, registered)
+
+    def test_pending_graph_recheck_saved_with_the_older_cut_can_finish(self):
+        graph = self._commit_over_cap_graph()
+        older = {item["id"] for item in self._graph_registry(graph, older=True)}
+        current = {item["id"] for item in self._graph_registry(graph)}
+        dropped = min(older - current)
+        finding = {
+            "verdict": "PASS", "evidence": ["An edge needs another look."],
+            "reason_code": "none", "feedback_ids": [dropped],
+        }
+        cleared = {
+            "verdict": "PASS", "evidence": ["The edge matches the pinned import."],
+            "reason_code": "none", "feedback_ids": [],
+            "rechecked_feedback": [{
+                "id": dropped, "disposition": "cleared",
+                "evidence": "The edge matches the pinned import.",
+            }],
+        }
+        contradictory = {**cleared, "feedback_ids": [dropped]}
+        factory, agents, run_id = self._synthetic_graph_run([finding, contradictory, cleared])
+        build = workflow._review_feedback_registry
+        with patch.object(
+            workflow, "_review_feedback_registry",
+            side_effect=lambda *args, **_kwargs: build(*args),
+        ):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "graph")
+        pending = factory.store.pending_graph_recheck(factory.store.load(run_id))
+        self.assertEqual(pending["ids"], [dropped])
+
+        factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        self.assertEqual(state["stages"]["graph"]["status"], "passed")
+        self.assertIsNone(factory.store.pending_graph_recheck(state))
+        self.assertEqual(
+            workflow._canonical_digest(review["feedback_registry"]), pending["registry_sha256"]
+        )
+        self.assertEqual(agents.calls[-1]["data"]["feedback_registry"], review["feedback_registry"])
+
     def test_graph_block_with_none_reason_and_known_id_stays_blocked_without_recheck(self):
         blocked = {
             "verdict": "BLOCK",

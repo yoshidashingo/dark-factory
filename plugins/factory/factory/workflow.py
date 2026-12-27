@@ -590,8 +590,14 @@ def _review_feedback_registry(
     artifact: dict[str, Any],
     checks: list[dict[str, Any]],
     source_catalog: list[dict[str, Any]],
+    *,
+    graph_summary: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Build the finite per-attempt set of IDs that may be returned as feedback."""
+    """Build the finite per-attempt set of IDs that may be returned as feedback.
+
+    Over the cap, ``graph_summary`` (the graph data sent to the reviewer) decides
+    which graph IDs stay. Without it the sorted list is cut, as older versions did.
+    """
     entries: set[tuple[str, str]] = set()
 
     def add(value: Any, provenance: str, *, check_id: bool = False) -> None:
@@ -655,6 +661,24 @@ def _review_feedback_registry(
                 add(item.get("id"), "pinned_graph", check_id=True)
 
     ordered = sorted(entries)
+    if graph_summary is not None and len(ordered) > MAX_REVIEW_CHECK_IDS:
+        shown = {
+            item.get("id")
+            for name in ("nodes", "edges", "node_inventory")
+            for item in graph_summary[name]["items"]
+        }
+        node_ids = {item.get("id") for item in artifact.get("nodes", []) if isinstance(item, dict)}
+
+        def rank(entry: tuple[str, str]) -> int:
+            identifier, provenance = entry
+            if provenance != "pinned_graph":
+                return 0
+            if identifier in shown:
+                return 1
+            return 2 if identifier in node_ids else 3
+
+        # The state store accepts only a sorted registry, so sort the kept IDs again.
+        ordered = sorted(sorted(ordered, key=rank)[:MAX_REVIEW_CHECK_IDS])
     return [{"id": identifier, "provenance": provenance} for identifier, provenance in ordered[:MAX_REVIEW_CHECK_IDS]]
 
 
@@ -8985,9 +9009,27 @@ class Factory:
             prerequisites.get("recipe_digest"),
             deterministic_checks,
         )
-        feedback_registry = _review_feedback_registry(
-            stage, state, artifact, deterministic_checks, source_catalog
+        graph_recheck_pending = (
+            self.store.pending_graph_recheck(state) if stage == "graph" else None
         )
+        feedback_registry = _review_feedback_registry(
+            stage,
+            state,
+            artifact,
+            deterministic_checks,
+            source_catalog,
+            graph_summary=artifact_summary if stage == "graph" else None,
+        )
+        if (
+            graph_recheck_pending is not None
+            and graph_recheck_pending["registry_sha256"] != _canonical_digest(feedback_registry)
+        ):
+            # An older version may have pinned this recheck to the plain sorted cut.
+            older_registry = _review_feedback_registry(
+                stage, state, artifact, deterministic_checks, source_catalog
+            )
+            if graph_recheck_pending["registry_sha256"] == _canonical_digest(older_registry):
+                feedback_registry = older_registry
         prior_attempt_feedback = self._retry_feedback(state, stage)
         prior_block_obligation = _prior_block_obligation(state, stage)
         data = {
@@ -9013,9 +9055,6 @@ class Factory:
                 ),
                 "requirements": copy.deepcopy(spec_repair_projection["requirements"]),
             }
-        graph_recheck_pending = (
-            self.store.pending_graph_recheck(state) if stage == "graph" else None
-        )
         if stage == "graph" and session_digest_sink is None:
             session_digest_sink = []
         review_scope = {
