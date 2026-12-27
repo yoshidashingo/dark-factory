@@ -48,7 +48,7 @@ flowchart TB
 
 対象のアプリは、コミットが1つ以上あるGitリポジトリに置いてください。認証情報らしいファイルがコミットされていると、分析は止まります（[対処方法](docs/runtime-controls.md#files-that-stop-source-analysis)）。
 
-macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0のテスト結果は、今のところmacOS arm64とPython 3.14の組み合わせだけで、Docker、Lean、Linux、WSLは未確認です（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
+macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
 
 ## クイックスタート
 

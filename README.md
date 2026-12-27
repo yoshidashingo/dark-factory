@@ -48,7 +48,7 @@ Three terms appear throughout. A **run** is one pass through these stages, pinne
 
 The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. For 0.16.0, the only test results so far are from macOS arm64 with Python 3.14; Docker, Lean, Linux and WSL are unverified ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
