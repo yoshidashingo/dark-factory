@@ -161,14 +161,20 @@ A stage review that breaks its response contract is never a PASS. If the respons
 - A graph recheck that returns BLOCK without usable answers clears nothing: every ID under recheck is recorded as `unresolved`.
 - A broken `analyze` request for more evidence retrieves nothing and keeps no IDs. If the follow-up review after such a request breaks its contract, the BLOCK that made the request stays.
 
-No BLOCK is recorded when the verdict cannot be read or trusted: invalid JSON, a missing verdict, a Codex response or a Claude Code answer that was not complete within the first 8 MiB, a timeout or a failure before the answer arrived, a session that was not isolated or was used before, or an approved Issue input that changed during the review. That attempt is `failed`, not `blocked`. No BLOCK is recorded either when `SIGKILL` ends the attempt before the review is saved (it becomes `interrupted` once the stage runs again), and an attempt that lost its ownership saves nothing ([details](#when-factory-stops-a-child-process)). In all these cases a later review can PASS without an obligation from that attempt. A BLOCK over the 2 MiB response limit is recorded, as long as it can be read within 8 MiB.
+No BLOCK is recorded when the verdict cannot be read or trusted: invalid JSON, a missing verdict, a timeout or a failure before the answer arrived, a session that was not isolated or was used before, or an approved Issue input that changed during the review. That attempt is `failed`, not `blocked`. No BLOCK is recorded either when `SIGKILL` ends the attempt before the review is saved (it becomes `interrupted` once the stage runs again), and an attempt that lost its ownership saves nothing ([details](#when-factory-stops-a-child-process)). In all these cases a later review can PASS without an obligation from that attempt. A BLOCK over the 2 MiB response limit is recorded, as long as it can be read within 8 MiB.
 
 If the BLOCK had arrived when Ctrl-C, `SIGTERM` or `SIGHUP` stopped the review, the attempt is `interrupted` and `status` shows `review_blocked: true` for it. The reason and the feedback IDs are not kept. Every later reviewer of that stage must resolve this BLOCK in `prior_block_resolution`: under the reason code of the latest recorded BLOCK of that stage, if there is one, and otherwise under `other`.
 
-After a model call is stopped or fails, Factory waits up to one second for the output that is still in the pipe. If the pipe is not at its end by then, for example because a process outside the group of the CLI holds it, the verdict is unknown unless a BLOCK was already read. Factory does not guess it:
+Factory may not get the whole answer of a review. Unless it read a BLOCK, the verdict is then unknown, and Factory does not guess it. This happens when:
+
+- the pipe is not at its end one second after the model call was stopped or failed, for example because a process outside the group of the CLI holds it, even if a complete PASS had arrived;
+- the CLI wrote more to standard output than Factory keeps (2 MiB for Codex, 8 MiB for Claude Code), or the response file of Codex is larger than 8 MiB;
+- the pipe or the response file could not be read.
+
+In these cases:
 
 - The attempt of a stage is saved as `failed` or `interrupted`, and `status` shows `review_unread: true` with the reason. This run cannot run the stage again: nothing can show what the review said, and a later PASS would hide it.
-- Issue triage saves the decision as `provisional` without a verdict, and `status` shows `review_unread: true` in `issue_intake`. The same run does not ask again, with one exception: if the author of the decision chose `hold`, an operator can still release it with `factory issue-release`, and the run then asks for a new decision that is not told about the unknown verdict. That release does not settle the unread review either.
+- Issue triage saves the decision as `provisional` without a verdict, and `status` shows `review_unread: true` in `issue_intake`. The same run does not ask again, and `factory issue-release` refuses to release the decision, also when its author chose `hold`. Version 0.15.0 does not refuse this.
 - A CodeKB draft stops with `review_unread` when the same command runs again. `--restart` discards the saved answers and begins a new draft.
 
 The run or the draft stays stopped. A new run, or a new draft with `--restart`, is separate work: it takes over neither the unknown verdict nor any obligation. It does not settle that review, and it can bypass this stop, so do not treat it as a safe recovery. This version has no way to lift the stop with evidence.
@@ -177,7 +183,7 @@ The first Ctrl-C, `SIGTERM` or `SIGHUP` during a stage or Issue triage ends it. 
 
 A review whose text contains a lone surrogate (half of a UTF-16 pair, such as `\ud800`) cannot be saved as UTF-8. If it says BLOCK, Factory records the BLOCK without that text, as for any other BLOCK that breaks its contract.
 
-Versions up to 0.15.0 saved every BLOCK that broke its contract as `failed` with `response_contract`. Treat such an attempt, and any other `failed` attempt with that class, as an unresolved BLOCK, and check the artifact yourself or start a new run. The reviews of Issue triage, of requirements clarification questions, and of the CodeKB draft have no reason codes or feedback IDs. A BLOCK that cannot be used is kept as follows:
+Versions up to 0.15.0 saved every BLOCK that broke its contract as `failed` with `response_contract`. Treat such an attempt, and any other `failed` attempt with that class, as an unresolved BLOCK, and check the artifact yourself. A new run is separate work: it takes over neither that attempt nor any obligation, so it does not settle a possible BLOCK. The reviews of Issue triage, of requirements clarification questions, and of the CodeKB draft have no reason codes or feedback IDs. A BLOCK that cannot be used is kept as follows:
 
 - A CodeKB draft [keeps it](codekb.md#作成とレビュー) as a BLOCK without a reason.
 - Issue triage saves the decision as `provisional` with `review_verdict: BLOCK` and a fixed text as its rationale. The same run does not ask again. This includes a BLOCK that arrived before Ctrl-C, `SIGTERM` or `SIGHUP` stopped the review. After `SIGKILL` nothing is saved.

@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from . import codekb_draft, sources
-from .agents import AgentError, mentions_block
+from .agents import UNREAD_NOT_SETTLED, AgentError, mentions_block
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -878,6 +878,14 @@ def review_unread(record: dict[str, Any]) -> bool:
     return record.get("review_verdict") is None and record.get("reviewer_session_id") == _UNREAD_SESSION
 
 
+def _refuse_unread(decision: dict[str, Any] | None) -> None:
+    """Keep a run stopped when no one knows whether the review of its decision said BLOCK."""
+    if decision is not None and review_unread(decision):
+        raise IssueIntakeError(
+            "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
+            f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
+
+
 def operator_truncation_hold(issue: dict[str, Any]) -> dict[str, Any]:
     """Create a blocking operator HOLD when the selected input is truncated."""
 
@@ -1509,7 +1517,9 @@ class IssueIntakeStore:
             "estimate_minutes": decision.get("estimate_minutes"),
             "reconsideration": decision.get("reconsideration"),
             "gate": {"allowed": allowed, "reason": gate_reason},
-            "release_available": decision.get("decision") == "hold" and not current_released,
+            "release_available": (
+                decision.get("decision") == "hold" and not current_released and not review_unread(decision)
+            ),
             "release_count": len(release_rows),
         }
 
@@ -1633,6 +1643,7 @@ class IssueIntakeStore:
         basis = _text(basis, "release basis", maximum=500)
         if sources._contains_obvious_secret(actor) or sources._contains_obvious_secret(basis):
             raise IssueIntakeError("operator release contains protected data")
+        _refuse_unread(self.latest_decision(run_id, issue_sha256))
         now = int(time.time() * 1_000)
         release = {
             "release_id": uuid.uuid4().hex,
@@ -2122,6 +2133,7 @@ def triage_and_record(
             reused = dict(latest)
             reused["reused"] = True
             return reused
+        _refuse_unread(latest)
         release = store.latest_release(run_id, issue_sha)
         if release is None or release.get("release_id") != redecision_after_release_id:
             raise IssueIntakeError("fresh redecision requires the current operator HOLD release")

@@ -568,13 +568,57 @@ elif kind == 'ps' and name:
             ("check", "created", signal.SIGHUP, True),
             ("stop", "created", signal.SIGTERM, True),  # during the regular cleanup
         ]
+        self._terminate(code, recipe, cases)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_signal_removes_the_container_of_a_stage(self):
+        # The stage has its own signal handlers, so that its attempt is saved.
+        code = (
+            "import json, os, sys\n"
+            "from unittest.mock import patch\n"
+            "from factory import preview\n"
+            "import test_workflow\n"
+            "environment = dict(os.environ, PATH=sys.argv[1] + os.pathsep + os.environ['PATH'])\n"
+            "case = test_workflow.WorkflowTests('test_an_interrupt_without_a_block_leaves_the_next_review_free')\n"
+            "case.setUp()\n"
+            "factory = case.factory\n"
+            "run = factory.new_run()\n"
+            "def work(*_args, **_options):\n"
+            "    with preview.PreviewDeployment(sys.argv[2], json.loads(sys.argv[3])) as deployment:\n"
+            "        deployment.run_checks()\n"
+            "    print('continued')\n"
+            "try:\n"
+            "    with patch('factory.preview._check_local_docker', return_value=('local', 'unix:///unused', environment)):\n"
+            "        with patch.object(factory, '_produce', work):\n"
+            "            factory.run_stage(run, 'analyze')\n"
+            "except SystemExit as error:\n"
+            "    print('attempt', factory.store.load(run)['stages']['analyze']['status'])\n"
+            "    leftover = getattr(error, 'preview_leftover', None)\n"
+            "    if leftover:\n"
+            "        print(json.dumps({'preview_leftover': leftover}), file=sys.stderr)\n"
+            "    raise\n"
+            "finally:\n"
+            "    case.doCleanups()\n"
+        )
+        for output in self._terminate(code, _recipe(checks=_CHECK), [
+            ("run", "created", signal.SIGTERM, True),
+            ("run", "never", signal.SIGTERM, False),
+            ("check", "created", signal.SIGHUP, True),
+            ("stop", "created", signal.SIGTERM, True),
+        ]):
+            self.assertIn("attempt interrupted", output)
+
+    def _terminate(self, code, recipe, cases):
+        """Signal Factory twice while its Docker command hangs, and return what each case printed."""
+        outputs = []
         for hang, engine, number, confirmed in cases:
             with self.subTest(hang=hang, engine=engine):
                 root = self._fake_docker(hang=hang, engine=engine)
                 (root / "hold").touch()
                 process = subprocess.Popen(
                     [sys.executable, "-c", code, str(root), str(self._snapshot()), json.dumps(recipe)],
-                    env=dict(os.environ, PYTHONPATH=str(Path(cli.__file__).parents[1])),
+                    env=dict(os.environ, PYTHONPATH=os.pathsep.join(
+                        (str(Path(cli.__file__).parents[1]), str(Path(__file__).parent)))),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 self.addCleanup(process.kill)
@@ -598,11 +642,13 @@ elif kind == 'ps' and name:
                 # The fake command hangs for 20 seconds, so it was stopped.
                 self.assertLess(time.monotonic() - begin, 17)
                 self.assertNotIn("continued", stdout)
+                outputs.append(stdout)
                 self.assertFalse((root / "container").exists())
                 if confirmed:
                     self.assertNotIn("preview_leftover", stderr)
                 else:
                     self.assertEqual(json.loads(stderr)["preview_leftover"]["status"], "unknown")
+        return outputs
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_termination_or_interrupt_during_start_and_cleanup_is_reported(self):

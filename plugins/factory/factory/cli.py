@@ -3267,6 +3267,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "The answer of a review could not be read in full, so its verdict is unknown and may have "
                         f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
                     )
+                    if stage == "verify" and isinstance(summary.get("verification_recovery"), dict):
+                        summary["verification_recovery"]["action"] = safe_gate["next_action"]
                 elif cause_action is not None:
                     if attempt_disposition == "limit":
                         cause_action = (
@@ -4198,11 +4200,13 @@ def _dispatch(
             state = Store(repo.state_dir).load(run_id)
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
+            intake = issue_intake.IssueIntakeStore(repo.state_dir)
+            issue_intake._refuse_unread(intake.latest_decision(run_id, state["issue_sha256"]))
             confirm_human(
                 f"release issue HOLD {args.decision_id} for run {run_id}",
                 f"actor: {args.actor}\nbasis: {args.basis}",
             )
-            release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
+            release = intake.release_hold(
                 run_id,
                 state["issue_sha256"],
                 args.decision_id,
@@ -4683,6 +4687,8 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
+        if UNREAD_NOT_SETTLED in str(exc):
+            diagnostic["message"] = str(exc)  # fixed sentences without run data
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):

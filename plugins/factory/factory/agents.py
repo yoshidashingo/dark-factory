@@ -132,7 +132,7 @@ class AgentError(ValueError):
     refused_block: dict[str, Any] | None = None
     # Set by _run_bounded: the complete lines that a CLI wrote before its call failed.
     received: bytes = b""
-    # Set by _run_bounded: more output may have arrived than could be read in time, so the answer is unknown.
+    # The answer could not be read in full: it came late, past the limit, or from a pipe or file that failed.
     unread_output: bool = False
 
 
@@ -940,6 +940,7 @@ def _run_bounded_process(
     limits = {"stdout": MAX_EVENT_BYTES if stdout_limit is None else stdout_limit, "stderr": MAX_STDERR_BYTES}
     overflow = threading.Event()
     stream_failure = threading.Event()
+    cut_output = threading.Event()  # stdout, which holds the answer, was not kept in full
     input_failure = threading.Event()
     kill_lock = threading.Lock()
     killed = False
@@ -975,9 +976,13 @@ def _run_bounded_process(
                 if available > 0:
                     buffers[name].extend(chunk[:available])
                 if len(chunk) > max(available, 0):
+                    if name == "stdout":
+                        cut_output.set()
                     overflow.set()
                     kill()
         except (OSError, ValueError):
+            if name == "stdout":
+                cut_output.set()
             stream_failure.set()
         finally:
             try:
@@ -1000,11 +1005,11 @@ def _run_bounded_process(
                 pass
 
     def read_out() -> bool:
-        """After the CLI ended, wait briefly for its output. Tell whether some may still be unread."""
+        """After the CLI ended, wait briefly for its output. Tell whether some may be missing."""
         for thread in readers:
             if thread.ident is not None:
                 thread.join(timeout=1)
-        return bool(readers) and readers[0].is_alive()
+        return cut_output.is_set() or bool(readers) and readers[0].is_alive()
 
     timed_out = False
     stopped = False
@@ -1097,7 +1102,7 @@ def _run_bounded_process(
     if threads_stuck:
         # A leftover child still holds the CLI's pipes.
         kill()
-    unread = threads_stuck and read_out()
+    unread = cut_output.is_set() or threads_stuck and read_out()
     failure: AgentError | None = None
     if stopped:
         failure = AgentStoppedError(f"{label} request was stopped because the stage lost its ownership")
@@ -1289,13 +1294,17 @@ class CodexAgents:
                         with output_path.open("rb") as handle, contextlib.suppress(AgentError):
                             if _refuses(_decode_json(handle.read(MAX_CLAUDE_EVENT_BYTES + 1)), schema):
                                 failure.refused_block = metadata
+                        failure.unread_output = (
+                            failure.refused_block is None and output_path.stat().st_size > MAX_CLAUDE_EVENT_BYTES)
                         raise failure
                     with output_path.open("rb") as handle:
                         response_bytes = handle.read(MAX_RESPONSE_BYTES + 1)
                 except AgentError:
                     raise
                 except (OSError, RuntimeError) as exc:
-                    raise AgentError("Codex response could not be read safely") from exc
+                    failure = AgentError("Codex response could not be read safely")
+                    failure.unread_output = True
+                    raise failure from exc
                 if len(response_bytes) > MAX_RESPONSE_BYTES:
                     raise AgentError("Codex response exceeded the configured limit")
                 try:
@@ -1348,6 +1357,8 @@ class CodexAgents:
                 _note_refused_codex_block(exc, _stopped_output(exc, event_bytes), output_path, schema)
                 if response is not None and _refuses(response, schema):
                     exc.refused_block = metadata
+            elif call_started is None:
+                exc.unread_output = False  # no model was asked
             raise
         except AgentError as exc:
             self._record_failure(
@@ -1792,6 +1803,8 @@ class ClaudeAgents(CodexAgents):
         except (KeyboardInterrupt, SystemExit) as exc:
             if call_started is not None:
                 _note_refused_block(exc, _stopped_output(exc, event_bytes), schema)
+            else:
+                exc.unread_output = False  # no model was asked
             raise
 
 

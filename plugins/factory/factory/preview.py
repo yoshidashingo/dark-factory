@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from . import conditions, expectations, sources
+from . import codekb_draft, conditions, expectations, sources
 from .agents import STOP_REQUESTED
 
 
@@ -818,12 +818,13 @@ class _DeferredTermination:
 
     The handler only records the signal. An exception raised by it could land
     after the container started and before the code that removes it applies.
-    A handler installed by the host process is left alone.
+    A handler installed by the host process is left alone, except the one of
+    codekb_draft.Interrupts, which stands for the default action.
     """
 
     def __init__(self) -> None:
         self.number: int | None = None
-        self._installed: list[int] = []
+        self._installed: list[tuple[int, Any]] = []
 
     def _record(self, number: int, _frame: Any) -> None:
         if self.number is None:
@@ -834,13 +835,27 @@ class _DeferredTermination:
             return
         for name in ("SIGTERM", "SIGHUP"):
             number = getattr(signal, name, None)
-            if number is not None and signal.getsignal(number) is signal.SIG_DFL:
-                self._installed.append(number)
+            if number is None:
+                continue
+            handler = signal.getsignal(number)
+            outer = _outer_interrupts(handler)
+            if handler is signal.SIG_DFL or outer is not None and outer.ends_the_process(number):
+                self._installed.append((number, handler))
                 signal.signal(number, self._record)
 
     def restore(self) -> None:
         while self._installed:
-            signal.signal(self._installed.pop(), signal.SIG_DFL)
+            number, handler = self._installed.pop()
+            outer = _outer_interrupts(handler)
+            if outer is not None and self.number is not None and outer.stopped is None:
+                # The caller raises this. Until the attempt is saved, later signals stay without effect.
+                outer.stopped = SystemExit(128 + self.number)
+            signal.signal(number, handler)
+
+
+def _outer_interrupts(handler: Any) -> codekb_draft.Interrupts | None:
+    owner = getattr(handler, "__self__", None)
+    return owner if isinstance(owner, codekb_draft.Interrupts) else None
 
 
 _TERMINATION: ContextVar[_DeferredTermination | None] = ContextVar("dark_factory_preview_termination", default=None)

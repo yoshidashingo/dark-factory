@@ -421,6 +421,30 @@ class IssueIntakeTests(unittest.TestCase):
                 self.assertEqual(list(step), ["action"])
                 self.assertIn("This run stays stopped", step["action"])
 
+    def _unread_hold(self, store, run_id, issue):
+        error = agents.AgentTimeoutError("fixed")
+        error.unread_output = True
+        return triage_and_record(store, run_id, issue, FixtureAgents([decision("hold")], [error]))
+
+    def test_a_hold_whose_review_was_not_read_in_full_cannot_be_released(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        held = self._unread_hold(store, run_id, issue)
+        issue_sha = canonical_sha256(issue)
+        with self.assertRaisesRegex(IssueIntakeError, "This run stays stopped"):
+            store.release_hold(run_id, issue_sha, held["decision_id"], "operator-1", "checked")
+        self.assertEqual(store.decision_history(run_id, issue_sha)["releases"], [])
+        self.assertIs(store.read_only_status(run_id, issue_sha)["release_available"], False)
+
+    def test_an_earlier_release_of_an_unread_hold_starts_no_new_decision(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        held = self._unread_hold(store, run_id, issue)
+        issue_sha = canonical_sha256(issue)
+        with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 would release it
+            release = store.release_hold(run_id, issue_sha, held["decision_id"], "operator-1", "checked")
+        with self.assertRaisesRegex(IssueIntakeError, "This run stays stopped"):
+            triage_and_record(
+                store, run_id, issue, NoCallAgents(), redecision_after_release_id=release["release_id"])
+
     def _stop_after_a_block(self, store, save):
         interrupt = SystemExit(143)
         interrupt.refused_block = {"session_id": "review-session"}

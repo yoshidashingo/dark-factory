@@ -2510,6 +2510,18 @@ class RejectedBlockTests(unittest.TestCase):
                                workflow._REVIEW_SCHEMA)
         self.assertIsNotNone(getattr(caught.exception, "refused_block", None))
 
+    def test_a_codex_answer_too_long_to_read_is_unknown(self):
+        answer = {"verdict": "BLOCK", "evidence": ["x" * 200], "reason_code": "other", "feedback_ids": []}
+        for limit, named in ((100, False), (1_000, True)):
+            with self.subTest(limit), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(agents, "MAX_RESPONSE_BYTES", 50), \
+                    patch.object(agents, "MAX_CLAUDE_EVENT_BYTES", limit), \
+                    self.assertRaises(agents.AgentError) as caught:
+                self.codex_respond(directory, answer, "codex-session", "analyze", "reviewer", "Review.", {},
+                                   workflow._REVIEW_SCHEMA)
+            self.assertEqual(
+                (caught.exception.refused_block is not None, caught.exception.unread_output), (named, not named))
+
     def test_an_interrupt_after_a_block_stays_an_interrupt(self):
         temporary, factory, run_id = make_factory([])
         self.addCleanup(temporary.cleanup)

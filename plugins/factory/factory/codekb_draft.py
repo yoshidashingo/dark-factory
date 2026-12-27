@@ -108,6 +108,10 @@ class Interrupts:
         if late is not None:
             raise late
 
+    def ends_the_process(self, number: int) -> bool:
+        """Whether this signal would have its default effect, so that a nested block may hold it back."""
+        return self.stopped is None and self._previous.get(number) is signal.SIG_DFL
+
     def _receive(self, number: int, frame: Any) -> None:
         if self.stopped is not None:
             return

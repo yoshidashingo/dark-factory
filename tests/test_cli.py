@@ -2121,6 +2121,25 @@ class HumanGateTests(unittest.TestCase):
         release.assert_not_called()
         self.assertIn("HumanConfirmationError", stderr)
 
+    def test_release_of_an_unread_hold_is_refused_before_a_person_is_asked(self):
+        state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}
+        unread = {"decision": "hold", "review_verdict": None, "reviewer_session_id": "unavailable"}
+        asked = []
+        with patch.object(cli.Store, "load", return_value=state), patch.object(
+            issue_intake.IssueIntakeStore, "latest_decision", return_value=unread
+        ), patch.object(issue_intake.IssueIntakeStore, "release_hold") as release:
+            code, _stdout, stderr = self._run(
+                [
+                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
+                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked",
+                ],
+                lambda *args: asked.append(args),
+            )
+        self.assertEqual((code, asked), (1, []))
+        release.assert_not_called()
+        self.assertIn("verdict is unknown", json.loads(stderr)["message"])
+        self.assertIn("This run stays stopped", json.loads(stderr)["message"])
+
     def test_queue_abandon_asks_a_person(self):
         from factory import queue_dispatch
 

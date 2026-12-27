@@ -359,6 +359,42 @@ class ModelProcessStopTests(unittest.TestCase):
             for pid in self.pids():
                 os.kill(pid, signal.SIGKILL)
 
+    def _failed_output(self, script, popen=subprocess.Popen, **options):
+        with patch.object(agents.subprocess, "Popen", popen), self.assertRaises(agents.AgentError) as caught:
+            agents._run_bounded(
+                [sys.executable, "-c", script], cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                request=b"", timeout_seconds=30, **options)
+        return caught.exception
+
+    def test_output_that_was_cut_or_not_readable_is_unread(self):
+        class Unreadable:
+            def __init__(self, stream):
+                self.close = stream.close
+
+            def read(self, _size):
+                raise OSError("fixed")
+
+            read1 = read
+
+        real_popen = subprocess.Popen
+
+        def unreadable(name):
+            def popen(*arguments, **options):
+                process = real_popen(*arguments, **options)
+                setattr(process, name, Unreadable(getattr(process, name)))
+                return process
+            return popen
+
+        with patch.object(agents, "MAX_STDERR_BYTES", 5):
+            for name, script, options, unread in (
+                ("stdout past the limit", "print('x' * 100)", {"stdout_limit": 20}, True),
+                ("stderr past the limit", "import sys; sys.stderr.write('x' * 100)", {}, False),
+                ("stdout not readable", "pass", {"popen": unreadable("stdout")}, True),
+                ("stderr not readable", "pass", {"popen": unreadable("stderr")}, False),
+            ):
+                with self.subTest(name):
+                    self.assertIs(self._failed_output(script, **options).unread_output, unread)
+
     def test_keyboard_interrupt_stops_the_cli_and_its_children(self):
         real_wait = subprocess.Popen.wait
         interrupted = []
@@ -1696,6 +1732,26 @@ class ClaudeAgentsTests(unittest.TestCase):
                     self.assertRaises(KeyboardInterrupt) as caught:
                 ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
             self.assertEqual(getattr(caught.exception, "refused_block", None) is not None, named)
+
+    def test_a_block_past_the_output_limit_is_unknown_and_one_before_it_is_named(self):
+        note = {"type": "system", "subtype": "note", "session_id": "session-1", "text": "x" * 4_000}
+        events = self.events(answer={**self.PASSED, "verdict": "BLOCK"})
+        for name, output, named, unread in (
+            ("past", [*events[:1], note, *events[1:]], False, True), ("before", [*events[:-1], note], True, None)):
+            self.put("events", "".join(json.dumps(event) + "\n" for event in output))
+            with self.subTest(name), patch.object(agents, "MAX_CLAUDE_EVENT_BYTES", 3_500), \
+                    self.assertRaises(AgentError) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+            if unread is not None:
+                self.assertIs(caught.exception.unread_output, unread)
+
+    def test_an_interrupt_before_the_model_call_leaves_nothing_unread(self):
+        error = KeyboardInterrupt()
+        error.unread_output = True  # of the version check, which holds no answer
+        with patch.object(agents, "_probe_claude_runtime", side_effect=error), self.assertRaises(KeyboardInterrupt):
+            ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+        self.assertIs(error.unread_output, False)
 
     def test_missing_cli_does_not_switch_to_codex(self):
         (self.bin / "claude").unlink()
