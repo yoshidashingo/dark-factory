@@ -3867,10 +3867,19 @@ CODEX_ENDINGS = {
 }
 
 
+# What the events say, given the PASS in the response file. None of them ends with a PASS.
+CODEX_CONTRADICTIONS = {
+    "BLOCK alone": lambda answer: {"said": [{**answer, "verdict": "BLOCK"}]},
+    "PASS, then BLOCK": lambda answer: {"said": [answer, {**answer, "verdict": "BLOCK"}]},
+    "BLOCK, then no answer": lambda answer: {"said": [{**answer, "verdict": "BLOCK"}, "done"]},
+}
+
+
 class CodexInterimBlockTests(unittest.TestCase):
     """Codex said BLOCK during a review, and then ended it in each possible way.
 
     Factory takes the last answer of the session. An earlier BLOCK counts only when that answer cannot be used.
+    If the events and the response file do not agree on the last answer, the verdict is unknown.
     """
 
     def through_codex(self, respond, wanted, ending):
@@ -3886,10 +3895,11 @@ class CodexInterimBlockTests(unittest.TestCase):
                 return answer, metadata
             options = ending(answer) if ending else {}
             final = options.pop("final", answer)
+            said = options.pop("said", [{**answer, "verdict": "BLOCK"}, final])
             with tempfile.TemporaryDirectory() as directory:
                 return history_tests.RejectedBlockTests.codex_respond(
                     directory, final, "interim-session", stage, role, instructions, data, schema,
-                    said=[{**answer, "verdict": "BLOCK"}, final], **options)
+                    said=said, **options)
 
         return call
 
@@ -3939,6 +3949,17 @@ class CodexInterimBlockTests(unittest.TestCase):
                     with self.assertRaisesRegex(StateError, "verdict is unknown"):
                         factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
 
+    def test_a_stage_stops_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            for stage in ("analyze", "requirements"):
+                with self.subTest(stage=stage, events=name):
+                    factory, run_id = self.stage_run(stage, ending)
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, stage)
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+                    self.assertEqual(len(self.told), 1)
+
     def triage_run(self, ending):
         runs = self.fixture(run_tests.WorkflowTests)
         run_id = runs.factory.new_run()
@@ -3963,6 +3984,13 @@ class CodexInterimBlockTests(unittest.TestCase):
                 self.assertEqual((decision["status"], decision["review_verdict"]), ("provisional", "BLOCK"))
                 self.assertEqual(len(self.told), 1)
 
+    def test_issue_triage_stops_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            with self.subTest(events=name):
+                decision = self.triage_run(ending)
+                self.assertEqual((decision["status"], decision["review_verdict"]), ("provisional", None))
+                self.assertEqual(len(self.told), 1)
+
     def clarification_run(self, ending):
         """Run requirements twice; the first review of the question goes through Codex."""
         runs = self.fixture(clarification_tests.ClarificationCLITests)
@@ -3983,6 +4011,16 @@ class CodexInterimBlockTests(unittest.TestCase):
                 runs.start(through="requirements", events=False, run_id=json.loads(stderr)["run_id"])
                 self.assertEqual(self.told[-1].get("earlier_blocked_reviews"), 1)
 
+    def test_a_question_review_stops_the_run_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            with self.subTest(events=name):
+                runs, code, _payload, stderr = self.clarification_run(ending)
+                self.assertEqual(code, 1)
+                code, _payload, stderr = runs.start(
+                    through="requirements", events=False, run_id=json.loads(stderr)["run_id"])
+                self.assertEqual((code, len(self.told)), (1, 1))
+                self.assertIn("verdict is unknown", stderr)
+
     def draft_run(self, ending):
         drafts = self.fixture(ResumeTests)
         fake = FakeAgents(drafts.candidate())
@@ -4000,6 +4038,13 @@ class CodexInterimBlockTests(unittest.TestCase):
             with self.subTest(ending=name):
                 rounds = self.draft_run(ending)["review"]["rounds"]
                 self.assertEqual([item["unexplained"] for item in rounds], [1, 0])
+
+    def test_a_codekb_draft_stops_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            with self.subTest(events=name):
+                with self.assertRaises(codekb.CodeKBError) as caught:
+                    self.draft_run(ending)
+                self.assertEqual(caught.exception.reason_code, "review_unread")
 
 
 if __name__ == "__main__":

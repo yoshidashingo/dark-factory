@@ -3507,7 +3507,8 @@ class Factory:
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
-        # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, or None.
+        # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, "interim" for a BLOCK that
+        # counts only if the last answer of its session cannot be used, or None.
         self._review_note: ContextVar[str | None] = ContextVar(
             f"factory_review_note_{id(self)}", default=None
         )

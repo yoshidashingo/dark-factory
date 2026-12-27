@@ -752,6 +752,16 @@ def _codex_messages(events: bytes) -> list[Any]:
     return [item.get("text") for item in items if isinstance(item, dict) and item.get("type") == "agent_message"]
 
 
+def _ends_with_pass(messages: list[Any], schema: dict[str, Any]) -> bool:
+    """Tell whether the last message in the events is itself an answer that can be used and does not object."""
+    last = messages[-1] if messages else None
+    try:
+        answer = _decode_json(last.encode("utf-8", "replace")) if isinstance(last, str) else None
+    except AgentError:
+        return False
+    return _matches_schema(answer, schema) and not _refuses(answer, schema)
+
+
 def _note_refused_codex_block(
     exc: BaseException, received: bytes, output_path: Path | None, schema: dict[str, Any]
 ) -> None:
@@ -1259,6 +1269,7 @@ class CodexAgents:
         call_started: float | None = None
         executor_version: str | None = None
         response: Any = None
+        contradicted = False
         try:
             executable, environment = _minimal_environment()
             temp = _neutral_temp_dir()
@@ -1386,8 +1397,14 @@ class CodexAgents:
                         "Codex response did not match the response schema"
                     )
 
-                if not _refuses(response, schema) and any(
-                        _refuses(answer, schema) for answer in _codex_messages(event_bytes)):
+                messages = _codex_messages(event_bytes)
+                if not _refuses(response, schema) and any(_refuses(answer, schema) for answer in messages):
+                    if not _ends_with_pass(messages, schema):
+                        # Nothing shows which of the two is the last answer.
+                        contradicted = True
+                        failure = AgentError("Codex said BLOCK in its events, but its response file does not")
+                        failure.unread_output = True
+                        raise failure
                     # The last answer counts, but only if the caller can use it.
                     metadata["interim_block"] = True
                 metadata["runtime_record"] = make_call_record(
@@ -1417,7 +1434,7 @@ class CodexAgents:
                 exc.unread_output = False  # no model was asked
             raise
         except AgentError as exc:
-            if call_started is not None and exc.refused_block is None:
+            if call_started is not None and exc.refused_block is None and not contradicted:
                 _note_refused_codex_block(exc, exc.received or event_bytes, None, schema)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
