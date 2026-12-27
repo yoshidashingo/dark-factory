@@ -17,6 +17,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from array import array
 from contextlib import nullcontext
 from contextvars import ContextVar
 from pathlib import Path
@@ -2281,16 +2282,92 @@ def build_clarification_binding(
 
 # Explicit scope declarations use repository-relative paths. The surrounding
 # issue and all file contents remain untrusted data.
-_SCOPE_TOKENS = re.compile(
-    r"`(?P<code>[^\`\n]+)`|"
-    r"(?<![\w./:@])(?P<plain>/?(?:[\w.~*?+\[\]-]+/)+"
-    r"(?:[\w~*?+\[\]-]+\.[\w~*?+\[\]-]+|[A-Za-z0-9_.~*?+\[\]-]*)|"
-    r"[\w~*?+\[\]-]+\.[\w~*?+\[\]-]+)",
-    re.UNICODE,
-)
+_SCOPE_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def _scope_tokens(text: str):
+    """Yield the legacy scope tokens in order without backtracking over paths."""
+    size = len(text)
+    ends = array("Q", [0]) * size
+    # Scan backwards. P is the end of one or more A+/ components followed
+    # by the greedy B+.B+ or C* tail. D is the end of B+.B+ and C the end
+    # of C*. A contains B and '.', while C is the ASCII subset of A.
+    p_next = d_next = b_next = dot_tail = slash_tail = 0
+    c_next = size
+    a_extra = "_.~*?+[]-"
+    b_extra = "_~*?+[]-"
+    for i in range(size - 1, -1, -1):
+        ch = text[i]
+        word = ch.isalnum() or ch == "_"
+        a = word or ch in a_extra
+        b = word or ch in b_extra
+        c = (ch.isascii() and ch.isalnum()) or ch in a_extra
+        next_ch = text[i + 1] if i + 1 < size else ""
+        if ch == "/":
+            slash_tail = p_next or d_next or c_next
+        p = (p_next if next_ch and (next_ch.isalnum() or next_ch in a_extra)
+             else slash_tail if next_ch == "/" else 0) if a else 0
+        d = (d_next if b_next else dot_tail if next_ch == "." else 0) if b else 0
+        if ch == ".":
+            dot_tail = b_next
+        b_end = (b_next or i + 1) if b else 0
+        c_end = c_next if c else i
+        ends[i] = p_next if ch == "/" else p or d
+        p_next, d_next, b_next, c_next = p, d, b_end, c_end
+
+    i = 0
+    while i < size:
+        if text[i] == "`":
+            code = _SCOPE_CODE.match(text, i)
+            if code:
+                yield (i, code.end(), "code")
+                i = code.end()
+                continue
+        end = ends[i]
+        if end and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_./:@")):
+            yield (i, end, "plain")
+            i = end
+        else:
+            i += 1
+
+
+def _mask_scope_tokens(text: str) -> str:
+    parts = []
+    last = 0
+    for start, end, _ in _scope_tokens(text):
+        parts.extend((text[last:start], " "))
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _mask_scope_links(line: str) -> str:
+    """Mask Markdown links with the same offsets as the source."""
+    parts = []
+    cursor = last = 0
+    newline = line.find("\n")
+    while True:
+        start = line.find("[", cursor)
+        if start < 0 or (newline >= 0 and start > newline):
+            break
+        close = line.find("]", start + 1)
+        if close < 0 or (newline >= 0 and close > newline):
+            break
+        if close + 1 < len(line) and line[close + 1] == "(":
+            end = line.find(")", close + 2)
+            if end < 0:
+                break
+            parts.extend((line[last:start], " " * (end + 1 - start)))
+            last = cursor = end + 1
+        else:
+            cursor = close + 1
+    parts.append(line[last:])
+    return "".join(parts)
+
+
 _SCOPE_URLS = re.compile(r"(?:https?://|ssh://|git@)[^\s`<>]+", re.IGNORECASE)
 _SCOPE_EXCLUDED_HEADING = re.compile(
-    r"^#{1,6}\s*(?:out[ -]of[ -]scope|not in scope|excluded(?: files?)?|対象外|除外(?:対象|事項)?)\s*[:：]?\s*$",
+    r"^#{1,6}\s*(?:out[ -]of[ -]scope|not in scope|excluded(?: files?)?|対象外|除外(?:対象|事項)?)\s*(?:[:：]\s*)?$",
     re.I,
 )
 _SCOPE_EXCLUDED_PREFIX = re.compile(
@@ -2301,15 +2378,15 @@ _SCOPE_EXCLUDED_PREFIX = re.compile(
 )
 _SCOPE_EXCLUDED_SUFFIX = re.compile(
     r"^\s*(?:(?:is|are|remains?|must be)\s+)?(?:out[ -]of[ -]scope|not in scope|excluded)\b|"
-    r"^\s*(?:は|を|が|も)?\s*(?:対象外|(?:除外|除く|変更しない|修正しない|更新しない)(?!しない|しません|せず))",
+    r"^\s*(?:(?:は|を|が|も)\s*)?(?:対象外|(?:除外|除く|変更しない|修正しない|更新しない)(?!しない|しません|せず))",
     re.I,
 )
 _SCOPE_REFERENCE_PREFIX = re.compile(
-    r"(?:\b(?:see|reference|refer to|example)\s+(?:the\s+)?|(?:参考|参照)\s*[:：]?\s*)$",
+    r"(?:\b(?:see|reference|refer to|example)\s+(?:the\s+)?|(?:参考|参照)\s*(?:[:：]\s*)?)$",
     re.I,
 )
 _SCOPE_NEGATED_PREFIX = re.compile(r"\b(?:do not|don't|must not|never|not)\b", re.I)
-_SCOPE_JAPANESE_ENDING = re.compile(r"^\s*(?:です|である|とする|とします|にする|にします|する|します)?\s*$")
+_SCOPE_JAPANESE_ENDING = re.compile(r"^\s*(?:(?:です|である|とする|とします|にする|にします|する|します)\s*)?$")
 
 
 def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[str]:
@@ -2349,18 +2426,17 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
         return result
 
     def mask_references(line: str) -> str:
-        line = re.sub(r"\[[^\]\n]*\]\([^)]*\)", lambda m: " " * len(m.group()), line)
+        line = _mask_scope_links(line)
         return _SCOPE_URLS.sub(lambda m: " " * len(m.group()), line)
 
-    def scope_token(match: re.Match[str], line: str) -> str | None:
-        raw = match.group("code") or match.group("plain")
-        if raw is None:
-            return None
+    def scope_token(match: tuple[int, int, str], line: str) -> str | None:
+        start, end, kind = match
+        raw = line[start + 1:end - 1] if kind == "code" else line[start:end]
         token = raw.rstrip(".,;:、。")
-        if (match.group("plain") and token.endswith("/")
-                and match.end() < len(line)
-                and "\u3040" <= line[match.end()] <= "\u9fff"
-                and not line[match.end():].startswith(("に", "を", "の", "で", "へ", "は", "が", "内", "から"))):
+        if (kind == "plain" and token.endswith("/")
+                and end < len(line)
+                and "\u3040" <= line[end] <= "\u9fff"
+                and not line.startswith(("に", "を", "の", "で", "へ", "は", "が", "内", "から"), end)):
             raise IssueScopeIncompleteError("invalid_declaration")
         is_glob = any(c in token for c in "*?[]") and ("/" in token or "." in token)
         return token if token and (token.endswith("/") or is_glob) else None
@@ -2377,8 +2453,8 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
         offset = 0
         for line in original.splitlines(keepends=True):
             masked = mask_references(line)
-            for match in _SCOPE_TOKENS.finditer(masked):
-                start, end = offset + match.start(), offset + match.end()
+            for match in _scope_tokens(masked):
+                start, end = offset + match[0], offset + match[1]
                 while segment_index < len(segments) and segments[segment_index][1] <= start:
                     segment_index += 1
                 if (segment_index < len(segments) and end > segments[segment_index][1]
@@ -2402,22 +2478,22 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
                     offset = line_end
                     continue
                 masked = mask_references(line)
-                for match in _SCOPE_TOKENS.finditer(masked):
+                for match in _scope_tokens(masked):
                     token = scope_token(match, masked)
                     if token is None:
                         continue
                     declaration_count += 1
                     if declaration_count > 32:
                         raise IssueScopeIncompleteError("invalid_declaration")
-                    before = re.split(boundary, masked[:match.start()])[-1]
-                    after_parts = re.split(boundary, masked[match.end():], maxsplit=1)
+                    before = re.split(boundary, masked[:match[0]])[-1]
+                    after_parts = re.split(boundary, masked[match[1]:], maxsplit=1)
                     after = after_parts[0]
-                    before = re.sub(r"\b(?:and|or)\b", " ", _SCOPE_TOKENS.sub(" ", before), flags=re.I)
+                    before = re.sub(r"\b(?:and|or)\b", " ", _mask_scope_tokens(before), flags=re.I)
                     prefix = _SCOPE_EXCLUDED_PREFIX.search(before)
                     suffix = _SCOPE_EXCLUDED_SUFFIX.search(after)
                     # A partial line may have lost a negation or other
                     # qualifier at either edge. Conservatively retain scope.
-                    prefix_complete = complete_start or len(re.split(boundary, masked[:match.start()])) > 1
+                    prefix_complete = complete_start or len(re.split(boundary, masked[:match[0]])) > 1
                     suffix_complete = complete_end or len(after_parts) > 1
                     excluded_prefix = (prefix_complete and prefix
                         and not _SCOPE_NEGATED_PREFIX.search(before[:prefix.start()]))

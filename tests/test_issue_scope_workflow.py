@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -16,6 +18,17 @@ from factory import cli, workflow
 from factory.sources import Repository
 from factory.workflow import Factory
 from test_workflow import FixtureAgents, recipe
+
+
+# Legacy expressions are a bounded-input oracle only. Never use them for issue bodies.
+_LEGACY_SCOPE_TOKENS = re.compile(
+    r"`(?P<code>[^\`\n]+)`|"
+    r"(?<![\w./:@])(?P<plain>/?(?:[\w.~*?+\[\]-]+/)+"
+    r"(?:[\w~*?+\[\]-]+\.[\w~*?+\[\]-]+|[A-Za-z0-9_.~*?+\[\]-]*)|"
+    r"[\w~*?+\[\]-]+\.[\w~*?+\[\]-]+)", re.UNICODE,
+)
+_LEGACY_SCOPE_LINKS = re.compile(r"\[[^\]\n]*\]\([^)]*\)")
+_LEGACY_SCOPE_URLS = re.compile(r"(?:https?://|ssh://|git@)[^\s`<>]+", re.IGNORECASE)
 
 
 class IssueScopeWorkflowTests(unittest.TestCase):
@@ -551,6 +564,87 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         self.assertEqual(code, 1, (stdout, stderr))
         self.assertEqual(json.loads(stderr)["scope_diagnostic"]["reason_code"], "invalid_declaration")
         self.assertEqual(len(agents.calls), before)
+
+    def test_excluded_headings_and_inline_mentions_have_different_budgets(self):
+        heading_body = ("## Out of scope\n" + "`docs/old/`\n" * 33
+                        + "## Scope\nUpdate `docs/knowledge/`.\n")
+        factory, agents, run_id = self.prepare(self.files(1), heading_body)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        self.assertEqual(code, 0, (stdout, stderr))
+        self.assertTrue(any(call["stage"] == "requirements" for call in agents.calls))
+
+        for prefix in ("Do not modify ", "See "):
+            body = (prefix + "`docs/old/`.\n") * 33 + "Update `docs/knowledge/`.\n"
+            with self.subTest(prefix=prefix):
+                with self.assertRaises(workflow.IssueScopeIncompleteError) as raised:
+                    workflow._scope_declarations({"title": "Fixture", "body": body}, {
+                        "title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}],
+                    })
+                self.assertEqual(raised.exception.scope_diagnostic["reason_code"], "invalid_declaration")
+
+        body = "Do not modify `docs/old/`.\n" * 33 + "Update `docs/knowledge/`.\n"
+        files = self.files(1)
+        files["docs/knowledge/file_00.md"] = "Revised synthetic fixture\n"
+        factory, agents, run_id = self.prepare(files, body)
+        before = len(agents.calls)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        self.assertEqual(code, 1, (stdout, stderr))
+        self.assertEqual(json.loads(stderr)["scope_diagnostic"]["reason_code"], "invalid_declaration")
+        self.assertEqual(len(agents.calls), before)
+
+    def test_maximum_body_with_unclosed_markdown_and_selected_tail(self):
+        # A subprocess timeout bounds regressions in the parser on adversarial input.
+        script = r'''
+import json
+from factory import workflow
+
+prefix = "[docs/](https://example.invalid/docs/) https://example.invalid/src/ "
+prefix = prefix.ljust(3999, "x") + "\n"
+tail = "\nUpdate `docs/knowledge/`.\n"
+results = []
+for unit, hidden in (("[", True), ("[label](", True), (" ", False)):
+    middle_end = "\nUpdate `docs/hidden/`." if hidden else ""
+    size = 1_000_000 - len(prefix + middle_end + tail)
+    padding = unit * (size // len(unit)) + unit[:size % len(unit)]
+    body = prefix + padding + middle_end + tail
+    assert len(body) == 1_000_000
+    context = {"title": "Fixture", "body_included_ranges": [
+        {"start": 0, "end": len(prefix)}, {"start": len(body) - len(tail), "end": len(body)}]}
+    try:
+        results.append(workflow._scope_declarations({"title": "Fixture", "body": body}, context))
+    except workflow.IssueScopeIncompleteError as exc:
+        results.append(exc.scope_diagnostic["reason_code"])
+print(json.dumps(results))
+'''
+        env = {**os.environ, "PYTHONPATH": str(Path(workflow.__file__).resolve().parents[1])}
+        result = subprocess.run([sys.executable, "-c", script], cwd=self.repo_root, env=env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         ["unselected_declaration", "unselected_declaration", ["docs/knowledge/"]])
+
+    def test_scope_scanners_match_legacy_on_short_inputs(self):
+        cases = (
+            "", "`a/b/` and `unclosed", "``a.py`` `x` `a b/`", "日本語/資料/ 更新 docs/知識/",
+            "é/ß.py e\u0301/x.py ²/Ⅳ/", "/a/b/ ../x.py .env a..b /a/.x",
+            "src/**/*.py src/file?.py [a]/x.py foo[bar].txt", "[docs/](https://example.invalid/a/)",
+            "[open](no closing `src/`", "[[a]x[b](target) `src/`", "[a](x)[b](y) src/",
+            "https://example.invalid/a/ ssh://host/path/ git@host:repo/ `src/`",
+            "[a] [b](x) [c]( [d] `docs/`", "a/b/\n`x.py`\n[open](x",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                # Keep the backtracking reference confined to tiny fixtures.
+                self.assertLessEqual(len(text), 200)
+                expected = [(m.start(), m.end(), m.lastgroup) for m in _LEGACY_SCOPE_TOKENS.finditer(text)]
+                self.assertEqual(list(workflow._scope_tokens(text)), expected)
+                self.assertEqual(workflow._mask_scope_tokens(text), _LEGACY_SCOPE_TOKENS.sub(" ", text))
+                for line in text.splitlines(keepends=True):
+                    masked = _LEGACY_SCOPE_LINKS.sub(lambda m: " " * len(m.group()), line)
+                    self.assertEqual(workflow._mask_scope_links(line), masked)
+                    urls_masked = _LEGACY_SCOPE_URLS.sub(lambda m: " " * len(m.group()), masked)
+                    actual = workflow._SCOPE_URLS.sub(lambda m: " " * len(m.group()), workflow._mask_scope_links(line))
+                    self.assertEqual(actual, urls_masked)
 
     def test_scope_exclusions_and_japanese_without_verb(self):
         cases = (

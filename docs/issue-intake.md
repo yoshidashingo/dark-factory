@@ -194,9 +194,12 @@ expressions and cannot interpret arbitrary natural language. Prefer one explicit
 scope declaration per line and review the issue for completeness before running.
 
 The parser accepts up to 32 directory or glob mentions per issue before
-deduplication. Repeated and excluded mentions also count toward this limit.
-Exceeding it stops requirements with `invalid_declaration`. Consolidate the
-declarations or split the issue before starting a fresh run.
+deduplication. Repeated mentions and inline exclusions or references count
+toward this limit. Mentions under an excluded heading such as `## Out of scope`
+do not count until the next heading within the same contiguous selected range.
+An approval gap resets the heading. Exceeding the limit stops requirements
+with `invalid_declaration`. Consolidate the declarations or split the issue
+before starting a fresh run.
 
 Declaring `docs/` includes all matching tracked descendants. A prose exclusion
 such as “except `docs/old/`” does not subtract that subtree from the declared
