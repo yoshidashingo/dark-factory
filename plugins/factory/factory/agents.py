@@ -474,6 +474,7 @@ def rejected_block(response: Any, schema: dict[str, Any]) -> dict[str, Any] | No
 
     Only the enumerated reason and the cited IDs are kept, and the caller must match
     those IDs against its registry. Everything else the reviewer wrote is dropped.
+    An unknown reason becomes ``none``, so the caller can keep an earlier known reason.
     """
     properties = schema.get("properties", {})
     if (
@@ -487,7 +488,7 @@ def rejected_block(response: Any, schema: dict[str, Any]) -> dict[str, Any] | No
     return {
         "verdict": "BLOCK",
         "evidence": ["The reviewer returned BLOCK in a response that broke the review contract."],
-        "reason_code": reason if _matches_schema(reason, properties["reason_code"]) else "other",
+        "reason_code": reason if _matches_schema(reason, properties["reason_code"]) else "none",
         "feedback_ids": [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else [],
         "rejected": True,
     }

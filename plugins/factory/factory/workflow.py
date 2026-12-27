@@ -9553,7 +9553,10 @@ class Factory:
                 else "unidentified"
             )
         else:
-            reason_code = response["reason_code"] if response["reason_code"] != "none" else "other"
+            reason_code = response["reason_code"]
+            if reason_code == "none":
+                # A BLOCK without a known reason must not replace the one still to be resolved.
+                reason_code = (prior_block_obligation or {}).get("reason_code", "other")
             feedback_ids = normalized_feedback
             feedback_evidence_status = feedback_status
         if verdict == "BLOCK":

@@ -2499,6 +2499,80 @@ class RejectedBlockTests(unittest.TestCase):
                     fixture.data[2]["prior_block_obligation"]["feedback_ids"],
                     ["windows_paths", "pinned_revision"])
 
+    def run_reason_sequence(self, first, second, *, adapter=False, third_reason=None):
+        """BLOCK with ``first``, BLOCK with ``second``, then PASS; return the state and requests."""
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        data = []
+
+        def passing(payload):
+            resolution = _prior_block_resolution(payload, "PASS")
+            if third_reason is not None:
+                resolution["reason_code"] = third_reason
+            return {
+                "verdict": "PASS", "evidence": ["checked"], "reason_code": "none", "feedback_ids": [],
+                "prior_block_resolution": resolution,
+            }
+
+        queue = [first, second, passing]
+
+        class Agents:
+            def respond(_self, stage, role, instructions, payload, schema):
+                data.append(copy.deepcopy(payload))
+                answer = queue.pop(0)
+                answer = answer(payload) if callable(answer) else answer
+                if adapter:
+                    return self.codex_respond(
+                        temporary.name, answer, f"reason-{len(data)}",
+                        stage, role, instructions, payload, schema)
+                return answer, {"session_id": f"reason-{len(data)}"}
+
+        factory.agents = Agents()
+        attempt = PriorBlockCarryForwardTests._attempt
+        for violation, retry_reason in (("first", None), ("second", "independent_evidence_added")):
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                attempt(self, factory, run_id, violation=violation, retry_reason=retry_reason)
+        try:
+            attempt(self, factory, run_id, retry_reason="independent_evidence_added")
+        except StateError:
+            pass
+        return factory.store.load(run_id), data
+
+    NO_IDS = {"verdict": "BLOCK", "evidence": ["e"], "reason_code": "insufficient_context", "feedback_ids": []}
+
+    def test_block_without_a_known_reason_keeps_the_earlier_reason(self):
+        base = {**self.NO_IDS, "evidence": [self.MARKER]}
+        cases = {
+            "unknown": {**base, "reason_code": self.MARKER},
+            "missing": {k: v for k, v in base.items() if k != "reason_code"},
+            "none": {**base, "reason_code": "none"},
+            "unknown_with_id": {**base, "reason_code": self.MARKER, "feedback_ids": ["windows_paths"]},
+        }
+        for adapter in (False, True):
+            for name, second in cases.items():
+                with self.subTest(case=name, adapter=adapter):
+                    saved, data = self.run_reason_sequence(self.NO_IDS, second, adapter=adapter)
+                    self.assertEqual(
+                        data[2]["prior_block_obligation"],
+                        {"reason_code": "insufficient_context", "feedback_ids": second["feedback_ids"]})
+                    # The kept reason must not turn the cited ID into an evidence request.
+                    self.assertEqual(len(data), 3)
+                    self.assertEqual(saved["stages"]["analyze"]["status"], "passed")
+                    self.assert_no_untrusted_text([saved, data])
+
+    def test_known_other_reason_still_replaces_the_earlier_reason(self):
+        for name, extra in (("valid", {}), ("broken", {"note": self.MARKER})):
+            with self.subTest(case=name):
+                _saved, data = self.run_reason_sequence(
+                    self.NO_IDS, {**self.NO_IDS, "reason_code": "other", **extra})
+                self.assertEqual(data[2]["prior_block_obligation"]["reason_code"], "other")
+
+    def test_pass_must_resolve_the_kept_reason(self):
+        saved, _data = self.run_reason_sequence(
+            self.NO_IDS, {**self.NO_IDS, "reason_code": self.MARKER}, third_reason="other")
+        self.assertEqual(saved["stages"]["analyze"]["status"], "failed")
+        self.assertNotIn("analyze", saved.get("reviews", {}))
+
 
 class PriorBlockCarryForwardTests(unittest.TestCase):
     """The retry obligation comes from durable history, not the transient current review."""
