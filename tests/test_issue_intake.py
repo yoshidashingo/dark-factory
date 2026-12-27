@@ -445,6 +445,24 @@ class IssueIntakeTests(unittest.TestCase):
             triage_and_record(
                 store, run_id, issue, NoCallAgents(), redecision_after_release_id=release["release_id"])
 
+    def test_a_pass_that_an_older_version_added_after_an_unread_review_opens_no_gate(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        held = self._unread_hold(store, run_id, issue)
+        issue_sha = canonical_sha256(issue)
+        with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 goes on
+            release = store.release_hold(run_id, issue_sha, held["decision_id"], "operator-1", "checked")
+            passed = triage_and_record(
+                store, run_id, issue, FixtureAgents(
+                    [decision("adopt")], [review("adopt")], sessions=["worker-2", "reviewer-2"]),
+                redecision_after_release_id=release["release_id"])
+            self.assertTrue(store.implementation_gate(run_id, issue_sha)["allowed"])
+        self.assertEqual(passed["review_verdict"], "PASS")
+        gate = store.implementation_gate(run_id, issue_sha)
+        self.assertEqual((gate["allowed"], gate["reason"]), (False, "issue_review_unread"))
+        status = store.read_only_status(run_id, issue_sha)
+        self.assertEqual(status["gate"], {"allowed": False, "reason": "issue_review_unread"})
+        self.assertIs(status["review_unread"], True)
+
     def _stop_after_a_block(self, store, save):
         interrupt = SystemExit(143)
         interrupt.refused_block = {"session_id": "review-session"}

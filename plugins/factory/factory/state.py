@@ -3268,9 +3268,11 @@ class Store:
                         db.commit()
                         return artifact
 
-                    # Nothing in this run can show what that review said, so no later PASS may stand for it.
-                    if any(map(review_unread, stage_state["history"])):
-                        raise ReviewUnreadError(stage)
+                    # Nothing in this run can show what that review said, so no later PASS may stand for it,
+                    # also not one that 0.15.0 added.
+                    for name in STAGES:
+                        if any(map(review_unread, state["stages"][name]["history"])):
+                            raise ReviewUnreadError(name)
 
                     if stage_state["status"] == "running":
                         self._mark_interrupted(state, stage, "orphaned_process")

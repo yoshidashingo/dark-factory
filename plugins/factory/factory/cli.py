@@ -3659,6 +3659,7 @@ def _safe_issue_triage(value: Any) -> dict[str, Any]:
             "issue_input_snapshot_missing",
             "issue_input_snapshot_invalid",
             "issue_intake_unavailable",
+            "issue_review_unread",
         }:
             result["gate"] = {"allowed": gate["allowed"], "reason": reason}
     return result
@@ -4201,7 +4202,7 @@ def _dispatch(
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
             intake = issue_intake.IssueIntakeStore(repo.state_dir)
-            issue_intake._refuse_unread(intake.latest_decision(run_id, state["issue_sha256"]))
+            issue_intake._refuse_unread(intake, run_id, state["issue_sha256"])
             confirm_human(
                 f"release issue HOLD {args.decision_id} for run {run_id}",
                 f"actor: {args.actor}\nbasis: {args.basis}",

@@ -130,9 +130,9 @@ class AgentError(ValueError):
     runtime_record: dict[str, Any] | None = None
     # Set by an adapter for every review: session metadata of an unusable answer that says BLOCK.
     refused_block: dict[str, Any] | None = None
-    # Set by _run_bounded: the complete lines that a CLI wrote before its call failed.
+    # Set by _run_bounded: what a CLI wrote before its call failed. The last line may be cut off.
     received: bytes = b""
-    # The answer could not be read in full: it came late, past the limit, or from a pipe or file that failed.
+    # The answer could not be read in full: it came late, past a limit, in a broken event, or its pipe or file failed.
     unread_output: bool = False
 
 
@@ -487,6 +487,9 @@ def _matches_schema(value: Any, schema: dict[str, Any]) -> bool:
     return True
 
 
+_VERDICT_RE = re.compile(r'"verdict"\s*:\s*"([^"\\]*)"', re.IGNORECASE)
+
+
 def mentions_block(value: Any) -> bool:
     """Tell whether a refused review objects anywhere, also in another spelling or as JSON text.
 
@@ -511,8 +514,12 @@ def mentions_block(value: Any) -> bool:
         elif isinstance(item, list):
             found.extend(item)
         elif isinstance(item, str) and item.lstrip()[:1] in ("{", "[", '"'):
-            with contextlib.suppress(AgentError):
+            try:
                 found.append(_decode_json(item.encode("utf-8", "replace")))
+            except AgentError:
+                # Broken JSON, for example cut off, can still show its verdict.
+                if any(words(verdict) - {"pass", "supported"} for verdict in _VERDICT_RE.findall(item)):
+                    return True
     return False
 
 
@@ -716,24 +723,57 @@ def _forbidden_event(event: dict[str, Any]) -> bool:
     return False
 
 
+def _readable_events(raw: bytes) -> tuple[bytes, bool]:
+    """Drop the lines that hold no event, and tell whether one of them may have been an answer.
+
+    Text of a CLI that never began a session, such as an error message, is no answer.
+    """
+    readable, broken = [], False
+    for line in filter(bytes.strip, raw.splitlines()):
+        try:
+            event = _decode_json(line)
+        except AgentError:
+            event = None
+        if isinstance(event, dict) and isinstance(event.get("type"), str):
+            readable.append(line)
+        else:
+            broken = True
+    return b"\n".join(readable), broken and (bool(readable) or raw.lstrip().startswith(b"{"))
+
+
 def _note_refused_codex_block(
-    exc: BaseException, received: bytes, output_path: Path, schema: dict[str, Any]
+    exc: BaseException, received: bytes, output_path: Path | None, schema: dict[str, Any]
 ) -> None:
-    """Attach a BLOCK that Codex gave before its call failed. A session with a forbidden event has none."""
+    """Attach a BLOCK that Codex gave before its call failed, or mark the answer as unread.
+
+    A session with a forbidden event has no BLOCK. Without ``output_path``, the caller dealt with that file.
+    """
+    if len(received.splitlines()) > MAX_EVENT_LINES:
+        exc.unread_output = True
+        return
+    events, broken = _readable_events(received)
+    if broken:
+        exc.unread_output = True
     try:
-        metadata = _read_events(received, failed=True)
+        metadata = _read_events(events, failed=True)
         answers = []
-        for line in received.splitlines():
-            item = _decode_json(line).get("item")
+        completed = False
+        for line in events.splitlines():
+            event = _decode_json(line)
+            completed = completed or event["type"] == "turn.completed"
+            item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 answers.append(item.get("text"))  # mentions_block reads JSON text
-        if output_path.is_file() and not output_path.is_symlink():
+        if output_path is not None and output_path.is_file() and not output_path.is_symlink():
             with output_path.open("rb") as handle:
-                answers.append(_decode_json(handle.read(MAX_CLAUDE_EVENT_BYTES + 1)))
+                answers.append(handle.read(MAX_CLAUDE_EVENT_BYTES + 1).decode("utf-8", "replace"))
     except (AgentError, OSError):
         return
     if any(_refuses(answer, schema) for answer in answers):
         exc.refused_block = metadata
+        exc.unread_output = False
+    elif output_path is not None and completed and not answers:
+        exc.unread_output = True  # Codex finished, but its answer is nowhere.
 
 
 def _read_events(raw: bytes, *, failed: bool = False) -> dict[str, Any]:
@@ -869,10 +909,6 @@ def _defer_interrupts() -> Iterator[None]:
         if pending:
             handler, number, frame = pending[0]
             handler(number, frame)
-
-
-def _complete_lines(output: bytes | bytearray) -> bytes:
-    return bytes(output[: output.rfind(b"\n") + 1])
 
 
 def _stopped_output(exc: BaseException, output: bytes | None) -> bytes:
@@ -1086,7 +1122,7 @@ def _run_bounded_process(
                     except (subprocess.TimeoutExpired, OSError):
                         pass
                 exc.unread_output = read_out()
-                exc.received = _complete_lines(buffers["stdout"])
+                exc.received = bytes(buffers["stdout"])
             finally:
                 if process is not None:
                     for stream in (process.stdin, process.stdout, process.stderr):
@@ -1118,7 +1154,7 @@ def _run_bounded_process(
         failure = AgentError(f"{label} CLI returned an unsuccessful status")
     output = bytes(buffers["stdout"])
     if failure is not None:
-        failure.received = _complete_lines(output)
+        failure.received = output
         failure.unread_output = unread
         raise failure
     return returncode, output, bytes(buffers["stderr"])
@@ -1287,7 +1323,9 @@ class CodexAgents:
 
                 try:
                     if output_path.is_symlink() or not output_path.is_file():
-                        raise AgentError("Codex did not produce a response file")
+                        failure = AgentError("Codex did not produce a response file")
+                        failure.unread_output = True
+                        raise failure
                     if output_path.stat().st_size > MAX_RESPONSE_BYTES:
                         failure = AgentError("Codex response exceeded the configured limit")
                         # A BLOCK must not be lost for its length alone.
@@ -1311,10 +1349,13 @@ class CodexAgents:
                     response = _decode_json(response_bytes)
                 except AgentError as exc:
                     if session_sha256 is not None:
-                        raise AgentWireResponseContractError(
+                        failure = AgentWireResponseContractError(
                             "Codex response was not valid JSON",
                             session_sha256=session_sha256,
-                        ) from exc
+                        )
+                        if _refuses(response_bytes.decode("utf-8", "replace"), schema):
+                            failure.refused_block = metadata
+                        raise failure from exc
                     raise AgentResponseContractError(
                         "Codex response was not valid JSON"
                     ) from exc
@@ -1361,6 +1402,8 @@ class CodexAgents:
                 exc.unread_output = False  # no model was asked
             raise
         except AgentError as exc:
+            if call_started is not None and exc.refused_block is None:
+                _note_refused_codex_block(exc, exc.received or event_bytes, None, schema)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )
@@ -1550,27 +1593,36 @@ def _claude_failure(raw: bytes) -> AgentError:
     return AgentError("Claude Code returned an unsuccessful status")
 
 
-def _claude_answers(raw: bytes) -> list[Any]:
-    """Return every still untrusted answer of the session, including ones the CLI refused."""
+def _claude_answers(raw: bytes, *, text: bool = False) -> list[Any]:
+    """Return every still untrusted answer of the session, including ones the CLI refused.
+
+    With ``text``, also what the model wrote beside the output tool."""
 
     return [
-        block.get("input")
+        block.get("text" if block.get("type") == "text" else "input")
         for event in _decode_claude_events(raw)
         if event["type"] == "assistant"
         for block in event["message"]["content"]
-        if block.get("type") == "tool_use"
+        if block.get("type") == "tool_use" or text and block.get("type") == "text"
     ]
 
 
 def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) -> None:
     """Attach a BLOCK of this session to its failure. A session that was not isolated has none."""
+    if len(raw.splitlines()) > MAX_CLAUDE_EVENT_LINES:
+        exc.unread_output = True
+        return
+    raw, broken = _readable_events(raw)
+    if broken:
+        exc.unread_output = True
     try:
         metadata, response = _read_claude_events(raw, failed=True)
-        answers = [*_claude_answers(raw), response]
+        answers = [*_claude_answers(raw, text=True), response]
     except AgentError:
         return
     if any(_refuses(answer, schema) for answer in answers):
         exc.refused_block = metadata
+        exc.unread_output = False
     # The newest one that a stage can record with its IDs.
     block = next(filter(None, (rejected_block(answer, schema) for answer in reversed(answers))), None)
     if block is not None:

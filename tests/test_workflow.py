@@ -596,6 +596,17 @@ class WorkflowTests(unittest.TestCase):
                             self.factory.run_stage(run_id, stage)
                     self.assertEqual(len(self.agent.calls), calls)
 
+    def test_a_pass_that_an_older_version_added_after_an_unread_review_starts_no_later_stage(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        run_id = self._interrupt_review("analyze", error)
+        with patch("factory.state.review_unread", return_value=False):  # as 0.15.0 goes on
+            self.factory.run_stage(run_id, "analyze", retry_reason="independent_evidence_added")
+        calls = len(self.agent.calls)
+        with self.assertRaisesRegex(StateError, "earlier analyze review"):
+            self.factory.run_stage(run_id, "graph")
+        self.assertEqual(len(self.agent.calls), calls)
+
     def test_status_explains_a_review_that_was_not_read_in_full(self):
         error = AgentError("fixed")
         error.unread_output = True

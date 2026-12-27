@@ -161,7 +161,7 @@ A stage review that breaks its response contract is never a PASS. If the respons
 - A graph recheck that returns BLOCK without usable answers clears nothing: every ID under recheck is recorded as `unresolved`.
 - A broken `analyze` request for more evidence retrieves nothing and keeps no IDs. If the follow-up review after such a request breaks its contract, the BLOCK that made the request stays.
 
-No BLOCK is recorded when the verdict cannot be read or trusted: invalid JSON, a missing verdict, a timeout or a failure before the answer arrived, a session that was not isolated or was used before, or an approved Issue input that changed during the review. That attempt is `failed`, not `blocked`. No BLOCK is recorded either when `SIGKILL` ends the attempt before the review is saved (it becomes `interrupted` once the stage runs again), and an attempt that lost its ownership saves nothing ([details](#when-factory-stops-a-child-process)). In all these cases a later review can PASS without an obligation from that attempt. A BLOCK over the 2 MiB response limit is recorded, as long as it can be read within 8 MiB.
+No BLOCK is recorded when the verdict cannot be read or trusted: an answer that was read in full but is not valid JSON and shows no verdict, a missing verdict, a timeout or a failure before the answer arrived, a session that was not isolated or was used before, or an approved Issue input that changed during the review. That attempt is `failed`, not `blocked`. No BLOCK is recorded either when `SIGKILL` ends the attempt before the review is saved (it becomes `interrupted` once the stage runs again), and an attempt that lost its ownership saves nothing ([details](#when-factory-stops-a-child-process)). In all these cases a later review can PASS without an obligation from that attempt. A BLOCK over the 2 MiB response limit is recorded, as long as it can be read within 8 MiB.
 
 If the BLOCK had arrived when Ctrl-C, `SIGTERM` or `SIGHUP` stopped the review, the attempt is `interrupted` and `status` shows `review_blocked: true` for it. The reason and the feedback IDs are not kept. Every later reviewer of that stage must resolve this BLOCK in `prior_block_resolution`: under the reason code of the latest recorded BLOCK of that stage, if there is one, and otherwise under `other`.
 
@@ -169,7 +169,9 @@ Factory may not get the whole answer of a review. Unless it read a BLOCK, the ve
 
 - the pipe is not at its end one second after the model call was stopped or failed, for example because a process outside the group of the CLI holds it, even if a complete PASS had arrived;
 - the CLI wrote more to standard output than Factory keeps (2 MiB for Codex, 8 MiB for Claude Code), or the response file of Codex is larger than 8 MiB;
-- the pipe or the response file could not be read.
+- the CLI wrote more events than Factory reads (8,192 lines for Codex, 65,536 for Claude Code), even if a BLOCK is among them;
+- one line of the events is broken (not JSON, cut off, not UTF-8, or no event), because it may have been the answer. Text from a CLI that never began a session, such as an error message, does not count;
+- the pipe or the response file could not be read, Codex ended normally without a response file, or it completed its turn and its answer is nowhere.
 
 In these cases:
 
@@ -178,6 +180,8 @@ In these cases:
 - A CodeKB draft stops with `review_unread` when the same command runs again. `--restart` discards the saved answers and begins a new draft.
 
 The run or the draft stays stopped. A new run, or a new draft with `--restart`, is separate work: it takes over neither the unknown verdict nor any obligation. It does not settle that review, and it can bypass this stop, so do not treat it as a safe recovery. This version has no way to lift the stop with evidence.
+
+Version 0.15.0 does not know this stop. It can run the stage again, or release the decision and triage again, and record a PASS in the same run. This version still finds the unread review in the history: it starts no further stage, and the Issue gate stays closed with `issue_review_unread`. It cannot stop what 0.15.0 itself finishes.
 
 The first Ctrl-C, `SIGTERM` or `SIGHUP` during a stage or Issue triage ends it. Factory ignores the ones after it until the result is saved. If the result cannot be saved, the exit code stays that of the signal, and a message on stderr says so. A review may then have said BLOCK without any record of it. Neither the next review in this run nor a new run is told, so do not take a later PASS as an answer to it.
 

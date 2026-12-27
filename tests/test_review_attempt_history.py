@@ -2402,14 +2402,28 @@ class RejectedBlockTests(unittest.TestCase):
         return str(raised.exception), first, factory.store.load(run_id), data
 
     @staticmethod
-    def codex_respond(directory, answer, session, *request):
+    def codex_respond(directory, answer, session, *request, said=(), written=None, failure=None, change=None):
+        """``said`` are the messages in the events, ``written`` replaces the response file ("" for none),
+        and ``change`` edits the event lines."""
         events = b"".join(
             json.dumps(event).encode() + b"\n"
-            for event in ({"type": "thread.started", "thread_id": session}, {"type": "turn.completed"})
+            for event in (
+                {"type": "thread.started", "thread_id": session},
+                *({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(message)}}
+                  for message in said),
+                {"type": "turn.completed"},
+            )
         )
+        if change is not None:
+            events = b"\n".join(change(events.splitlines())) + b"\n"
 
         def run_bounded(argv, **_kwargs):
-            Path(argv[argv.index("-o") + 1]).write_text(json.dumps(answer), encoding="utf-8")
+            text = json.dumps(answer) if written is None else written
+            if text:
+                Path(argv[argv.index("-o") + 1]).write_text(text, encoding="utf-8")
+            if failure is not None:
+                failure.received = events
+                raise failure
             return 0, events, b""
 
         with (
@@ -2521,6 +2535,62 @@ class RejectedBlockTests(unittest.TestCase):
                                    workflow._REVIEW_SCHEMA)
             self.assertEqual(
                 (caught.exception.refused_block is not None, caught.exception.unread_output), (named, not named))
+
+    def codex_failure(self, **options):
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(agents.AgentError) as caught:
+            self.codex_respond(directory, None, "codex-session", "analyze", "reviewer", "Review.", {},
+                               workflow._REVIEW_SCHEMA, **options)
+        return caught.exception.refused_block is not None, caught.exception.unread_output
+
+    def test_a_codex_block_in_the_events_counts_when_the_response_file_does_not(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        for name, written in (("no file", ""), ("not JSON", '{"verdict": "BL'), ("another shape", "{}")):
+            with self.subTest(name):
+                self.assertTrue(self.codex_failure(said=[block], written=written)[0])
+        with self.subTest("a failed call with a half-written file"):
+            self.assertTrue(self.codex_failure(
+                said=[block], written='{"verdict": "BL', failure=agents.AgentTimeoutError("fixed"))[0])
+
+    def test_a_codex_review_without_a_response_file_is_unknown(self):
+        passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
+        for said in ([], [passed]):
+            with self.subTest(said=said):
+                self.assertEqual(self.codex_failure(said=said, written=""), (False, True))
+
+    def test_a_codex_turn_that_completed_without_any_answer_is_unknown(self):
+        for change, unread in ((None, True), (lambda lines: lines[:1], False)):
+            with self.subTest(unread=unread):
+                self.assertEqual(self.codex_failure(
+                    written="", failure=agents.AgentError("fixed"), change=change), (False, unread))
+
+    def test_a_block_in_a_codex_answer_that_is_not_json_is_named(self):
+        for text, named in (('{"verdict": "BLOCK", "evidence": ["ga', True), ('{"verdict" : "block"', True),
+                            ('{"verdict": "PASS", "evidence": ["ga', False), ("not a BLOCK", False)):
+            with self.subTest(text):
+                self.assertEqual(self.codex_failure(written=text), (named, False))
+
+    def test_a_broken_codex_event_line_hides_no_block(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
+        for name, broken in (("invalid JSON", b"{broken"), ("cut", b'{"type":"item.completed","item":{"type":"ag'),
+                             ("not UTF-8", b'{"a":"\xff"}')):
+            for place, said, change, expected in (
+                ("before a BLOCK", block, lambda e: [e[0], broken, *e[1:]], (True, False)),
+                ("after a BLOCK", block, lambda e: [*e, broken], (True, False)),
+                ("in place of the answer", block, lambda e: [e[0], broken, e[2]], (False, True)),
+                ("beside a PASS", passed, lambda e: [e[0], broken, *e[1:]], (False, True)),
+                ("in place of the session start", block, lambda e: [broken, *e[1:]], (False, True)),
+            ):
+                for failure in (None, agents.AgentTimeoutError("fixed")):
+                    with self.subTest(name, place=place, failed=failure is not None):
+                        self.assertEqual(self.codex_failure(
+                            said=[said], written="", failure=failure, change=change), expected)
+
+    def test_a_codex_review_with_too_many_event_lines_is_unknown(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        for failure in (None, agents.AgentTimeoutError("fixed")):
+            with self.subTest(failure=failure), patch.object(agents, "MAX_EVENT_LINES", 2):
+                self.assertEqual(self.codex_failure(said=[block], failure=failure), (False, True))
 
     def test_an_interrupt_after_a_block_stays_an_interrupt(self):
         temporary, factory, run_id = make_factory([])

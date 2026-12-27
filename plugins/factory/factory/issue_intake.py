@@ -878,9 +878,9 @@ def review_unread(record: dict[str, Any]) -> bool:
     return record.get("review_verdict") is None and record.get("reviewer_session_id") == _UNREAD_SESSION
 
 
-def _refuse_unread(decision: dict[str, Any] | None) -> None:
-    """Keep a run stopped when no one knows whether the review of its decision said BLOCK."""
-    if decision is not None and review_unread(decision):
+def _refuse_unread(store: IssueIntakeStore, run_id: str, issue_sha256: str) -> None:
+    """Keep a run stopped when no one knows whether a review of its decisions said BLOCK."""
+    if store.has_unread_review(run_id, issue_sha256):
         raise IssueIntakeError(
             "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
             f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
@@ -1442,18 +1442,19 @@ class IssueIntakeStore:
                 }
                 if "intake_decisions" not in tables:
                     return None
-                row = db.execute(
-                    "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq DESC LIMIT 1",
+                rows = db.execute(
+                    "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq",
                     (run_id, issue_sha256),
-                ).fetchone()
-                if row is None:
+                ).fetchall()
+                if not rows:
                     return {
                         "candidate_check_id": "triage-pilot",
                         "status": "not_started",
                         "gate": {"allowed": False, "reason": "issue_decision_required"},
                         "release_available": False,
                     }
-                decision = self._decode_payload(row[0])
+                decisions = [self._decode_payload(row[0]) for row in rows]
+                decision = decisions[-1]
                 release_rows = db.execute(
                     "SELECT release_id, decision_id FROM intake_releases WHERE run_id=? AND issue_sha256=? ORDER BY created_at_ms, release_id",
                     (run_id, issue_sha256),
@@ -1498,6 +1499,10 @@ class IssueIntakeStore:
             if decision.get("release_id") not in {item[0] for item in release_rows}:
                 allowed = False
                 gate_reason = "hold_release_history_missing"
+        unread = any(map(review_unread, decisions))
+        if allowed and unread:
+            allowed = False
+            gate_reason = "issue_review_unread"
         current_released = any(item[1] == decision.get("decision_id") for item in release_rows)
         return {
             "candidate_check_id": "triage-pilot",
@@ -1507,7 +1512,7 @@ class IssueIntakeStore:
             "review_verdict": decision.get("review_verdict"),
             "review_decision": decision.get("review_decision"),
             "review_match": decision.get("review_match"),
-            **({"review_unread": True} if review_unread(decision) else {}),
+            **({"review_unread": True} if unread else {}),
             "issue_sha256": decision.get("issue_sha256"),
             "input_sha256": decision.get("input_sha256"),
             "decision_sha256": decision.get("decision_sha256"),
@@ -1518,7 +1523,7 @@ class IssueIntakeStore:
             "reconsideration": decision.get("reconsideration"),
             "gate": {"allowed": allowed, "reason": gate_reason},
             "release_available": (
-                decision.get("decision") == "hold" and not current_released and not review_unread(decision)
+                decision.get("decision") == "hold" and not current_released and not unread
             ),
             "release_count": len(release_rows),
         }
@@ -1643,7 +1648,7 @@ class IssueIntakeStore:
         basis = _text(basis, "release basis", maximum=500)
         if sources._contains_obvious_secret(actor) or sources._contains_obvious_secret(basis):
             raise IssueIntakeError("operator release contains protected data")
-        _refuse_unread(self.latest_decision(run_id, issue_sha256))
+        _refuse_unread(self, run_id, issue_sha256)
         now = int(time.time() * 1_000)
         release = {
             "release_id": uuid.uuid4().hex,
@@ -1684,6 +1689,10 @@ class IssueIntakeStore:
             except Exception:
                 db.rollback()
                 raise
+
+    def has_unread_review(self, run_id: str, issue_sha256: str) -> bool:
+        """Look at every decision: 0.15.0 can release an unread one and add a PASS after it."""
+        return any(map(review_unread, self.decision_history(run_id, issue_sha256)["decisions"]))
 
     def latest_release(self, run_id: str, issue_sha256: str) -> dict[str, Any] | None:
         history = self.decision_history(run_id, issue_sha256)
@@ -1727,6 +1736,8 @@ class IssueIntakeStore:
             release_ids = {item["release_id"] for item in history["releases"]}
             if latest.get("release_id") not in release_ids:
                 return {"allowed": False, "reason": "hold_release_history_missing", "latest_decision": latest}
+        if self.has_unread_review(run_id, issue_sha256):
+            return {"allowed": False, "reason": "issue_review_unread", "latest_decision": latest}
         return {"allowed": True, "reason": "independently_reviewed_adopt", "latest_decision": latest}
 
     def ensure_implementation_allowed(self, run_id: str, issue_sha256: str) -> dict[str, Any]:
@@ -2133,7 +2144,7 @@ def triage_and_record(
             reused = dict(latest)
             reused["reused"] = True
             return reused
-        _refuse_unread(latest)
+        _refuse_unread(store, run_id, issue_sha)
         release = store.latest_release(run_id, issue_sha)
         if release is None or release.get("release_id") != redecision_after_release_id:
             raise IssueIntakeError("fresh redecision requires the current operator HOLD release")
