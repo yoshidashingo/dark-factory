@@ -337,6 +337,28 @@ class ModelProcessStopTests(unittest.TestCase):
             )
         self.assert_stopped(self.pids())
 
+    def test_a_process_outside_the_group_that_keeps_the_pipe_does_not_hold_the_call(self):
+        script = (
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+            "open(sys.argv[1], 'w').write(str(child.pid))\n"
+            "print('received', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        started = time.monotonic()
+        try:
+            with self.assertRaises(agents.AgentTimeoutError) as caught:
+                agents._run_bounded(
+                    [sys.executable, "-c", script, str(self.pids_path)],
+                    cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                    request=b"", timeout_seconds=3,
+                )
+            self.assertLess(time.monotonic() - started, 20)
+            self.assertEqual((caught.exception.received, caught.exception.unread_output), (b"received\n", True))
+        finally:
+            for pid in self.pids():
+                os.kill(pid, signal.SIGKILL)
+
     def test_keyboard_interrupt_stops_the_cli_and_its_children(self):
         real_wait = subprocess.Popen.wait
         interrupted = []
@@ -1158,6 +1180,7 @@ else:
         time.sleep(60)
     sys.stdout.write((here / "events").read_text())
     sys.stdout.flush()
+    (here / "wrote").write_text("")
     if (here / "hang-after").exists():
         time.sleep(60)
     sys.exit(int((here / "exit").read_text()))
@@ -1600,21 +1623,78 @@ class ClaudeAgentsTests(unittest.TestCase):
                 if token is not None:
                     agents.STOP_REQUESTED.reset(token)
 
-    def test_a_block_received_before_an_interrupt_is_named(self):
-        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+    PASSED = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+
+    def interrupted(self, answer, *, late=0.0):
+        """Send a real Ctrl-C once the CLI has written this answer. ``late`` delays the reader."""
         self.put("hang-after", "")
+        self.put("events", "".join(json.dumps(event) + "\n" for event in self.events(answer=answer)[:-1]))
+        wrote = self.bin / "wrote"
+        wrote.unlink(missing_ok=True)
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
-        for verdict, named in (("BLOCK", True), ("PASS", False)):
-            events = self.events(answer={**passed, "verdict": verdict})[:-1]
-            self.put("events", "".join(json.dumps(event) + "\n" for event in events))
-            timer = threading.Timer(2, os.kill, (os.getpid(), signal.SIGINT))
-            timer.start()
+        start = agents.subprocess.Popen
+
+        class LatePipe:
+            def __init__(self, pipe):
+                self.pipe, self.close = pipe, pipe.close
+
+            def read(self, size):
+                data = self.pipe.read(size)
+                time.sleep(late)
+                return data
+
+            def read1(self, size):
+                data = self.pipe.read1(size)
+                time.sleep(late)
+                return data
+
+        def popen(*arguments, **options):
+            process = start(*arguments, **options)
+            if late and "--print" in arguments[0]:
+                process.stdout = LatePipe(process.stdout)
+            return process
+
+        ended = threading.Event()
+
+        def stop():
+            while not wrote.exists():
+                if ended.wait(0.01):
+                    return
+            os.kill(os.getpid(), signal.SIGINT)
+
+        thread = threading.Thread(target=stop)
+        with patch.object(agents.subprocess, "Popen", popen), self.assertRaises(KeyboardInterrupt) as caught:
+            thread.start()
             try:
-                with self.subTest(verdict), self.assertRaises(KeyboardInterrupt) as caught:
-                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
             finally:
-                timer.cancel()
+                ended.set()
+                thread.join()
+        error = caught.exception
+        return getattr(error, "refused_block", None) is not None, getattr(error, "unread_output", None)
+
+    def test_a_block_received_before_an_interrupt_is_named(self):
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            with self.subTest(verdict):
+                self.assertEqual(self.interrupted({**self.PASSED, "verdict": verdict}), (named, False))
+
+    def test_a_block_that_is_read_late_at_an_interrupt_is_named(self):
+        self.assertEqual(self.interrupted({**self.PASSED, "verdict": "BLOCK"}, late=0.3), (True, False))
+
+    def test_an_answer_that_is_not_read_in_time_at_an_interrupt_is_unknown(self):
+        for name, answer in (("BLOCK", {**self.PASSED, "verdict": "BLOCK"}), ("PASS", self.PASSED),
+                             ("broken BLOCK", {"verdict": "BLOCK", "extra": 1})):
+            with self.subTest(name):
+                self.assertEqual(self.interrupted(answer, late=1.6), (False, True))
+
+    def test_an_interrupt_after_the_cli_ended_still_names_the_block(self):
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            self.put("events", "".join(json.dumps(event) + "\n" for event in self.events(
+                answer={**self.PASSED, "verdict": verdict})))
+            with self.subTest(verdict), patch.object(agents, "_claude_failure", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
             self.assertEqual(getattr(caught.exception, "refused_block", None) is not None, named)
 
     def test_missing_cli_does_not_switch_to_codex(self):

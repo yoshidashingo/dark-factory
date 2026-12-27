@@ -125,6 +125,8 @@ class AgentError(ValueError):
     refused_block: dict[str, Any] | None = None
     # Set by _run_bounded: the complete lines that a CLI wrote before its call failed.
     received: bytes = b""
+    # Set by _run_bounded: more output may have arrived than could be read in time, so the answer is unknown.
+    unread_output: bool = False
 
 
 class AgentRuntimeError(AgentError):
@@ -707,10 +709,11 @@ def _forbidden_event(event: dict[str, Any]) -> bool:
     return False
 
 
-def _note_refused_codex_block(exc: BaseException, output_path: Path, schema: dict[str, Any]) -> None:
+def _note_refused_codex_block(
+    exc: BaseException, received: bytes, output_path: Path, schema: dict[str, Any]
+) -> None:
     """Attach a BLOCK that Codex gave before its call failed. A session with a forbidden event has none."""
     try:
-        received = _received(exc)
         metadata = _read_events(received, failed=True)
         answers = []
         for line in received.splitlines():
@@ -865,9 +868,15 @@ def _complete_lines(output: bytes | bytearray) -> bytes:
     return bytes(output[: output.rfind(b"\n") + 1])
 
 
-def _received(exc: BaseException) -> bytes:
+def _stopped_output(exc: BaseException, output: bytes | None) -> bytes:
+    """Return what a CLI wrote before an interrupt, and mark the interrupt if that is not known."""
     # A second Ctrl-C while the CLI is stopped replaces the first one, which has the output.
-    return getattr(exc, "received", b"") or getattr(exc.__context__, "received", b"")
+    source = exc if hasattr(exc, "received") else exc.__context__
+    if hasattr(source, "received"):
+        exc.unread_output = source.unread_output
+        return source.received
+    exc.unread_output = not output
+    return output or b""
 
 
 def _run_bounded(
@@ -919,6 +928,7 @@ def _run_bounded_process(
         raise AgentStoppedError(f"{label} request was not started because the stage lost its ownership")
     process: Any = None
     owned_pipes: set[int] = set()
+    readers: list[threading.Thread] = []
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     limits = {"stdout": MAX_EVENT_BYTES if stdout_limit is None else stdout_limit, "stderr": MAX_STDERR_BYTES}
     overflow = threading.Event()
@@ -948,8 +958,10 @@ def _run_bounded_process(
 
     def drain(name: str, stream: Any) -> None:
         try:
+            # read would wait for all bytes, and an interrupt would miss those that have arrived.
+            read = getattr(stream, "read1", stream.read)
             while True:
-                chunk = stream.read(8_192)
+                chunk = read(8_192)
                 if not chunk:
                     break
                 available = limits[name] - len(buffers[name])
@@ -979,6 +991,13 @@ def _run_bounded_process(
                     process.stdin.close()
             except (OSError, ValueError):
                 pass
+
+    def read_out() -> bool:
+        """After the CLI ended, wait briefly for its output. Tell whether some may still be unread."""
+        for thread in readers:
+            if thread.ident is not None:
+                thread.join(timeout=1)
+        return bool(readers) and readers[0].is_alive()
 
     timed_out = False
     stopped = False
@@ -1054,6 +1073,7 @@ def _run_bounded_process(
                         process.wait(timeout=5)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                exc.unread_output = read_out()
                 exc.received = _complete_lines(buffers["stdout"])
             finally:
                 if process is not None:
@@ -1070,6 +1090,7 @@ def _run_bounded_process(
     if threads_stuck:
         # A leftover child still holds the CLI's pipes.
         kill()
+    unread = threads_stuck and read_out()
     failure: AgentError | None = None
     if stopped:
         failure = AgentStoppedError(f"{label} request was stopped because the stage lost its ownership")
@@ -1086,6 +1107,7 @@ def _run_bounded_process(
     output = bytes(buffers["stdout"])
     if failure is not None:
         failure.received = _complete_lines(output)
+        failure.unread_output = unread
         raise failure
     return returncode, output, bytes(buffers["stderr"])
 
@@ -1177,6 +1199,7 @@ class CodexAgents:
         adapter_started = time.monotonic()
         call_started: float | None = None
         executor_version: str | None = None
+        response: Any = None
         try:
             executable, environment = _minimal_environment()
             temp = _neutral_temp_dir()
@@ -1237,11 +1260,10 @@ class CodexAgents:
                     )
                     metadata = _read_events(event_bytes)
                 except AgentError as exc:
-                    exc.received = exc.received or event_bytes
-                    _note_refused_codex_block(exc, output_path, schema)
+                    _note_refused_codex_block(exc, exc.received or event_bytes, output_path, schema)
                     raise
                 except (KeyboardInterrupt, SystemExit) as exc:
-                    _note_refused_codex_block(exc, output_path, schema)
+                    _note_refused_codex_block(exc, _stopped_output(exc, event_bytes), output_path, schema)
                     raise
                 session_sha256: str | None = None
                 try:
@@ -1313,6 +1335,13 @@ class CodexAgents:
                     provider_effort_source=metadata["provider_effort_source"],
                 )
             return response, metadata
+        except (KeyboardInterrupt, SystemExit) as exc:
+            # The answer is also in the events, so one after the call needs no response file.
+            if call_started is not None and getattr(exc, "refused_block", None) is None:
+                _note_refused_codex_block(exc, _stopped_output(exc, event_bytes), output_path, schema)
+                if response is not None and _refuses(response, schema):
+                    exc.refused_block = metadata
+            raise
         except AgentError as exc:
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
@@ -1754,7 +1783,8 @@ class ClaudeAgents(CodexAgents):
             )
             raise
         except (KeyboardInterrupt, SystemExit) as exc:
-            _note_refused_block(exc, _received(exc), schema)
+            if call_started is not None:
+                _note_refused_block(exc, _stopped_output(exc, event_bytes), schema)
             raise
 
 

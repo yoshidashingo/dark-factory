@@ -2502,6 +2502,14 @@ class RejectedBlockTests(unittest.TestCase):
         entry = first["stages"]["analyze"]["history"][-1]
         self.assertEqual((entry["status"], entry["reviewer_verdict"]), ("blocked", "BLOCK"))
 
+    def test_an_interrupt_after_codex_ended_still_names_the_block(self):
+        answer = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(KeyboardInterrupt) as caught, \
+                patch.object(agents, "make_call_record", side_effect=KeyboardInterrupt):
+            self.codex_respond(directory, answer, "codex-session", "analyze", "reviewer", "Review.", {},
+                               workflow._REVIEW_SCHEMA)
+        self.assertIsNotNone(getattr(caught.exception, "refused_block", None))
+
     def test_an_interrupt_after_a_block_stays_an_interrupt(self):
         temporary, factory, run_id = make_factory([])
         self.addCleanup(temporary.cleanup)

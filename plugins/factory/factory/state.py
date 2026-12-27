@@ -218,6 +218,15 @@ class BlockedArtifactReplayError(StateError):
         self.factory_stable_artifact_sha256 = stable_digest
 
 
+class ReviewUnreadError(StateError):
+    """Raised when the verdict of an earlier review of the stage is unknown."""
+
+    def __init__(self, stage: str):
+        super().__init__(
+            f"The answer of an earlier {stage} review could not be read in full. Its verdict is unknown and may "
+            "have been BLOCK, so this run cannot continue; start a new run")
+
+
 class RetryReasonRequiredError(StateError):
     """Raised when a changed artifact is retried without an operator reason."""
 
@@ -1442,6 +1451,19 @@ def _nonempty_text(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise StateError(f"{label} must be a nonempty string")
     return value
+
+
+# 0.15.0 reads any message here, so an old version can still open the run.
+INTERRUPTED_AFTER_BLOCK = "Stage execution was interrupted after a review said BLOCK"
+REVIEW_UNREAD = "The answer of a review could not be read in full, so its verdict is unknown"
+
+
+def review_unread(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("cause"), dict)
+        and str(entry["cause"].get("message")).endswith(REVIEW_UNREAD)
+    )
 
 
 def _cause(exc: BaseException) -> dict[str, str]:
@@ -3246,6 +3268,10 @@ class Store:
                         db.commit()
                         return artifact
 
+                    # Nothing in this run can show what that review said, so no later PASS may stand for it.
+                    if any(map(review_unread, stage_state["history"])):
+                        raise ReviewUnreadError(stage)
+
                     if stage_state["status"] == "running":
                         self._mark_interrupted(state, stage, "orphaned_process")
 
@@ -3411,18 +3437,24 @@ class Store:
                 except BaseException as exc:
                     runtime_records = self._runtime_records(runtime_provider, stage)
                     interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
-                    persisted_failure_class = self._finalize_failed_attempt(
-                        run_id,
-                        stage,
-                        token,
-                        exc,
-                        runtime_records,
-                        interrupted=interrupted,
-                        artifact_digest=artifact_digest,
-                        stable_digest=stable_digest,
-                        edit_digest=edit_digest,
-                        regeneration=regeneration,
-                    )
+                    try:
+                        persisted_failure_class = self._finalize_failed_attempt(
+                            run_id,
+                            stage,
+                            token,
+                            exc,
+                            runtime_records,
+                            interrupted=interrupted,
+                            artifact_digest=artifact_digest,
+                            stable_digest=stable_digest,
+                            edit_digest=edit_digest,
+                            regeneration=regeneration,
+                        )
+                    except Exception:
+                        if not interrupted:
+                            raise
+                        exc.unsaved_result = True  # the CLI says so, and keeps the exit code
+                        raise exc from None
                     state = self.load(run_id)
                     terminal = state["stages"][stage]["status"]
                     self._emit_event(
@@ -3786,11 +3818,17 @@ class Store:
                 cause = (
                     {
                         "type": type(exc).__name__,
-                        "message": "Stage execution was interrupted",
+                        "message": (
+                            INTERRUPTED_AFTER_BLOCK
+                            if getattr(exc, "factory_review_note", None) == "BLOCK"
+                            else "Stage execution was interrupted"
+                        ),
                     }
                     if interrupted
                     else _cause(exc)
                 )
+                if getattr(exc, "factory_review_note", None) == "unread":
+                    cause["message"] = f"{cause['message']}. {REVIEW_UNREAD}"
                 entry["cause"] = cause
                 if interrupted:
                     entry["cause_code"] = (

@@ -2714,6 +2714,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             if interruption_reason in {"orphaned_process", "keyboard_interrupt", "system_exit"}
                             else "unknown"
                         )
+                        if entry.get("review_blocked") is True:
+                            safe_attempt["review_blocked"] = True
+                    if entry.get("review_unread") is True:
+                        safe_attempt["review_unread"] = True
                     if attempt_status == "failed":
                         failure_class = entry.get("failure_class")
                         safe_attempt["failure_class"] = (
@@ -3250,7 +3254,19 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "Stage execution was interrupted; confirm the prior process has stopped and review the "
                         "recorded interruption reason before explicitly retrying."
                     )
-                if cause_action is not None:
+                    if latest_attempt.get("review_blocked") is True:
+                        cause_action += (
+                            " A review said BLOCK before the interruption. Its reason is not kept; "
+                            "the next review of this stage is told that this happened."
+                        )
+                if latest_attempt.get("review_unread") is True:
+                    safe_gate["guidance_code"] = "review_unread"
+                    safe_gate["attempts_remaining"] = 0
+                    safe_gate["next_action"] = (
+                        "The answer of a review could not be read in full, so its verdict is unknown and may have "
+                        "been BLOCK. This run cannot continue; start a new run."
+                    )
+                elif cause_action is not None:
                     if attempt_disposition == "limit":
                         cause_action = (
                             f"{cause_action} {_ATTEMPT_LIMIT_NEXT_ACTION.format(stage=stage, limit=MAX_STAGE_ATTEMPTS)}"
@@ -3562,6 +3578,8 @@ def _safe_issue_triage(value: Any) -> dict[str, Any]:
         result["review_verdict"] = value.get("review_verdict")
     if value.get("review_decision") in {None, "adopt", "hold", "reject"}:
         result["review_decision"] = value.get("review_decision")
+    if value.get("review_unread") is True or issue_intake.review_unread(value):
+        result["review_unread"] = True
     if type(value.get("review_match")) is bool:
         result["review_match"] = value["review_match"]
     for key in ("rationale", "review_rationale", "reconsideration"):
@@ -3789,6 +3807,9 @@ def _pause_for_issue_triage(
         }
     elif result.get("decision") == "reject":
         next_step = {"action": "review the recorded reasons, then use a fresh run if the scope changes"}
+    elif result.get("review_unread") is True:
+        next_step = {"action": "the answer of the reviewer could not be read in full, so its verdict is unknown; "
+                               "start a new run"}
     else:
         next_step = {"action": "review the provisional evidence; a new run is required for a new decision"}
     progress = factory.status(run_id)
@@ -4740,9 +4761,15 @@ def main(
         return _dispatch(args, factory_factory)
     except (KeyboardInterrupt, SystemExit) as exc:
         leftover = _preview_leftover(exc)
-        if leftover is not None:
+        details: dict[str, Any] = {} if leftover is None else {"preview_leftover": leftover}
+        if getattr(exc, "unsaved_result", False) is True:
+            details["message"] = (
+                "The result of the interrupted work could not be saved. A review may have said BLOCK, and the "
+                "next one will not be told. Start a new run."
+            )
+        if details:
             try:
-                _emit({"error": "interrupted", "preview_leftover": leftover}, sys.stderr)
+                _emit({"error": "interrupted", **details}, sys.stderr)
                 if sys.stderr is not None:
                     sys.stderr.flush()
             except OSError:

@@ -33,6 +33,7 @@ from .agents import (
 )
 from .sources import Repository
 from .state import (
+    INTERRUPTED_AFTER_BLOCK,
     DETERMINISTIC_REFUSAL_CODES,
     FAILURE_CLASS_CODES,
     MAX_STAGE_ATTEMPTS,
@@ -52,6 +53,7 @@ from .state import (
     spec_repair_context,
     spec_acceptance_plan_digest,
     spec_acceptance_mapping_projection,
+    review_unread,
 )
 from .state import _FEEDBACK_PROVENANCE_CODES, _expected_stop_source
 from . import runtime_profile
@@ -251,6 +253,10 @@ def _status_attempt(
             if cause_code in {"orphaned_process", "keyboard_interrupt", "system_exit"}
             else "unknown"
         )
+        if _interrupted_after_block(entry):
+            result["review_blocked"] = True
+    if review_unread(entry):
+        result["review_unread"] = True
     failures = entry.get("lease_renewal_failures")
     if type(failures) is int and failures > 0:
         result["lease_renewal_failures"] = failures
@@ -421,10 +427,19 @@ def _clarification_review_blocked(entry: dict[str, Any]) -> bool:
         or cause == {"type": AgentError.__name__, "message": _CLARIFICATION_BLOCKED})
 
 
+def _interrupted_after_block(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and entry.get("status") == "interrupted"
+        and isinstance(entry.get("cause"), dict)
+        and entry["cause"].get("message") == INTERRUPTED_AFTER_BLOCK
+    )
+
+
 def _add_earlier_blocks(state: dict[str, Any], data: dict[str, Any]) -> str:
     """Tell a requirements review about earlier BLOCKs that no reason code can carry to it."""
     count = sum(
-        _clarification_review_blocked(entry)
+        _clarification_review_blocked(entry) or _interrupted_after_block(entry)
         for entry in state.get("stages", {}).get("requirements", {}).get("history", [])
     )
     if not count:
@@ -1268,6 +1283,9 @@ def _prior_block_obligation(state: dict[str, Any], stage: str) -> dict[str, Any]
     ids: list[str] = []
     reason_code: str | None = None
     for entry in history:
+        if _interrupted_after_block(entry):
+            reason_code = reason_code or "other"  # its reason and IDs were not kept
+            continue
         if not isinstance(entry, dict) or entry.get("status") != "blocked":
             continue
         if entry.get("reviewer_verdict", "BLOCK") != "BLOCK":
@@ -3488,6 +3506,10 @@ class Factory:
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
+        # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, or None.
+        self._review_note: ContextVar[str | None] = ContextVar(
+            f"factory_review_note_{id(self)}", default=None
+        )
         if recipe is None:
             self.recipe: dict[str, Any] | None = None
             self.recipe_digest: str | None = None
@@ -4208,6 +4230,17 @@ class Factory:
                 issue_binding=issue_binding,
             )
 
+        def marked(callback: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+            def call(*arguments: Any) -> dict[str, Any]:
+                self._review_note.set(None)
+                try:
+                    return callback(*arguments)
+                except BaseException as exc:
+                    exc.factory_review_note = self._review_note.get()
+                    raise
+
+            return call
+
         # Set for this call only, so a nested call cannot replace or remove it.
         material_token = self._codekb_material.set((run_id, codekb_material))
         try:
@@ -4217,17 +4250,19 @@ class Factory:
                 )
                 expected_timeout_attempt = None
                 try:
-                    artifact = self.store.run_stage(
-                        run_id,
-                        stage,
-                        produce_stage,
-                        review_stage,
-                        event_sink=event_sink,
-                        runtime_provider=effective_provider,
-                        retry_reason=retry_reason,
-                        stage_retry=stage_retry,
-                        **run_stage_kwargs,
-                    )
+                    # A second signal must not end the process before the attempt is saved.
+                    with codekb_draft.Interrupts():
+                        artifact = self.store.run_stage(
+                            run_id,
+                            stage,
+                            marked(produce_stage),
+                            marked(review_stage),
+                            event_sink=event_sink,
+                            runtime_provider=effective_provider,
+                            retry_reason=retry_reason,
+                            stage_retry=stage_retry,
+                            **run_stage_kwargs,
+                        )
                     break
                 except clarification.ClarificationPaused as exc:
                     return {
@@ -5631,6 +5666,12 @@ class Factory:
         try:
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
+            if role == "reviewer":
+                # A follow-up call that fails does not take back the BLOCK that asked for it.
+                if getattr(exc, "refused_block", None) is not None:
+                    self._review_note.set("BLOCK")
+                elif getattr(exc, "unread_output", False):
+                    self._review_note.set("unread")
             if not isinstance(exc, Exception):
                 raise  # an interrupt ends the attempt, even if it carries a BLOCK
             rejected = getattr(exc, "rejected_block", None)
@@ -5668,6 +5709,9 @@ class Factory:
             session_digest_sink.append(
                 _review_session_sha256(reviewer["session_id"])
             )
+        if role == "reviewer":
+            blocked = block is not None or (isinstance(response, dict) and response.get("verdict") == "BLOCK")
+            self._review_note.set("BLOCK" if blocked else None)
         if block is None:
             try:
                 if not _matches_schema(response, schema):

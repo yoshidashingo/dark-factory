@@ -130,6 +130,10 @@ class ClarificationAgents:
                     conflict = conflict or self.clarification_review_mode == "block_rule"
                     if self.clarification_review_mode == "reuse_worker_session":
                         metadata["session_id"] = self.calls[-2]["session_id"]
+                    if self.clarification_review_mode == "interrupted_block":
+                        interrupt = KeyboardInterrupt()
+                        interrupt.refused_block = metadata
+                        raise interrupt
                     if self.clarification_review_mode == "refused_block":
                         error = AgentResponseContractError("fixed")
                         error.refused_block = metadata
@@ -767,6 +771,17 @@ class ClarificationCLITests(unittest.TestCase):
                            if item["role"] == "reviewer" and item["stage"] == "requirements"]
                 self.assertEqual(["question_review_required" in item["data"] for item in reviews], [True, False])
                 self.assertEqual(reviews[-1]["data"].get("earlier_blocked_reviews"), 1)
+
+    def test_a_block_received_before_an_interrupt_is_counted_for_the_question_review(self):
+        self.agents = ClarificationAgents(clarification_review_mode="interrupted_block")
+        with self.assertRaises(KeyboardInterrupt):
+            self.start(through="requirements", events=False)
+        run_id = next(self.factories[-1].store.runs_dir.iterdir()).name
+        self.agents.clarification_review_mode = "pass"
+        self.start(through="requirements", events=False, run_id=run_id)
+        told = [item["data"].get("earlier_blocked_reviews") for item in self.agents.calls
+                if item["role"] == "reviewer" and "question_review_required" in item["data"]]
+        self.assertEqual(told[:2], [None, 1])
 
     def test_a_block_that_an_earlier_version_saved_is_counted(self):
         blocked = "Independent requirements clarification review blocked this candidate"

@@ -1153,6 +1153,20 @@ class ResumeTests(DraftCase):
     def saved(self):
         return sorted(path.name for path in self.answers.glob("*/*"))
 
+    def test_a_review_that_was_not_read_in_full_is_not_asked_again(self):
+        def unread(answer, data, turn):
+            error = agents.AgentTimeoutError("fixed")
+            error.unread_output = True
+            raise error
+
+        with self.assertRaises(codekb.CodeKBError):
+            self.run_draft(FakeAgents(self.candidate(), review=unread))
+        again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+        self.refused("review_unread", self.run_draft, again)
+        self.assertFalse([call for call in again.calls if call[0] == "reviewer"])
+        self.assertIn("--restart", self.lines[-1])
+        self.assertEqual(self.run_draft(again, restart=True)["status"], "ready_for_approval")
+
     @staticmethod
     def block_once(answer, data, attempt):
         if attempt == 1:

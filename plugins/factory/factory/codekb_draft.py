@@ -891,6 +891,8 @@ class _Calls:
         if response is None and session is None and request.may_time_out:
             self._say(f"{request.step}: model call {number} timed out in an earlier run")
             return None, None
+        if response is None and session is None and request.unexplained is not None:
+            raise CodeKBError("review_unread", request.step)
         if (not _matches_schema(response, request.schema) or not isinstance(session, str)
                 or not codekb._SHA256_RE.fullmatch(session)):
             raise CodeKBError("saved_answer_changed")
@@ -954,6 +956,11 @@ class _Calls:
             metadata = getattr(exc, "refused_block", None)
             unusable = request.unexplained is not None and metadata is not None
             if not unusable:
+                if request.unexplained is not None and exc.unread_output:
+                    # Without a verdict there is nothing to reuse, and asking again would hide this.
+                    with self._lock:
+                        self._answers.keep(number, request.role, digest, None, None)
+                        self._say(f"{step}: answer {number} could not be read in full, so its verdict is unknown")
                 return self._failed(exc, request, number, digest)
         elapsed = time.monotonic() - started
         if not unusable:
@@ -1674,6 +1681,9 @@ def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | No
                 "so it was not saved. The same command begins a new draft")
     if reason == "saved_answer_changed":
         return "a saved answer was changed. Add --restart to discard the saved answers and begin again"
+    if reason == "review_unread":
+        return ("an earlier review could not be read in full, so its verdict is unknown and may have been BLOCK. "
+                "Add --restart to begin again")
     if reason == "private_storage_unsafe" or answers is not None and answers.stuck:
         return ("check the permissions and links of the private CodeKB folder that the guide names, "
                 "then add --restart to begin again")

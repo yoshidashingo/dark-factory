@@ -26,10 +26,11 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from . import codekb_draft, sources
-from .agents import AgentError, _defer_interrupts, mentions_block
+from .agents import AgentError, mentions_block
 
 
 MAX_ISSUE_CHARS = 4_000
+_UNREAD_SESSION = "unavailable"
 MAX_SELECTED_BODY_CHARS = 12_000
 MAX_BODY_RANGES = 8
 MAX_SELECTED_COMMENTS = 10
@@ -821,11 +822,15 @@ def triage_issue(
             reviewer_meta = exc.refused_block
         elif not mentions_block(review_raw):
             reviewer_meta = None
-        if reviewer_meta is None:
-            raise
         # Without this, the same run could ask again, and nothing would show the BLOCK.
         reviewer = {"verdict": "BLOCK", "decision": None,
                     "rationale": "The reviewer returned BLOCK in a response that broke the review contract."}
+        if reviewer_meta is None:
+            if not getattr(exc, "unread_output", False):
+                raise
+            reviewer_meta = {"session_id": _UNREAD_SESSION}
+            reviewer.update(verdict=None, rationale=(
+                "The answer of the reviewer could not be read in full, so its verdict is unknown."))
     reviewer_session = _session_id(reviewer_meta, "reviewer")
     normalized_deps = [normalize_issue_id(item) for item in worker["dependencies"]]
     normalized_worker = {**worker, "dependencies": normalized_deps}
@@ -866,6 +871,11 @@ def triage_issue(
         interrupt.blocked_decision = record  # saved before the interrupt goes on
         raise interrupt
     return record
+
+
+def review_unread(record: dict[str, Any]) -> bool:
+    """Whether the reviewer's answer could not be read in full, so its verdict is unknown."""
+    return record.get("review_verdict") is None and record.get("reviewer_session_id") == _UNREAD_SESSION
 
 
 def operator_truncation_hold(issue: dict[str, Any]) -> dict[str, Any]:
@@ -1489,6 +1499,7 @@ class IssueIntakeStore:
             "review_verdict": decision.get("review_verdict"),
             "review_decision": decision.get("review_decision"),
             "review_match": decision.get("review_match"),
+            **({"review_unread": True} if review_unread(decision) else {}),
             "issue_sha256": decision.get("issue_sha256"),
             "input_sha256": decision.get("input_sha256"),
             "decision_sha256": decision.get("decision_sha256"),
@@ -2139,19 +2150,23 @@ def triage_and_record(
             comments=comments,
         )
         store.save_snapshot(run_id, stable_issue, triage_input)
-        try:
-            record = triage_issue(
-                stable_issue,
-                agents,
-                body_ranges=body_ranges,
-                comments=comments,
-            )
-        except (KeyboardInterrupt, SystemExit) as exc:
-            blocked = getattr(exc, "blocked_decision", None)
-            if blocked is not None:
-                with _defer_interrupts():
-                    store.append_decision(run_id, issue_sha, blocked, release_id=release_id)
-            raise
+        # A second signal must not end the process before the decision is saved.
+        with codekb_draft.Interrupts():
+            try:
+                record = triage_issue(
+                    stable_issue,
+                    agents,
+                    body_ranges=body_ranges,
+                    comments=comments,
+                )
+            except (KeyboardInterrupt, SystemExit) as exc:
+                blocked = getattr(exc, "blocked_decision", None)
+                if blocked is not None:
+                    try:
+                        store.append_decision(run_id, issue_sha, blocked, release_id=release_id)
+                    except Exception:
+                        exc.unsaved_result = True  # the CLI says so, and keeps the exit code
+                raise
     recorded = store.append_decision(
         run_id,
         issue_sha,

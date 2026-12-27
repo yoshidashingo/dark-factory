@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from factory import cli, workflow
+from factory.agents import AgentTimeoutError
+from factory.state import BlockedArtifactReplayError, StateError
 from factory.workflow import Factory
 from test_analysis_full_source import _make_repo, _scoped_factory
 
@@ -120,6 +122,38 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         )
         factory = Factory(repo, agent, scaffold.recipe, self_host=grant)
         return factory, factory.new_run(), repo, grant
+
+    def _stopped_follow_up(self, name, error):
+        """The first review asks for evidence with a BLOCK, and the one that gets it is stopped."""
+        def script(data, call):
+            if call == 1:
+                return _review_response("BLOCK", "insufficient_context", [_catalog(data)[0]["id"]]), "first"
+            if call == 2:
+                raise error
+            answer = _review_response("PASS", "none", [])
+            if "prior_block_obligation" in data:
+                answer["prior_block_resolution"] = {
+                    "reason_code": "other", "disposition": "resolved", "evidence": "checked", "feedback": []}
+            return answer, "third"
+
+        agent = ScriptedReviewer(script)
+        factory, run_id, _repo = self._normal_factory(
+            name, {f"file_{i:02d}.py": f"VALUE = {i}\n" + "# x\n" * 9000 for i in range(12)}, agent)
+        with self.assertRaises((KeyboardInterrupt, AgentTimeoutError, StateError)):
+            factory.run_stage(run_id, "analyze")
+        self.assertEqual(len(agent.calls), 2)
+        return factory, run_id, agent
+
+    def test_an_interrupted_follow_up_review_keeps_the_block_that_asked_for_it(self):
+        factory, run_id, agent = self._stopped_follow_up("interrupt", KeyboardInterrupt())
+        factory.run_stage(run_id, "analyze")
+        self.assertEqual(agent.calls[2].get("prior_block_obligation"), {"reason_code": "other", "feedback_ids": []})
+
+    def test_a_follow_up_review_that_times_out_keeps_the_block_that_asked_for_it(self):
+        factory, run_id, agent = self._stopped_follow_up("timeout", AgentTimeoutError("review timed out"))
+        with self.assertRaises(BlockedArtifactReplayError):
+            factory.run_stage(run_id, "analyze")
+        self.assertEqual(len(agent.calls), 2)
 
     def _assert_catalog_is_bounded_and_opaque(
         self, catalog: list[dict[str, Any]]

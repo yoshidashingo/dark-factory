@@ -4,6 +4,7 @@ import json
 import io
 import contextlib
 import os
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -520,6 +521,117 @@ class WorkflowTests(unittest.TestCase):
         run_id = factory.new_run()
         factory.run_stage(run_id, "analyze")
         return factory, agents, run_id
+
+    def _interrupt_review(self, stage, interrupt):
+        """Stop the next review of ``stage`` and return the run, its history and a retry function."""
+        run_id = self.factory.new_run()
+        if stage != "analyze":
+            self.run_before_issue(run_id)
+            self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.factory.triage_issue_intake(run_id)
+        respond = self.agent.respond
+
+        def stopped(asked, role, *request):
+            answer = respond(asked, role, *request)
+            if (asked, role) == (stage, "reviewer"):
+                raise interrupt
+            return answer
+
+        self.agent.respond = stopped
+        # A failure of the review ends the stage with an error of the store.
+        with self.assertRaises(type(interrupt) if not isinstance(interrupt, Exception) else StateError):
+            self.factory.run_stage(run_id, stage)
+        self.agent.respond = respond
+        return run_id
+
+    def _review_data(self, stage):
+        return [call["data"] for call in self.agent.calls if (call["stage"], call["role"]) == (stage, "reviewer")]
+
+    def test_a_block_received_before_an_interrupt_binds_the_next_review(self):
+        for stage in ("analyze", "requirements"):
+            for interrupt in (KeyboardInterrupt(), SystemExit(143)):
+                with self.subTest(stage=stage, interrupt=type(interrupt).__name__):
+                    interrupt.refused_block = {"session_id": "stopped-session"}
+                    run_id = self._interrupt_review(stage, interrupt)
+                    self.factory.run_stage(run_id, stage)
+                    self.assertEqual(
+                        self._review_data(stage)[-1].get("prior_block_obligation"),
+                        {"reason_code": "other", "feedback_ids": []})
+
+    def test_status_shows_a_block_received_before_an_interrupt(self):
+        interrupt = KeyboardInterrupt()
+        interrupt.refused_block = {"session_id": "stopped-session"}
+        run_id = self._interrupt_review("analyze", interrupt)
+        status = cli._safe_status(self.factory.status(run_id))
+        entry = status["stages"]["analyze"]["history"][-1]
+        self.assertEqual((entry["status"], entry.get("review_blocked")), ("interrupted", True))
+        self.assertIn("said BLOCK", json.dumps(status))
+
+    def test_the_review_after_an_interrupted_block_cannot_pass_with_it_unresolved(self):
+        interrupt = KeyboardInterrupt()
+        interrupt.refused_block = {"session_id": "stopped-session"}
+        run_id = self._interrupt_review("analyze", interrupt)
+        respond = self.agent.respond
+
+        def unresolved(*request):
+            answer, metadata = respond(*request)
+            if "prior_block_resolution" in answer:
+                answer["prior_block_resolution"] = _prior_block_resolution(request[3], "BLOCK")
+            return answer, metadata
+
+        self.agent.respond = unresolved
+        with self.assertRaises(StateError):
+            self.factory.run_stage(run_id, "analyze")
+        self.assertNotEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
+
+    def test_a_stage_whose_review_was_not_read_in_full_does_not_run_again(self):
+        for error in (KeyboardInterrupt(), AgentError("fixed")):
+            for stage in ("analyze", "requirements"):
+                with self.subTest(stage=stage, error=type(error).__name__):
+                    error.unread_output = True
+                    run_id = self._interrupt_review(stage, error)
+                    calls = len(self.agent.calls)
+                    for _ in range(2):
+                        with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                            self.factory.run_stage(run_id, stage)
+                    self.assertEqual(len(self.agent.calls), calls)
+
+    def test_status_explains_a_review_that_was_not_read_in_full(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        run_id = self._interrupt_review("analyze", error)
+        status = cli._safe_status(self.factory.status(run_id))
+        entry = status["stages"]["analyze"]["history"][-1]
+        self.assertEqual((entry.get("review_unread"), entry.get("review_blocked")), (True, None))
+        gate = json.dumps(status)
+        self.assertIn("start a new run", gate)
+        self.assertNotIn("attempts remain in this run", gate)
+
+    def test_a_second_signal_cannot_end_the_process_before_an_attempt_is_saved(self):
+        finalize, handlers = self.factory.store._finalize_failed_attempt, []
+
+        def save(*arguments, **options):
+            handlers.append(signal.getsignal(signal.SIGTERM))
+            return finalize(*arguments, **options)
+
+        with patch.object(self.factory.store, "_finalize_failed_attempt", side_effect=save):
+            self._interrupt_review("analyze", SystemExit(143))
+        self.assertEqual(len(handlers), 1)
+        self.assertNotEqual(handlers, [signal.SIG_DFL])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_an_interrupt_stays_one_when_its_attempt_cannot_be_saved(self):
+        error = SystemExit(143)
+        with patch.object(self.factory.store, "_finalize_failed_attempt", side_effect=StateError("disk full")):
+            self._interrupt_review("analyze", error)
+        self.assertIs(getattr(error, "unsaved_result", None), True)
+
+    def test_an_interrupt_without_a_block_leaves_the_next_review_free(self):
+        run_id = self._interrupt_review("analyze", KeyboardInterrupt())
+        entry = cli._safe_status(self.factory.status(run_id))["stages"]["analyze"]["history"][-1]
+        self.assertNotIn("review_blocked", entry)
+        self.factory.run_stage(run_id, "analyze")
+        self.assertNotIn("prior_block_obligation", self._review_data("analyze")[-1])
 
     def test_unsupported_platform_stops_before_a_model_call(self):
         run_id = self.factory.new_run()
