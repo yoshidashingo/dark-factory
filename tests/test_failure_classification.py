@@ -94,6 +94,7 @@ class FailureClassificationTests(unittest.TestCase):
                 workflow.RequirementEvidencePathMismatchError,
                 "requirement_evidence_path_mismatch",
             ),
+            (workflow.ClarificationReviewBlockedError, "clarification_review_blocked"),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
             (BlockedArtifactReplayError, "blocked_artifact_replay"),

@@ -563,6 +563,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
         return result
 
+    def test_a_triage_block_with_an_unusable_reason_stops_every_later_cli_attempt(self):
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        respond, asked = self.agent.respond, []
+
+        def blocked_once(stage, role, instructions, data, schema):
+            answer, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "issue_triage" and role == "reviewer":
+                asked.append(role)
+                if len(asked) == 1:
+                    answer = {"verdict": "BLOCK", "decision": "hold", "rationale": "  "}
+            return answer, metadata
+
+        statuses, outputs = [], []
+        with patch.object(self.agent, "respond", side_effect=blocked_once):
+            for _attempt in range(2):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                    cli.main(["stage", "requirements", "--run", run_id, "--allow-model-data",
+                              "--repo", str(self.repo_root)], factory_factory=lambda *_a, **_k: self.factory)
+                outputs.append(output.getvalue())
+                statuses.append(self.factory.store.load(run_id)["stages"]["requirements"]["status"])
+        self.assertEqual(statuses, ["pending", "pending"])
+        self.assertEqual([json.loads(text)["issue_intake"]["review_verdict"] for text in outputs], ["BLOCK", "BLOCK"])
+        self.assertEqual(asked, ["reviewer"])
+
     def _long_issue_operator_hold(self, agents=None):
         tail = "Acceptance: keep the final checkout confirmation visible."
         body = (

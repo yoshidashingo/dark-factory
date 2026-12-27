@@ -2397,7 +2397,7 @@ class RejectedBlockTests(unittest.TestCase):
             entry = first["stages"]["analyze"]["history"][-1]
             attempt(self, factory, run_id, retry_reason=(
                 "review_feedback_applied"
-                if entry["feedback_ids"] or entry["failed_check_ids"]
+                if entry.get("feedback_ids") or entry.get("failed_check_ids")
                 else "independent_evidence_added"))
         return str(raised.exception), first, factory.store.load(run_id), data
 
@@ -2453,7 +2453,7 @@ class RejectedBlockTests(unittest.TestCase):
 
     def test_contract_breaking_pass_or_unreadable_verdict_is_still_refused(self):
         for name, fields in self.broken_responses().items():
-            for verdict in ("PASS", "block", None, ["BLOCK"]):
+            for verdict in ("PASS", None):
                 for adapter in (False, True):
                     with self.subTest(case=name, verdict=verdict, adapter=adapter):
                         response = {**fields, "verdict": verdict}
@@ -2466,6 +2466,39 @@ class RejectedBlockTests(unittest.TestCase):
                             saved["stages"]["analyze"]["history"][-1]["status"], "failed")
                         self.assertNotIn("analyze", saved.get("reviews", {}))
                         self.assert_no_untrusted_text([saved, message])
+
+    def test_a_block_in_another_form_is_recorded_without_its_reason(self):
+        def passing(payload):
+            return {
+                "verdict": "PASS", "evidence": ["checked"], "reason_code": "none", "feedback_ids": [],
+                "prior_block_resolution": _prior_block_resolution(payload, "PASS"),
+            }
+
+        block = {"verdict": "BLOCK", "evidence": [self.MARKER], "reason_code": "other",
+                 "feedback_ids": ["windows_paths"]}
+        for name, response in {
+            "lower case": {**block, "verdict": "block"}, "list": {**block, "verdict": ["BLOCK"]},
+            "inside an object": {"review": block}, "JSON text": json.dumps(block),
+        }.items():
+            for adapter in (False, True):
+                with self.subTest(case=name, adapter=adapter):
+                    message, first, final, data = self.run_attempt(response, adapter=adapter, retry=passing)
+                    self.assertIn("blocked by review", message)
+                    entry = first["stages"]["analyze"]["history"][-1]
+                    self.assertEqual((entry["status"], entry["reviewer_verdict"], entry["feedback_ids"]),
+                                     ("blocked", "BLOCK", []))
+                    self.assertEqual(data[1]["prior_block_obligation"], {"reason_code": "other", "feedback_ids": []})
+                    self.assertEqual(final["stages"]["analyze"]["status"], "passed")
+                    self.assert_no_untrusted_text([first, final, data, message])
+
+    def test_a_block_with_a_lone_surrogate_is_recorded(self):
+        for adapter in (False, True):
+            with self.subTest(adapter=adapter):
+                message, first, _final, _data = self.run_attempt(
+                    {"verdict": "BLOCK", "evidence": ["x\ud800"], "reason_code": "other",
+                     "feedback_ids": ["windows_paths"]}, adapter=adapter)
+                self.assertIn("blocked by review", message)
+                self.assertEqual(first["stages"]["analyze"]["history"][-1]["feedback_ids"], ["windows_paths"])
 
     def test_block_with_a_broken_prior_block_resolution_is_recorded(self):
         for name, resolution in {

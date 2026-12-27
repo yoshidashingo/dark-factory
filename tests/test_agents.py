@@ -1084,6 +1084,16 @@ class CodexAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentError, "did not match"):
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, schema)
 
+    def test_a_block_over_the_response_limit_is_named(self):
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            answer = {"verdict": verdict, "claims": [], "omissions": [], "prior": []}
+            factory, _instances = self.fake_process(response=json.dumps(answer).encode())
+            with self.subTest(verdict), patch.object(agents, "MAX_RESPONSE_BYTES", 16), patch.object(
+                agents.subprocess, "Popen", side_effect=factory
+            ), self.assertRaisesRegex(AgentError, "response exceeded") as caught:
+                CodexAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+
     def test_request_event_and_response_byte_limits_are_enforced(self):
         with patch.object(agents, "MAX_REQUEST_BYTES", 64), patch.object(
             agents.subprocess, "Popen"
@@ -1443,6 +1453,7 @@ class ClaudeAgentsTests(unittest.TestCase):
             ("JSON text after prose", "Result: " + json.dumps(blocked), False),
             ("PASS with an unsupported claim", {**passed, "claims": [claim], "extra": 1}, True),
             ("word in prose", {**passed, "extra": "I do not BLOCK this"}, False),
+            ("another verdict", {**passed, "verdict": "FAIL"}, True),
             ("broken PASS", {**passed, "extra": 1}, False),
         ):
             self.put_events(*self.events(answer=passed, extra=self.events(answer=answer)[4:6]))
@@ -1453,6 +1464,31 @@ class ClaudeAgentsTests(unittest.TestCase):
                 except agents.AgentResponseContractError as exc:
                     found = exc.refused_block is not None
                 self.assertEqual(found, refused)
+
+    def test_a_block_is_named_when_the_session_or_its_last_answer_is_unusable(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        refused = self.events(answer={**passed, "verdict": "BLOCK", "extra": 1})[4:6]
+        broken = {**passed, "verdict": "BLOCK", "claims": [{"id": "C-1", "verdict": "unsupported", "reason": "x\ud800"}]}
+        failed = {"is_error": True, "subtype": "error_during_execution", "structured_output": None}
+        api_error = {"type": "assistant", "session_id": "session-1", "parent_tool_use_id": None,
+                     "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}}
+        for name, code, events, limit, named in (
+            ("lone surrogate", "0", self.events(answer=broken), None, True),
+            ("CLI error", "1", self.events(answer=passed, extra=refused, result=failed), None, True),
+            ("API error", "1", [*self.events()[:4], *refused, api_error,
+                                {**self.events()[-1], **failed}], None, True),
+            ("no result", "1", [*self.events()[:4], *refused], None, True),
+            ("large answer", "0", self.events(answer={**passed, "verdict": "BLOCK"}), 16, True),
+            ("CLI error without a BLOCK", "1", self.events(answer=passed, result=failed), None, False),
+            ("not isolated", "1", self.events(answer=passed, extra=refused, result=failed,
+                                              init={"tools": ["Bash"]}), None, False),
+        ):
+            self.put("exit", code)
+            self.put_events(*events)
+            with self.subTest(name), self.assertRaises(AgentError) as caught, \
+                    patch.object(agents, "MAX_RESPONSE_BYTES", limit or agents.MAX_RESPONSE_BYTES):
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
 
     def test_every_failure_after_a_block_names_its_session(self):
         blocked = {"verdict": "BLOCK", "claims": [], "omissions": []}

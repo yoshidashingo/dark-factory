@@ -717,6 +717,24 @@ class ClarificationCLITests(unittest.TestCase):
                 self.assertEqual(saved["stages"]["requirements"]["status"], "failed")
                 self.assertEqual([item["status"] for item in saved["stages"]["requirements"]["history"]], ["failed"])
 
+    def test_the_next_clarification_review_is_told_about_a_block(self):
+        for mode in ("block_question", "refused_block"):
+            with self.subTest(mode=mode):
+                self.agents = ClarificationAgents(clarification_review_mode=mode)
+                _code, _payload, stderr = self.start(through="requirements", events=False)
+                run_id = json.loads(stderr)["run_id"]
+                factory = self.factories[-1]
+                self.agents.clarification_review_mode = "pass"
+                factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+                saved = factory.store.load(run_id)
+                self.assertEqual(saved["clarification"]["status"], "pending")
+                self.assertEqual([item["failure_class"] for item in saved["stages"]["requirements"]["history"]],
+                                 ["clarification_review_blocked"])
+                first, second = [item for item in self.agents.calls
+                                 if item["role"] == "reviewer" and "question_review_required" in item["data"]]
+                self.assertNotIn("earlier_blocked_reviews", first["data"])
+                self.assertEqual(second["data"]["earlier_blocked_reviews"], 1)
+
     def test_free_text_answers_of_all_lengths_are_checked_without_blocking_ids(self):
         question_id = "q-" + "a" * 24
 

@@ -515,6 +515,26 @@ class DraftTests(DraftCase):
         self.record_path(result).unlink()
         self.assertIsNone(codekb_draft.approved_review(self.repo))
 
+    def test_a_count_that_contradicts_the_review_is_refused(self):
+        result = self.draft(FakeAgents(self.candidate(), review=self.broken_blocks()[0]))
+        original = self.record_path(result).read_bytes()
+        for name, change in {
+            "round removed": lambda review: review["rounds"].pop(0),
+            "more than the batches": lambda review: review["rounds"][0].update(unexplained=2),
+            "nothing open": lambda review: review["rounds"][1].update(unexplained=1),
+        }.items():
+            with self.subTest(name):
+                try:
+                    self.rewrite(result, lambda record: change(record["review"]), digest=True)
+                    self.refused("draft_changed", codekb_draft.show, self.repo, result["draft"])
+                finally:
+                    self.record_path(result).write_bytes(original)
+        blocked = self.draft(FakeAgents(self.candidate(), review=lambda answer, data, turn: {
+            **answer, "verdict": "BLOCK"}))
+        self.rewrite(blocked, lambda record: [item.update(unexplained=0) for item in record["review"]["rounds"]],
+                     digest=True)
+        self.refused("draft_changed", codekb_draft.show, self.repo, blocked["draft"])
+
     def test_a_block_of_the_wrong_form_does_not_solve_an_earlier_problem(self):
         def review(answer, data, turn):
             if turn == 1:

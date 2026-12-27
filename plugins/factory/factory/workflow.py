@@ -28,6 +28,7 @@ from .agents import (
     AgentResponseContractError,
     AgentTimeoutError,
     AgentWireResponseContractError,
+    mentions_block,
     rejected_block,
 )
 from .sources import Repository
@@ -398,6 +399,15 @@ def _cited_unapproved_path_last_time(state: dict[str, Any]) -> bool:
             continue  # "unknown" includes a model CLI that did not start or answer
         return entry.get("failure_class") == RequirementEvidencePathMismatchError.factory_failure_class
     return False
+
+
+_CLARIFICATION_BLOCKED = "Independent requirements clarification review blocked this candidate"
+
+
+class ClarificationReviewBlockedError(AgentError):
+    """Raised when the review of a requirements candidate or question said BLOCK."""
+
+    factory_failure_class = "clarification_review_blocked"
 
 
 class EditRejectedError(WorkflowError):
@@ -5595,6 +5605,11 @@ class Factory:
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
             rejected = getattr(exc, "rejected_block", None)
+            refused = getattr(exc, "refused_block", None)
+            if rejected is None and refused is not None:
+                # It said BLOCK in a form that shows no reason. Reviews without one get the exception.
+                unexplained = rejected_block({"verdict": "BLOCK"}, schema)
+                rejected = None if unexplained is None else (unexplained, refused)
             if role == "reviewer" and rejected is not None:
                 block, metadata = rejected
                 metadata = {**metadata, "runtime_record": getattr(exc, "runtime_record", None)}
@@ -5631,10 +5646,17 @@ class Factory:
                         f"{stage} {role} response failed strict schema validation"
                     )
                 _assert_no_obvious_secret(response, f"{stage} {role} response")
-            except (AgentResponseContractError, WorkflowError):
-                block = rejected_block(response, schema) if role == "reviewer" else None
-                if block is None:
+                if role == "reviewer":
+                    try:
+                        json.dumps(response, ensure_ascii=False).encode("utf-8")
+                    except UnicodeError as exc:
+                        raise AgentResponseContractError(f"{stage} review cannot be saved as UTF-8") from exc
+            except (AgentResponseContractError, WorkflowError) as exc:
+                if role != "reviewer" or not mentions_block(response):
                     raise
+                block = rejected_block(response, schema) or rejected_block({"verdict": "BLOCK"}, schema)
+                if block is None:
+                    raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
         return (
             response if block is None else block,
             reviewer or _safe_session(metadata, stage, role),
@@ -5684,6 +5706,7 @@ class Factory:
         question: dict[str, Any] | None,
         business_rule_bundle: dict[str, Any] | None,
         worker: dict[str, Any],
+        earlier_blocks: int,
     ) -> None:
         """Require an independent, bounded review before a question can be shown."""
         evidence_context: list[dict[str, Any]] = []
@@ -5766,14 +5789,26 @@ class Factory:
             "or broadens a typed rule. Return uncertain or conflict if any comparison is unresolved. When no "
             "typed rules are present, return not_applicable for typed_rule_consistency. Do not quote source text."
         )
+        if earlier_blocks:
+            data["earlier_blocked_reviews"] = earlier_blocks
+            instructions += (
+                " earlier_blocked_reviews counts earlier reviews of this stage that said BLOCK in this run. Their "
+                "reasons were not kept, and the candidate may be unchanged. Check every condition anew, and return "
+                "PASS only when you find each of them met."
+            )
         instructions += self._add_codekb_reference(binding["run_id"], data)
-        response, reviewer = self._respond(
-            "requirements",
-            "reviewer",
-            instructions,
-            data,
-            _CLARIFICATION_REVIEW_SCHEMA,
-        )
+        try:
+            response, reviewer = self._respond(
+                "requirements",
+                "reviewer",
+                instructions,
+                data,
+                _CLARIFICATION_REVIEW_SCHEMA,
+            )
+        except AgentError as exc:
+            if exc.refused_block is None:
+                raise
+            raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
         worker_session = worker.get("session_id") if isinstance(worker, dict) else None
         if not isinstance(worker_session, str) or reviewer["session_id"] == worker_session:
             raise AgentError(
@@ -5801,9 +5836,7 @@ class Factory:
             )
         )
         if response["verdict"] != "PASS" or not expected_fields:
-            raise AgentError(
-                "Independent requirements clarification review blocked this candidate"
-            )
+            raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED)
 
     def _requirements(
         self,
@@ -5895,6 +5928,10 @@ class Factory:
                 ),
             ),
         }
+        earlier_blocks = sum(
+            entry.get("failure_class") == ClarificationReviewBlockedError.factory_failure_class
+            for entry in state.get("stages", {}).get("requirements", {}).get("history", [])
+        )
         if _cited_unapproved_path_last_time(state):
             # Without this, every retry sends the request that just failed.
             worker_data["prior_attempt_feedback"] = {
@@ -6063,6 +6100,7 @@ class Factory:
                 question=open_questions[0],
                 business_rule_bundle=business_rule_bundle,
                 worker=worker,
+                earlier_blocks=earlier_blocks,
             )
             raise clarification.ClarificationRequest(
                 binding=binding,
@@ -6088,6 +6126,7 @@ class Factory:
                 question=None,
                 business_rule_bundle=business_rule_bundle,
                 worker=worker,
+                earlier_blocks=earlier_blocks,
             )
         requirement_ids = {item["id"] for item in requirements}
         try:

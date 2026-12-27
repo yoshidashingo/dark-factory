@@ -354,6 +354,29 @@ class IssueIntakeTests(unittest.TestCase):
         self.assertEqual(store.implementation_gate(run_id, canonical_sha256(issue))["reason"],
                          "independent_issue_review_required")
 
+    def test_a_block_with_an_unusable_reason_is_saved_and_not_asked_again(self):
+        secret = "AKIA" + "ABCDEFGHIJKLMNOP"
+        for number, (name, rationale) in enumerate({
+            "secret": f"The issue exposes {secret}.", "blank": "  ", "control character": "a\x00b",
+            "lone surrogate": "x\ud800",
+        }.items()):
+            with self.subTest(name):
+                store = IssueIntakeStore(self.base / f"state-{number}")
+                issue, run_id = self.issue(), "4" * 32
+                blocked = {"verdict": "BLOCK", "decision": "hold", "rationale": rationale}
+                first = triage_and_record(store, run_id, issue, FixtureAgents([decision("adopt")], [blocked]))
+                again = triage_and_record(store, run_id, issue, NoCallAgents())
+                self.assertEqual((again["reused"], again["status"], again["review_verdict"]),
+                                 (True, "provisional", "BLOCK"))
+                self.assertEqual(again["decision_id"], first["decision_id"])
+                self.assertNotIn(secret, json.dumps(again))
+                self.assertFalse(store.implementation_gate(run_id, canonical_sha256(issue))["allowed"])
+
+    def test_a_pass_with_an_unusable_reason_still_fails_the_triage(self):
+        passed = {"verdict": "PASS", "decision": "adopt", "rationale": "  "}
+        with self.assertRaises(IssueIntakeError):
+            triage_issue(self.issue(), FixtureAgents([decision("adopt")], [passed]))
+
     def test_an_answer_without_a_readable_block_still_fails_the_triage(self):
         class Broken(FixtureAgents):
             def respond(self, stage, role, *args):

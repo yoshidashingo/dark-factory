@@ -3224,6 +3224,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
                                 "reference using saved bounded diagnostics before an explicit retry; do not resend "
                                 "the unchanged requirements request."
                             )
+                        elif failure_class == "clarification_review_blocked":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "The independent review of the requirements candidate or its question said BLOCK. "
+                                "Its reason is not kept. Check the issue and its evidence before an explicit retry; "
+                                "the next review is told about the BLOCK."
+                            )
                         elif failure_class == "model_timeout":
                             safe_gate["guidance_code"] = failure_class
                             cause_action = (

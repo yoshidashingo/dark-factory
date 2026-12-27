@@ -121,6 +121,8 @@ class AgentError(ValueError):
     """Raised when a Codex request or its response cannot be trusted."""
 
     runtime_record: dict[str, Any] | None = None
+    # Set by an adapter for every review: session metadata of an unusable answer that says BLOCK.
+    refused_block: dict[str, Any] | None = None
 
 
 class AgentRuntimeError(AgentError):
@@ -148,8 +150,6 @@ class AgentResponseContractError(AgentError):
     factory_failure_class = "response_contract"
     # Set by an adapter: ``rejected_block`` of the response and its session metadata.
     rejected_block: tuple[dict[str, Any], dict[str, Any]] | None = None
-    # Set by an adapter for every review: session metadata of a refused answer that says BLOCK.
-    refused_block: dict[str, Any] | None = None
 
 
 _CLAUDE_REFUSED_BLOCK = "Claude Code refused a BLOCK before the reviewer's last answer"
@@ -479,20 +479,21 @@ def _matches_schema(value: Any, schema: dict[str, Any]) -> bool:
 def mentions_block(value: Any) -> bool:
     """Tell whether a refused review objects anywhere, also in another spelling or as JSON text.
 
-    Only a verdict counts, or an answer that is nothing but the word. Prose and other keys do not.
+    Any verdict other than PASS or supported counts, and an answer that is nothing but the word BLOCK.
+    Prose and other keys do not.
     This is for an answer that cannot be used: a usable one says what it says.
     """
-    def says(item: Any, words: set[str]) -> bool:
+    def words(item: Any) -> set[str]:
         items = item if isinstance(item, list) else [item]
-        return any(isinstance(word, str) and word.strip().casefold() in words for word in items)
+        return {word.strip().casefold() for word in items if isinstance(word, str)} - {""}
 
-    if says(value, {"block"}):
+    if "block" in words(value):
         return True
     found = [value]
     while found:
         item = found.pop()
         if isinstance(item, dict):
-            if any(key.strip().casefold() == "verdict" and says(verdict, {"block", "unsupported", "misclassified"})
+            if any(key.strip().casefold() == "verdict" and words(verdict) - {"pass", "supported"}
                    for key, verdict in item.items()):
                 return True
             found.extend(item.values())
@@ -1208,7 +1209,12 @@ class CodexAgents:
                     if output_path.is_symlink() or not output_path.is_file():
                         raise AgentError("Codex did not produce a response file")
                     if output_path.stat().st_size > MAX_RESPONSE_BYTES:
-                        raise AgentError("Codex response exceeded the configured limit")
+                        failure = AgentError("Codex response exceeded the configured limit")
+                        # A BLOCK must not be lost for its length alone.
+                        with output_path.open("rb") as handle, contextlib.suppress(AgentError):
+                            if _refuses(_decode_json(handle.read(MAX_CLAUDE_EVENT_BYTES + 1)), schema):
+                                failure.refused_block = metadata
+                        raise failure
                     with output_path.open("rb") as handle:
                         response_bytes = handle.read(MAX_RESPONSE_BYTES + 1)
                 except AgentError:
@@ -1463,10 +1469,25 @@ def _claude_answers(raw: bytes) -> list[Any]:
     ]
 
 
-def _read_claude_events(raw: bytes, *, exhausted: bool = False) -> tuple[dict[str, Any], Any]:
+def _note_refused_block(exc: AgentError, raw: bytes, schema: dict[str, Any]) -> None:
+    """Attach a BLOCK of this session to its failure. A session that was not isolated has none."""
+    try:
+        metadata, response = _read_claude_events(raw, failed=True)
+        answers = [*_claude_answers(raw), response]
+    except AgentError:
+        return
+    if any(_refuses(answer, schema) for answer in answers):
+        exc.refused_block = metadata
+    # The newest one that a stage can record with its IDs.
+    block = next(filter(None, (rejected_block(answer, schema) for answer in reversed(answers))), None)
+    if block is not None:
+        exc.rejected_block = block, metadata
+
+
+def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, Any], Any]:
     """Return session metadata and the still untrusted structured output.
 
-    ``exhausted`` reads a session that ended because no answer matched the schema.
+    ``failed`` reads a session that may have ended in any way, only to look for a BLOCK in it.
 
     The CLI adds informational events between releases, so unknown ones are
     ignored. What the session could do is checked instead: the tools offered at
@@ -1534,18 +1555,20 @@ def _read_claude_events(raw: bytes, *, exhausted: bool = False) -> tuple[dict[st
                 if not allowed:
                     raise AgentError("Claude Code attempted a forbidden tool or model fallback")
             if kind == "assistant":
+                if failed and message.get("model") == "<synthetic>" and all(
+                        block["type"] == "text" for block in content):
+                    continue  # The CLI reports an API error this way.
                 if not is_claude_model(message.get("model")):
                     raise AgentError("Claude Code attempted a forbidden tool or model fallback")
                 provider_model = message["model"]
         elif kind == "result":
             result = event
 
-    if (
+    if not failed and (
         result is None
         or provider_model is None
-        or result.get("subtype")
-        != ("error_max_structured_output_retries" if exhausted else "success")
-        or (result.get("is_error") is not False and not exhausted)
+        or result.get("subtype") != "success"
+        or result.get("is_error") is not False
         or result.get("permission_denials") not in (None, [])
     ):
         raise AgentError("Claude Code did not complete a valid session")
@@ -1561,7 +1584,7 @@ def _read_claude_events(raw: bytes, *, exhausted: bool = False) -> tuple[dict[st
         "provider_effort": None,
         "provider_effort_source": None,
     }
-    return metadata, result.get("structured_output")
+    return metadata, None if result is None else result.get("structured_output")
 
 
 class ClaudeAgents(CodexAgents):
@@ -1585,6 +1608,7 @@ class ClaudeAgents(CodexAgents):
         adapter_started = time.monotonic()
         call_started: float | None = None
         executor_version: str | None = None
+        event_bytes: bytes | None = None
         try:
             if len(schema_bytes) > MAX_CLAUDE_SCHEMA_BYTES:
                 raise AgentError("Response schema exceeds the configured limit")
@@ -1638,60 +1662,29 @@ class ClaudeAgents(CodexAgents):
                     check=False,
                 )
             failure = _claude_failure(event_bytes)
-            exhausted = isinstance(failure, AgentResponseContractError)
-            if returncode != 0 and not exhausted:
+            if returncode != 0 or isinstance(failure, AgentResponseContractError):
                 raise failure
-            try:
-                metadata, response = _read_claude_events(event_bytes, exhausted=exhausted)
-            except AgentError:
-                if exhausted:
-                    raise failure from None
-                raise
-            # The CLI lets the model answer again after a refused answer. A BLOCK among
-            # them stands, whatever came later.
-            answers = _claude_answers(event_bytes)
-            block = next(
-                (
-                    found
-                    for answer in reversed(answers)
-                    if (found := rejected_block(answer, schema)) is not None
-                ),
-                None,
-            )
-            # Other reviews have no such form, but must not turn it into a PASS.
-            said_block = any(_refuses(answer, schema) for answer in answers)
-            if exhausted:
-                if said_block:
-                    failure.refused_block = metadata
-                if block is not None:
-                    failure.rejected_block = block, metadata
-                raise failure
+            metadata, response = _read_claude_events(event_bytes)
             session_sha256 = hashlib.sha256(
                 metadata["session_id"].encode("utf-8", "replace")
             ).hexdigest()
             if response is None:
-                failure = AgentWireResponseContractError(
+                raise AgentWireResponseContractError(
                     "Claude Code response was not valid JSON", session_sha256=session_sha256
                 )
-                if said_block:
-                    failure.refused_block = metadata
-                if block is not None:
-                    failure.rejected_block = block, metadata
-                raise failure
             if len(_encode_json(response)) > MAX_RESPONSE_BYTES:
                 raise AgentError("Claude Code response exceeded the configured limit")
-            matches = isinstance(response, dict) and _matches_schema(response, schema)
-            if not matches or (said_block and response.get("verdict") != "BLOCK"):
-                failure = AgentWireResponseContractError(
-                    _CLAUDE_REFUSED_BLOCK if matches else "Claude Code response did not match the response schema",
+            if not isinstance(response, dict) or not _matches_schema(response, schema):
+                raise AgentWireResponseContractError(
+                    "Claude Code response did not match the response schema",
                     session_sha256=session_sha256,
                 )
-                if said_block or _refuses(response, schema):
-                    failure.refused_block = metadata
-                block = rejected_block(response, schema) or block
-                if block is not None:
-                    failure.rejected_block = block, metadata
-                raise failure
+            # The CLI lets the model answer again after a refused answer. A BLOCK among
+            # them stands, whatever came later.
+            if response.get("verdict") != "BLOCK" and any(
+                _refuses(answer, schema) for answer in _claude_answers(event_bytes)
+            ):
+                raise AgentWireResponseContractError(_CLAUDE_REFUSED_BLOCK, session_sha256=session_sha256)
             metadata["runtime_record"] = make_call_record(
                 stage=stage,
                 role=role,
@@ -1708,6 +1701,8 @@ class ClaudeAgents(CodexAgents):
             )
             return response, metadata
         except AgentError as exc:
+            if event_bytes is not None:
+                _note_refused_block(exc, event_bytes, schema)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )

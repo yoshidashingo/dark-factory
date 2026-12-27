@@ -1904,8 +1904,19 @@ def _consistent(record: dict[str, Any]) -> bool:
             # A refused claim that is still there must be named, or it would count as supported.
             if target is None and refused in contents:
                 return False
-    last = review["rounds"][-1] if record["schema_version"] == 2 else None
-    return last is None or (last["round"], last["open"]) == (review["round"], len(problems))
+    if record["schema_version"] == 1:
+        return True
+    rounds, last = review["rounds"], review["rounds"][-1]
+    # A draft that continues one of version 1 has only its own rounds.
+    first = 1 if record["continues"] is None else rounds[0]["round"]
+    return (
+        [item["round"] for item in rounds] == list(range(first, first + len(rounds)))
+        and (last["round"], last["open"]) == (review["round"], len(problems))
+        # Such an answer leaves a problem open, and nothing else makes this kind of problem.
+        and all(item["unexplained"] <= min(item["open"], record["reading"]["batches"]) for item in rounds)
+        and (any(item["unexplained"] for item in rounds)
+             or all(problem["kind"] != "unexplained_block" for problem in problems))
+    )
 
 
 def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict[str, bytes]]:

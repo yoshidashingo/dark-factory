@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from . import codekb_draft, sources
-from .agents import AgentError
+from .agents import AgentError, mentions_block
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -811,15 +811,18 @@ def triage_issue(
         review_raw, reviewer_meta = agents.respond(
             "issue_triage", "reviewer", _decision_instructions("reviewer"), review_data, _REVIEW_SCHEMA
         )
-    except AgentError as exc:
-        reviewer_meta = getattr(exc, "refused_block", None)
+        reviewer = _validate_review_response(review_raw)
+        reviewer["rationale"].encode("utf-8")  # a lone surrogate cannot be saved
+    except (AgentError, IssueIntakeError, UnicodeError) as exc:
+        if isinstance(exc, AgentError):
+            reviewer_meta = exc.refused_block
+        elif not mentions_block(review_raw):
+            reviewer_meta = None
         if reviewer_meta is None:
             raise
-        # Without this, a new triage would show no trace of the BLOCK.
+        # Without this, the same run could ask again, and nothing would show the BLOCK.
         reviewer = {"verdict": "BLOCK", "decision": None,
                     "rationale": "The reviewer returned BLOCK in a response that broke the review contract."}
-    else:
-        reviewer = _validate_review_response(review_raw)
     reviewer_session = _session_id(reviewer_meta, "reviewer")
     normalized_deps = [normalize_issue_id(item) for item in worker["dependencies"]]
     normalized_worker = {**worker, "dependencies": normalized_deps}
