@@ -2345,6 +2345,161 @@ class PriorBlockResolutionTests(unittest.TestCase):
                 )
 
 
+class RejectedBlockTests(unittest.TestCase):
+    """A review that breaks its contract but says BLOCK still blocks the artifact."""
+
+    MARKER = "UNTRUSTED_REJECTED_BLOCK_TEXT"
+    # Assembled here so that no credential-like text is stored in this file.
+    SECRET = "gh" + "p_" + "A1b2C3d4" * 5
+
+    def broken_responses(self):
+        base = {
+            "evidence": [self.MARKER],
+            "reason_code": "other",
+            "feedback_ids": ["windows_paths"],
+        }
+        return {
+            "eleven_ids": {**base, "feedback_ids": ["windows_paths", *(f"x{i}" for i in range(10))]},
+            "thirteen_evidence_items": {**base, "evidence": [self.MARKER] * 13},
+            "long_evidence": {**base, "evidence": [self.MARKER + "x" * 500]},
+            "secret_evidence": {**base, "evidence": [f"{self.MARKER} {self.SECRET}"]},
+            "secret_id": {**base, "feedback_ids": ["windows_paths", self.SECRET]},
+            "unknown_reason": {**base, "reason_code": self.MARKER},
+            "extra_field": {**base, "note": self.MARKER},
+            "missing_evidence": {k: v for k, v in base.items() if k != "evidence"},
+        }
+
+    def run_attempt(self, response, *, adapter=False, retry=None):
+        """Run one analyze attempt with this response, then ``retry`` as the next review."""
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        data = []
+        queue = [response, *([retry] if retry else [])]
+
+        class Agents:
+            def respond(_self, stage, role, instructions, payload, schema):
+                data.append(copy.deepcopy(payload))
+                answer = queue.pop(0)
+                if callable(answer):
+                    answer = answer(payload)
+                if adapter:
+                    return self.codex_respond(
+                        temporary.name, answer, f"rejected-{len(data)}",
+                        stage, role, instructions, payload, schema)
+                return answer, {"session_id": f"rejected-{len(data)}"}
+
+        factory.agents = Agents()
+        attempt = PriorBlockCarryForwardTests._attempt
+        with self.assertRaises(StateError) as raised:
+            attempt(self, factory, run_id, violation="first")
+        first = factory.store.load(run_id)
+        if retry:
+            entry = first["stages"]["analyze"]["history"][-1]
+            attempt(self, factory, run_id, retry_reason=(
+                "review_feedback_applied"
+                if entry["feedback_ids"] or entry["failed_check_ids"]
+                else "independent_evidence_added"))
+        return str(raised.exception), first, factory.store.load(run_id), data
+
+    @staticmethod
+    def codex_respond(directory, answer, session, *request):
+        events = b"".join(
+            json.dumps(event).encode() + b"\n"
+            for event in ({"type": "thread.started", "thread_id": session}, {"type": "turn.completed"})
+        )
+
+        def run_bounded(argv, **_kwargs):
+            Path(argv[argv.index("-o") + 1]).write_text(json.dumps(answer), encoding="utf-8")
+            return 0, events, b""
+
+        with (
+            patch.object(agents, "_minimal_environment", return_value=("codex", {"PATH": "/fixture"})),
+            patch.object(agents, "_neutral_temp_dir",
+                         side_effect=lambda: tempfile.TemporaryDirectory(dir=directory)),
+            patch.object(agents, "_probe_codex_runtime",
+                         return_value={"version": agents.SUPPORTED_CODEX_VERSION}),
+            patch.object(agents, "_run_bounded", side_effect=run_bounded),
+        ):
+            return agents.CodexAgents(True).respond(*request)
+
+    def assert_no_untrusted_text(self, value):
+        text = json.dumps(value)
+        self.assertNotIn(self.MARKER, text)
+        self.assertNotIn(self.SECRET, text)
+
+    def test_contract_breaking_block_is_recorded_and_binds_the_retry(self):
+        def passing(payload):
+            return {
+                "verdict": "PASS", "evidence": ["checked"], "reason_code": "none", "feedback_ids": [],
+                "prior_block_resolution": _prior_block_resolution(payload, "PASS"),
+            }
+
+        for adapter in (False, True):
+            for name, fields in self.broken_responses().items():
+                with self.subTest(case=name, adapter=adapter):
+                    message, first, final, data = self.run_attempt(
+                        {"verdict": "BLOCK", **fields}, adapter=adapter, retry=passing)
+                    self.assertIn("blocked by review", message)
+                    entry = first["stages"]["analyze"]["history"][-1]
+                    self.assertEqual(entry["status"], "blocked")
+                    self.assertEqual(entry["reviewer_verdict"], "BLOCK")
+                    self.assertEqual(entry["reason_code"], "other")
+                    self.assertEqual(entry["feedback_ids"], ["windows_paths"])
+                    self.assertEqual(
+                        data[1]["prior_block_obligation"],
+                        {"reason_code": "other", "feedback_ids": ["windows_paths"]})
+                    self.assertEqual(final["stages"]["analyze"]["status"], "passed")
+                    self.assert_no_untrusted_text([first, final, data, message])
+
+    def test_contract_breaking_pass_or_unreadable_verdict_is_still_refused(self):
+        for name, fields in self.broken_responses().items():
+            for verdict in ("PASS", "block", None, ["BLOCK"]):
+                for adapter in (False, True):
+                    with self.subTest(case=name, verdict=verdict, adapter=adapter):
+                        response = {**fields, "verdict": verdict}
+                        if verdict == "PASS":
+                            response["reason_code"] = (
+                                "none" if fields["reason_code"] == "other" else fields["reason_code"])
+                        message, saved, _final, _data = self.run_attempt(response, adapter=adapter)
+                        self.assertNotIn("blocked by review", message)
+                        self.assertEqual(
+                            saved["stages"]["analyze"]["history"][-1]["status"], "failed")
+                        self.assertNotIn("analyze", saved.get("reviews", {}))
+                        self.assert_no_untrusted_text([saved, message])
+
+    def test_block_with_a_broken_prior_block_resolution_is_recorded(self):
+        for name, resolution in {
+            "omitted": None,
+            "wrong_reason": lambda o: {**_resolution("unresolved", "unresolved")(o), "reason_code": "wrong"},
+            "missing_id": _resolution("unresolved", "unresolved", ids=[]),
+            "contradiction": _resolution("resolved", "confirmed"),
+        }.items():
+            with self.subTest(case=name):
+                temporary, factory, run_id = make_factory([])
+                self.addCleanup(temporary.cleanup)
+                fixture = PriorBlockAgents(
+                    [
+                        ("BLOCK", "other", ["windows_paths"]),
+                        ("BLOCK", "other", ["pinned_revision"]),
+                        ("PASS", "none", []),
+                    ],
+                    [resolution, _resolution("resolved", "cleared")],
+                )
+                factory.agents = fixture
+                attempt = PriorBlockCarryForwardTests._attempt
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    attempt(self, factory, run_id, violation="first")
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    attempt(self, factory, run_id, violation="second",
+                            retry_reason="review_feedback_applied")
+                saved = factory.store.load(run_id)
+                self.assertNotIn("prior_block_resolution", saved["reviews"]["analyze"])
+                attempt(self, factory, run_id, retry_reason="review_feedback_applied")
+                self.assertEqual(
+                    fixture.data[2]["prior_block_obligation"]["feedback_ids"],
+                    ["windows_paths", "pinned_revision"])
+
+
 class PriorBlockCarryForwardTests(unittest.TestCase):
     """The retry obligation comes from durable history, not the transient current review."""
 

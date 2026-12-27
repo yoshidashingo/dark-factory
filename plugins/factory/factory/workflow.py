@@ -28,6 +28,7 @@ from .agents import (
     AgentResponseContractError,
     AgentTimeoutError,
     AgentWireResponseContractError,
+    rejected_block,
 )
 from .sources import Repository
 from .state import (
@@ -1296,6 +1297,18 @@ def _validate_prior_block_resolution(
             {"id": item["id"], "disposition": item["disposition"]} for item in feedback
         ],
     }
+
+
+def _prior_block_audit(
+    response: dict[str, Any], obligation: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Validate the resolution of the previous BLOCK; a new BLOCK stands without a valid one."""
+    try:
+        return _validate_prior_block_resolution(response, obligation)
+    except AgentResponseContractError:
+        if response["verdict"] != "BLOCK":
+            raise
+        return None
 
 
 _GRAPH_RECHECK_REVIEW_SCHEMA = _object(
@@ -5577,10 +5590,15 @@ class Factory:
         capture_failed_session: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
+        block: dict[str, Any] | None = None
         try:
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
-            if (
+            rejected = getattr(exc, "rejected_block", None)
+            if role == "reviewer" and rejected is not None:
+                block, metadata = rejected
+                metadata = {**metadata, "runtime_record": getattr(exc, "runtime_record", None)}
+            elif (
                 stage == "graph"
                 and role == "reviewer"
                 and (schema is _GRAPH_RECHECK_REVIEW_SCHEMA or capture_failed_session)
@@ -5590,8 +5608,9 @@ class Factory:
                 digest = getattr(exc, "session_sha256", None)
                 if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
                     session_digest_sink.append(digest)
-            self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
-            raise
+            if block is None:
+                self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
+                raise
         self._capture_runtime_call(
             metadata.get("runtime_record") if isinstance(metadata, dict) else None,
             stage,
@@ -5605,12 +5624,21 @@ class Factory:
             session_digest_sink.append(
                 _review_session_sha256(reviewer["session_id"])
             )
-        if not _matches_schema(response, schema):
-            raise AgentResponseContractError(
-                f"{stage} {role} response failed strict schema validation"
-            )
-        _assert_no_obvious_secret(response, f"{stage} {role} response")
-        return response, reviewer or _safe_session(metadata, stage, role)
+        if block is None:
+            try:
+                if not _matches_schema(response, schema):
+                    raise AgentResponseContractError(
+                        f"{stage} {role} response failed strict schema validation"
+                    )
+                _assert_no_obvious_secret(response, f"{stage} {role} response")
+            except (AgentResponseContractError, WorkflowError):
+                block = rejected_block(response, schema) if role == "reviewer" else None
+                if block is None:
+                    raise
+        return (
+            response if block is None else block,
+            reviewer or _safe_session(metadata, stage, role),
+        )
 
     def _capture_runtime_call(self, value: Any, stage: str) -> None:
         runtime_records = getattr(self, "_runtime_call_records", None)
@@ -8693,9 +8721,10 @@ class Factory:
                 not item.strip() for item in response["evidence"]
             ):
                 raise AgentResponseContractError("Graph recheck evidence must be nonblank")
-            rechecked = response["rechecked_feedback"]
+            rechecked = response.get("rechecked_feedback", [])
             rechecked_ids = [item["id"] for item in rechecked]
-            if rechecked_ids != ids or any(not item["evidence"].strip() for item in rechecked):
+            complete = rechecked_ids == ids and all(item["evidence"].strip() for item in rechecked)
+            if response["verdict"] == "PASS" and not complete:
                 raise AgentResponseContractError("Graph recheck dispositions do not match the pending IDs")
             response_ids = response["feedback_ids"]
             recognized_response_ids, _response_ids_exact = self._graph_recheck_registry_ids(
@@ -8718,19 +8747,26 @@ class Factory:
                 # Invalid, unknown and repeated extras are omitted. Keep every exact, uniquely
                 # registered ID so a genuine BLOCK is not weakened by one bad extra.
                 response_ids = recognized_response_ids
-                response["feedback_ids"] = response_ids
-                if not required_block_ids.issubset(response_ids):
-                    raise AgentResponseContractError("Graph recheck BLOCK omitted a confirmed or unresolved ID")
-                if any(
-                    dispositions.get(identifier) == "cleared"
-                    for identifier in response_ids
-                    if identifier in dispositions
+                if (
+                    not complete
+                    or not required_block_ids.issubset(response_ids)
+                    or any(dispositions.get(identifier) == "cleared" for identifier in response_ids)
                 ):
-                    raise AgentResponseContractError("Graph recheck BLOCK includes a cleared ID")
+                    # The answers contradict the BLOCK or are missing, so they clear nothing.
+                    rechecked = [
+                        {
+                            "id": identifier,
+                            "disposition": "unresolved",
+                            "evidence": "The reviewer returned BLOCK without usable recheck answers.",
+                        }
+                        for identifier in ids
+                    ]
+                    response_ids = list(dict.fromkeys([*ids, *response_ids]))
+                response["feedback_ids"] = response_ids[:10]
             if prior_block_obligation is not None:
                 # Validate inside this handler so a rejected resolution persists the
                 # attempted session in the exclusion checkpoint before any retry.
-                _validate_prior_block_resolution(response, prior_block_obligation)
+                _prior_block_audit(response, prior_block_obligation)
 
             reviewer_digest = _review_session_sha256(reviewer["session_id"])
             excluded_hashes = self._graph_recheck_excluded_hashes(
@@ -9341,7 +9377,7 @@ class Factory:
                 prior_block_obligation=prior_block_obligation,
             )
             if prior_block_obligation is not None:
-                prior_block_audit = _validate_prior_block_resolution(
+                prior_block_audit = _prior_block_audit(
                     response, prior_block_obligation
                 )
         else:
@@ -9361,8 +9397,20 @@ class Factory:
                 excluded_session_ids=excluded_session_ids,
             )
             if prior_block_obligation is not None:
-                prior_block_audit = _validate_prior_block_resolution(
+                prior_block_audit = _prior_block_audit(
                     response, prior_block_obligation
+                )
+            if response.get("rejected"):
+                if not include_evidence_catalog:
+                    # This follow-up fails, and the caller keeps the BLOCK that asked for it.
+                    raise AgentResponseContractError("Evidence follow-up review broke its contract")
+                # Keep only IDs the host issued, and never answer a broken evidence request.
+                response["feedback_ids"] = (
+                    []
+                    if stage == "analyze" and response["reason_code"] == "insufficient_context"
+                    else self._graph_recheck_registry_ids(
+                        feedback_registry, response["feedback_ids"]
+                    )[0][:10]
                 )
             if (
                 stage == "graph"
@@ -9393,7 +9441,7 @@ class Factory:
                         prior_block_obligation=prior_block_obligation,
                     )
                     if prior_block_obligation is not None:
-                        prior_block_audit = _validate_prior_block_resolution(
+                        prior_block_audit = _prior_block_audit(
                             response, prior_block_obligation
                         )
                 else:

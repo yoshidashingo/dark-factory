@@ -145,6 +145,8 @@ class AgentResponseContractError(AgentError):
     """Raised when a decoded agent response fails its declared schema."""
 
     factory_failure_class = "response_contract"
+    # Set by an adapter: ``rejected_block`` of the response and its session metadata.
+    rejected_block: tuple[dict[str, Any], dict[str, Any]] | None = None
 
 
 class AgentWireResponseContractError(AgentResponseContractError):
@@ -465,6 +467,30 @@ def _matches_schema(value: Any, schema: dict[str, Any]) -> bool:
         if "maximum" in schema and value > schema["maximum"]:
             return False
     return True
+
+
+def rejected_block(response: Any, schema: dict[str, Any]) -> dict[str, Any] | None:
+    """Reduce a stage review that cannot be accepted but says BLOCK to that fact.
+
+    Only the enumerated reason and the cited IDs are kept, and the caller must match
+    those IDs against its registry. Everything else the reviewer wrote is dropped.
+    """
+    properties = schema.get("properties", {})
+    if (
+        not {"verdict", "reason_code", "feedback_ids"}.issubset(properties)
+        or not isinstance(response, dict)
+        or response.get("verdict") != "BLOCK"
+    ):
+        return None
+    reason = response.get("reason_code")
+    ids = response.get("feedback_ids")
+    return {
+        "verdict": "BLOCK",
+        "evidence": ["The reviewer returned BLOCK in a response that broke the review contract."],
+        "reason_code": reason if _matches_schema(reason, properties["reason_code"]) else "other",
+        "feedback_ids": [item for item in ids if isinstance(item, str)] if isinstance(ids, list) else [],
+        "rejected": True,
+    }
 
 
 def _minimal_environment() -> tuple[str, dict[str, str]]:
@@ -1160,10 +1186,14 @@ class CodexAgents:
                     ) from exc
                 if not isinstance(response, dict) or not _matches_schema(response, schema):
                     if session_sha256 is not None:
-                        raise AgentWireResponseContractError(
+                        failure = AgentWireResponseContractError(
                             "Codex response did not match the response schema",
                             session_sha256=session_sha256,
                         )
+                        block = rejected_block(response, schema)
+                        if block is not None:
+                            failure.rejected_block = block, metadata
+                        raise failure
                     raise AgentResponseContractError(
                         "Codex response did not match the response schema"
                     )
@@ -1375,8 +1405,22 @@ def _claude_failure(raw: bytes) -> AgentError:
     return AgentError("Claude Code returned an unsuccessful status")
 
 
-def _read_claude_events(raw: bytes) -> tuple[dict[str, Any], Any]:
+def _claude_answers(raw: bytes) -> list[Any]:
+    """Return every still untrusted answer of the session, including ones the CLI refused."""
+
+    return [
+        block.get("input")
+        for event in _decode_claude_events(raw)
+        if event["type"] == "assistant"
+        for block in event["message"]["content"]
+        if block.get("type") == "tool_use"
+    ]
+
+
+def _read_claude_events(raw: bytes, *, exhausted: bool = False) -> tuple[dict[str, Any], Any]:
     """Return session metadata and the still untrusted structured output.
+
+    ``exhausted`` reads a session that ended because no answer matched the schema.
 
     The CLI adds informational events between releases, so unknown ones are
     ignored. What the session could do is checked instead: the tools offered at
@@ -1453,8 +1497,9 @@ def _read_claude_events(raw: bytes) -> tuple[dict[str, Any], Any]:
     if (
         result is None
         or provider_model is None
-        or result.get("subtype") != "success"
-        or result.get("is_error") is not False
+        or result.get("subtype")
+        != ("error_max_structured_output_retries" if exhausted else "success")
+        or (result.get("is_error") is not False and not exhausted)
         or result.get("permission_denials") not in (None, [])
     ):
         raise AgentError("Claude Code did not complete a valid session")
@@ -1546,23 +1591,55 @@ class ClaudeAgents(CodexAgents):
                     stdout_limit=MAX_CLAUDE_EVENT_BYTES,
                     check=False,
                 )
-            if returncode != 0:
-                raise _claude_failure(event_bytes)
-            metadata, response = _read_claude_events(event_bytes)
+            failure = _claude_failure(event_bytes)
+            exhausted = isinstance(failure, AgentResponseContractError)
+            if returncode != 0 and not exhausted:
+                raise failure
+            try:
+                metadata, response = _read_claude_events(event_bytes, exhausted=exhausted)
+            except AgentError:
+                if exhausted:
+                    raise failure from None
+                raise
+            # The CLI lets the model answer again after a refused answer. A BLOCK among
+            # them stands, whatever came later.
+            block = next(
+                (
+                    found
+                    for answer in reversed(_claude_answers(event_bytes))
+                    if (found := rejected_block(answer, schema)) is not None
+                ),
+                None,
+            )
+            if exhausted:
+                if block is not None:
+                    failure.rejected_block = block, metadata
+                raise failure
             session_sha256 = hashlib.sha256(
                 metadata["session_id"].encode("utf-8", "replace")
             ).hexdigest()
             if response is None:
-                raise AgentWireResponseContractError(
+                failure = AgentWireResponseContractError(
                     "Claude Code response was not valid JSON", session_sha256=session_sha256
                 )
+                if block is not None:
+                    failure.rejected_block = block, metadata
+                raise failure
             if len(_encode_json(response)) > MAX_RESPONSE_BYTES:
                 raise AgentError("Claude Code response exceeded the configured limit")
-            if not isinstance(response, dict) or not _matches_schema(response, schema):
-                raise AgentWireResponseContractError(
+            if (
+                not isinstance(response, dict)
+                or not _matches_schema(response, schema)
+                or (block is not None and response["verdict"] != "BLOCK")
+            ):
+                failure = AgentWireResponseContractError(
                     "Claude Code response did not match the response schema",
                     session_sha256=session_sha256,
                 )
+                block = rejected_block(response, schema) or block
+                if block is not None:
+                    failure.rejected_block = block, metadata
+                raise failure
             metadata["runtime_record"] = make_call_record(
                 stage=stage,
                 role=role,

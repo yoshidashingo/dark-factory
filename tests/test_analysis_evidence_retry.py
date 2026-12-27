@@ -696,6 +696,26 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         self._exercise_mixed_fit_retry(scoped=False)
         self._exercise_mixed_fit_retry(scoped=True)
 
+    def test_broken_evidence_request_is_recorded_but_retrieves_nothing(self):
+        def script(data: dict[str, Any], call: int):
+            response = _review_response(
+                "BLOCK", "insufficient_context", [_catalog(data)[0]["id"]])
+            response["evidence"] = response["evidence"] * 13
+            return response, f"broken-request-{call}"
+
+        agent = ScriptedReviewer(script)
+        factory, run_id, _repo = self._normal_factory(
+            "broken-request", self._normal_files(count=9, size=10), agent
+        )
+        with self.assertRaisesRegex(workflow.StateError, "blocked by review"):
+            factory.run_stage(run_id, "analyze")
+        review = factory.store.load(run_id)["reviews"]["analyze"]
+        self.assertEqual(agent.assertion_errors, [])
+        self.assertEqual(len(agent.calls), 1)
+        self.assertEqual(review["reason_code"], "insufficient_context")
+        self.assertEqual(review["feedback_ids"], [])
+        self.assertNotIn("evidence_retry", review)
+
     def test_invalid_and_unsafe_ids_are_rejected(self):
         """Empty, repeated, unknown, mixed, path-like, and dangerous IDs never retry."""
 

@@ -3493,6 +3493,52 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "unresolved")
         self.assertEqual(len(calls), 2)
 
+    def test_graph_recheck_block_with_unusable_answers_keeps_every_pending_id(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        row = {
+            "id": "graph_revision",
+            "disposition": "unresolved",
+            "evidence": "The concern remains.",
+        }
+        block = {
+            "verdict": "BLOCK",
+            "evidence": ["The concern remains."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision"],
+            "rechecked_feedback": [row],
+        }
+        cases = {
+            "only_invalid_ids": {**block, "feedback_ids": ["src/other.py", "x" * 65]},
+            "required_id_omitted": {**block, "feedback_ids": ["file:index.html"]},
+            "cleared_id_cited": {**block, "rechecked_feedback": [{**row, "disposition": "cleared"}]},
+            "blank_answer": {**block, "rechecked_feedback": [{**row, "evidence": " "}]},
+            "other_id_answered": {**block, "rechecked_feedback": [{**row, "id": "other"}]},
+            "answers_missing": {k: v for k, v in block.items() if k != "rechecked_feedback"},
+            "eleven_ids": {**block, "feedback_ids": [f"x{i}" for i in range(11)]},
+        }
+        for name, followup in cases.items():
+            with self.subTest(case=name):
+                factory, _agents, run_id = self._synthetic_graph_run([initial, followup])
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                review = state["reviews"]["graph"]
+                self.assertEqual(review["feedback_status"], "identified")
+                self.assertEqual(
+                    review["feedback_ids"],
+                    ["graph_revision"]
+                    + (["file:index.html"] if name == "required_id_omitted" else []))
+                self.assertEqual(
+                    [row["disposition"] for row in review["graph_recheck"]["dispositions"]],
+                    ["unresolved"])
+                self.assertIsNone(factory.store.pending_graph_recheck(state))
+                self.assertNotIn("src/other.py", json.dumps(state))
+
     def test_graph_recheck_rejects_initial_and_failed_session_reuse_until_fresh_retry(self):
         initial = {
             "verdict": "PASS",

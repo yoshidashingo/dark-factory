@@ -1346,6 +1346,48 @@ class ClaudeAgentsTests(unittest.TestCase):
         with self.assertRaisesRegex(agents.AgentResponseContractError, "response schema"):
             self.respond()
 
+    def test_a_block_the_cli_refused_is_reported_without_its_text(self):
+        """The CLI checks the schema itself, so a refused BLOCK is only in the stream."""
+        broken = {"verdict": "BLOCK", "evidence": ["UNTRUSTED"] * 13, "reason_code": "other",
+                  "feedback_ids": ["windows_paths"]}
+        passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
+        exhausted = {"is_error": True, "subtype": "error_max_structured_output_retries",
+                     "structured_output": None}
+        refused = self.events(answer=broken)[4:6]
+
+        def respond():
+            return ClaudeAgents(True).respond(
+                "analyze", "reviewer", "Review.", {}, workflow._REVIEW_SCHEMA)
+
+        cases = {
+            "final answer": ("0", self.events(answer=broken), True),
+            "retries exhausted": ("1", self.events(answer=broken, result=exhausted), True),
+            "retries exhausted, exit 0": ("0", self.events(answer=broken, result=exhausted), True),
+            "no final answer": (
+                "0", self.events(answer=broken, result={"structured_output": None}), True),
+            "changed to PASS": ("0", self.events(answer=passed, extra=refused), True),
+            "refused PASS": (
+                "1", self.events(answer={**passed, "evidence": []}, result=exhausted), False),
+            "session not isolated": (
+                "1", self.events(answer=broken, result=exhausted, init={"tools": ["Bash"]}), False),
+        }
+        for name, (code, events, blocked) in cases.items():
+            self.put("exit", code)
+            self.put_events(*events)
+            with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
+                respond()
+            self.assertNotIn("UNTRUSTED", str(caught.exception))
+            if not blocked:
+                self.assertIsNone(caught.exception.rejected_block)
+                continue
+            block, metadata = caught.exception.rejected_block
+            self.assertEqual((block["verdict"], block["feedback_ids"]), ("BLOCK", ["windows_paths"]))
+            self.assertNotIn("UNTRUSTED", json.dumps(block))
+            self.assertEqual(metadata["session_id"], "session-1")
+        self.put("exit", "0")
+        self.put_events(*self.events(answer=passed, extra=self.events(answer=passed)[4:6]))
+        self.assertEqual(respond()[0], passed)
+
     def test_default_and_limit_timeouts_reach_the_process(self):
         waited = []
         real_wait = subprocess.Popen.wait
