@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, issue_intake, knowledge, preview, workflow
+from factory import cli, delivery, issue_intake, knowledge, preview, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
@@ -606,6 +606,90 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(StateError, "earlier analyze review"):
             self.factory.run_stage(run_id, "graph")
         self.assertEqual(len(self.agent.calls), calls)
+
+    def unread_triage(self, run_id, *, passed_by_older_version=False):
+        """Leave the review of a HOLD unread, and let 0.15.0 release it and add a PASS if asked."""
+        respond = self.agent.respond
+
+        def hold(asked, role, *request):
+            answer, metadata = respond(asked, role, *request)
+            if (asked, role) == ("issue_triage", "worker"):
+                answer = {**answer, "decision": "hold"}
+            elif asked == "issue_triage":
+                error = AgentError("fixed")
+                error.unread_output = True
+                raise error
+            return answer, metadata
+
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.agent.respond = hold
+        decision = self.factory.triage_issue_intake(run_id)
+        self.agent.respond = respond
+        if not passed_by_older_version:
+            return decision, None
+        store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+        with patch.object(issue_intake, "review_unread", return_value=False):
+            release = store.release_hold(
+                run_id, self.factory.store.load(run_id)["issue_sha256"], decision["decision_id"], "operator", "checked")
+            self.factory.triage_issue_intake(run_id, redecision_after_release_id=release["release_id"])
+        return decision, release
+
+    def test_no_stage_starts_after_an_unread_issue_review_that_an_older_version_passed(self):
+        run_id = self.factory.new_run()
+        self.unread_triage(run_id, passed_by_older_version=True)
+        for stage in STAGES[2:]:
+            with self.subTest(stage=stage):
+                calls = len(self.agent.calls)
+                with self.assertRaisesRegex((StateError, WorkflowError), "review_unread|verdict is unknown"):
+                    self.factory.run_stage(run_id, stage)
+                self.assertEqual(len(self.agent.calls), calls)
+                self.assertEqual(self.factory.store.load(run_id)["stages"][stage]["attempts"], 0)
+            with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 goes on
+                self.factory.run_stage(run_id, stage)
+        for name, deliver in (
+            ("receipt", lambda: delivery.create_receipt(self.repo, self.factory.store, run_id)),
+            ("pull request plan", lambda: delivery.create_draft_pr_plan(
+                self.repo, self.factory.store, run_id, target_repository="example/project", target_ref="main",
+                target_sha=self.repo.revision)),
+        ):
+            with self.subTest(name), self.assertRaises(delivery.DeliveryError) as caught:
+                deliver()
+            self.assertEqual(caught.exception.reason_code, "review_unread")
+
+    def test_a_block_from_a_session_that_answered_before_stops_the_stage(self):
+        respond = self.agent.respond
+        for stage in ("graph", "requirements"):  # used by an earlier review, and by the worker
+            for verdict in ("BLOCK", "PASS"):
+                with self.subTest(stage=stage, verdict=verdict):
+                    used = []
+
+                    def reuse(asked, role, *request):
+                        answer, metadata = respond(asked, role, *request)
+                        if (asked, role) == (stage, "reviewer"):
+                            answer = {**answer, "verdict": verdict}
+                            if verdict == "BLOCK":
+                                answer["reason_code"] = "other"
+                            metadata = {**metadata, "session_id": used[-1]}
+                        used.append(metadata["session_id"])
+                        return answer, metadata
+
+                    self.agent.respond = reuse
+                    run_id = self.factory.new_run()
+                    if stage == "graph":
+                        self.factory.run_stage(run_id, "analyze")
+                    else:
+                        self.run_before_issue(run_id)
+                        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+                        self.factory.triage_issue_intake(run_id)
+                    with self.assertRaisesRegex(StateError, "session identit"):
+                        self.factory.run_stage(run_id, stage)
+                    self.agent.respond = respond
+                    if verdict == "BLOCK":
+                        with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                            self.factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+                    else:
+                        self.factory.run_stage(run_id, stage)
 
     def test_status_explains_a_review_that_was_not_read_in_full(self):
         error = AgentError("fixed")
@@ -2416,6 +2500,9 @@ class WorkflowTests(unittest.TestCase):
             refs_before = self.git_text("for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/factory/")
             deployments_before = len(FakeDeployment.instances)
             receipt = factory.self_host_receipt(run_id)
+            with patch.object(issue_intake, "review_unread", return_value=True), self.assertRaisesRegex(
+                    StateError, "earlier Issue triage review"):
+                factory.self_host_receipt(run_id)
             self.assertEqual(receipt["base_revision"], self.repo.revision)
             self.assertEqual(receipt["commit"], preview_artifact["commit"])
             self.assertEqual(receipt["tree"], preview_artifact["tree"])

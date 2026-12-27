@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import test_workflow as run_tests
 from factory import cli, issue_intake
 from factory.agents import AgentRuntimeError
 from factory.sources import Repository
@@ -2122,21 +2123,29 @@ class HumanGateTests(unittest.TestCase):
         self.assertIn("HumanConfirmationError", stderr)
 
     def test_release_of_an_unread_hold_is_refused_before_a_person_is_asked(self):
-        state = {"issue": {"reference": "example/repo#1"}, "issue_sha256": "c" * 64}
-        unread = {"decision": "hold", "review_verdict": None, "reviewer_session_id": "unavailable"}
+        runs = run_tests.WorkflowTests("run")
+        runs.setUp()
+        self.addCleanup(runs.doCleanups)
+        run_id = runs.factory.new_run()
+        decision, _release = runs.unread_triage(run_id)
+        intake = issue_intake.IssueIntakeStore(runs.factory.repo.state_dir)
         asked = []
-        with patch.object(cli.Store, "load", return_value=state), patch.object(
-            issue_intake.IssueIntakeStore, "latest_decision", return_value=unread
-        ), patch.object(issue_intake.IssueIntakeStore, "release_hold") as release:
-            code, _stdout, stderr = self._run(
-                [
-                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
-                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked",
-                ],
-                lambda *args: asked.append(args),
-            )
-        self.assertEqual((code, asked), (1, []))
-        release.assert_not_called()
+
+        def saved():
+            return (runs.factory.store.load(run_id),
+                    intake.decision_history(run_id, runs.factory.store.load(run_id)["issue_sha256"]))
+
+        before = saved()
+        code, stdout, stderr = self._run(
+            [
+                "issue-release", "--repo", str(runs.repo_root), "--run", run_id,
+                "--decision-id", decision["decision_id"], "--actor", "OPERATOR", "--basis", "checked",
+            ],
+            lambda *args: asked.append(args),
+        )
+        self.assertEqual((code, stdout, asked), (1, "", []))
+        self.assertEqual(saved(), before)
+        self.assertEqual((len(before[1]["decisions"]), before[1]["releases"]), (1, []))
         self.assertIn("verdict is unknown", json.loads(stderr)["message"])
         self.assertIn("This run stays stopped", json.loads(stderr)["message"])
 

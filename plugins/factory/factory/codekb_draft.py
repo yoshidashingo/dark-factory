@@ -27,7 +27,7 @@ from typing import Any
 
 from . import clarification, codekb, sources
 from .agents import (
-    DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema,
+    DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema, interim_block,
     mentions_block,
     UNREAD_NOT_SETTLED,
 )
@@ -975,7 +975,7 @@ class _Calls:
                 request.check(response)
             except CodeKBError:
                 # Stopping here would let the next run ask for another review of the same candidate.
-                if request.unexplained is None or not mentions_block(response):
+                if request.unexplained is None or not (mentions_block(response) or interim_block(metadata)):
                     raise
                 unusable = True
         if unusable:
@@ -987,7 +987,16 @@ class _Calls:
         name = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
         # Nothing about the answer is shown until it is saved or the saved ones are unusable.
         with self._lock:
-            self._record_session(name)
+            try:
+                self._record_session(name)
+            except CodeKBError:
+                if request.unexplained is not None and (
+                        response["verdict"] == "BLOCK" or interim_block(metadata)):
+                    # Such a session proves nothing, but a new review must not hide what it said.
+                    self._answers.keep(number, request.role, digest, None, None)
+                    self._say(f"{step}: answer {number} said BLOCK in a session that had answered before, so its "
+                              "verdict is unknown")
+                raise
             kept = self._answers.keep(number, request.role, digest, name, response)
             self._outcome(step, number, f"answered after {elapsed:.0f} s", kept)
             if unusable:

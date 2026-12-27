@@ -1466,6 +1466,12 @@ def review_unread(entry: Any) -> bool:
     )
 
 
+def refuse_unread_stages(state: dict[str, Any]) -> None:
+    for name, stage in state["stages"].items():
+        if any(map(review_unread, stage.get("history", []))):
+            raise ReviewUnreadError(name)
+
+
 def _cause(exc: BaseException) -> dict[str, str]:
     message = str(exc).strip() or type(exc).__name__
     return {
@@ -3270,9 +3276,7 @@ class Store:
 
                     # Nothing in this run can show what that review said, so no later PASS may stand for it,
                     # also not one that 0.15.0 added.
-                    for name in STAGES:
-                        if any(map(review_unread, state["stages"][name]["history"])):
-                            raise ReviewUnreadError(name)
+                    refuse_unread_stages(state)
 
                     if stage_state["status"] == "running":
                         self._mark_interrupted(state, stage, "orphaned_process")

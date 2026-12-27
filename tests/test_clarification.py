@@ -124,11 +124,11 @@ class ClarificationAgents:
                     )
                     conflict = "accept any amount" in prose.casefold()
                     blocked_question = (
-                        self.clarification_review_mode == "block_question"
+                        self.clarification_review_mode in {"block_question", "reuse_worker_session_block"}
                         and question_present
                     )
                     conflict = conflict or self.clarification_review_mode == "block_rule"
-                    if self.clarification_review_mode == "reuse_worker_session":
+                    if self.clarification_review_mode.startswith("reuse_worker_session"):
                         metadata["session_id"] = self.calls[-2]["session_id"]
                     if self.clarification_review_mode == "interrupted_block":
                         interrupt = KeyboardInterrupt()
@@ -729,6 +729,17 @@ class ClarificationCLITests(unittest.TestCase):
                 self.assertNotIn("clarification", saved)
                 self.assertEqual(saved["stages"]["requirements"]["status"], "failed")
                 self.assertEqual([item["status"] for item in saved["stages"]["requirements"]["history"]], ["failed"])
+
+    def test_a_clarification_block_from_the_session_of_the_worker_stops_the_run(self):
+        for mode, stopped in (("reuse_worker_session_block", True), ("reuse_worker_session", False)):
+            with self.subTest(mode=mode):
+                self.agents = ClarificationAgents(clarification_review_mode=mode)
+                _code, _payload, stderr = self.start(through="requirements", events=False)
+                run_id, calls = json.loads(stderr)["run_id"], len(self.agents.calls)
+                self.agents.clarification_review_mode = "pass"
+                _code, _payload, stderr = self.start(through="requirements", events=False, run_id=run_id)
+                self.assertEqual("verdict is unknown" in stderr, stopped)
+                self.assertEqual(len(self.agents.calls) == calls, stopped)
 
     def test_the_next_clarification_review_is_told_about_a_block(self):
         for mode in ("block_question", "refused_block"):

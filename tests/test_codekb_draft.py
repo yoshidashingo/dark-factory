@@ -2,6 +2,7 @@ import contextlib
 import collections
 import copy
 import io
+import itertools
 import json
 import os
 import random
@@ -21,6 +22,7 @@ from unittest.mock import patch
 import test_agents as agent_tests
 import test_clarification as clarification_tests
 import test_codekb as store_tests
+import test_review_attempt_history as history_tests
 import test_workflow as run_tests
 from factory import state as run_state
 from factory import agents, cli, codekb, codekb_draft, runtime_profile, sources
@@ -1152,6 +1154,51 @@ class ResumeTests(DraftCase):
 
     def saved(self):
         return sorted(path.name for path in self.answers.glob("*/*"))
+
+    def blocking(self, answer):
+        answer["claims"][0].update(verdict="unsupported", reason="private-marker")
+        return {**answer, "verdict": "BLOCK"}
+
+    def test_a_block_beside_a_broken_event_line_outlasts_a_later_failure(self):
+        count = itertools.count(1)
+
+        def broken(answer, data, turn):
+            if turn > 1:
+                raise agents.AgentError("fixed")
+            lines = [json.dumps(event).encode() for event in agent_tests.ClaudeAgentsTests("run").events(
+                answer=self.blocking(answer))]
+            error = agents.AgentError("fixed")
+            output = b"\n".join([*lines[:3], b"{broken", *lines[3:]]).replace(b"session-1", f"cli-{next(count)}".encode())
+            agents._note_refused_block(error, output, codekb_draft._REVIEW_SCHEMA)
+            raise error
+
+        first = FakeAgents(self.candidate(), review=broken)
+        with self.assertRaises(codekb.CodeKBError):
+            self.run_draft(first)
+        again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+        rounds = self.run_draft(again)["review"]["rounds"]
+        self.assertEqual([item["unexplained"] for item in rounds], [2, 0])
+
+    def test_a_block_from_a_session_that_answered_before_stops_the_draft(self):
+        def refused(answer, data, turn):
+            error = agents.AgentResponseContractError("fixed")
+            error.refused_block = {"session_id": "session-1"}
+            raise error
+
+        for name, review, stopped in (
+            ("BLOCK", lambda answer, data, turn: self.blocking(answer), True), ("unusable BLOCK", refused, True),
+            ("PASS", lambda answer, data, turn: answer, False),
+        ):
+            with self.subTest(name):
+                used = FakeAgents(self.candidate(), review=review, sessions=lambda number, role: (
+                    "session-1" if role == "reviewer" else f"session-{number}"))
+                self.refused("session_reused", lambda: self.run_draft(used, restart=True))
+                again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+                if stopped:
+                    self.refused("review_unread", self.run_draft, again)
+                    self.assertFalse([call for call in again.calls if call[0] == "reviewer"])
+                else:
+                    self.assertEqual(self.run_draft(again)["status"], "ready_for_approval")
 
     def test_a_review_that_was_not_read_in_full_is_not_asked_again(self):
         def unread(answer, data, turn):
@@ -3801,6 +3848,158 @@ class WorkflowReferenceTests(unittest.TestCase):
         with self.assertRaises(StateError):
             self.factory.store.load(self.factory.store.create(
                 self.repo.revision, codekb_reference={"status": "available", "sha256": "x"}))
+
+
+CREDENTIAL_TEXT = "gh" + "p_" + "A1b2C3d4" * 5  # assembled, so that this file holds no credential-like text
+
+
+def without_last_claim(answer):
+    return {**answer, "claims": answer["claims"][:-1]}
+
+
+# How the session ends, given the PASS that the reviewer meant.
+CODEX_ENDINGS = {
+    "no response file": lambda answer: {"written": ""},
+    "cut-off response file": lambda answer: {"written": json.dumps(answer)[:12]},
+    "another shape": lambda answer: {"written": '{"note": "x"}'},
+    "exit code": lambda answer: {"failure": agents.AgentError("fixed")},
+    "timeout": lambda answer: {"failure": agents.AgentTimeoutError("fixed")},
+}
+
+
+class CodexInterimBlockTests(unittest.TestCase):
+    """Codex said BLOCK during a review, and then ended it in each possible way.
+
+    Factory takes the last answer of the session. An earlier BLOCK counts only when that answer cannot be used.
+    """
+
+    def through_codex(self, respond, wanted, ending):
+        """Send the first review that ``wanted`` selects through the Codex adapter."""
+        self.told = []
+
+        def call(stage, role, instructions, data, schema):
+            answer, metadata = respond(stage, role, instructions, data, schema)
+            if role != "reviewer" or not wanted(stage, data):
+                return answer, metadata
+            self.told.append(data)
+            if len(self.told) > 1:
+                return answer, metadata
+            options = ending(answer) if ending else {}
+            final = options.pop("final", answer)
+            with tempfile.TemporaryDirectory() as directory:
+                return history_tests.RejectedBlockTests.codex_respond(
+                    directory, final, "interim-session", stage, role, instructions, data, schema,
+                    said=[{**answer, "verdict": "BLOCK"}, final], **options)
+
+        return call
+
+    def fixture(self, case, method="run"):
+        fixture = case(method)
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def stage_run(self, stage, ending):
+        runs = self.fixture(run_tests.WorkflowTests)
+        run_id = runs.factory.new_run()
+        if stage == "requirements":
+            runs.run_before_issue(run_id)
+            runs.factory.bind_issue(run_id, "example/project#7", runs.fixture)
+            runs.factory.triage_issue_intake(run_id)
+        runs.agent.respond = self.through_codex(runs.agent.respond, lambda asked, _data: asked == stage, ending)
+        return runs.factory, run_id
+
+    def test_a_stage_takes_the_final_pass(self):
+        for stage in ("analyze", "requirements"):
+            with self.subTest(stage=stage):
+                factory, run_id = self.stage_run(stage, None)
+                factory.run_stage(run_id, stage)
+                self.assertEqual(factory.store.load(run_id)["stages"][stage]["status"], "passed")
+                self.assertEqual(len(self.told), 1)
+
+    def test_a_stage_records_the_block_when_the_final_answer_fails(self):
+        endings = {**CODEX_ENDINGS, "text that cannot be saved": lambda answer: {
+            "final": {**answer, "evidence": [CREDENTIAL_TEXT]}}}
+        for stage in ("analyze", "requirements"):
+            for name, ending in endings.items():
+                with self.subTest(stage=stage, ending=name):
+                    factory, run_id = self.stage_run(stage, ending)
+                    for refusal in ("blocked by review", "already blocked"):  # a retry must change the artifact
+                        with self.assertRaisesRegex(StateError, refusal):
+                            factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+                    self.assertEqual(len(self.told), 1)
+
+    def test_a_stage_stops_when_the_final_pass_contradicts_itself(self):
+        for name, change in (("reason", {"reason_code": "other"}), ("unknown ID", {"feedback_ids": ["foreign_id"]})):
+            for stage in ("analyze", "requirements"):
+                with self.subTest(stage=stage, change=name):
+                    factory, run_id = self.stage_run(stage, lambda answer: {"final": {**answer, **change}})
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, stage)
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+
+    def triage_run(self, ending):
+        runs = self.fixture(run_tests.WorkflowTests)
+        run_id = runs.factory.new_run()
+        runs.run_before_issue(run_id)
+        runs.factory.bind_issue(run_id, "example/project#7", runs.fixture)
+        runs.agent.respond = self.through_codex(
+            runs.agent.respond, lambda asked, _data: asked == "issue_triage", ending)
+        with contextlib.suppress(UnicodeError):  # a first call that fails must not let the second one PASS
+            runs.factory.triage_issue_intake(run_id)
+        return runs.factory.triage_issue_intake(run_id)
+
+    def test_issue_triage_takes_the_final_pass(self):
+        decision = self.triage_run(None)
+        self.assertEqual((decision["status"], decision["review_verdict"]), ("reviewed", "PASS"))
+
+    def test_issue_triage_keeps_the_block_when_the_final_answer_fails(self):
+        endings = {**CODEX_ENDINGS, "text that cannot be saved": lambda answer: {
+            "final": {**answer, "rationale": "x\ud800"}}}
+        for name, ending in endings.items():
+            with self.subTest(ending=name):
+                decision = self.triage_run(ending)
+                self.assertEqual((decision["status"], decision["review_verdict"]), ("provisional", "BLOCK"))
+                self.assertEqual(len(self.told), 1)
+
+    def clarification_run(self, ending):
+        """Run requirements twice; the first review of the question goes through Codex."""
+        runs = self.fixture(clarification_tests.ClarificationCLITests)
+        runs.agents.respond = self.through_codex(
+            runs.agents.respond, lambda _stage, data: "question_review_required" in data, ending)
+        code, payload, stderr = runs.start(through="requirements", events=False)
+        return runs, code, payload, stderr
+
+    def test_a_question_review_takes_the_final_pass(self):
+        _runs, code, payload, _stderr = self.clarification_run(None)
+        self.assertEqual((code, payload["state"]), (0, "waiting_for_clarification"))
+
+    def test_the_next_question_review_is_told_about_the_block_when_the_final_answer_fails(self):
+        for name, ending in CODEX_ENDINGS.items():
+            with self.subTest(ending=name):
+                runs, code, _payload, stderr = self.clarification_run(ending)
+                self.assertEqual(code, 1)
+                runs.start(through="requirements", events=False, run_id=json.loads(stderr)["run_id"])
+                self.assertEqual(self.told[-1].get("earlier_blocked_reviews"), 1)
+
+    def draft_run(self, ending):
+        drafts = self.fixture(ResumeTests)
+        fake = FakeAgents(drafts.candidate())
+        with patch.object(fake, "respond", self.through_codex(fake.respond, lambda _stage, _data: True, ending)):
+            with contextlib.suppress(codekb.CodeKBError):  # the same for the next run of a draft that stopped
+                return drafts.run_draft(fake)
+        return drafts.run_draft(FakeAgents(drafts.candidate(), sessions=lambda number, role: f"again-{number}"))
+
+    def test_a_codekb_draft_takes_the_final_pass(self):
+        self.assertEqual([item["unexplained"] for item in self.draft_run(None)["review"]["rounds"]], [0])
+
+    def test_a_codekb_draft_keeps_the_block_when_the_final_answer_fails(self):
+        endings = {**CODEX_ENDINGS, "a claim is missing": lambda answer: {"final": without_last_claim(answer)}}
+        for name, ending in endings.items():
+            with self.subTest(ending=name):
+                rounds = self.draft_run(ending)["review"]["rounds"]
+                self.assertEqual([item["unexplained"] for item in rounds], [1, 0])
 
 
 if __name__ == "__main__":

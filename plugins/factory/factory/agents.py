@@ -531,6 +531,11 @@ def _refuses(answer: Any, schema: dict[str, Any]) -> bool:
     )
 
 
+def interim_block(metadata: Any) -> bool:
+    """Tell whether a session said BLOCK before its last answer, which then must be usable to count."""
+    return isinstance(metadata, dict) and metadata.get("interim_block") is True
+
+
 def rejected_block(response: Any, schema: dict[str, Any]) -> dict[str, Any] | None:
     """Reduce a stage review that cannot be accepted but says BLOCK to that fact.
 
@@ -741,12 +746,19 @@ def _readable_events(raw: bytes) -> tuple[bytes, bool]:
     return b"\n".join(readable), broken and (bool(readable) or raw.lstrip().startswith(b"{"))
 
 
+def _codex_messages(events: bytes) -> list[Any]:
+    """Return every message of the model as text, which ``mentions_block`` reads as JSON too."""
+    items = (_decode_json(line).get("item") for line in events.splitlines())
+    return [item.get("text") for item in items if isinstance(item, dict) and item.get("type") == "agent_message"]
+
+
 def _note_refused_codex_block(
     exc: BaseException, received: bytes, output_path: Path | None, schema: dict[str, Any]
 ) -> None:
     """Attach a BLOCK that Codex gave before its call failed, or mark the answer as unread.
 
-    A session with a forbidden event has no BLOCK. Without ``output_path``, the caller dealt with that file.
+    A session with a forbidden event has no BLOCK. One without a single valid identity proves nothing, but a BLOCK
+    in it leaves the verdict unknown. Without ``output_path``, the caller dealt with that file.
     """
     if len(received.splitlines()) > MAX_EVENT_LINES:
         exc.unread_output = True
@@ -755,15 +767,14 @@ def _note_refused_codex_block(
     if broken:
         exc.unread_output = True
     try:
-        metadata = _read_events(events, failed=True)
-        answers = []
-        completed = False
-        for line in events.splitlines():
-            event = _decode_json(line)
-            completed = completed or event["type"] == "turn.completed"
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                answers.append(item.get("text"))  # mentions_block reads JSON text
+        try:
+            metadata = _read_events(events, failed=True)
+        except AgentError:
+            if any(_forbidden_event(_decode_json(line)) for line in events.splitlines()):
+                return
+            metadata = None
+        answers = _codex_messages(events)
+        completed = any(_decode_json(line)["type"] == "turn.completed" for line in events.splitlines())
         if output_path is not None and output_path.is_file() and not output_path.is_symlink():
             with output_path.open("rb") as handle:
                 answers.append(handle.read(MAX_CLAUDE_EVENT_BYTES + 1).decode("utf-8", "replace"))
@@ -771,8 +782,8 @@ def _note_refused_codex_block(
         return
     if any(_refuses(answer, schema) for answer in answers):
         exc.refused_block = metadata
-        exc.unread_output = False
-    elif output_path is not None and completed and not answers:
+        exc.unread_output = metadata is None
+    elif metadata is not None and output_path is not None and completed and not answers:
         exc.unread_output = True  # Codex finished, but its answer is nowhere.
 
 
@@ -1375,6 +1386,10 @@ class CodexAgents:
                         "Codex response did not match the response schema"
                     )
 
+                if not _refuses(response, schema) and any(
+                        _refuses(answer, schema) for answer in _codex_messages(event_bytes)):
+                    # The last answer counts, but only if the caller can use it.
+                    metadata["interim_block"] = True
                 metadata["runtime_record"] = make_call_record(
                     stage=stage,
                     role=role,
@@ -1608,7 +1623,9 @@ def _claude_answers(raw: bytes, *, text: bool = False) -> list[Any]:
 
 
 def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) -> None:
-    """Attach a BLOCK of this session to its failure. A session that was not isolated has none."""
+    """Attach a BLOCK of this session to its failure. A session that was not isolated has none.
+
+    One without a single valid identity proves nothing, but a BLOCK in it leaves the verdict unknown."""
     if len(raw.splitlines()) > MAX_CLAUDE_EVENT_LINES:
         exc.unread_output = True
         return
@@ -1622,17 +1639,20 @@ def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) 
         return
     if any(_refuses(answer, schema) for answer in answers):
         exc.refused_block = metadata
-        exc.unread_output = False
+        exc.unread_output = metadata is None
+    if metadata is None:
+        return
     # The newest one that a stage can record with its IDs.
     block = next(filter(None, (rejected_block(answer, schema) for answer in reversed(answers))), None)
     if block is not None:
         exc.rejected_block = block, metadata
 
 
-def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, Any], Any]:
+def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, Any] | None, Any]:
     """Return session metadata and the still untrusted structured output.
 
-    ``failed`` reads a session that may have ended in any way, only to look for a BLOCK in it.
+    ``failed`` reads a session that may have ended in any way, only to look for a BLOCK in it. The metadata
+    is then None if the output does not show one valid session identity.
 
     The CLI adds informational events between releases, so unknown ones are
     ignored. What the session could do is checked instead: the tools offered at
@@ -1645,35 +1665,39 @@ def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, 
     ]
     first = starts[0] if len(starts) == 1 else {}
     session_id = first.get("session_id")
-    if (
-        not isinstance(session_id, str)
-        or not session_id.strip()
-        or session_id != session_id.strip()
-        or len(session_id) > 256
-        or any(ord(char) < 32 for char in session_id)
-    ):
+    identified = (
+        isinstance(session_id, str)
+        and bool(session_id.strip())
+        and session_id == session_id.strip()
+        and len(session_id) <= 256
+        and not any(ord(char) < 32 for char in session_id)
+    )
+    if not identified and not failed:
         raise AgentError("Claude Code did not return one valid session identity")
-    if (
-        first.get("tools") != [_CLAUDE_OUTPUT_TOOL]
-        or first.get("mcp_servers") != []
-        or first.get("skills") not in (None, [])
-        or not is_claude_model(first.get("model"))
+    if any(
+        start.get("tools") != [_CLAUDE_OUTPUT_TOOL]
+        or start.get("mcp_servers") != []
+        or start.get("skills") not in (None, [])
+        or not is_claude_model(start.get("model"))
+        for start in starts
     ):
         raise AgentError("Claude Code session was not isolated as requested")
 
     provider_model: str | None = None
     result: dict[str, Any] | None = None
-    started = False
+    started = not starts
     for event in events:
         kind = event["type"]
-        if event is first:
+        if any(event is start for start in starts):
             started = True
             continue
         # Notices may come before the start of the session, but no activity may.
         if kind in {"assistant", "user", "result"} and (not started or result is not None):
             raise AgentError("Claude Code returned activity outside its session")
         if event.get("session_id", session_id) != session_id:
-            raise AgentError("Claude Code did not return one valid session identity")
+            if not failed:
+                raise AgentError("Claude Code did not return one valid session identity")
+            identified = False
         if kind == "system":
             subtype = event.get("subtype")
             if (
@@ -1717,7 +1741,7 @@ def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, 
         or result.get("permission_denials") not in (None, [])
     ):
         raise AgentError("Claude Code did not complete a valid session")
-    metadata = {
+    metadata = None if not identified else {
         "session_id": session_id,
         "requested_model": CLAUDE_MODEL,
         "requested_effort": CLAUDE_EFFORT,

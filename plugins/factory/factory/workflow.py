@@ -28,6 +28,7 @@ from .agents import (
     AgentResponseContractError,
     AgentTimeoutError,
     AgentWireResponseContractError,
+    interim_block,
     mentions_block,
     rejected_block,
 )
@@ -4141,6 +4142,8 @@ class Factory:
             raise sources.UnsupportedPlatformError("Preview and verify require macOS or Linux")
         state = self.store.load(run_id)
         self._check_self_host(state["revision"], state)
+        if state["stages"][stage].get("status") != "passed":
+            issue_intake.refuse_unread_reviews(self.repo.state_dir, state)
         if STAGES.index(stage) > STAGES.index("graph") and (
             state["stages"]["graph"].get("status") == "passed"
             and (stage == "requirements" or state["stages"]["requirements"].get("status") != "passed")
@@ -4236,7 +4239,11 @@ class Factory:
                 try:
                     return callback(*arguments)
                 except BaseException as exc:
-                    exc.factory_review_note = self._review_note.get()
+                    note = self._review_note.get()
+                    if note == "interim":
+                        # The answer that would replace the BLOCK is not usable.
+                        note = "unread" if isinstance(exc, AgentResponseContractError) else None
+                    exc.factory_review_note = note
                     raise
 
             return call
@@ -5455,6 +5462,7 @@ class Factory:
         for stage in STAGES[: STAGES.index("verify") + 1]:
             if state["stages"][stage].get("status") != "passed":
                 raise WorkflowError("Self-host receipt requires every stage through verify to pass")
+        issue_intake.refuse_unread_reviews(self.repo.state_dir, state)
         implementation = self.store.get_artifact(run_id, "implement")
         pinned = self.store.get_artifact(run_id, "preview")
         verified = self.store.get_artifact(run_id, "verify")
@@ -5663,6 +5671,8 @@ class Factory:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
         block: dict[str, Any] | None = None
+        if self._review_note.get() == "interim":
+            self._review_note.set(None)  # the previous answer was used
         try:
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
@@ -5711,7 +5721,8 @@ class Factory:
             )
         if role == "reviewer":
             blocked = block is not None or (isinstance(response, dict) and response.get("verdict") == "BLOCK")
-            self._review_note.set("BLOCK" if blocked else None)
+            interim = block is None and not blocked and interim_block(metadata)
+            self._review_note.set("BLOCK" if blocked else "interim" if interim else None)
         if block is None:
             try:
                 if not _matches_schema(response, schema):
@@ -5725,7 +5736,7 @@ class Factory:
                     except UnicodeError as exc:
                         raise AgentResponseContractError(f"{stage} review cannot be saved as UTF-8") from exc
             except (AgentResponseContractError, WorkflowError) as exc:
-                if role != "reviewer" or not mentions_block(response):
+                if role != "reviewer" or not (mentions_block(response) or interim):
                     raise
                 block = rejected_block(response, schema) or rejected_block({"verdict": "BLOCK"}, schema)
                 if block is None:
@@ -5878,6 +5889,7 @@ class Factory:
             raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
         worker_session = worker.get("session_id") if isinstance(worker, dict) else None
         if not isinstance(worker_session, str) or reviewer["session_id"] == worker_session:
+            self._distrust_block()
             raise AgentError(
                 "Requirements clarification reviewer must use an independent session"
             )
@@ -8668,6 +8680,11 @@ class Factory:
             "excluded_session_sha256": list(excluded_session_sha256),
         }
 
+    def _distrust_block(self) -> None:
+        """Count a BLOCK from a session that answered before as unknown: it proves nothing, but a later PASS would hide it."""
+        if self._review_note.get() in {"BLOCK", "interim"}:
+            self._review_note.set("unread")
+
     def _assert_review_session_fresh(
         self,
         stage: str,
@@ -8722,12 +8739,14 @@ class Factory:
                 prior_session_hashes.add(digest)
         reviewer_digest = _review_session_sha256(reviewer["session_id"])
         if reviewer["session_id"] in prior_sessions or reviewer_digest in prior_session_hashes:
+            self._distrust_block()
             raise AgentError("Reviewer session identity was reused across runtime stages")
         artifact_agent = artifact.get("agent")
         if (
             isinstance(artifact_agent, dict)
             and reviewer["session_id"] == artifact_agent.get("session_id")
         ):
+            self._distrust_block()
             raise AgentError("Worker and reviewer session identities must differ")
 
     def _run_graph_recheck(

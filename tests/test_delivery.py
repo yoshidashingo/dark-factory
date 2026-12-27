@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from factory import cli, delivery, preview, risk, workflow
 from factory.sources import Repository
+from factory.state import REVIEW_UNREAD
 
 
 RUN_ID = "0123456789abcdef0123456789abcdef"
@@ -336,6 +337,31 @@ class DeliveryTests(unittest.TestCase):
         self._git("update-ref", f"refs/heads/factory/{RUN_ID}", self.base_sha)
         with self.assertRaisesRegex(delivery.DeliveryError, "candidate ref"):
             delivery.verify_receipt_against_run(receipt, self.repo, self.store)
+
+    def test_a_run_with_an_unread_review_gets_no_receipt(self):
+        delivery.create_receipt(self.repo, self.store, RUN_ID)
+        self.state["stages"]["spec"]["history"] = [
+            {"status": "failed", "cause": {"type": "AgentError", "message": f"fixed. {REVIEW_UNREAD}"}},
+            {"status": "passed"},
+        ]
+        with self.assertRaisesRegex(delivery.DeliveryError, "verdict is unknown") as caught:
+            delivery.create_receipt(self.repo, self.store, RUN_ID)
+        self.assertEqual(caught.exception.reason_code, "review_unread")
+        self.assertNotIn("factory start", delivery.NEXT_ACTIONS["review_unread"])
+
+    def test_an_unread_review_stops_the_local_provider_with_and_without_an_approval(self):
+        adapter = delivery.LocalProviderAdapter(self.repo, self.store, RUN_ID)
+        adapter.start(expires_at=200, now=100)  # the approval is valid, so nothing else refuses this run
+        adapter.path.unlink()
+        self.state["stages"]["spec"]["history"] = [
+            {"status": "failed", "cause": {"type": "AgentError", "message": f"fixed. {REVIEW_UNREAD}"}}]
+        for approvals in (self.state["operator_approvals"], {}):
+            self.state["operator_approvals"] = approvals
+            with self.subTest(approved=bool(approvals)):
+                with self.assertRaises(delivery.DeliveryError) as caught:
+                    adapter.start(expires_at=200, now=100)
+                self.assertEqual(caught.exception.reason_code, "review_unread")
+                self.assertFalse(adapter.path.exists())
 
     def test_receipt_and_operator_scenario_are_bound_through_the_cli(self):
         scenario_path = Path(self.temporary.name) / "operator-holdout.json"

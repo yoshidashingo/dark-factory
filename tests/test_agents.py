@@ -1782,6 +1782,40 @@ class ClaudeAgentsTests(unittest.TestCase):
                         self.assertEqual(
                             (caught.exception.refused_block is not None, caught.exception.unread_output), expected)
 
+    def test_a_block_without_one_valid_session_identity_is_unknown(self):
+        def without_start(events):
+            return [event for event in events if event.get("subtype") != "init"]
+
+        def two_starts(events):
+            return [*events[:2], events[1], *events[2:]]
+
+        def empty(events):
+            return [{**event, "session_id": ""} for event in events]
+
+        def changing(events):
+            return [*events[:-1], {**events[-1], "session_id": "session-2"}]
+
+        def with_a_tool(events):
+            tool = {"type": "tool_use", "name": "Bash", "input": {}}
+            return [*events, {"type": "assistant", "message": {"model": "claude-opus-5-5", "content": [tool]}}]
+
+        for change in (without_start, two_starts, empty, changing):
+            for verdict, isolated, expected in (
+                ("BLOCK", True, (False, True)), ("PASS", True, (False, False)),
+                ("BLOCK", False, (False, False)),  # still no source of a verdict
+            ):
+                for code in ("0", "1"):
+                    events = change(self.events(answer={**self.PASSED, "verdict": verdict}))
+                    self.put("events", "".join(
+                        json.dumps(event) + "\n" for event in (events if isolated else with_a_tool(events))))
+                    self.put("exit", code)
+                    with self.subTest(change.__name__, verdict=verdict, isolated=isolated, code=code):
+                        with self.assertRaises(AgentError) as caught:
+                            ClaudeAgents(True).respond(
+                                "codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                        self.assertEqual(
+                            (caught.exception.refused_block is not None, caught.exception.unread_output), expected)
+
     def test_plain_text_of_a_cli_that_started_no_session_is_not_an_unread_review(self):
         self.put("exit", "1")
         for text in ("", "Error: rate limit reached\n"):

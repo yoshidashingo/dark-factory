@@ -26,7 +26,8 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from . import codekb_draft, sources
-from .agents import UNREAD_NOT_SETTLED, AgentError, mentions_block
+from .agents import UNREAD_NOT_SETTLED, AgentError, interim_block, mentions_block
+from .state import ReviewUnreadError, refuse_unread_stages
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -820,7 +821,7 @@ def triage_issue(
             interrupt, reviewer_meta = exc, getattr(exc, "refused_block", None)
         elif isinstance(exc, AgentError):
             reviewer_meta = exc.refused_block
-        elif not mentions_block(review_raw):
+        elif not mentions_block(review_raw) and not interim_block(reviewer_meta):
             reviewer_meta = None
         # Without this, the same run could ask again, and nothing would show the BLOCK.
         reviewer = {"verdict": "BLOCK", "decision": None,
@@ -884,6 +885,17 @@ def _refuse_unread(store: IssueIntakeStore, run_id: str, issue_sha256: str) -> N
         raise IssueIntakeError(
             "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
             f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
+
+
+def refuse_unread_reviews(state_dir: Path, state: dict[str, Any]) -> None:
+    """Refuse to go on with a run, or to deliver it, while the verdict of any of its reviews is unknown.
+
+    Version 0.15.0 does not know this stop and may have added a PASS after such a review.
+    """
+    refuse_unread_stages(state)
+    store, issue_sha256 = IssueIntakeStore(state_dir), state.get("issue_sha256")
+    if isinstance(issue_sha256, str) and store.path.exists() and store.has_unread_review(state["run_id"], issue_sha256):
+        raise ReviewUnreadError("Issue triage")
 
 
 def operator_truncation_hold(issue: dict[str, Any]) -> dict[str, Any]:

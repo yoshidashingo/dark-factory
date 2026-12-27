@@ -2586,6 +2586,29 @@ class RejectedBlockTests(unittest.TestCase):
                         self.assertEqual(self.codex_failure(
                             said=[said], written="", failure=failure, change=change), expected)
 
+    def test_a_codex_block_without_one_valid_session_identity_is_unknown(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        passed = {**block, "verdict": "PASS", "reason_code": "none"}
+        tool = b'{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}'
+        for name, change in (
+            ("none", lambda e: e[1:]), ("two", lambda e: [e[0], *e]),
+            ("empty", lambda e: [b'{"type":"thread.started","thread_id":""}', *e[1:]]),
+        ):
+            for failed in (False, True):
+                with self.subTest(name, failed=failed):
+                    for said, text, expected in (
+                        ([block], json.dumps(block), (False, True)), ([block], "", (False, True)),
+                        ([], json.dumps(block), (False, True)), ([passed], json.dumps(passed), (False, False)),
+                    ):
+                        self.assertEqual(self.codex_failure(
+                            said=said, written=text, change=change,
+                            failure=agents.AgentTimeoutError("fixed") if failed else None), expected)
+                    # A session that was not isolated is still no source of a verdict.
+                    self.assertEqual(self.codex_failure(
+                        said=[block], written=json.dumps(block),
+                        failure=agents.AgentTimeoutError("fixed") if failed else None,
+                        change=lambda e: [*change(e), tool]), (False, False))
+
     def test_a_codex_review_with_too_many_event_lines_is_unknown(self):
         block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
         for failure in (None, agents.AgentTimeoutError("fixed")):
