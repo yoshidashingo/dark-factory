@@ -28,6 +28,7 @@ from typing import Any
 from . import clarification, codekb, sources
 from .agents import (
     DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema,
+    mentions_block,
 )
 from .codekb import CodeKBError
 from .domain_knowledge import _BLANK
@@ -800,6 +801,8 @@ class _Request:
     check: Callable[[dict[str, Any]], None] = lambda response: None
     # A timeout is then an outcome that is kept, and the answer is None.
     may_time_out: bool = False
+    # For a review: the answer that stands for a BLOCK that cannot be used.
+    unexplained: dict[str, Any] | None = None
 
 
 def _was_stopped(exc: BaseException | None) -> bool:
@@ -943,34 +946,55 @@ class _Calls:
         step = request.step
         self._say(f"{step}: model call {number} started")
         started = time.monotonic()
+        unusable = False
         try:
             response, metadata = self._agents.respond(
                 STAGE, request.role, request.instructions, request.data, request.schema)
         except AgentError as exc:
-            if isinstance(exc, AgentRuntimeError) or _was_stopped(exc):
-                raise  # a fixed message that tells the person what to install or choose
-            failure = getattr(exc, "factory_failure_class", "model_call_failed")
-            if failure != "model_timeout" or not request.may_time_out:
-                raise CodeKBError(failure, step) from None
-            with self._lock:
-                kept = self._answers.keep(number, request.role, digest, None, None)
-                self._outcome(step, number, "timed out", kept)
-            return None, None
+            metadata = getattr(exc, "refused_block", None)
+            unusable = request.unexplained is not None and metadata is not None
+            if not unusable:
+                return self._failed(exc, request, number, digest)
         elapsed = time.monotonic() - started
-        if not _matches_schema(response, request.schema):
-            raise CodeKBError("response_contract", step)
+        if not unusable:
+            try:
+                if not _matches_schema(response, request.schema):
+                    raise CodeKBError("response_contract", step)
+                request.check(response)
+            except CodeKBError:
+                # Stopping here would let the next run ask for another review of the same candidate.
+                if request.unexplained is None or not mentions_block(response):
+                    raise
+                unusable = True
+        if unusable:
+            response = request.unexplained
         session = metadata.get("session_id") if isinstance(metadata, dict) else None
         if not isinstance(session, str) or not session.strip():
             raise CodeKBError("session_invalid")
         response = json.loads(_json(response))  # the same key order as a saved answer
-        request.check(response)
         name = hashlib.sha256(session.encode("utf-8", "surrogatepass")).hexdigest()
         # Nothing about the answer is shown until it is saved or the saved ones are unusable.
         with self._lock:
             self._record_session(name)
             kept = self._answers.keep(number, request.role, digest, name, response)
             self._outcome(step, number, f"answered after {elapsed:.0f} s", kept)
+            if unusable:
+                self._say(f"{step}: answer {number} said BLOCK in a form that cannot be used, so it counts as a "
+                          "BLOCK without a reason")
         return response, name
+
+    def _failed(self, exc: AgentError, request: _Request, number: int, digest: str) -> tuple[None, None]:
+        """Keep a timeout that the request allows. Any other failure ends the work."""
+        step = request.step
+        if isinstance(exc, AgentRuntimeError) or _was_stopped(exc):
+            raise exc  # a fixed message that tells the person what to install or choose
+        failure = getattr(exc, "factory_failure_class", "model_call_failed")
+        if failure != "model_timeout" or not request.may_time_out:
+            raise CodeKBError(failure, step) from None
+        with self._lock:
+            kept = self._answers.keep(number, request.role, digest, None, None)
+            self._outcome(step, number, "timed out", kept)
+        return None, None
 
     def _outcome(self, step: str, number: int, text: str, kept: bool) -> None:
         self._say(f"{step}: model call {number} {text}")
@@ -1284,8 +1308,14 @@ class _Review:
                 if sorted(item["id"] for item in answer["prior"]) != sorted(part.prior):
                     raise CodeKBError("review_incomplete", "prior")
 
+            # A BLOCK that names nothing: _judge then counts nothing in it, and every earlier problem stays open.
+            unexplained = {
+                "verdict": "BLOCK", "omissions": [],
+                "claims": [{"id": name, "verdict": "supported", "reason": ""} for name in part.claims],
+                "prior": [{"id": name, "disposition": "cleared"} for name in part.prior],
+            }
             return _Request(calls.step("review", batch=part.batch + 1, turn=turn), "reviewer", part.instructions,
-                            part.data, _REVIEW_SCHEMA, complete)
+                            part.data, _REVIEW_SCHEMA, complete, unexplained=unexplained)
 
         answers = calls.ask([request(part) for part in plan])
         self.number += 1
@@ -1293,8 +1323,10 @@ class _Review:
         cleared: set[str] = set()
         again: set[str] = set()
         new: list[dict[str, Any]] = []
+        unexplained = 0
         for part, answer in zip(plan, answers):
             counts, solved, found = self._judge(part, answer, len(new))
+            unexplained += not counts
             (cleared if counts else again).update(solved)
             new += found
         claims = _claims(documents)
@@ -1308,7 +1340,7 @@ class _Review:
         judged = {digest for part in plan for digest, _ in part.claims.values()}
         named = {problem["target"] for problem in self.problems}
         self.rounds.append({"round": self.number, "judged": len(judged), "open": len(self.problems),
-                            "accepted_earlier": len(set(claims) - judged - named)})
+                            "accepted_earlier": len(set(claims) - judged - named), "unexplained": unexplained})
 
     def _judge(
         self, part: _Judgement, answer: dict[str, Any], count: int,
@@ -1818,6 +1850,9 @@ def _judged(record: dict[str, Any]) -> str:
     last = review["rounds"][-1]
     text = (f"round {last['round']}, {last['judged']} statements judged in it, {last['accepted_earlier']} accepted "
             f"earlier, {last['open']} open problems")
+    unexplained = sum(item["unexplained"] for item in review["rounds"])
+    if unexplained:  # a later round may have solved it, but the person must know that it was there
+        text += f", {unexplained} reviews said BLOCK without a usable reason"
     return text + (f", continues draft {record['continues']['draft']}" if record["continues"] else "")
 
 
@@ -1832,7 +1867,7 @@ def _record_schema(version: int) -> dict[str, Any]:
         kind={"enum": ["unsupported", "misclassified", "omission", "unexplained_block"]},
         **({"target": text_or_null, "check": text_or_null, "again": {**texts, "type": ["array", "null"]}}
            if new else {}))
-    rounds = _object(round=count, judged=count, open=count, accepted_earlier=count)
+    rounds = _object(round=count, judged=count, open=count, accepted_earlier=count, unexplained=count)
     return _object(
         schema_version={"const": version}, id=text, created_at=text, digest=text, candidate={"type": "object"},
         documents={"type": "object"}, before=_object(revision=text, source_fingerprint=text, store=text),
@@ -2106,6 +2141,21 @@ def stage_uses(state: dict[str, Any]) -> dict[str, Any]:
             result[stage] = {**latest.get("codekb_use", {"status": "paused"} if waiting else {}),
                              **({"paused_attempts": paused} if paused else {})}
     return result
+
+
+def approved_review(repo: sources.Repository) -> dict[str, str] | None:
+    """Say how the saved documents were judged, if this clone still has their approval and draft."""
+    try:
+        documents = _saved(repo)
+        approval = None if documents is None else _read_record(repo, "approvals", codekb._store_digest(documents))
+        record = None if approval is None else _read_record(repo, "drafts", approval["draft"])
+        if record is None or not _consistent(record) or record["digest"] != approval["draft_digest"]:
+            return None
+        if _digest({key: item for key, item in record.items() if key != "digest"}) != record["digest"]:
+            return None
+        return {"draft": record["id"], "judged": _judged(record)}
+    except (ValueError, TypeError, LookupError, AttributeError, OSError):  # a CodeKBError is a ValueError
+        return None
 
 
 def reference_status(value: Any) -> dict[str, Any]:

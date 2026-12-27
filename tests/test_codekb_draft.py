@@ -412,8 +412,8 @@ class DraftTests(DraftCase):
         self.assertEqual(second["claims"][1]["previous"]["text"], "serverがordersを使う")
         self.assertIn("Do not search for anything else that is missing", fake.calls[-1][1])
         self.assertEqual(result["review"]["rounds"], [
-            {"round": 1, "judged": len(before), "accepted_earlier": 0, "open": 2},
-            {"round": 2, "judged": 2, "accepted_earlier": len(before) - 2, "open": 0}])
+            {"round": 1, "judged": len(before), "accepted_earlier": 0, "open": 2, "unexplained": 0},
+            {"round": 2, "judged": 2, "accepted_earlier": len(before) - 2, "open": 0, "unexplained": 0}])
         self.assertEqual(len(set(result["review"]["reviewer_sessions"])), 2)
 
     def test_an_accepted_statement_is_not_judged_again(self):
@@ -458,6 +458,74 @@ class DraftTests(DraftCase):
         self.assertEqual([len(data["prior"]) for _, data in reviews], [0, 1, 1, 1, 1])
         fake = block(1)
         self.assertEqual((self.draft(fake)["status"], fake.turn), ("ready_for_approval", 2))
+
+    def broken_blocks(self):
+        """Return the ways in which the first review can say BLOCK without a usable answer."""
+        def blocked(answer):
+            answer["claims"][0].update(verdict="unsupported", reason="private-marker")
+            return {**answer, "verdict": "BLOCK"}
+
+        def refused(answer, data, turn):
+            if turn > 1:
+                return answer
+            error = agents.AgentResponseContractError("fixed")
+            error.refused_block = {"session_id": "refused-session"}
+            raise error
+
+        def wrong_form(answer, data, turn):
+            return answer if turn > 1 else {**blocked(answer), "extra": "private-marker"}
+
+        def missing_claim(answer, data, turn):
+            return answer if turn > 1 else {**blocked(answer), "claims": answer["claims"][1:]}
+
+        def lower_case(answer, data, turn):
+            return answer if turn > 1 else {**blocked(answer), "verdict": "block"}
+
+        return refused, wrong_form, missing_claim, lower_case
+
+    def test_a_block_of_the_wrong_form_is_kept_as_one_without_a_reason(self):
+        for review in self.broken_blocks():
+            with self.subTest(review.__name__):
+                lines = []
+                fake = FakeAgents(self.candidate(), review=review)
+                result = codekb_draft.draft(self.repo, fake, language="ja", allow_model_data=True,
+                                            progress=lines.append, restart=True)
+                self.assertEqual((result["status"], result["review"]["round"]), ("ready_for_approval", 2))
+                self.assertEqual([(item["open"], item["unexplained"]) for item in result["review"]["rounds"]],
+                                 [(1, 1), (0, 0)])
+                first, second = fake.of("reviewer", "prior")
+                self.assertEqual([item["kind"] for item in second["prior"]], ["unexplained_block"])
+                self.assertEqual(second["claims"], first["claims"])
+                self.assertIn("counts as a BLOCK without a reason", "\n".join(lines))
+                self.assertNotIn("response_contract", "\n".join(lines))
+                self.assertNotIn("private-marker", "\n".join(lines) + self.record_path(result).read_text())
+
+    def test_a_person_sees_a_block_without_a_usable_reason_before_and_after_the_save(self):
+        note = "1 reviews said BLOCK without a usable reason"
+        result = self.draft(FakeAgents(self.candidate(), review=self.broken_blocks()[0]))
+        self.assertIn(note, result["judged"])
+        self.assertIn(note, codekb_draft.show(self.repo, result["draft"])["judged"])
+        self.assertIsNone(codekb_draft.approved_review(self.repo))
+        asked = []
+        self.save(result, lambda action, details: asked.append(details))
+        self.assertTrue(asked and all(note in details for details in asked))
+        self.assertEqual(codekb_draft.approved_review(self.repo),
+                         {"draft": result["draft"], "judged": result["judged"]})
+        self.assertEqual(self.command("status")[1]["review"]["draft"], result["draft"])
+        self.record_path(result).unlink()
+        self.assertIsNone(codekb_draft.approved_review(self.repo))
+
+    def test_a_block_of_the_wrong_form_does_not_solve_an_earlier_problem(self):
+        def review(answer, data, turn):
+            if turn == 1:
+                answer["claims"][0].update(verdict="unsupported", reason="wrong")
+                return {**answer, "verdict": "BLOCK"}
+            return {**answer, "verdict": "BLOCK", "extra": 1}
+
+        result = self.draft(FakeAgents(self.candidate(), review=review))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual([item["kind"] for item in result["review"]["problems"]],
+                         ["unsupported", "unexplained_block"])
 
     def test_all_refused_documents_are_repaired_at_once(self):
         def documents(value, attempt):
@@ -1115,6 +1183,29 @@ class ResumeTests(DraftCase):
         self.assertGreaterEqual(len(asked), 9)
         self.assertTrue(all(f"\nmodel answers: {total}, {total - 1} reused from 1 earlier runs\n" in details
                             for details in asked))
+
+    def test_a_second_run_keeps_a_block_of_the_wrong_form(self):
+        for review in DraftTests.broken_blocks(self):
+            with self.subTest(review.__name__):
+                fake = FakeAgents(self.candidate(), review=review)
+                self.stop_at(fake, 2 + WRITTEN + 2, restart=True)  # between the two reviews of round 1
+                again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+                result = self.run_draft(again)
+                self.assertEqual([item["open"] for item in result["review"]["rounds"]], [1, 0])
+                self.assertEqual([[item["kind"] for item in data["prior"]] for data in again.of("reviewer", "prior")],
+                                 [[], ["unexplained_block"]])
+
+    def test_a_failure_beside_a_block_of_the_wrong_form_keeps_the_block(self):
+        """The first batch says BLOCK, and then the call for the second one fails for good."""
+        fake = FakeAgents(self.candidate(), review=DraftTests.broken_blocks(self)[0])
+        error = self.stop_at(fake, 2 + WRITTEN + 2, stop=agents.AgentResponseContractError("fixed"))
+        self.assertEqual(error.reason_code, "response_contract")
+        self.assertIn("counts as a BLOCK without a reason", "\n".join(self.lines))
+        again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+        result = self.run_draft(again)
+        self.assertEqual([role for role, _, _ in again.calls], ["reviewer"] * 2)
+        self.assertEqual([item["unexplained"] for item in result["review"]["rounds"]], [1, 0])
+        self.assertIn("said BLOCK without a usable reason", result["judged"])
 
     def test_a_restart_does_not_add_rounds(self):
         def block(answer, data, turn):
@@ -2348,7 +2439,8 @@ class ContinueTests(DraftCase):
                 self.assertEqual({before[digest]["topic"] for digest in set(before) - set(after)}, {self.TOPIC})
                 self.assertEqual([claim["topic"] for claim in fake.of("reviewer", "claims")[0]["claims"]], [self.TOPIC])
                 self.assertEqual(result["review"]["rounds"][-1], {
-                    "round": 6 if version == 2 else 4, "judged": 1, "accepted_earlier": len(before) - 1, "open": 0})
+                    "round": 6 if version == 2 else 4, "judged": 1, "accepted_earlier": len(before) - 1, "open": 0,
+                    "unexplained": 0})
                 first = codekb_draft._load(self.repo, old["draft"])[0]["review"]
                 for role in ("worker_sessions", "reviewer_sessions"):
                     self.assertEqual(result["review"][role][:-1], first[role])

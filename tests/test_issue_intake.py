@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 from factory import issue_intake, risk, sources
+from factory.agents import AgentResponseContractError
 from factory.issue_intake import (
     IssueInputRequiresOperatorChoice,
     IssueIntakeError,
@@ -332,6 +333,36 @@ class IssueIntakeTests(unittest.TestCase):
         result = triage_issue(self.issue(), agent)
         self.assertEqual(result["status"], "provisional")
         self.assertFalse(result["review_match"])
+
+    def test_a_block_of_the_wrong_form_is_saved_and_not_asked_again(self):
+        class Refused(FixtureAgents):
+            def respond(self, stage, role, *args):
+                answer = super().respond(stage, role, *args)
+                if role == "worker":
+                    return answer
+                error = AgentResponseContractError("fixed")
+                error.refused_block = {"session_id": "refused-session"}
+                raise error
+
+        store = IssueIntakeStore(self.base / "state")
+        issue, run_id = self.issue(), "3" * 32
+        triage_and_record(store, run_id, issue, Refused([decision("adopt")], [review("adopt")]))
+        again = triage_and_record(store, run_id, issue, NoCallAgents())
+        self.assertEqual((again["reused"], again["status"], again["review_verdict"], again["review_decision"]),
+                         (True, "provisional", "BLOCK", None))
+        self.assertEqual(again["reviewer_session_id"], "refused-session")
+        self.assertEqual(store.implementation_gate(run_id, canonical_sha256(issue))["reason"],
+                         "independent_issue_review_required")
+
+    def test_an_answer_without_a_readable_block_still_fails_the_triage(self):
+        class Broken(FixtureAgents):
+            def respond(self, stage, role, *args):
+                if role == "reviewer":
+                    raise AgentResponseContractError("fixed")
+                return super().respond(stage, role, *args)
+
+        with self.assertRaises(AgentResponseContractError):
+            triage_issue(self.issue(), Broken([decision("adopt")], []))
 
     def test_long_body_within_safe_limit_is_included_and_larger_body_requires_range(self):
         body = "x" * 4_500 + "\nAcceptance: preserve the selected tail."

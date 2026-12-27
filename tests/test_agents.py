@@ -1411,15 +1411,64 @@ class ClaudeAgentsTests(unittest.TestCase):
             self.put_events(*self.events(answer=answer, extra=refused))
             with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
                 respond()
-            self.assertNotIn("UNTRUSTED", str(caught.exception))
+            self.assertEqual(str(caught.exception),
+                             "Claude Code refused a BLOCK before the reviewer's last answer")
             # Only a stage review can use this form of a BLOCK.
             self.assertIsNone(caught.exception.rejected_block)
+            self.assertEqual(caught.exception.refused_block["session_id"], "session-1")
             # A usable BLOCK, and a PASS after a refused PASS, are still answers.
             self.put_events(*self.events(answer=blocked, extra=refused))
             self.assertEqual(respond()[0], blocked)
             self.put_events(*self.events(
                 answer=answer, extra=self.events(answer={**answer, "extra": 1})[4:6]))
             self.assertEqual(respond()[0], answer)
+
+    def test_a_refused_block_in_another_spelling_does_not_become_a_pass(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        blocked = {**passed, "verdict": "BLOCK"}
+        claim = {"id": "C-1", "verdict": "unsupported", "reason": ""}
+        for name, answer, refused in (
+            ("lower case", {**blocked, "verdict": "block"}, True),
+            ("spaces", {**blocked, "verdict": " Block "}, True),
+            ("inside an object", {"review": blocked}, True),
+            ("JSON text", json.dumps(blocked), True),
+            ("JSON text inside an object", {"answer": json.dumps({"review": blocked})}, True),
+            ("bare word", "BLOCK", True),
+            ("trailing space", {**blocked, "verdict": "BLOCK "}, True),
+            ("a list of reviews", [blocked], True),
+            ("a list as the verdict", {**blocked, "verdict": ["BLOCK"]}, True),
+            ("a list of words", ["BLOCK"], True),
+            ("another case of the key", {**passed, "Verdict": "BLOCK"}, True),
+            ("another key", {**passed, "result": "BLOCK"}, False),
+            ("JSON text after prose", "Result: " + json.dumps(blocked), False),
+            ("PASS with an unsupported claim", {**passed, "claims": [claim], "extra": 1}, True),
+            ("word in prose", {**passed, "extra": "I do not BLOCK this"}, False),
+            ("broken PASS", {**passed, "extra": 1}, False),
+        ):
+            self.put_events(*self.events(answer=passed, extra=self.events(answer=answer)[4:6]))
+            with self.subTest(name):
+                try:
+                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                    found = False
+                except agents.AgentResponseContractError as exc:
+                    found = exc.refused_block is not None
+                self.assertEqual(found, refused)
+
+    def test_every_failure_after_a_block_names_its_session(self):
+        blocked = {"verdict": "BLOCK", "claims": [], "omissions": []}
+        exhausted = {"is_error": True, "subtype": "error_max_structured_output_retries",
+                     "structured_output": None}
+        for name, code, answer, result, named in (
+            ("final answer", "0", blocked, None, True),
+            ("retries exhausted", "1", blocked, exhausted, True),
+            ("no final answer", "0", blocked, {"structured_output": None}, True),
+            ("refused PASS", "1", {**blocked, "verdict": "PASS"}, exhausted, False),
+        ):
+            self.put("exit", code)
+            self.put_events(*self.events(answer=answer, result=result))
+            with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
 
     def test_default_and_limit_timeouts_reach_the_process(self):
         waited = []

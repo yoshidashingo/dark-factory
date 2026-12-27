@@ -3966,7 +3966,8 @@ def _dispatch(
             elif args.codekb_action == "save":
                 _emit(codekb_draft.save(Repository(args.repo), args.draft, args.approve, confirm=confirm_human))
             else:
-                _emit(codekb.status(Repository(args.repo)))
+                repo = Repository(args.repo)
+                _emit({**codekb.status(repo), "review": codekb_draft.approved_review(repo)})
             return 0
         if args.command in _RUN_REVIEW_COMMANDS:
             repo = Repository(args.repo)

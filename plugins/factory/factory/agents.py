@@ -10,6 +10,7 @@ returned.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -147,6 +148,11 @@ class AgentResponseContractError(AgentError):
     factory_failure_class = "response_contract"
     # Set by an adapter: ``rejected_block`` of the response and its session metadata.
     rejected_block: tuple[dict[str, Any], dict[str, Any]] | None = None
+    # Set by an adapter for every review: session metadata of a refused answer that says BLOCK.
+    refused_block: dict[str, Any] | None = None
+
+
+_CLAUDE_REFUSED_BLOCK = "Claude Code refused a BLOCK before the reviewer's last answer"
 
 
 class AgentWireResponseContractError(AgentResponseContractError):
@@ -163,6 +169,7 @@ class AgentWireResponseContractError(AgentResponseContractError):
             "Codex response did not match the response schema",
             "Claude Code response was not valid JSON",
             "Claude Code response did not match the response schema",
+            _CLAUDE_REFUSED_BLOCK,
         }:
             raise AgentError("Codex response contract message is invalid")
         super().__init__(message)
@@ -467,6 +474,42 @@ def _matches_schema(value: Any, schema: dict[str, Any]) -> bool:
         if "maximum" in schema and value > schema["maximum"]:
             return False
     return True
+
+
+def mentions_block(value: Any) -> bool:
+    """Tell whether a refused review objects anywhere, also in another spelling or as JSON text.
+
+    Only a verdict counts, or an answer that is nothing but the word. Prose and other keys do not.
+    This is for an answer that cannot be used: a usable one says what it says.
+    """
+    def says(item: Any, words: set[str]) -> bool:
+        items = item if isinstance(item, list) else [item]
+        return any(isinstance(word, str) and word.strip().casefold() in words for word in items)
+
+    if says(value, {"block"}):
+        return True
+    found = [value]
+    while found:
+        item = found.pop()
+        if isinstance(item, dict):
+            if any(key.strip().casefold() == "verdict" and says(verdict, {"block", "unsupported", "misclassified"})
+                   for key, verdict in item.items()):
+                return True
+            found.extend(item.values())
+        elif isinstance(item, list):
+            found.extend(item)
+        elif isinstance(item, str) and item.lstrip()[:1] in ("{", "[", '"'):
+            with contextlib.suppress(AgentError):
+                found.append(_decode_json(item.encode("utf-8", "replace")))
+    return False
+
+
+def _refuses(answer: Any, schema: dict[str, Any]) -> bool:
+    """Tell whether an answer of a review is a BLOCK, or cannot be used and objects."""
+    return "verdict" in schema.get("properties", {}) and (
+        isinstance(answer, dict) and answer.get("verdict") == "BLOCK"
+        or not _matches_schema(answer, schema) and mentions_block(answer)
+    )
 
 
 def rejected_block(response: Any, schema: dict[str, Any]) -> dict[str, Any] | None:
@@ -1194,6 +1237,8 @@ class CodexAgents:
                         block = rejected_block(response, schema)
                         if block is not None:
                             failure.rejected_block = block, metadata
+                        if _refuses(response, schema):
+                            failure.refused_block = metadata
                         raise failure
                     raise AgentResponseContractError(
                         "Codex response did not match the response schema"
@@ -1613,11 +1658,11 @@ class ClaudeAgents(CodexAgents):
                 ),
                 None,
             )
-            # Other reviews have no form to record it in, but must not turn it into a PASS.
-            said_block = "verdict" in schema.get("properties", {}) and any(
-                isinstance(answer, dict) and answer.get("verdict") == "BLOCK" for answer in answers
-            )
+            # Other reviews have no such form, but must not turn it into a PASS.
+            said_block = any(_refuses(answer, schema) for answer in answers)
             if exhausted:
+                if said_block:
+                    failure.refused_block = metadata
                 if block is not None:
                     failure.rejected_block = block, metadata
                 raise failure
@@ -1628,20 +1673,21 @@ class ClaudeAgents(CodexAgents):
                 failure = AgentWireResponseContractError(
                     "Claude Code response was not valid JSON", session_sha256=session_sha256
                 )
+                if said_block:
+                    failure.refused_block = metadata
                 if block is not None:
                     failure.rejected_block = block, metadata
                 raise failure
             if len(_encode_json(response)) > MAX_RESPONSE_BYTES:
                 raise AgentError("Claude Code response exceeded the configured limit")
-            if (
-                not isinstance(response, dict)
-                or not _matches_schema(response, schema)
-                or (said_block and response.get("verdict") != "BLOCK")
-            ):
+            matches = isinstance(response, dict) and _matches_schema(response, schema)
+            if not matches or (said_block and response.get("verdict") != "BLOCK"):
                 failure = AgentWireResponseContractError(
-                    "Claude Code response did not match the response schema",
+                    _CLAUDE_REFUSED_BLOCK if matches else "Claude Code response did not match the response schema",
                     session_sha256=session_sha256,
                 )
+                if said_block or _refuses(response, schema):
+                    failure.refused_block = metadata
                 block = rejected_block(response, schema) or block
                 if block is not None:
                     failure.rejected_block = block, metadata

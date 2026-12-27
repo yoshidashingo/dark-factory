@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from factory import clarification, cli, issue_intake
+from factory.agents import AgentResponseContractError
 from factory.sources import Repository
 from factory.state import StateError
 from factory.workflow import AgentError, Factory, WorkflowError, build_clarification_binding
@@ -129,6 +130,10 @@ class ClarificationAgents:
                     conflict = conflict or self.clarification_review_mode == "block_rule"
                     if self.clarification_review_mode == "reuse_worker_session":
                         metadata["session_id"] = self.calls[-2]["session_id"]
+                    if self.clarification_review_mode == "refused_block":
+                        error = AgentResponseContractError("fixed")
+                        error.refused_block = metadata
+                        raise error
                     return (
                         {
                             "verdict": "BLOCK" if blocked_question or conflict else "PASS",
@@ -701,7 +706,7 @@ class ClarificationCLITests(unittest.TestCase):
             )
 
     def test_unapproved_or_same_session_question_review_never_saves_a_question(self):
-        for mode in ("block_question", "reuse_worker_session"):
+        for mode in ("block_question", "reuse_worker_session", "refused_block"):
             with self.subTest(mode=mode):
                 self.agents = ClarificationAgents(clarification_review_mode=mode)
                 code, _payload, stderr = self.start(through="requirements", events=False)
@@ -710,6 +715,7 @@ class ClarificationCLITests(unittest.TestCase):
                 saved = self.factories[-1].store.load(failure["run_id"])
                 self.assertNotIn("clarification", saved)
                 self.assertEqual(saved["stages"]["requirements"]["status"], "failed")
+                self.assertEqual([item["status"] for item in saved["stages"]["requirements"]["history"]], ["failed"])
 
     def test_free_text_answers_of_all_lengths_are_checked_without_blocking_ids(self):
         question_id = "q-" + "a" * 24
