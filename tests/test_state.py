@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from factory import agents, cli, preview
+from factory import agents, cli, preview, runtime_profile
 from factory import state as state_module
 from factory.state import (
     BlockedArtifactReplayError,
@@ -975,6 +975,28 @@ class StoreTests(unittest.TestCase):
         with patch("factory.state._MAX_RENEWAL_FAILURES", 0), self.assertRaisesRegex(StateError, "renewal record"):
             Store(self.store.state_dir).load(self.run_id)
 
+    def test_a_run_with_the_longest_call_limit_can_be_read_again(self):
+        def save(seconds):
+            run_id = self.store.create("a" * 40)
+            record = runtime_profile.make_call_record(
+                stage="analyze", role="worker", requested_timeout_seconds=seconds, effective_timeout_seconds=seconds,
+                elapsed_ms=1, outcome="completed", executor_version="0.162.1",
+                executor_version_source="codex --version",
+            )
+            self.store.run_stage(
+                run_id, "analyze", lambda _state: artifact_for("analyze", "worker-analyze"),
+                lambda _a, _s: review_for("analyze"), runtime_provider=lambda: [record],
+            )
+            return run_id
+
+        shown = cli._safe_status(Store(self.store.state_dir).load(save(7_200)))
+        runtime = shown["stages"]["analyze"]["history"][-1]["runtime"]
+        self.assertEqual(runtime[0]["effective"]["timeout_seconds"], 7_200)
+        with patch.object(runtime_profile, "MAX_TIMEOUT_SECONDS", 7_201):
+            run_id = save(7_201)
+        with self.assertRaisesRegex(StateError, "Runtime history is invalid"):
+            Store(self.store.state_dir).load(run_id)
+
     def test_stage_outlives_its_initial_lease_through_several_renewals(self):
         lease_ms = state_module._STAGE_LEASE_SECONDS * 1_000
         interval = state_module._STAGE_HEARTBEAT_SECONDS
@@ -991,8 +1013,8 @@ class StoreTests(unittest.TestCase):
                 def produce(_state):
                     initial = lease()["expires_at_ms"]
                     self.assertEqual(initial, int(clock.now * 1_000) + lease_ms)
-                    # 1800 seconds, the longest time one model call may take.
-                    for _ in range(1_800 // interval):
+                    # The longest time one model call may take.
+                    for _ in range(agents.MAX_TIMEOUT // interval):
                         clock.advance(interval)
                         current = lease()
                         self.assertEqual(current["expires_at_ms"], int(clock.now * 1_000) + lease_ms)
@@ -1011,7 +1033,7 @@ class StoreTests(unittest.TestCase):
                     else:
                         with self.assertRaises(StateError):
                             self.store.run_stage(*arguments)
-                self.assertEqual(len(set(expiries)), 60)
+                self.assertEqual(len(set(expiries)), 240)
                 self.assertFalse(clock.heartbeats[0].thread.is_alive())
                 record = self.store.load(run_id)["stages"]["analyze"]
                 self.assertEqual(record["status"], "passed" if ending == "passed" else "failed")
@@ -1037,8 +1059,8 @@ class StoreTests(unittest.TestCase):
 
         def produce(_state):
             # A real child process stands in for the model CLI; no model is called.
-            # Only here may a call last longer than 1800 seconds, so that a worker
-            # of 1800 seconds can start, finish, and save its result.
+            # The limit is the chosen duration plus a minute, so that the worker can
+            # start, finish, and save its result.
             code, output, _error = agents._run_bounded(
                 [sys.executable, "-c", "import sys, time; time.sleep(float(sys.argv[1])); print('done')", str(seconds)],
                 cwd=Path(self.tempdir.name), environment=os.environ.copy(), request=b"",

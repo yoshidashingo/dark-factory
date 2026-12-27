@@ -31,6 +31,9 @@ from .runtime_profile import (
     RuntimeProfileError,
     CLAUDE_EFFORT,
     CLAUDE_MODEL,
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
     claude_version_supported,
     is_claude_model,
     make_call_record,
@@ -41,9 +44,9 @@ from .runtime_profile import (
 
 MODEL = "gpt-6-luna"
 EFFORT = "max"
-DEFAULT_TIMEOUT = 1800.0
-MIN_TIMEOUT = 30
-MAX_TIMEOUT = 1_800
+DEFAULT_TIMEOUT = float(DEFAULT_TIMEOUT_SECONDS)
+MIN_TIMEOUT = MIN_TIMEOUT_SECONDS
+MAX_TIMEOUT = MAX_TIMEOUT_SECONDS
 SUPPORTED_CODEX_VERSION = "0.162.1"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = 256 * 1024

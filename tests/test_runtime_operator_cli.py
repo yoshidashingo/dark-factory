@@ -49,12 +49,27 @@ class RuntimeOperatorCliTests(unittest.TestCase):
             "unknown:worker=60",
             "verify:admin=60",
             "verify:reviewer=29",
-            "verify:reviewer=1801",
+            "verify:reviewer=7201",
+            "codekb:worker=60",
         ):
             with self.subTest(value=value), self.assertRaises(SystemExit):
                 cli.build_parser().parse_args(
                     ["stage", "verify", "--repo", ".", "--allow-model-data", "--agent-timeout", value]
                 )
+
+    def test_queue_and_codekb_accept_a_bounded_timeout(self):
+        parse = cli.build_parser().parse_args
+        queue = ["queue", "run", "--repo", ".", "--allow-model-data", "--agent-timeout"]
+        self.assertEqual(parse([*queue, "verify:reviewer=7200"]).agent_timeout, [(("verify", "reviewer"), 7200)])
+        self.assertEqual(parse(queue[:-1]).agent_timeout, [])
+        codekb = ["codekb", "draft", "--repo", ".", "--language", "ja", "--allow-model-data", "--agent-timeout"]
+        self.assertIsNone(parse(codekb[:-1]).agent_timeout)
+        for value in ("30", "7200"):
+            self.assertEqual(parse([*codekb, value]).agent_timeout, int(value))
+        for command, value in ((queue, "codekb:worker=60"), (queue, "verify:reviewer=7201"),
+                               (codekb, "29"), (codekb, "7201"), (codekb, "verify:worker=60")):
+            with self.subTest(command=command[0], value=value), self.assertRaises(SystemExit):
+                parse([*command, value])
 
     def test_factory_receives_only_validated_override_and_duplicate_is_rejected(self):
         captured = []

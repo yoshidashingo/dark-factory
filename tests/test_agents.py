@@ -945,7 +945,7 @@ class CodexAgentsTests(unittest.TestCase):
 
     def test_timeout_limits_given_on_the_command_line_reach_the_process(self):
         command = ["stage", "verify", "--repo", ".", "--allow-model-data", "--agent-runtime", "codex"]
-        for value, expected in ((None, 1_800), (30, 30), (1_800, 1_800)):
+        for value, expected in ((None, 1_800), (30, 30), (7_200, 7_200)):
             with self.subTest(value=value):
                 option = [] if value is None else ["--agent-timeout", f"verify:reviewer={value}"]
                 built = []
@@ -964,7 +964,7 @@ class CodexAgentsTests(unittest.TestCase):
     def test_timeout_overrides_reject_unsafe_ranges_and_noninteger_values(self):
         for overrides in (
             {("verify", "reviewer"): 29},
-            {("verify", "reviewer"): 1_801},
+            {("verify", "reviewer"): 7_201},
             {("verify", "reviewer"): 30.0},
             {("unknown", "worker"): 60},
         ):
@@ -1279,7 +1279,7 @@ class ClaudeAgentsTests(unittest.TestCase):
             return real_wait(process, timeout)
 
         for overrides, expected in ((None, 1_800), ({("analyze", "worker"): 30}, 30),
-                                    ({("analyze", "worker"): 1_800}, 1_800)):
+                                    ({("analyze", "worker"): 7_200}, 7_200)):
             with self.subTest(expected=expected, overrides=overrides):
                 waited.clear()
                 with patch.object(subprocess.Popen, "wait", wait):

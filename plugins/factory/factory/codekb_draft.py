@@ -618,8 +618,10 @@ class _Calls:
         self._batches = batches
         written = len(_DOCUMENT_SCHEMAS)
         self._maximum = batches + MAX_ATTEMPTS * (written + batches)
+        limits = getattr(agents, "timeout_overrides", {})
+        limit = max(limits.get((STAGE, role), int(DEFAULT_TIMEOUT)) for role in ("worker", "reviewer"))
         progress(f"{batches} batches, {2 * batches + written} to {self._maximum} model calls, one after another; "
-                 f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
+                 f"each call may take up to {limit} seconds")
         self._count = self._reused = 0
         self._reported = False
         self._seen: set[str] = set()
