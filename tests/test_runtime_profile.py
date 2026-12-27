@@ -41,6 +41,13 @@ class RuntimeProfileTests(unittest.TestCase):
             "source": "codex --version",
         })
 
+    def test_records_accept_timeouts_up_to_the_limit(self):
+        record = self.record(requested_timeout_seconds=7200, effective_timeout_seconds=7200)
+        self.assertEqual(validate_call_record(record, stage="analyze"), record)
+        for name in ("requested_timeout_seconds", "effective_timeout_seconds"):
+            with self.subTest(name=name), self.assertRaises(RuntimeProfileError):
+                self.record(**{name: 7201})
+
     def test_unavailable_provider_observations_are_not_filled_from_requested_values(self):
         record = self.record()
         self.assertEqual(record["requested"]["model"], "gpt-6-luna")
@@ -141,10 +148,14 @@ class RuntimeProfileTests(unittest.TestCase):
         self.assertEqual(validate_timeout_overrides({("verify", "reviewer"): 600}), {
             ("verify", "reviewer"): 600
         })
+        for limits in ({("verify", "worker"): 30, ("verify", "reviewer"): 7200}, {("codekb", "worker"): 7200}):
+            self.assertEqual(validate_timeout_overrides(limits), limits)
         for value in (
             {("unknown", "worker"): 180},
             {("verify", "worker"): 1},
-            {("verify", "worker"): 1801},
+            {("verify", "worker"): 29},
+            {("verify", "worker"): 7201},
+            {("codekb", "worker"): 7201},
             {("verify", "reviewer"): True},
             {"verify:reviewer": 600},
         ):

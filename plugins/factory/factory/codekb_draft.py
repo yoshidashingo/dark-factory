@@ -825,8 +825,10 @@ class _Calls:
         slow = f" (up to {sections} if documents take too long in one call)"
         if earlier is not None:
             least, most, slow = 1, 2 * MAX_ROUNDS * batches, ""
+        limits = getattr(agents, "timeout_overrides", {})
+        limit = max(limits.get((STAGE, role), int(DEFAULT_TIMEOUT)) for role in ("worker", "reviewer"))
         progress(f"{batches} batches, {least} to {most} model calls{slow}, up to {parallel} at the same time; "
-                 f"each call may take up to {DEFAULT_TIMEOUT / 60:.0f} minutes")
+                 f"each call may take up to {limit} seconds")
         self._count = self._answered = self._reused = 0
         self._reported = False
         self.sessions = {role: list((earlier or {}).get(role, [])) for role in ("worker", "reviewer")}
