@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from . import codekb_draft, sources
-from .agents import AgentError, mentions_block
+from .agents import AgentError, _defer_interrupts, mentions_block
 
 
 MAX_ISSUE_CHARS = 4_000
@@ -807,14 +807,17 @@ def triage_issue(
     worker = _validate_decision_response(worker_raw, triage_input)
     worker_session = _session_id(worker_meta, "worker")
     review_data = {"triage_input": triage_input, "worker_decision": worker}
+    interrupt: BaseException | None = None
     try:
         review_raw, reviewer_meta = agents.respond(
             "issue_triage", "reviewer", _decision_instructions("reviewer"), review_data, _REVIEW_SCHEMA
         )
         reviewer = _validate_review_response(review_raw)
         reviewer["rationale"].encode("utf-8")  # a lone surrogate cannot be saved
-    except (AgentError, IssueIntakeError, UnicodeError) as exc:
-        if isinstance(exc, AgentError):
+    except (AgentError, IssueIntakeError, UnicodeError, KeyboardInterrupt, SystemExit) as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            interrupt, reviewer_meta = exc, getattr(exc, "refused_block", None)
+        elif isinstance(exc, AgentError):
             reviewer_meta = exc.refused_block
         elif not mentions_block(review_raw):
             reviewer_meta = None
@@ -832,7 +835,7 @@ def triage_issue(
         and reviewer["decision"] == worker["decision"]
     )
     status = "reviewed" if matched else "provisional"
-    return {
+    record = {
         "candidate_check_id": "triage-pilot",
         "schema_version": 1,
         "decision": worker["decision"],
@@ -859,6 +862,10 @@ def triage_issue(
         ),
         "created_at_ms": int(time.time() * 1_000),
     }
+    if interrupt is not None:
+        interrupt.blocked_decision = record  # saved before the interrupt goes on
+        raise interrupt
+    return record
 
 
 def operator_truncation_hold(issue: dict[str, Any]) -> dict[str, Any]:
@@ -2132,12 +2139,19 @@ def triage_and_record(
             comments=comments,
         )
         store.save_snapshot(run_id, stable_issue, triage_input)
-        record = triage_issue(
-            stable_issue,
-            agents,
-            body_ranges=body_ranges,
-            comments=comments,
-        )
+        try:
+            record = triage_issue(
+                stable_issue,
+                agents,
+                body_ranges=body_ranges,
+                comments=comments,
+            )
+        except (KeyboardInterrupt, SystemExit) as exc:
+            blocked = getattr(exc, "blocked_decision", None)
+            if blocked is not None:
+                with _defer_interrupts():
+                    store.append_decision(run_id, issue_sha, blocked, release_id=release_id)
+            raise
     recorded = store.append_decision(
         run_id,
         issue_sha,

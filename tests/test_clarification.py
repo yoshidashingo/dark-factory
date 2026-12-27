@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import clarification, cli, issue_intake
+from factory import clarification, cli, issue_intake, workflow
 from factory.agents import AgentResponseContractError
 from factory.sources import Repository
 from factory.state import StateError
@@ -767,6 +767,23 @@ class ClarificationCLITests(unittest.TestCase):
                            if item["role"] == "reviewer" and item["stage"] == "requirements"]
                 self.assertEqual(["question_review_required" in item["data"] for item in reviews], [True, False])
                 self.assertEqual(reviews[-1]["data"].get("earlier_blocked_reviews"), 1)
+
+    def test_a_block_that_an_earlier_version_saved_is_counted(self):
+        blocked = "Independent requirements clarification review blocked this candidate"
+        for cause, told in (
+            ({"type": "AgentError", "message": blocked}, 1),  # the form of 0.15.0
+            ({"type": "AgentError", "message": "Codex runtime verification failed"}, None),
+            ({"type": "AgentWireResponseContractError", "message": "Codex response did not match the response schema"},
+             None),
+        ):
+            with self.subTest(cause=cause["message"]):
+                data = {}
+                history = [{"attempt": 1, "status": "failed", "failure_class": "unknown", "cause": cause}]
+                text = workflow._add_earlier_blocks({"stages": {"requirements": {"history": history}}}, data)
+                self.assertEqual((data.get("earlier_blocked_reviews"), bool(text)), (told, told is not None))
+                self.assertEqual(
+                    workflow._status_attempt("requirements", history[0]).get("clarification_review_blocked"),
+                    told and True)
 
     def test_the_next_review_of_a_candidate_with_typed_rules_is_told_about_each_block(self):
         self.agents = ClarificationAgents(clarification_review_mode="block_rule")

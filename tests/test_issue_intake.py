@@ -58,7 +58,10 @@ class FixtureAgents:
             else f"fixture-session-{self.session_index}"
         )
         queue = self.decisions if role == "worker" else self.reviews
-        return queue.pop(0), {"session_id": session}
+        answer = queue.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer, {"session_id": session}
 
 
 class NoCallAgents:
@@ -371,6 +374,23 @@ class IssueIntakeTests(unittest.TestCase):
                 self.assertEqual(again["decision_id"], first["decision_id"])
                 self.assertNotIn(secret, json.dumps(again))
                 self.assertFalse(store.implementation_gate(run_id, canonical_sha256(issue))["allowed"])
+
+    def test_an_interrupt_after_a_block_still_saves_the_block(self):
+        for number, interrupt in enumerate((KeyboardInterrupt(), SystemExit(143))):
+            with self.subTest(type(interrupt).__name__):
+                store = IssueIntakeStore(self.base / f"state-{number}")
+                issue, run_id = self.issue(), "4" * 32
+                interrupt.refused_block = {"session_id": "review-session"}
+                with self.assertRaises(type(interrupt)):
+                    triage_and_record(store, run_id, issue, FixtureAgents([decision("adopt")], [interrupt]))
+                again = triage_and_record(store, run_id, issue, NoCallAgents())
+                self.assertEqual((again["status"], again["review_verdict"]), ("provisional", "BLOCK"))
+
+    def test_an_interrupt_without_a_block_saves_nothing(self):
+        store, issue = IssueIntakeStore(self.base / "state"), self.issue()
+        with self.assertRaises(KeyboardInterrupt):
+            triage_and_record(store, "4" * 32, issue, FixtureAgents([decision("adopt")], [KeyboardInterrupt()]))
+        self.assertIsNone(store.latest_decision("4" * 32, canonical_sha256(issue)))
 
     def test_a_pass_with_an_unusable_reason_still_fails_the_triage(self):
         passed = {"verdict": "PASS", "decision": "adopt", "rationale": "  "}

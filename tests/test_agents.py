@@ -1600,6 +1600,23 @@ class ClaudeAgentsTests(unittest.TestCase):
                 if token is not None:
                     agents.STOP_REQUESTED.reset(token)
 
+    def test_a_block_received_before_an_interrupt_is_named(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        self.put("hang-after", "")
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            events = self.events(answer={**passed, "verdict": verdict})[:-1]
+            self.put("events", "".join(json.dumps(event) + "\n" for event in events))
+            timer = threading.Timer(2, os.kill, (os.getpid(), signal.SIGINT))
+            timer.start()
+            try:
+                with self.subTest(verdict), self.assertRaises(KeyboardInterrupt) as caught:
+                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            finally:
+                timer.cancel()
+            self.assertEqual(getattr(caught.exception, "refused_block", None) is not None, named)
+
     def test_missing_cli_does_not_switch_to_codex(self):
         (self.bin / "claude").unlink()
         codex = self.bin / "codex"

@@ -2502,6 +2502,21 @@ class RejectedBlockTests(unittest.TestCase):
         entry = first["stages"]["analyze"]["history"][-1]
         self.assertEqual((entry["status"], entry["reviewer_verdict"]), ("blocked", "BLOCK"))
 
+    def test_an_interrupt_after_a_block_stays_an_interrupt(self):
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+
+        class Agents:
+            def respond(_self, *_request):
+                error = KeyboardInterrupt()
+                error.refused_block = {"session_id": "interrupted-session"}
+                raise error
+
+        factory.agents = Agents()
+        with self.assertRaises(KeyboardInterrupt):
+            PriorBlockCarryForwardTests._attempt(self, factory, run_id, violation="first")
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["history"][-1]["status"], "interrupted")
+
     def test_a_block_with_a_lone_surrogate_is_recorded(self):
         for adapter in (False, True):
             with self.subTest(adapter=adapter):

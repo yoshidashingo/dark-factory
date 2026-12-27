@@ -415,7 +415,10 @@ class ClarificationReviewBlockedError(AgentError):
 
 def _clarification_review_blocked(entry: dict[str, Any]) -> bool:
     cause = entry.get("cause")
-    return isinstance(cause, dict) and cause.get("type") == ClarificationReviewBlockedError.__name__
+    return isinstance(cause, dict) and (
+        cause.get("type") == ClarificationReviewBlockedError.__name__
+        # Versions before 0.16.0 saved a usable BLOCK of this review in this form.
+        or cause == {"type": AgentError.__name__, "message": _CLARIFICATION_BLOCKED})
 
 
 def _add_earlier_blocks(state: dict[str, Any], data: dict[str, Any]) -> str:
@@ -5628,6 +5631,8 @@ class Factory:
         try:
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
+            if not isinstance(exc, Exception):
+                raise  # an interrupt ends the attempt, even if it carries a BLOCK
             rejected = getattr(exc, "rejected_block", None)
             refused = getattr(exc, "refused_block", None)
             if rejected is None and refused is not None:

@@ -707,12 +707,13 @@ def _forbidden_event(event: dict[str, Any]) -> bool:
     return False
 
 
-def _note_refused_codex_block(exc: AgentError, output_path: Path, schema: dict[str, Any]) -> None:
+def _note_refused_codex_block(exc: BaseException, output_path: Path, schema: dict[str, Any]) -> None:
     """Attach a BLOCK that Codex gave before its call failed. A session with a forbidden event has none."""
     try:
-        metadata = _read_events(exc.received, failed=True)
+        received = _received(exc)
+        metadata = _read_events(received, failed=True)
         answers = []
-        for line in exc.received.splitlines():
+        for line in received.splitlines():
             item = _decode_json(line).get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 answers.append(item.get("text"))  # mentions_block reads JSON text
@@ -858,6 +859,15 @@ def _defer_interrupts() -> Iterator[None]:
         if pending:
             handler, number, frame = pending[0]
             handler(number, frame)
+
+
+def _complete_lines(output: bytes | bytearray) -> bytes:
+    return bytes(output[: output.rfind(b"\n") + 1])
+
+
+def _received(exc: BaseException) -> bytes:
+    # A second Ctrl-C while the CLI is stopped replaces the first one, which has the output.
+    return getattr(exc, "received", b"") or getattr(exc.__context__, "received", b"")
 
 
 def _run_bounded(
@@ -1033,7 +1043,7 @@ def _run_bounded_process(
             raise AgentError(f"{label} CLI execution failed") from exc
         for thread in (*readers, writer):
             thread.join(timeout=1)
-    except BaseException:
+    except BaseException as exc:
         # The CLI runs in its own session, so a terminal interrupt does not
         # reach it. Stop it before the interrupted attempt is recorded.
         with _defer_interrupts():
@@ -1044,6 +1054,7 @@ def _run_bounded_process(
                         process.wait(timeout=5)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                exc.received = _complete_lines(buffers["stdout"])
             finally:
                 if process is not None:
                     for stream in (process.stdin, process.stdout, process.stderr):
@@ -1074,7 +1085,7 @@ def _run_bounded_process(
         failure = AgentError(f"{label} CLI returned an unsuccessful status")
     output = bytes(buffers["stdout"])
     if failure is not None:
-        failure.received = output[: output.rfind(b"\n") + 1]
+        failure.received = _complete_lines(output)
         raise failure
     return returncode, output, bytes(buffers["stderr"])
 
@@ -1227,6 +1238,9 @@ class CodexAgents:
                     metadata = _read_events(event_bytes)
                 except AgentError as exc:
                     exc.received = exc.received or event_bytes
+                    _note_refused_codex_block(exc, output_path, schema)
+                    raise
+                except (KeyboardInterrupt, SystemExit) as exc:
                     _note_refused_codex_block(exc, output_path, schema)
                     raise
                 session_sha256: str | None = None
@@ -1501,7 +1515,7 @@ def _claude_answers(raw: bytes) -> list[Any]:
     ]
 
 
-def _note_refused_block(exc: AgentError, raw: bytes, schema: dict[str, Any]) -> None:
+def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) -> None:
     """Attach a BLOCK of this session to its failure. A session that was not isolated has none."""
     try:
         metadata, response = _read_claude_events(raw, failed=True)
@@ -1738,6 +1752,9 @@ class ClaudeAgents(CodexAgents):
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )
+            raise
+        except (KeyboardInterrupt, SystemExit) as exc:
+            _note_refused_block(exc, _received(exc), schema)
             raise
 
 
