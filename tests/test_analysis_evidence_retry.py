@@ -705,6 +705,8 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
             ("duplicate", lambda valid, marker: [valid, valid]),
             ("unknown", lambda valid, marker: ["unissued-evidence-72"]),
             ("mixed", lambda valid, marker: [valid, "unissued-evidence-72"]),
+            ("mixed-unsafe-path", lambda valid, marker: [valid, f"../../{marker.name}"]),
+            ("mixed-overlong", lambda valid, marker: [valid, "x" * 65]),
             ("already-sent-path", lambda valid, marker: ["file-00.txt"]),
             ("unsafe-path", lambda valid, marker: [f"../../{marker.name}"]),
             ("unsafe-url", lambda valid, marker: ["https://example.invalid"]),
@@ -740,7 +742,8 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
                 state = factory.store.load(run_id)
                 self.assertEqual(len(agent.calls), 1)
                 self.assertEqual(agent.assertion_errors, [])
-                self.assertNotEqual(state["stages"]["analyze"]["status"], "passed")
+                self.assertEqual(state["stages"]["analyze"]["status"], "blocked")
+                self.assertEqual(state["reviews"]["analyze"]["feedback_ids"], [])
                 self.assertEqual(state["stages"]["analyze"]["attempts"], 1)
                 self.assertEqual(len(state["stages"]["analyze"]["history"]), 1)
                 self.assertFalse(marker.exists(), "Model IDs must never be executed as shell commands")

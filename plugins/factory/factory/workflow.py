@@ -940,7 +940,9 @@ _REVIEW_SCHEMA = _object(
             ),
         },
         "feedback_ids": {
-            **_array(_string(64), 10),
+            # No length limit here: a response that fails the schema is lost as a whole,
+            # and a BLOCK must be recorded even when it names an invalid ID.
+            **_array({"type": "string"}, 10),
             "description": (
                 "Use exact current feedback_registry IDs only. PASS requires an empty list; "
                 "an empty list alone is never evidence for PASS."
@@ -8699,8 +8701,6 @@ class Factory:
             recognized_response_ids, _response_ids_exact = self._graph_recheck_registry_ids(
                 registry, response_ids
             )
-            if any(not _FEEDBACK_ID_RE.fullmatch(item) for item in response_ids):
-                raise AgentResponseContractError("Graph recheck feedback IDs are syntactically invalid")
             dispositions = {item["id"]: item["disposition"] for item in rechecked}
             required_block_ids = {
                 identifier
@@ -8715,7 +8715,7 @@ class Factory:
                 ):
                     raise AgentResponseContractError("Graph recheck PASS contradicts its evidence or dispositions")
             else:
-                # Unknown and repeated extras are omitted. Keep every exact, uniquely
+                # Invalid, unknown and repeated extras are omitted. Keep every exact, uniquely
                 # registered ID so a genuine BLOCK is not weakened by one bad extra.
                 response_ids = recognized_response_ids
                 response["feedback_ids"] = response_ids
@@ -9426,8 +9426,14 @@ class Factory:
             not item.strip() for item in response["evidence"]
         ):
             raise AgentResponseContractError("Review evidence must be nonblank")
-        if any(not _FEEDBACK_ID_RE.fullmatch(value) for value in response["feedback_ids"]):
-            raise AgentResponseContractError("Reviewer feedback must use bounded IDs, not free-form text")
+        valid_ids = [value for value in response["feedback_ids"] if _FEEDBACK_ID_RE.fullmatch(value)]
+        if len(valid_ids) != len(response["feedback_ids"]):
+            if response["verdict"] == "PASS":
+                raise AgentResponseContractError("Reviewer feedback must use bounded IDs, not free-form text")
+            # Record the BLOCK without its invalid IDs. A mixed evidence request stays whole,
+            # so that it is unidentified below and retrieves nothing.
+            if stage != "analyze" or response["reason_code"] != "insufficient_context":
+                response["feedback_ids"] = valid_ids
         if response["verdict"] == "PASS" and response["reason_code"] != "none":
             raise AgentResponseContractError("Passing review must use reason_code none")
         if response["verdict"] == "PASS" and response["feedback_ids"]:

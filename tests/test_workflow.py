@@ -3282,6 +3282,70 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(agents.calls[-1]["data"]["feedback_registry"], review["feedback_registry"])
 
+    def test_block_with_an_invalid_id_is_recorded_and_binds_the_retry_review(self):
+        (self.repo_root / "src").mkdir()
+        (self.repo_root / "src/index.html").write_text("<h1>Checkout</h1>\n", encoding="utf-8")
+        self.git("add", "--", "src")
+        self.git("commit", "-m", "add a file in a subdirectory")
+        self.repo = Repository(self.repo_root)
+        test = self
+
+        class Agents(FixtureAgents):
+            def __init__(self, edited, cited):
+                super().__init__()
+                self.scoped_source_path = edited
+                self.cited = cited
+
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                calls = [c for c in self.calls if (c["stage"], c["role"]) == (stage, role)]
+                if stage == "implement" and role == "worker":
+                    response["edits"][0]["content"] = f"<h1>Version {len(calls)}</h1>\n"
+                if stage == "implement" and role == "reviewer" and len(calls) == 1:
+                    response.update(verdict="BLOCK", reason_code="unsafe_edit", feedback_ids=self.cited)
+                    test.assertTrue(agent_module._matches_schema(response, schema))
+                return response, metadata
+
+        unlisted, overlong = "src/other.py", "src/" + "deep/" * 20 + "page.html"
+        for edited, cited, kept in (
+            ("index.html", [unlisted], []),
+            ("index.html", [overlong], []),
+            ("index.html", [unlisted, "index.html", overlong], ["index.html"]),
+            # The host issues no ID for an edited file whose path has a "/".
+            ("src/index.html", ["src/index.html"], []),
+        ):
+            with self.subTest(edited=edited, cited=cited):
+                agents = Agents(edited, cited)
+                factory = Factory(self.repo, agents, recipe())
+                run_id = factory.new_run()
+                factory.run_stage(run_id, "analyze")
+                factory.run_stage(run_id, "graph")
+                factory.bind_issue(run_id, "example/project#7", self.fixture)
+                self.triage_bound_issue(factory, run_id)
+                factory.run_stage(run_id, "requirements")
+                factory.run_stage(run_id, "spec")
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    factory.run_stage(run_id, "implement")
+                state = factory.store.load(run_id)
+                entry = state["stages"]["implement"]["history"][-1]
+                self.assertEqual(entry["status"], "blocked")
+                self.assertEqual(entry["feedback_ids"], kept)
+                self.assertEqual(entry["feedback_status"], "identified" if kept else "unidentified")
+                self.assertNotIn(unlisted, json.dumps(state))
+                factory.run_stage(
+                    run_id,
+                    "implement",
+                    retry_reason=(
+                        "review_feedback_applied" if kept else "independent_evidence_added"),
+                )
+                review = [
+                    call for call in agents.calls
+                    if (call["stage"], call["role"]) == ("implement", "reviewer")
+                ][-1]
+                self.assertEqual(
+                    review["data"]["prior_block_obligation"],
+                    {"reason_code": "unsafe_edit", "feedback_ids": kept})
+
     def test_graph_block_with_none_reason_and_known_id_stays_blocked_without_recheck(self):
         blocked = {
             "verdict": "BLOCK",
@@ -3403,7 +3467,8 @@ class WorkflowTests(unittest.TestCase):
             "verdict": "BLOCK",
             "evidence": ["The registered concern remains unresolved."],
             "reason_code": "other",
-            "feedback_ids": ["graph_revision", "unregistered_fixture_finding"],
+            "feedback_ids": [
+                "graph_revision", "unregistered_fixture_finding", "src/other.py", "x" * 65],
             "rechecked_feedback": [
                 {
                     "id": "graph_revision",

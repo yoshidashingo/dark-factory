@@ -588,18 +588,41 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             )
             self.assertNotIn(private_marker, json.dumps(safe_malformed))
 
+            invalid_ids = ("free text with spaces", "src/other.py", "x" * 65, "")
             invalid_temporary, invalid_factory, invalid_run_id = make_factory(
-                [("BLOCK", "insufficient_context", ["free text with spaces"])]
+                [("BLOCK", "other", ["windows_paths", *invalid_ids])]
+                + [("BLOCK", "other", [value]) for value in invalid_ids]
+                + [("PASS", "none", [value]) for value in invalid_ids]
             )
             try:
                 invalid_state = invalid_factory.store.load(invalid_run_id)
                 invalid_artifact = invalid_factory._produce(
                     invalid_run_id, "analyze", invalid_state
                 )
-                with self.assertRaisesRegex(agents.AgentError, "bounded IDs"):
-                    invalid_factory._review(
+
+                def invalid_review():
+                    return invalid_factory._review(
                         "analyze", invalid_artifact, invalid_state, invalid_run_id
                     )
+
+                # A BLOCK is recorded without its invalid IDs.
+                review = invalid_review()
+                self.assertEqual(review["verdict"], "BLOCK")
+                self.assertEqual(review["feedback_ids"], ["windows_paths"])
+                self.assertEqual(review["feedback_status"], "identified")
+                for value in invalid_ids:
+                    with self.subTest(blocked=value):
+                        review = invalid_review()
+                        self.assertEqual(review["verdict"], "BLOCK")
+                        self.assertEqual(review["feedback_ids"], [])
+                        self.assertEqual(review["feedback_status"], "unidentified")
+                # A PASS with one is still refused.
+                for value in invalid_ids:
+                    with (
+                        self.subTest(passed=value),
+                        self.assertRaisesRegex(agents.AgentError, "bounded IDs"),
+                    ):
+                        invalid_review()
             finally:
                 invalid_temporary.cleanup()
         finally:
