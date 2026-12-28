@@ -19,6 +19,7 @@ from factory.sources import (
     SourceError,
     UnbornBranchNeedsReview,
     analyze,
+    build_file_graph,
     build_graph,
     graph_provenance,
     query_graph,
@@ -921,6 +922,55 @@ and closes` then [[Other]]
                 {**item, "python_imports": record} if item["path"] == "pkg/dep.py" else item
                 for item in analysis["files"]
             ]})
+
+    def test_graph_load_applies_the_import_fact_byte_limit_that_analyze_applies(self):
+        # "plain.py" has no resolvable import: its empty list still costs two bytes.
+        analysis = self.large_python_analysis({
+            "app.py": self.PADDING + "import pkg.dep\n",
+            "plain.py": self.PADDING + "import os\n",
+        })
+        records = [self.entry(analysis, path)["python_imports"] for path in ("app.py", "plain.py")]
+        total = sum(
+            len(json.dumps(
+                record["facts"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8"))
+            for record in records
+        )
+        self.assertEqual(records[1]["facts"], [])
+        with patch("factory.sources.MAX_IMPORT_FACT_BYTES", total):
+            self.assertEqual(analyze(self.repo, "HEAD")["files"], analysis["files"])
+            self.assertEqual(build_graph(analysis)["schema_version"], GRAPH_FULL_IMPORT_SCHEMA_VERSION)
+        with patch("factory.sources.MAX_IMPORT_FACT_BYTES", total - 1):
+            self.assertEqual(
+                self.entry(analyze(self.repo, "HEAD"), "plain.py")["python_imports"]["omission"],
+                "python_import_limit",
+            )
+            with self.assertRaisesRegex(SourceError, "import fact limit"):
+                build_graph(analysis)
+
+    def test_graph_load_rejects_oversized_or_unencodable_stored_import_text(self):
+        analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"})
+        record = self.entry(analysis, "app.py")["python_imports"]
+        fact = record["facts"][0]
+
+        def with_facts(facts):
+            return {**analysis, "files": [
+                {**item, "python_imports": {**record, "facts": facts}}
+                if item["path"] == "app.py" else item
+                for item in analysis["files"]
+            ]}
+
+        # Each field is within its own bound; only the total is too large.
+        large = {**fact, "names": ["n" * 500] * 256}
+        with self.assertRaisesRegex(SourceError, "import fact limit"):
+            build_file_graph(with_facts([large] * 20))
+        for bad in (
+            {**fact, "text": "\ud800"},
+            {**fact, "module": "\ud800"},
+            {**fact, "names": ["\ud800"]},
+        ):
+            with self.subTest(bad=repr(bad)), self.assertRaisesRegex(SourceError, "invalid Python import"):
+                build_file_graph(with_facts([bad]))
 
     def test_analysis_without_full_imports_rebuilds_the_version_four_graph(self):
         analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"})

@@ -812,6 +812,13 @@ def _import_targets(
     return targets
 
 
+def _import_facts_bytes(facts: list[dict[str, Any]]) -> int:
+    """Count one file's facts against MAX_IMPORT_FACT_BYTES, on write and on read."""
+    return len(json.dumps(
+        facts, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8", "strict"))
+
+
 def _attach_python_imports(files: list[dict[str, Any]], texts: dict[str, str]) -> None:
     """Record resolvable imports of Python files whose excerpt is truncated.
 
@@ -860,9 +867,7 @@ def _attach_python_imports(files: list[dict[str, Any]], texts: dict[str, str]) -
                 omission = "python_import_limit"
                 break
         if omission is None:
-            size = len(json.dumps(
-                facts, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            ).encode("utf-8", "strict"))
+            size = _import_facts_bytes(facts)
             if (
                 total_facts + len(facts) > MAX_IMPORT_FACTS_TOTAL
                 or total_bytes + size > MAX_IMPORT_FACT_BYTES
@@ -980,12 +985,21 @@ def build_file_graph(
             raise SourceError("analysis exceeds the total source size limit")
         files[path] = entry
 
-    full_imports = {
-        path: _checked_python_imports(entry)
-        for path, entry in files.items() if "python_imports" in entry
-    }
-    if sum(len(record.get("facts", ())) for record in full_imports.values()) > MAX_IMPORT_FACTS_TOTAL:
-        raise SourceError("analysis exceeds the Python import fact limit")
+    full_imports: dict[str, dict[str, Any]] = {}
+    total_facts = total_fact_bytes = 0
+    for path, entry in files.items():
+        if "python_imports" not in entry:
+            continue
+        record = full_imports[path] = _checked_python_imports(entry)
+        if "facts" not in record:
+            continue
+        total_facts += len(record["facts"])
+        try:
+            total_fact_bytes += _import_facts_bytes(record["facts"])
+        except UnicodeEncodeError as exc:
+            raise SourceError("analysis contains invalid Python import evidence") from exc
+        if total_facts > MAX_IMPORT_FACTS_TOTAL or total_fact_bytes > MAX_IMPORT_FACT_BYTES:
+            raise SourceError("analysis exceeds the Python import fact limit")
 
     cache_root = None
     if cache_dir is not None:
