@@ -49,6 +49,8 @@ from .state import (
     StateError,
     Store,
     _bounded_failure_reference_ids,
+    _safe_scope_path,
+    MAX_SCOPE_DIAGNOSTIC_PATHS,
     snapshot_capacity_record,
     bounded_scope_diagnostic,
     normalize_spec_repair_findings,
@@ -2693,7 +2695,30 @@ def _issue_scope_paths(repo: Repository, revision: str, analysis: dict[str, Any]
     paths = sorted(matches)
     unsafe = [path for path in paths if not matches[path]]
     if unsafe:
-        raise IssueScopeIncompleteError("unsafe_or_unavailable", len(paths), len(unsafe))
+        summary = analysis.get("summary")
+        details = summary.get("omission_details") if isinstance(summary, dict) else None
+        reasons: dict[str, set[str]] = {}
+        if isinstance(details, list):
+            for detail in details[:sources.MAX_OMISSION_DETAILS]:
+                if isinstance(detail, dict) and isinstance(detail.get("path"), str):
+                    reason = detail.get("reason")
+                    reasons.setdefault(detail["path"], set()).add(reason if isinstance(reason, str) else "")
+        # Only these recorded omissions establish a safe name to display.
+        # Sensitive names or content and unknown reasons remain private.
+        displayable = {
+            "binary", "non_utf8_text", "blob_size_limit", "file_count_limit",
+            "total_size_limit", "non_regular_file",
+        }
+        visible = [
+            path for path in unsafe
+            if path not in safe and len(reasons.get(path, set())) == 1
+            and reasons[path].issubset(displayable)
+            and _safe_scope_path(path)
+            and (grant_paths is None or path in grant_paths)
+        ]
+        raise IssueScopeIncompleteError(
+            "unsafe_or_unavailable", len(paths), len(unsafe), visible[:MAX_SCOPE_DIAGNOSTIC_PATHS]
+        )
     if grant_paths is not None:
         outside = [path for path in paths if path not in grant_paths]
         if outside:
@@ -2709,6 +2734,7 @@ def _source_context(
     *,
     preferred_paths: list[str] | None = None,
     required_paths: list[str] | None = None,
+    declared_paths: set[str] | None = None,
     max_bytes: int = MAX_SOURCE_CONTEXT_JSON_BYTES,
 ) -> list[dict[str, Any]]:
     """Read complete selected files from the approved pinned Git revision.
@@ -2893,22 +2919,31 @@ def _source_context(
 
     def complete_record(path: str) -> dict[str, Any]:
         metadata = tree_records[path]
+
+        def read_error(message: str, *, disclose: bool = True) -> WorkflowError:
+            if declared_paths is not None and path in declared_paths:
+                visible = [path] if disclose and _safe_scope_path(path) else []
+                return IssueScopeIncompleteError("unsafe_or_unavailable", len(declared_paths), 1, visible)
+            return WorkflowError(message)
+
         if metadata["size"] > max_bytes:
             return omitted_record(path)
         try:
             raw = sources.git_run(repo.root, "cat-file", "blob", metadata["blob"]).stdout
         except sources.SourceError as exc:
-            raise WorkflowError("Selected pinned source blob could not be read") from exc
+            raise read_error("Selected pinned source blob could not be read") from exc
         if len(raw) != metadata["size"]:
-            raise WorkflowError("Selected pinned source blob size does not match its tree entry")
-        if b"\0" in raw or sources._is_sensitive_path(path):
-            raise WorkflowError("Selected pinned source is binary or has a sensitive path")
+            raise read_error("Selected pinned source blob size does not match its tree entry")
+        if sources._is_sensitive_path(path):
+            raise read_error("Selected pinned source has a sensitive path", disclose=False)
+        if b"\0" in raw:
+            raise read_error("Selected pinned source is binary or has a sensitive path")
         try:
             content = raw.decode("utf-8", "strict")
         except UnicodeDecodeError as exc:
-            raise WorkflowError("Selected pinned source is not strict UTF-8 text") from exc
+            raise read_error("Selected pinned source is not strict UTF-8 text") from exc
         if sources._contains_obvious_secret(content):
-            raise WorkflowError("Selected pinned source contains obvious secret material")
+            raise read_error("Selected pinned source contains obvious secret material", disclose=False)
         return {**metadata, "content": content}
 
     def serialized_size(items: list[dict[str, Any]]) -> int:
@@ -6952,6 +6987,7 @@ class Factory:
                 self.repo, state["revision"], analysis, approved_issue,
                 preferred_paths=preferred or None,
                 required_paths=preferred or None,
+                declared_paths=set(required),
             )
         if required:
             supplied = {

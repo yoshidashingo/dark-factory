@@ -4825,7 +4825,7 @@ def _dispatch(
                 diagnostic.update({
                     "error": "issue_scope_incomplete",
                     "reason_code": "issue_scope_incomplete",
-                    "message": "The declared issue file scope is incomplete. No model was called for this stage.",
+                    "message": "The declared issue file scope could not be fully supplied.",
                     "scope_diagnostic": scope,
                     "next_action": _SCOPE_NEXT_ACTION,
                 })

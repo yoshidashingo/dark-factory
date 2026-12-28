@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -204,6 +205,209 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         for output in (stdout, stderr, status, error):
             self.assertNotIn("BINARY_SENTINEL", output)
         self.assertEqual(len(agents.calls), before)
+
+    def test_scope_listing_failure_does_not_claim_no_model_was_called(self):
+        for fail_on in (1, 2):
+            with self.subTest(fail_on=fail_on):
+                factory, agents, run_id = self.prepare(
+                    {"docs/knowledge/file_00.md": f"Document {fail_on}\n"},
+                    "Update all files under `docs/knowledge/`."
+                )
+                original = workflow._issue_scope_paths
+                count = 0
+
+                def failing(*args, **kwargs):
+                    nonlocal count
+                    count += 1
+                    if count == fail_on:
+                        with patch.object(workflow.sources, "git_run",
+                                          side_effect=workflow.sources.SourceError("PRIVATE_LISTING_ERROR")):
+                            return original(*args, **kwargs)
+                    return original(*args, **kwargs)
+
+                before = len(agents.calls)
+                with patch.object(workflow, "_issue_scope_paths", side_effect=failing):
+                    code, stdout, stderr = self.stage(factory, run_id, "requirements")
+                self.assertEqual(code, 1, (stdout, stderr))
+                calls = agents.calls[before:]
+                self.assertEqual([(c["stage"], c["role"]) for c in calls],
+                                 [] if fail_on == 1 else [("requirements", "worker")])
+                failure = json.loads(stderr)
+                self.assertEqual(failure["reason_code"], "issue_scope_incomplete")
+                self.assertNotIn("No model was called", failure["message"])
+                _, status, _ = self.cli(factory, "status", "--run", run_id)
+                saved = json.loads(status)["status"]["stages"]["requirements"]
+                self.assertEqual(saved["scope_diagnostic"], failure["scope_diagnostic"])
+                self.assertEqual(saved["history"][-1]["scope_diagnostic"], failure["scope_diagnostic"])
+                self.assertNotIn("PRIVATE_LISTING_ERROR", stderr + status)
+
+    def test_unavailable_names_are_filtered_before_the_display_limit(self):
+        hidden = [f"docs/knowledge/00-secret-{i:02}.txt" for i in range(25)]
+        reasons = {
+            **{path: "sensitive_name" for path in hidden},
+            "docs/knowledge/hidden-content.md": "obvious_secret_content",
+            "docs/knowledge/unknown.md": "unknown",
+            "docs/knowledge/opaque.dat": "binary",
+            "docs/knowledge/encoding.dat": "non_utf8_text",
+            "docs/knowledge/large.dat": "blob_size_limit",
+            "docs/knowledge/count.dat": "file_count_limit",
+            "docs/knowledge/total.dat": "total_size_limit",
+            "docs/knowledge/link.dat": "non_regular_file",
+            **{f"docs/knowledge/visible-{i:02}.dat": "binary" for i in range(25)},
+        }
+        records = b"".join(
+            f"100644 blob {'a' * 40} 1\t{path}\0".encode() for path in reasons
+        )
+        analysis = {"revision": "b" * 40, "files": [], "summary": {
+            "omission_details": [{"path": path, "reason": reason} for path, reason in reasons.items()]
+        }}
+        issue = {"title": "Fixture", "body": "Update `docs/knowledge/`."}
+        context = {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(issue["body"])}]}
+        with patch.object(workflow.sources, "git_run", return_value=SimpleNamespace(stdout=records)):
+            with self.assertRaises(workflow.IssueScopeIncompleteError) as raised:
+                workflow._issue_scope_paths(SimpleNamespace(root=self.repo_root), "b" * 40,
+                                            analysis, issue, context, None)
+        diagnostic = raised.exception.scope_diagnostic
+        expected = sorted(path for path, reason in reasons.items() if reason in {
+            "binary", "non_utf8_text", "blob_size_limit", "file_count_limit",
+            "total_size_limit", "non_regular_file",
+        })
+        self.assertEqual(diagnostic["omitted_count"], len(reasons))
+        self.assertGreater(len(expected), 20)
+        self.assertEqual(diagnostic["omitted_paths"], expected[:20])
+        allowed = "docs/knowledge/allowed.md"
+        outside = "docs/knowledge/outside.md"
+        analysis["files"] = [{"path": path, "blob": "a" * 40, "size": 1} for path in (allowed, outside)]
+        records += b"".join(f"100644 blob {'a' * 40} 1\t{path}\0".encode() for path in (allowed, outside))
+        with patch.object(workflow.sources, "git_run", return_value=SimpleNamespace(stdout=records)):
+            with self.assertRaises(workflow.IssueScopeIncompleteError) as raised:
+                workflow._issue_scope_paths(SimpleNamespace(root=self.repo_root), "b" * 40,
+                                            analysis, issue, context, {allowed, expected[0]})
+        diagnostic = raised.exception.scope_diagnostic
+        self.assertEqual(diagnostic["reason_code"], "unsafe_or_unavailable")
+        self.assertEqual(diagnostic["matched_count"], len(reasons) + 2)
+        self.assertEqual(diagnostic["omitted_count"], len(reasons))
+        self.assertEqual(diagnostic["omitted_paths"], [expected[0]])
+        readable = b"".join(
+            f"100644 blob {'a' * 40} 1\t{path}\0".encode() for path in (allowed, outside)
+        )
+        with patch.object(workflow.sources, "git_run", return_value=SimpleNamespace(stdout=readable)):
+            with self.assertRaises(workflow.IssueScopeIncompleteError) as raised:
+                workflow._issue_scope_paths(SimpleNamespace(root=self.repo_root), "b" * 40,
+                                            analysis, issue, context, {allowed})
+        self.assertEqual(raised.exception.scope_diagnostic, {
+            "reason_code": "grant_boundary", "matched_count": 2,
+            "omitted_count": 1, "omitted_paths": [],
+        })
+
+    def test_binary_unavailable_name_is_in_cli_and_saved_status(self):
+        files = self.files(1)
+        files["docs/knowledge/opaque.dat"] = "BINARY_SENTINEL\0not text"
+        factory, agents, run_id = self.prepare(files, "Update `docs/knowledge/`.")
+        before = len(agents.calls)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        self.assertEqual(code, 1, (stdout, stderr))
+        diagnostic = json.loads(stderr)["scope_diagnostic"]
+        self.assertEqual(diagnostic["omitted_paths"], ["docs/knowledge/opaque.dat"])
+        _, status, _ = self.cli(factory, "status", "--run", run_id)
+        saved = json.loads(status)["status"]["stages"]["requirements"]
+        self.assertEqual(saved["scope_diagnostic"], diagnostic)
+        self.assertEqual(saved["history"][-1]["scope_diagnostic"], diagnostic)
+        self.assertNotIn("BINARY_SENTINEL", stderr + status)
+        self.assertEqual(len(agents.calls), before)
+
+    def test_declared_read_failures_have_scoped_diagnostics_without_content(self):
+        path = "docs/knowledge/file_00.md"
+        for failure in ("git", "size", "binary", "utf8", "secret"):
+            with self.subTest(failure=failure):
+                factory, agents, run_id = self.prepare(
+                    {path: failure.ljust(64, "X")}, "Update `docs/knowledge/`."
+                )
+                state = factory.store.load(run_id)
+                oid = next(item["blob"] for item in state["stages"]["analyze"]["artifact"]["files"]
+                           if item["path"] == path)
+                original = workflow.sources.git_run
+                source_context = workflow._source_context
+                faults = 0
+
+                def failing(root, *args, **kwargs):
+                    nonlocal faults
+                    if args == ("cat-file", "blob", oid):
+                        faults += 1
+                        if failure == "git":
+                            raise workflow.sources.SourceError("PRIVATE_READ_ERROR")
+                        raw = {
+                            "size": b"short", "binary": b"\0" + b"X" * 63,
+                            "utf8": b"\xff" + b"X" * 63,
+                            "secret": (b"ghp_" + b"A" * 35).ljust(64, b"X"),
+                        }[failure]
+                        return SimpleNamespace(stdout=raw)
+                    return original(root, *args, **kwargs)
+
+                def scoped_context(*args, **kwargs):
+                    with patch.object(workflow.sources, "git_run", side_effect=failing):
+                        return source_context(*args, **kwargs)
+
+                before = len(agents.calls)
+                with patch.object(workflow, "_source_context", side_effect=scoped_context):
+                    code, stdout, stderr = self.stage(factory, run_id, "requirements")
+                self.assertEqual(code, 1, (stdout, stderr))
+                self.assertEqual(faults, 1)
+                failure_result = json.loads(stderr)
+                self.assertEqual(failure_result.get("reason_code"), "issue_scope_incomplete")
+                self.assertIn("Review scope_diagnostic", failure_result["next_action"])
+                diagnostic = failure_result["scope_diagnostic"]
+                self.assertEqual(diagnostic["reason_code"], "unsafe_or_unavailable")
+                self.assertEqual(diagnostic["omitted_count"], 1)
+                self.assertEqual(diagnostic["omitted_paths"], [] if failure == "secret" else [path])
+                _, status, _ = self.cli(factory, "status", "--run", run_id)
+                status_result = json.loads(status)["status"]
+                saved = status_result["stages"]["requirements"]
+                self.assertEqual(saved["failure_class"], "issue_scope_incomplete")
+                self.assertEqual(saved["history"][-1]["scope_diagnostic"], diagnostic)
+                self.assertEqual(status_result["stop_gate"]["guidance_code"], "issue_scope_incomplete")
+                self.assertIn("Review scope_diagnostic", status_result["stop_gate"]["next_action"])
+                self.assertNotIn("PRIVATE_READ_ERROR", stderr + status)
+                self.assertNotIn("ghp_" + "A" * 35, stderr + status)
+                self.assertEqual(len(agents.calls), before)
+
+    def test_optional_and_business_only_read_failures_keep_their_existing_classification(self):
+        path = "docs/knowledge/file_00.md"
+        declared = "docs/knowledge/declared/file.md"
+        for mode in ("optional", "business", "optional_with_declaration"):
+            with self.subTest(mode=mode):
+                files = {path: f"Safe document {mode}."}
+                if mode == "optional_with_declaration":
+                    files[declared] = "Declared document."
+                body = "Update `docs/knowledge/declared/`." if mode == "optional_with_declaration" else "Update documentation."
+                factory, _agents, run_id = self.prepare(files, body)
+                state = factory.store.load(run_id)
+                original = workflow.sources.git_run
+                source_context = workflow._source_context
+                faults = 0
+                oid = next(item["blob"] for item in state["stages"]["analyze"]["artifact"]["files"]
+                           if item["path"] == path)
+
+                def failing(root, *args, **kwargs):
+                    nonlocal faults
+                    if args == ("cat-file", "blob", oid):
+                        faults += 1
+                        raise workflow.sources.SourceError("PRIVATE_READ_ERROR")
+                    return original(root, *args, **kwargs)
+
+                def scoped_context(*args, **kwargs):
+                    with patch.object(workflow.sources, "git_run", side_effect=failing):
+                        return source_context(*args, **kwargs)
+
+                with patch.object(workflow, "_source_context", side_effect=scoped_context), patch.object(
+                    factory, "_business_rule_source_paths", return_value=[path] if mode == "business" else []
+                ):
+                    with self.assertRaises(workflow.WorkflowError) as raised:
+                        factory._issue_source_context(run_id, state, workflow._issue_context(state["issue"]))
+                self.assertNotIsInstance(raised.exception, workflow.IssueScopeIncompleteError)
+                self.assertEqual(faults, 1)
+                self.assertIn("Selected pinned source blob could not be read", str(raised.exception))
+                self.assertNotIn("PRIVATE_READ_ERROR", str(raised.exception))
 
     def test_sensitive_source_preflight_remains_in_force(self):
         self.write("docs/knowledge/file_00.md", "A safe document.\n")

@@ -166,9 +166,11 @@ serialized UTF-8 JSON. All declared files and mandatory business-rule sources
 must fit together. An approved self-host grant has its own existing exact-path
 scope of up to 12 paths and its existing byte limits. The ordinary eight-file
 selection limit does not replace the grant's scope or its safety restrictions.
-Unmatched declarations, inaccessible or unsafe files, and
-incomplete selections stop requirements before its model call with
-`issue_scope_incomplete`. The CLI and run status provide a bounded reason,
+Unmatched declarations, inaccessible or unsafe files, and incomplete selections
+stop the affected requirements or implementation step with
+`issue_scope_incomplete`. A failure while preparing the worker's context stops
+before its call. A later failure while preparing review context can occur after
+the worker has returned. The CLI and run status provide a bounded reason,
 counts, and safe path names when available. Sensitive names and contents are
 withheld. An existing run cannot bypass this check by starting implementation
 directly. Split the issue into smaller independently scoped changes, correct
