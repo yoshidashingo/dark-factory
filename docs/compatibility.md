@@ -105,15 +105,21 @@
 
 合計の上限いっぱいの不利な内容（f文字列などでノードが多い1 MiBのファイル8個）で`analyze`を測ると、Linux x86_64のPython 3.12で約90秒から115秒かかりました。測定値であり、上限の保証ではありません。内容と環境によってはさらに長くかかります。
 
-版5に対応する版から戻した場合、対応前の版は次のように動きます。
+版5に対応する版から戻した場合、対応前の版は次のように動きます。リリース済みのv0.16.0は対応前の版です。現在の`main`は版番号が同じなので、版番号だけでは対応の有無を区別できません。
 
 | 対象 | 対応前の版の動き |
 |---|---|
 | 版5のグラフのレビュー、`graph export`、保存 | 拒否する |
-| グラフのレビューを通過し、`requirements`をまだ通過していないrunを再開する | `requirements`、`spec`、`implement`が止まる。表示は`operation_failed`と`ValueError`だけで、版の違いが原因だとは分からない |
-| `requirements`を通過した後のrunを再開する | 版を確かめずに、版5の`nodes`と`edges`を`spec`、`implement`、リスク判定で使う |
-| `analyze`の後で止めたrunを再開する | `python_imports`を無視して版4のグラフを作る |
-| コミット済みの版5の`.dark-factory/graphs/graph.json` | 保存と、保存済みの内容の表示が止まる |
+| 版5のグラフの`graph query` | エラーを出さずに成功する。結果から`graph_schema_version`と辺の`provenance`が抜ける |
+| グラフのレビューを通過した版5のrunを`start --run`（READMEの再開コマンド）で再開する | `graph`工程が`ValueError`で失敗する。runの状態は変わらず、対応する版に戻せば再開できる |
+| グラフのレビューを通過し、`requirements`をまだ通過していないrunを`stage`で進める | `requirements`、`spec`、`implement`が止まる。表示は`operation_failed`と`ValueError`だけで、版の違いが原因だとは分からない |
+| `requirements`を通過した後のrunを`stage`で進める | 版を確かめずに、版5の`nodes`と`edges`を`spec`、`implement`、リスク判定で使う |
+| `analyze`の後で止めたrunを再開する | `python_imports`を無視して版4のグラフを作る。対応する版は後でこのグラフを警告なしで受け付ける。Pythonの`import`の辺は欠けたまま |
+| コミット済みの版5の`.dark-factory/graphs/graph.json` | 保存と、保存済みの内容の表示（`assets show`、`graph materialize`）が止まる。新しく`start`したrunも`graph`工程が`GraphPublicationError`で止まる |
+
+`start`は`.dark-factory/graphs/graph.json`を自動でステージします。ステージしただけでコミットしていない版5のファイルでも、対応前の版の新しいrunは止まりました。コミット済みの場合は、v0.16.0で`git rm`してコミットすると`start`できました。ステージしただけの場合の復旧は確かめていません。
+
+対応する版では、Issueで指定していない任意のファイルのうち、各工程へ送るものが変わる場合があります。`import`でつながるファイルが、語の一致より優先されるためです。このリポジトリでは、`sources.py`を挙げたIssueで、全文5件と省略3件が、全文3件と省略5件になりました。Issueで指定したファイルは影響を受けません。
 
 ### 変更前後の件数
 
