@@ -50,6 +50,25 @@ class EditValidationError(BranchError):
         self.reason_code = reason_code
 
 
+class SnapshotCapacityError(BranchError):
+    """The pinned Git tree cannot fit the snapshot export limits."""
+
+    factory_failure_class = "snapshot_capacity_exceeded"
+
+    def __init__(self, capacity: dict[str, int]):
+        self.snapshot_capacity = capacity
+        self.preflight = False
+        if capacity["total_bytes"] > capacity["limit_bytes"]:
+            message = "Snapshot exceeds the total byte limit"
+        else:
+            message = "Snapshot exceeds the file-count limit"
+        super().__init__(
+            f"{message}: {capacity['total_bytes']} / {capacity['limit_bytes']} bytes, "
+            f"{capacity['total_files']} / {capacity['limit_files']} files",
+            reason_code=self.factory_failure_class,
+        )
+
+
 def _git(
     repo: Repository,
     *args: str,
@@ -182,6 +201,61 @@ def _tree_entries(repo: Repository, revision: str) -> dict[str, tuple[str, str, 
         if len(entries) > MAX_SNAPSHOT_FILES:
             raise BranchError("Source tree exceeds the file-count limit")
     return entries
+
+
+def _check_snapshot_capacity(
+    repo: Repository, treeish: str, *, file_count_only: bool = False
+) -> dict[str, int]:
+    """Count Git-reported blob sizes without reading blobs or retaining entries."""
+    if not isinstance(repo, Repository) or not isinstance(treeish, str) or not _OID_RE.fullmatch(treeish):
+        raise BranchError("Snapshot capacity requires a pinned Git object")
+    output = _git(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", treeish).stdout
+    total_bytes = total_files = offset = 0
+    while offset < len(output):
+        end = output.find(b"\0", offset)
+        if end < 0:
+            raise BranchError("Git returned an invalid tree entry")
+        record = output[offset:end]
+        offset = end + 1
+        metadata, separator, path = record.partition(b"\t")
+        try:
+            mode, kind, object_id, size_text = metadata.decode("ascii", "strict").split()
+            path.decode("utf-8", "strict")
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise BranchError("Git returned an invalid tree entry") from exc
+        if (
+            not separator or not path or not _OID_RE.fullmatch(object_id)
+            or mode not in {"100644", "100755"} or kind != "blob"
+            or not size_text.isascii() or not size_text.isdecimal()
+        ):
+            raise BranchError("Snapshot contains an unverifiable or non-regular file")
+        total_bytes += int(size_text)
+        total_files += 1
+    capacity = {
+        "total_bytes": total_bytes,
+        "limit_bytes": MAX_SNAPSHOT_TOTAL_BYTES,
+        "total_files": total_files,
+        "limit_files": MAX_SNAPSHOT_FILES,
+    }
+    if total_files > MAX_SNAPSHOT_FILES or (
+        not file_count_only and total_bytes > MAX_SNAPSHOT_TOTAL_BYTES
+    ):
+        raise SnapshotCapacityError(capacity)
+    return capacity
+
+
+def check_snapshot_capacity(repo: Repository, revision: str) -> dict[str, int]:
+    """Check the exact pinned commit before a model call or snapshot export."""
+    commit = _resolve_revision(repo, revision)
+    if commit != revision:
+        raise BranchError("Snapshot capacity revision did not resolve to the pinned commit")
+    return _check_snapshot_capacity(repo, commit)
+
+
+def check_snapshot_file_count(repo: Repository, revision: str) -> None:
+    """Check the base tree's enumeration bound before validating preview edits."""
+    commit = _resolve_revision(repo, revision)
+    _check_snapshot_capacity(repo, commit, file_count_only=True)
 
 
 def _collision_key(name: str) -> str:
@@ -540,6 +614,7 @@ def create_review_branch(
     edits: list[dict[str, Any]],
     *,
     self_host: self_host_policy.Grant | None = None,
+    snapshot_preflight: bool = False,
 ) -> dict[str, Any]:
     """Commit approved structured edits on ``factory/<run_id>`` from revision.
 
@@ -552,6 +627,8 @@ def create_review_branch(
         raise BranchError("repo must be a Repository")
     if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
         raise BranchError("run_id must be 32 lowercase hexadecimal characters")
+    if type(snapshot_preflight) is not bool:
+        raise BranchError("snapshot_preflight must be a boolean")
     base_commit = _resolve_revision(repo, revision)
     normalized, base_entries = _normalized_edits(
         repo, base_commit, edits, self_host=self_host
@@ -616,6 +693,8 @@ def create_review_branch(
             expected_entries[edit["path"]] = (
                 edit["mode"], "blob", blob_id, len(content_bytes)
             )
+        if snapshot_preflight:
+            _check_snapshot_capacity(repo, tree)
         written_entries = _tree_entries(repo, tree)
         if written_entries != expected_entries:
             raise BranchError(
@@ -981,6 +1060,7 @@ def export_revision_snapshot(
 
 def _export_commit_snapshot(repo: Repository, commit: str, destination: Path) -> Path:
     """Write validated Git blobs with the common snapshot policy and permissions."""
+    _check_snapshot_capacity(repo, commit)
     entries = _tree_entries(repo, commit)
     _total_bytes, metadata = _validate_export_tree(repo, entries)
 

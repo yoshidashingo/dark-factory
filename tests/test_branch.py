@@ -1,5 +1,6 @@
 import os
 import json
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -18,14 +19,35 @@ from factory.sources import Repository
 from factory.self_host import SelfHostError, issue_digest, load_grant, runner_sha256
 
 
+def isolate_git_environment(case, root):
+    """Keep every Git subprocess, including factory calls, inside the fixture."""
+    template = root / "empty-git-template"
+    template.mkdir()
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.upper().startswith("GIT_")}
+    environment.update({
+        "HOME": str(root), "USERPROFILE": str(root),
+        "XDG_CONFIG_HOME": str(root / "config"),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_TEMPLATE_DIR": str(template),
+    })
+    isolation = patch.dict(os.environ, environment, clear=True)
+    isolation.start()
+    case.addCleanup(isolation.stop)
+    return template
+
+
 class BranchTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.temp_root = Path(self.temporary.name)
+        template = isolate_git_environment(self, self.temp_root)
         self.root = self.temp_root / "repo"
         self.root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.email", "codex-tests@example.invalid")
         self.git("config", "user.name", "Codex Tests")
         self.write("README.md", "base README\n")
@@ -46,6 +68,47 @@ class BranchTests(unittest.TestCase):
 
     def git_text(self, *args):
         return self.git(*args).stdout.decode("utf-8", "strict").strip()
+
+    @unittest.skipUnless(os.name == "posix", "synthetic Git hook requires POSIX")
+    def test_fixture_setups_reject_foreign_git_state(self):
+        from test_business_workflow import BusinessWorkflowTests
+        from test_workflow import WorkflowTests
+
+        foreign_index = self.root / ".git" / "index"
+        index_before = foreign_index.read_bytes()
+        config = self.temp_root / "foreign.gitconfig"
+        template = self.temp_root / "foreign-template"
+        hooks = template / "hooks"
+        hooks.mkdir(parents=True)
+        marker = self.temp_root / "foreign-hook-called"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.git("config", "--file", str(config), "core.hooksPath", str(hooks))
+        config_before = config.read_bytes()
+        poison = {
+            "GIT_DIR": str(self.root / ".git"), "GIT_WORK_TREE": str(self.root),
+            "GIT_INDEX_FILE": str(foreign_index), "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_TEMPLATE_DIR": str(template), "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "Foreign Identity",
+            "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": str(hooks),
+        }
+        for fixture_type in (BranchTests, WorkflowTests, BusinessWorkflowTests):
+            with self.subTest(fixture=fixture_type.__name__), patch.dict(os.environ, poison):
+                fixture = fixture_type("setUp")
+                try:
+                    fixture.setUp()
+                    self.assertNotIn("GIT_DIR", os.environ)
+                    self.assertNotIn("GIT_INDEX_FILE", os.environ)
+                    self.assertNotIn("GIT_CONFIG_COUNT", os.environ)
+                    repo = fixture.repo
+                    result = create_review_branch(repo, repo.revision, "2" * 32, [])
+                    self.assertEqual(result["revision"], repo.revision)
+                finally:
+                    fixture.doCleanups()
+            self.assertEqual(foreign_index.read_bytes(), index_before)
+            self.assertEqual(config.read_bytes(), config_before)
+            self.assertFalse(marker.exists(), "foreign Git hook was invoked")
 
     def write(self, relative_path, content):
         path = self.root / relative_path
@@ -439,6 +502,40 @@ class BranchTests(unittest.TestCase):
             if call.args[1:3] == ("cat-file", "blob")
         ]
         self.assertEqual(blob_reads, [])
+
+    def test_snapshot_capacity_does_not_bypass_sensitive_path_and_content_checks(self):
+        # Capacity is based on the whole tree. Even a small tree must still
+        # pass the existing path and content checks before export.
+        for name, content, message in (
+            (".env", "ordinary fixture content\n", "sensitive-looking path"),
+            ("notes.txt", "pass" + 'word = "synthetic-secret-value"\n', "secret pattern"),
+        ):
+            with self.subTest(name=name):
+                self.write(name, content)
+                self.git("add", "--", name)
+                self.git("commit", "-m", "unsafe synthetic fixture")
+                revision = self.git_text("rev-parse", "HEAD")
+                self.assertEqual(branch_module.check_snapshot_capacity(self.repo, revision)["total_files"], 3)
+                destination = self.temp_root / "unsafe-export"
+                with self.assertRaisesRegex(BranchError, message):
+                    branch_module.export_revision_snapshot(self.repo, revision, destination)
+                self.assertFalse(destination.exists())
+                self.git("rm", "--", name)
+                self.git("commit", "-m", "remove synthetic fixture")
+
+    def test_preview_can_export_a_candidate_that_reduces_an_oversized_base(self):
+        # A direct preview may shrink a legacy base into the byte limit.
+        with patch.object(branch_module, "MAX_SNAPSHOT_TOTAL_BYTES", 20):
+            with self.assertRaises(branch_module.SnapshotCapacityError):
+                branch_module.check_snapshot_capacity(self.repo, self.base)
+            branch_module.check_snapshot_file_count(self.repo, self.base)
+            candidate = create_review_branch(
+                self.repo, self.base, "e" * 32,
+                [{"path": "app.py", "content": "x\n"}], snapshot_preflight=True,
+            )
+            exported = export_snapshot(self.repo, candidate, self.temp_root / "smaller-snapshot")
+        self.assertEqual((exported / "app.py").read_bytes(), b"x\n")
+        self.assertEqual((exported / "README.md").read_bytes(), b"base README\n")
 
     def test_external_grant_is_pinned_and_rejects_stale_paths_and_unsafe_files(self):
         grant_path = self.write_grant(["README.md"])

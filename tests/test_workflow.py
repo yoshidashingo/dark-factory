@@ -24,6 +24,7 @@ from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
 from factory.workflow import Factory, WorkflowError
+from test_branch import isolate_git_environment
 
 
 _IMAGE_ID = "sha256:" + "a" * 64
@@ -419,12 +420,13 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        template = isolate_git_environment(self, self.root)
         FakeDeployment.instances = []
         FakeDeployment.checks_pass = True
         self.preview_patch = patch("factory.workflow.preview.deployment", FakeDeployment)
         self.preview_patch.start()
         self.addCleanup(self.preview_patch.stop)
-        self.root = Path(self.temporary.name)
         self.snapshot_root_patch = patch(
             "factory.workflow._default_snapshot_root",
             return_value=self.root / "persistent-snapshots",
@@ -446,6 +448,7 @@ class WorkflowTests(unittest.TestCase):
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.email", "factory-tests@example.invalid")
         self.git("config", "user.name", "Factory Tests")
         (self.repo_root / "index.html").write_text("<h1>Checkout</h1>\n", encoding="utf-8")
@@ -606,6 +609,21 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(StateError, "earlier analyze review"):
             self.factory.run_stage(run_id, "graph")
         self.assertEqual(len(self.agent.calls), calls)
+
+    def test_snapshot_preflight_does_not_override_a_saved_unread_review(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        stage_run = self._interrupt_review("analyze", error)
+        triage_run = self.factory.new_run()
+        self.unread_triage(triage_run, passed_by_older_version=True)
+        for run_id in (stage_run, triage_run):
+            with self.subTest(run_id=run_id):
+                before = self.factory.store.load(run_id)
+                with patch.object(workflow.branch, "check_snapshot_capacity") as capacity:
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        self.factory.preflight_snapshot_capacity(run_id)
+                    capacity.assert_not_called()
+                self.assertEqual(self.factory.store.load(run_id), before)
 
     def unread_triage(self, run_id, *, passed_by_older_version=False):
         """Leave the review of a HOLD unread, and let 0.15.0 release it and add a PASS if asked."""
@@ -3373,6 +3391,95 @@ class WorkflowTests(unittest.TestCase):
             preserve_candidate_ref=False,
             expected_residue="absent",
         )
+
+    def test_preview_candidate_growth_is_classified_and_cleans_up_before_docker(self):
+        run_id = self.factory.new_run()
+        self.run_through_implementation(run_id)
+        base_bytes = sum(
+            len(self.git("show", f"{self.repo.revision}:{path}").stdout)
+            for path in ("index.html", "README.md")
+        )
+        candidate_bytes = base_bytes - len(b"<h1>Checkout</h1>\n") + len(b"<h1>Checkout review</h1>\n")
+        recipe_path = self.root / "preview-recipe.json"
+        recipe_path.write_text(json.dumps(recipe()), encoding="utf-8")
+        calls_before = len(self.agent.calls)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(workflow.branch, "MAX_SNAPSHOT_TOTAL_BYTES", base_bytes),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                ["stage", "preview", "--repo", str(self.repo_root), "--run", run_id,
+                 "--recipe", str(recipe_path), "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: self.factory,
+            )
+        self.assertNotEqual(code, 0)
+        diagnostic = json.loads(stderr.getvalue())
+        self.assertEqual(diagnostic["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(diagnostic["snapshot_capacity"], {
+            "total_bytes": candidate_bytes, "limit_bytes": base_bytes,
+            "total_files": 2, "limit_files": 2_000,
+        })
+        self.assertEqual(len(self.agent.calls), calls_before)
+        self.assertEqual(FakeDeployment.instances, [])
+        saved = self.factory.store.load(run_id)["stages"]["preview"]
+        self.assertEqual(saved["status"], "failed")
+        self.assertNotIn("artifact", saved)
+        self.assertEqual(saved["history"][-1]["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(saved["history"][-1]["snapshot_capacity"], {
+            "total_bytes": candidate_bytes, "limit_bytes": base_bytes,
+            "total_files": 2, "limit_files": 2_000,
+        })
+        self.assertEqual(self.factory.status(run_id)["branch_residue"]["status"], "absent")
+        self.assertEqual(list(self.factory._snapshot_parent(run_id).iterdir()), [])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args, **_kwargs: self.factory,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        status = json.loads(stdout.getvalue())["status"]["stages"]["preview"]
+        self.assertEqual(status["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(status["history"][-1]["snapshot_capacity"], saved["history"][-1]["snapshot_capacity"])
+        for invalid in (True, -1, "PRIVATE", 2**127):
+            with self.subTest(invalid=invalid):
+                corrupt = copy.deepcopy(self.factory.store.load(run_id))
+                corrupt["stages"]["preview"]["history"][-1]["snapshot_capacity"]["total_bytes"] = invalid
+                with self.assertRaises(StateError):
+                    self.factory.store._validate_state(corrupt, run_id)
+
+    def test_direct_preview_refuses_oversized_base_before_edits_and_docker(self):
+        run_id = self.factory.new_run()
+        self.run_through_implementation(run_id)
+        recipe_path = self.root / "preview-recipe.json"
+        recipe_path.write_text(json.dumps(recipe()), encoding="utf-8")
+        calls_before = len(self.agent.calls)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(workflow.branch, "MAX_SNAPSHOT_FILES", 1),
+            patch.object(workflow.branch, "validate_edits") as validate,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                ["stage", "preview", "--repo", str(self.repo_root), "--run", run_id,
+                 "--recipe", str(recipe_path), "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: self.factory,
+            )
+        self.assertNotEqual(code, 0)
+        diagnostic = json.loads(stderr.getvalue())
+        self.assertEqual(diagnostic["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(diagnostic["snapshot_capacity"]["total_files"], 2)
+        self.assertEqual(diagnostic["snapshot_capacity"]["limit_files"], 1)
+        saved = self.factory.store.load(run_id)["stages"]["preview"]
+        self.assertEqual(saved["history"][-1]["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(saved["history"][-1]["snapshot_capacity"], diagnostic["snapshot_capacity"])
+        validate.assert_not_called()
+        self.assertEqual(len(self.agent.calls), calls_before)
+        self.assertEqual(FakeDeployment.instances, [])
+        self.assertEqual(self.factory.status(run_id)["branch_residue"]["status"], "absent")
 
     def test_deterministic_test_failure_blocks_reviewer_pass_and_retry_reuses_branch(self):
         run_id = self.factory.new_run()

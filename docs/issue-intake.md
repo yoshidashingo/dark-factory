@@ -147,3 +147,64 @@ Run the focused local tests with:
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory /opt/homebrew/bin/python3.14 \
   -W error::ResourceWarning -m unittest discover -s tests -p test_issue_intake.py
 ```
+
+## Declared repository file scope
+
+For ordinary software changes, name repository-relative directories or globs
+in the issue title or body using backticks. A trailing slash selects all tracked files below a
+directory. A glob uses `*` and `?` within one path component and `**` for
+zero or more directory levels. For example, use `docs/knowledge/`, `src/**/*.py`, or `src/module?.py`. Overlapping
+declarations select each file once, in deterministic path order.
+
+Selection uses the run's pinned Git revision. Dirty and untracked files are
+excluded. The requirements and implementation workers and their independent
+reviewers receive the same selected file contents. This scope does not grant
+edit permission or override path, secret, approval, or self-host restrictions.
+
+The ordinary source context remains limited to eight files and 256,000 bytes of
+serialized UTF-8 JSON. All declared files and mandatory business-rule sources
+must fit together. An approved self-host grant has its own existing exact-path
+scope of up to 12 paths and its existing byte limits. The ordinary eight-file
+selection limit does not replace the grant's scope or its safety restrictions.
+Unmatched declarations, inaccessible or unsafe files, and incomplete selections
+stop the affected requirements or implementation step with
+`issue_scope_incomplete`. A failure while preparing the worker's context stops
+before its call. A later failure while preparing review context can occur after
+the worker has returned. The CLI and run status provide a bounded reason,
+counts, and safe path names when available. Sensitive names and contents are
+withheld. An existing run cannot bypass this check by starting implementation
+directly. Split the issue into smaller independently scoped changes, correct
+unmatched paths, or use the approved self-host process where applicable. Bind
+the corrected issue in a fresh run and repeat triage and review.
+
+The scope parser uses the selected issue text. Select all needed body ranges
+before the first triage. For a long body, the default prefix is included and
+additional ranges may be supplied with `--issue-body-range START:END`. Each
+declaration must fit completely within a selected contiguous range. Overlapping
+or adjacent ranges are merged. Once `adopt` is recorded, retrying triage with
+additional ranges reuses the saved decision and does not change its selection.
+If a needed declaration was omitted, start a fresh run, bind the issue, and
+include the corrected ranges in the initial triage and independent review
+before starting requirements. URLs and ordinary prose do not grant scope.
+
+The supported syntax is a repository-relative directory ending in `/`, or a
+glob containing `*` or `?` and a path separator or filename suffix. Standalone
+file names and newly created files are outside this enumeration. Use backticks
+to make boundaries clear. References, excluded paths and URLs can be ambiguous
+in prose. The parser recognizes a limited set of English and Japanese
+expressions and cannot interpret arbitrary natural language. Prefer one explicit
+scope declaration per line and review the issue for completeness before running.
+
+The parser accepts up to 32 directory or glob mentions per issue before
+deduplication. Repeated mentions and inline exclusions or references count
+toward this limit. Mentions under an excluded heading such as `## Out of scope`
+do not count until the next heading within the same contiguous selected range.
+An approval gap resets the heading. Exceeding the limit stops requirements
+with `invalid_declaration`. Consolidate the declarations or split the issue
+before starting a fresh run.
+
+Declaring `docs/` includes all matching tracked descendants. A prose exclusion
+such as “except `docs/old/`” does not subtract that subtree from the declared
+directory. List the needed child directories or patterns explicitly instead.
+Declared paths take priority in the source context. If slots remain, the
+existing ranking may include other related files.

@@ -2,6 +2,16 @@
 
 Runtime controls keep each model attempt bounded and make local preview use explicit.
 
+## Preview snapshot capacity
+
+With a recipe, `factory start` checks the pinned Git revision before any model call. `factory issue --through preview` (or a later stage) checks the saved run revision before binding the issue or starting workflow stages. Binding an issue without `--through`, or resuming only through an earlier stage, does not perform this preview preflight. A snapshot may contain at most 2,000 files and 16 MiB (16,777,216 bytes) in total. Git tree sizes are counted per path, including paths that share the same blob. Untracked and working-tree changes do not affect this check. When resuming with `--run`, Factory checks the run's saved revision even if HEAD has moved.
+
+If either limit is exceeded at start, the command reports `snapshot_capacity_exceeded` and `snapshot_capacity` with `total_bytes`, `limit_bytes`, `total_files`, and `limit_files`. The refusal is saved under `status.snapshot_preflight`.
+
+For an existing run, direct `factory stage preview` checks the saved base's file count before validating edits. The base may exceed the byte limit if the candidate reduces it. The resulting candidate must satisfy both limits before export or container startup. A candidate refusal is recorded in `status.stages.preview.history` with the same classification and totals.
+
+The 1 MiB edit-blob limit applies separately to each proposed edit. It does not replace the total snapshot limits. Factory does not raise the limits or omit files to make a snapshot fit. Doing so would change the reviewed snapshot or its resource bounds. Reduce the tracked content or proposed edits as appropriate, commit the intended base changes, and start a fresh run. Capacity checks do not waive path, file-type, or secret checks.
+
 ## Recipe authorization
 
 `verify` and `serve` require the operator-authored recipe again. The command normalizes it and compares it with the recipe bound to the approved specification and preview. Before starting Docker, Factory verifies a keyed MAC over the run, repository, base revision, candidate commit, preview attempt, artifact, recipe, snapshot, and image identities.
