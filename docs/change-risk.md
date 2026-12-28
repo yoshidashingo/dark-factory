@@ -31,6 +31,23 @@ risk reportの`schema_version`は、保存済みreportの帯が上がり得る�
 verifyまで完了したrunも対象です。版`1`、`2`の`medium`か`high`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
 `status`の`change_risk.status`は`invalid`になります。
 
+判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
+
+テストやcheckの結果を左右するファイルの変更は`verification_control_signal`として`high`に分類します。
+対象は、テスト用ディレクトリ（`tests/`、`__tests__/`、`spec/`、`fixtures/`など）配下のファイル、`test_*.py`や`*.test.ts`などのテストファイル、`conftest.py`、`pytest.ini`、`tox.ini`、`pyproject.toml`、`setup.cfg`、`package.json`、`Makefile`、`CMakeLists.txt`、Gradleの設定などのテスト実行・ビルド設定、およびrecipeのcheckの`argv`が名指しするファイル（`./check`や`--config=PATH`、`-cPATH`のような短いオプションに続けて書いた値、拡張子のないスクリプト、空白を含むパスの形を含む）、および`python3 -m mod`（`-Im mod`、`-mmod`を含む）が実行するモジュールのファイル（`mod.py`、`mod/__main__.py`、各パッケージの`__init__.py`）です。checkは`/workspace`からargvを実行するため、`python3`のようなコマンド語も同名のリポジトリパスとして扱います（その名前のパスを変更した場合にだけ効きます）。
+この分類より前に保存された`low`・`medium`のrisk reportが該当ファイルを含む場合は無効として扱い、previewへ進めません。
+実装者がテストを無効化して`verify`を通す経路を、独立review 2件と運用者のrollback承認なしでは通れないようにするためです。
+正当なテスト追加・修正でも同じ承認が必要です。
+
+CI設定の変更は`ci_configuration_signal`、エージェント向け指示書の変更は`agent_instruction_signal`として、どちらも`high`に分類します。
+Factoryの外で動く検査や、後で動くエージェントの行動を変えるためです。
+CI設定の対象は次のとおりです。大文字と小文字は区別せず、どの階層にあっても対象です。
+
+- ディレクトリ配下のすべて: `.azure-pipelines/`、`.buildkite/`、`.circleci/`、`.forgejo/`、`.gitea/`、`.gitlab/`、`.semaphore/`、`.teamcity/`、`.tekton/`、`.woodpecker/`、`.github/workflows/`、`.github/actions/`
+- `.yml`と`.yaml`: `.gitlab-ci`、`.travis`、`.appveyor`、`appveyor`、`.drone`、`.woodpecker`、`.cirrus`、`buildkite`、`buildkite/pipeline`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`
+- そのほか: `Jenkinsfile`、`.cirrus.star`、`cloudbuild.json`、`buildkite.json`、`buildkite/pipeline.json`
+- `.gitlab-ci`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`、`Jenkinsfile`は、`azure-pipelines-pr.yml`や`Jenkinsfile.release`のように`-`または`.`で続く名前も含みます。
+
 指示書の対象は、`AGENT.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、`QWEN.md`、`WARP.md`（`AGENTS.override.md`のような`.local`、`.override`付きを含む）と、`SKILL.md`、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.goosehints`、および`.agents/`、`.amazonq/`、`.augment/`、`.claude/`、`.clinerules/`、`.codex/`、`.continue/`、`.cursor/`、`.gemini/`、`.junie/`、`.kiro/`、`.opencode/`、`.roo/`、`.trae/`、`.windsurf/`の配下です。
 どちらもここに挙げた名前だけを検出します。ほかのCIサービスやツール、既定以外の場所に置いた設定は検出しないため、`low`や`medium`は安全を意味しません。
 `AGENTS.md`、`CLAUDE.md`、`.github/`、`.claude/`などは、この判定より前の編集検査が変更を拒否します。承認しても変更できません。
@@ -69,6 +86,7 @@ CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照さ�
 
 - 別のモジュールが読み込み関数を別名で公開し、それを呼ぶ場合（例: `a.py`が`from importlib import import_module as load`、別のファイルが`from a import load`して呼ぶ）。
 - `exec`や`eval`を別の名前に代入して呼ぶ場合、引数や辞書などに入れて渡してから呼ぶ場合。
+- 同じファイルでも、上に挙げた2つ以外の`import`の別名で呼ぶ場合（例: `from builtins import exec as e`のあと`e('x')`、`from importlib.util import module_from_spec as m`のあと`m(s)`）。上限を超える変更しないファイルは、`import`の行に語があるため検出します。
 - `runpy`、`pkgutil.resolve_name`など、上に挙げていない読み込み手段。
 
 上限を超える変更しないファイルは、上の語がテキストに現れるかだけを調べます。別モジュールの別名だけを使うファイルは検出しません。
@@ -78,7 +96,7 @@ CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照さ�
 影響範囲や全文の再読込が上限を超える場合は、これまでと同じく`unknown`です。
 構文エラーなど、上限以外の理由で解析できないファイルは、変更しないファイルでも`unknown`になります。ただし、長い行か長いf文字列の上限も超えるファイルは、中身を構文解析しないため、上の表の上限を超えるファイルとして扱います。
 
-拡張子の大文字と小文字は区別せず、`.PY`や`.Pyi`もPythonとして判定します。レビュー済みgraphは小文字の拡張子の`import`だけを持つため、大文字を含む拡張子のファイルがあるリポジトリでは、判定時に変更前と変更後の両方を読み直して依存を足します。同じモジュール名のファイルが複数ある場合は、すべてを依存先とみなします。
+拡張子の大文字と小文字は区別せず、`.PY`や`.Pyi`もPythonとして判定します。レビュー済みgraphは小文字の拡張子の`import`だけを持つため、大文字を含む拡張子のファイルがあるリポジトリでは、判定時に変更前と変更後の両方を読み直して依存を足します。同じモジュール名のファイルが複数あり、そのどれかの拡張子が大文字を含む場合は、そのすべてを依存先とみなします。
 `factory domain`の自動抽出と対応づけは小文字の`.py`、`.pyi`だけを扱い、ほかは解析していないものとして扱います。
 
 `unknown`は欠落を隠さずに停止する状態です。
