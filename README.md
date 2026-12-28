@@ -181,21 +181,47 @@ To change a result that has already passed review, edit the Issue and start a ne
 
 ## Use it from Claude Code or Codex
 
-Register the clone with the client you use.
+Register the GitHub repository with the client you use. Later versions then install with the update commands. This follows the `main` branch, so you can get changes newer than the latest release.
 
 **Claude Code**
 
+Install:
+
 ```sh
-claude plugin marketplace add "$PWD" --scope user
+claude plugin marketplace add https://github.com/yoshidashingo/dark-factory.git --scope user
 claude plugin install factory@dark-factory --scope user --yes
 ```
 
-**Codex**
+Update:
 
 ```sh
-codex plugin marketplace add "$PWD"
+claude plugin marketplace update dark-factory
+claude plugin update factory@dark-factory --scope user
+```
+
+Claude Code's update command replaces the plugin only when its version number changes. To get newer changes from `main` under the same version number, run `claude plugin marketplace update dark-factory` first, then `claude plugin uninstall factory@dark-factory --scope user`, then the `claude plugin install` command again.
+
+**Codex**
+
+Install:
+
+```sh
+codex plugin marketplace add https://github.com/yoshidashingo/dark-factory.git
 codex plugin add factory@dark-factory
 ```
+
+Update:
+
+```sh
+codex plugin marketplace upgrade dark-factory
+codex plugin add factory@dark-factory
+```
+
+Restart running sessions after installing or updating.
+
+**Switching from a local folder:** first remove the old registration with `claude plugin marketplace remove dark-factory` (this also uninstalls the plugin) or `codex plugin marketplace remove dark-factory`, then run the install commands.
+
+**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
 
 Open the application repository and ask in plain language. Both clients run the stages through Codex CLI unless you ask for the Claude Code runtime.
 

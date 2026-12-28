@@ -181,21 +181,47 @@ python3 plugins/factory/bin/factory serve \
 
 ## Claude CodeやCodexから使う
 
-使うクライアントに、cloneしたディレクトリを登録します。
+使うクライアントに、GitHubのリポジトリを登録します。以降の新しい版は、更新コマンドだけで入ります。`main` ブランチを追うため、最新のリリースより新しい変更が入ることがあります。
 
 **Claude Code**
 
+インストール:
+
 ```sh
-claude plugin marketplace add "$PWD" --scope user
+claude plugin marketplace add https://github.com/yoshidashingo/dark-factory.git --scope user
 claude plugin install factory@dark-factory --scope user --yes
 ```
 
-**Codex**
+更新:
 
 ```sh
-codex plugin marketplace add "$PWD"
+claude plugin marketplace update dark-factory
+claude plugin update factory@dark-factory --scope user
+```
+
+Claude Codeの更新コマンドは、版番号が変わったときだけプラグインを入れ替えます。版番号が同じまま `main` に入った変更を取り込むには、まず `claude plugin marketplace update dark-factory` を実行し、次に `claude plugin uninstall factory@dark-factory --scope user` を実行してから、`claude plugin install` のコマンドをもう一度実行します。
+
+**Codex**
+
+インストール:
+
+```sh
+codex plugin marketplace add https://github.com/yoshidashingo/dark-factory.git
 codex plugin add factory@dark-factory
 ```
+
+更新:
+
+```sh
+codex plugin marketplace upgrade dark-factory
+codex plugin add factory@dark-factory
+```
+
+インストールや更新のあとは、実行中のセッションを再起動してください。
+
+**ローカルのフォルダーから切り替える場合:** 先に `claude plugin marketplace remove dark-factory`（プラグインもアンインストールされます）または `codex plugin marketplace remove dark-factory` で以前の登録を削除してから、インストールのコマンドを実行します。
+
+**ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@dark-factory` だけです。
 
 アプリのリポジトリを開き、普段の言葉で依頼します。どちらのクライアントでも、Claude Codeでの実行を指定しない限り、各工程はCodex CLIで動きます。
 
