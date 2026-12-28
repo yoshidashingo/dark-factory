@@ -241,6 +241,9 @@ python3 "$F" graph query --repo "$PWD/hrms" --run "$RUN" progress
 
 `acceptance` の `regression_paths` には、影響するファイルを漏れなく書きます。
 コマンドは `argv` の配列で書き、制御文字（改行を含む）は入れられません。
+掲載している HRMS のレシピは、実行後のレビューで結果の型の確認（`percent` は整数、`achieved` は真偽値）を
+足しています。このガイドの HRMS の実行結果は、足す前のレシピのもので、足した後はモデルを使う工程を再実行していません。
+
 今回、改行入りの JavaScript を渡したレシピは `invalid_recipe` で拒否されました。
 
 <details>
@@ -286,7 +289,7 @@ python3 "$F" graph query --repo "$PWD/hrms" --run "$RUN" progress
         "-I",
         "-B",
         "-c",
-        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom progress import summarize\\nassert summarize(895, 1000, 90) == {'percent': 89, 'achieved': False}\\nassert summarize(92, 100, 90) == {'percent': 92, 'achieved': True}\\nassert summarize(0, 0, 90) == {'percent': None, 'achieved': None}\\nprint('3 examples passed')\\n\")"
+        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom progress import summarize\\nassert summarize(895, 1000, 90) == {'percent': 89, 'achieved': False}\\nassert summarize(92, 100, 90) == {'percent': 92, 'achieved': True}\\nassert summarize(0, 0, 90) == {'percent': None, 'achieved': None}\\nassert type(summarize(895, 1000, 90)['percent']) is int and type(summarize(92, 100, 90)['percent']) is int\\nassert type(summarize(895, 1000, 90)['achieved']) is bool and type(summarize(92, 100, 90)['achieved']) is bool\\nprint('3 examples passed')\\n\")"
       ],
       "timeout_seconds": 30,
       "regression_paths": [
@@ -297,13 +300,13 @@ python3 "$F" graph query --repo "$PWD/hrms" --run "$RUN" progress
     {
       "id": "all-small",
       "category": "red_team",
-      "description": "Every done and total up to 200 with targets 1, 50, 90 and 100, compared with integer arithmetic.",
+      "description": "Every done and total up to 200 with targets 1, 50, 90 and 100, compared with integer arithmetic, including the result types.",
       "argv": [
         "python3",
         "-I",
         "-B",
         "-c",
-        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom progress import summarize\\nn = 0\\nfor total in range(0, 201):\\n    for done in range(0, total + 1):\\n        for target in (1, 50, 90, 100):\\n            got = summarize(done, total, target)\\n            want = {'percent': None, 'achieved': None} if total == 0 else {'percent': done * 100 // total, 'achieved': done * 100 >= target * total}\\n            assert got == want, (done, total, target, got, want)\\n            n += 1\\nprint(n, 'cases passed')\\n\")"
+        "exec(\"import sys\\nsys.path.insert(0, '/workspace')\\nfrom progress import summarize\\nn = 0\\nfor total in range(0, 201):\\n    for done in range(0, total + 1):\\n        for target in (1, 50, 90, 100):\\n            got = summarize(done, total, target)\\n            want = {'percent': None, 'achieved': None} if total == 0 else {'percent': done * 100 // total, 'achieved': done * 100 >= target * total}\\n            assert got == want, (done, total, target, got, want)\\n            assert total == 0 or (type(got['percent']) is int and type(got['achieved']) is bool), (done, total, target, got)\\n            n += 1\\nprint(n, 'cases passed')\\n\")"
       ],
       "timeout_seconds": 60
     }
@@ -451,7 +454,7 @@ python3 "$F" start --repo "$PWD/hrms" --run "$RUN" \
   --agent-runtime claude-code --allow-model-data
 ```
 
-HRMS では、ブランチ `factory/<run_id>` が作られ、3つの検査がすべて PASS しました。
+HRMS では、ブランチ `factory/<run_id>` が作られ、3つの検査がすべて PASS しました（型の確認を足す前のレシピでの結果です）。
 差分は `progress.py` の1ファイルだけです。
 
 ```diff

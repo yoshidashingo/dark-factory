@@ -348,9 +348,13 @@ python3 &quot;$F&quot; graph query --repo &quot;$PWD/hrms&quot; --run &quot;$RUN
 </table>
 <p><code>acceptance</code> の <code>regression_paths</code>
 には、影響するファイルを漏れなく書きます。 コマンドは <code>argv</code>
-の配列で書き、制御文字（改行を含む）は入れられません。 今回、改行入りの
-JavaScript を渡したレシピは <code>invalid_recipe</code>
-で拒否されました。</p>
+の配列で書き、制御文字（改行を含む）は入れられません。 掲載している HRMS
+のレシピは、実行後のレビューで結果の型の確認（<code>percent</code>
+は整数、<code>achieved</code> は真偽値）を 足しています。このガイドの
+HRMS
+の実行結果は、足す前のレシピのもので、足した後はモデルを使う工程を再実行していません。</p>
+<p>今回、改行入りの JavaScript を渡したレシピは
+<code>invalid_recipe</code> で拒否されました。</p>
 <details>
 <summary>hrms-recipe.json</summary>
 
@@ -393,7 +397,7 @@ JavaScript を渡したレシピは <code>invalid_recipe</code>
         &quot;-I&quot;,
         &quot;-B&quot;,
         &quot;-c&quot;,
-        &quot;exec(\&quot;import sys\\nsys.path.insert(0, &#39;/workspace&#39;)\\nfrom progress import summarize\\nassert summarize(895, 1000, 90) == {&#39;percent&#39;: 89, &#39;achieved&#39;: False}\\nassert summarize(92, 100, 90) == {&#39;percent&#39;: 92, &#39;achieved&#39;: True}\\nassert summarize(0, 0, 90) == {&#39;percent&#39;: None, &#39;achieved&#39;: None}\\nprint(&#39;3 examples passed&#39;)\\n\&quot;)&quot;
+        &quot;exec(\&quot;import sys\\nsys.path.insert(0, &#39;/workspace&#39;)\\nfrom progress import summarize\\nassert summarize(895, 1000, 90) == {&#39;percent&#39;: 89, &#39;achieved&#39;: False}\\nassert summarize(92, 100, 90) == {&#39;percent&#39;: 92, &#39;achieved&#39;: True}\\nassert summarize(0, 0, 90) == {&#39;percent&#39;: None, &#39;achieved&#39;: None}\\nassert type(summarize(895, 1000, 90)[&#39;percent&#39;]) is int and type(summarize(92, 100, 90)[&#39;percent&#39;]) is int\\nassert type(summarize(895, 1000, 90)[&#39;achieved&#39;]) is bool and type(summarize(92, 100, 90)[&#39;achieved&#39;]) is bool\\nprint(&#39;3 examples passed&#39;)\\n\&quot;)&quot;
       ],
       &quot;timeout_seconds&quot;: 30,
       &quot;regression_paths&quot;: [
@@ -404,13 +408,13 @@ JavaScript を渡したレシピは <code>invalid_recipe</code>
     {
       &quot;id&quot;: &quot;all-small&quot;,
       &quot;category&quot;: &quot;red_team&quot;,
-      &quot;description&quot;: &quot;Every done and total up to 200 with targets 1, 50, 90 and 100, compared with integer arithmetic.&quot;,
+      &quot;description&quot;: &quot;Every done and total up to 200 with targets 1, 50, 90 and 100, compared with integer arithmetic, including the result types.&quot;,
       &quot;argv&quot;: [
         &quot;python3&quot;,
         &quot;-I&quot;,
         &quot;-B&quot;,
         &quot;-c&quot;,
-        &quot;exec(\&quot;import sys\\nsys.path.insert(0, &#39;/workspace&#39;)\\nfrom progress import summarize\\nn = 0\\nfor total in range(0, 201):\\n    for done in range(0, total + 1):\\n        for target in (1, 50, 90, 100):\\n            got = summarize(done, total, target)\\n            want = {&#39;percent&#39;: None, &#39;achieved&#39;: None} if total == 0 else {&#39;percent&#39;: done * 100 // total, &#39;achieved&#39;: done * 100 &gt;= target * total}\\n            assert got == want, (done, total, target, got, want)\\n            n += 1\\nprint(n, &#39;cases passed&#39;)\\n\&quot;)&quot;
+        &quot;exec(\&quot;import sys\\nsys.path.insert(0, &#39;/workspace&#39;)\\nfrom progress import summarize\\nn = 0\\nfor total in range(0, 201):\\n    for done in range(0, total + 1):\\n        for target in (1, 50, 90, 100):\\n            got = summarize(done, total, target)\\n            want = {&#39;percent&#39;: None, &#39;achieved&#39;: None} if total == 0 else {&#39;percent&#39;: done * 100 // total, &#39;achieved&#39;: done * 100 &gt;= target * total}\\n            assert got == want, (done, total, target, got, want)\\n            assert total == 0 or (type(got[&#39;percent&#39;]) is int and type(got[&#39;achieved&#39;]) is bool), (done, total, target, got)\\n            n += 1\\nprint(n, &#39;cases passed&#39;)\\n\&quot;)&quot;
       ],
       &quot;timeout_seconds&quot;: 60
     }
@@ -538,7 +542,8 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.m
   --recipe &quot;$PWD/hrms-recipe.json&quot; --through report \
   --agent-runtime claude-code --allow-model-data</code></pre>
 <p>HRMS では、ブランチ <code>factory/&lt;run_id&gt;</code>
-が作られ、3つの検査がすべて PASS しました。 差分は
+が作られ、3つの検査がすべて PASS
+しました（型の確認を足す前のレシピでの結果です）。 差分は
 <code>progress.py</code> の1ファイルだけです。</p>
 <pre class="diff"><code>diff --git a/progress.py b/progress.py
 index 22358d4..50c64ae 100644
