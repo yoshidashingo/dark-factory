@@ -53,8 +53,8 @@ flowchart TB
 | --- | --- |
 | Issueを決めずにアプリを調べる | `start`（`factory:start`）。分析とソースグラフの作成で止まります。 |
 | GitHub Issueから変更を作る | `start --issue`。途中のrunには `issue`（`factory:issue`）でIssueを結び付けます。 |
-| Issueを立てずに試す | `--issue-fixture` に依頼内容のJSONを渡します。 |
-| 大きな依頼を分ける | `factory:issue-refine` で小さなIssueの案に分け、`queue` で順に処理します。 |
+| Issueを立てずに試す | `--issue owner/repo#番号` と一緒に、`--issue-fixture` で依頼内容のJSONを渡します。 |
+| 大きな依頼を分ける | `factory:issue-refine` で小さなIssueの案に分けます。案をIssueにしてから、`queue` で順に処理します。 |
 
 既存のPull Requestやブランチからの開始、JiraやBacklogの直接読み込みはできません（[依頼の始め方と、扱わない範囲](docs/entry-points.md)）。
 

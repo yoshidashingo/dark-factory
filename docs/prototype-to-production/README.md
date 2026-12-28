@@ -385,6 +385,13 @@ python3 "$F" issue --repo "$PWD/hrms" --run "$RUN" \
 
 今回は2件とも、依頼が `adopt`（採用）になり、質問は出ずに仕様が通りました。
 次へ進む前に、`status` の `acceptance_mapping` で、各要件がどの検査に対応するかを読んでください。
+
+```sh
+python3 "$F" status --repo "$PWD/hrms" --run "$RUN"
+```
+
+レシピなしで仕様が通った run は、プレビューへ進めません。`regression_paths` に漏れがあると
+プレビューの前で止まり、レシピを直して新しい run を始める必要があります。
 質問で止まった場合は[要件の確認と再開](../clarification.md)に従い、人が回答します。
 
 ## 7. 実装する
@@ -397,17 +404,25 @@ python3 "$F" start --repo "$PWD/hrms" --run "$RUN" \
 
 ### 漫画の試作は、ここで止まりました
 
-実装は通りましたが、リスクは `high` でした。理由コードは `business_logic_change`、
-`conservative_runtime_scope`、`dependency_impact`、`verification_control_signal` です。
-依頼した変更が小さくても `high` になることがあります。Python 以外のコードは、影響範囲が広めに
-判定されます（[変更リスク](../change-risk.md)）。
+漫画の試作も、手順3、6、7を `hrms` から `mangaka` に置き換えて同じように実行します
+（依頼は `example/mangaka-sample#1`、ファイルは `mangaka-issue.json` と `mangaka-recipe.json`）。
+漫画の run ID は HRMS とは別です。手順3の出力を `MANGA_RUN` に控えます。
+
+実装は通りましたが、リスクは `high` でした。主な理由は `verification_control_signal` です。
+このレシピの検査の `argv` が、変更する `game.js` を名指ししているためです。
+**検査が名指しするファイルを変更すると `high` になります**（[変更リスク](../change-risk.md)）。
+`conservative_runtime_scope` は、Python 以外のコードがあり影響範囲を広く取ったことを示します。
+ほかの理由コードは `business_logic_change` と `dependency_impact` です。
 
 `status` は、次のような人の操作を求めます。**エージェントに実行させず、人が自分の端末で**
 ロールバック計画を確認し、表示されたコードを入力します。
+`rollback-plan.txt` は人が書きます。戻す対象と操作、戻したあとに確かめること、失敗時の連絡と停止の手順を
+書いてください（[変更リスク](../change-risk.md)）。
 
 ```sh
+MANGA_RUN=漫画の手順3で出たrun_id
 cat rollback-plan.txt | python3 "$F" approval approve --repo "$PWD/mangaka" \
-  --run "$RUN" --stage implement --recipe "$PWD/mangaka-recipe.json" --rollback-plan -
+  --run "$MANGA_RUN" --stage implement --recipe "$PWD/mangaka-recipe.json" --rollback-plan -
 ```
 
 今回はこの承認を行っていないため、漫画の試作の手順8以降は未実行です。
@@ -449,15 +464,33 @@ index 22358d4..50c64ae 100644
 検査の合格が示すのは、レシピに書いた範囲だけです。
 
 ```sh
-git -C hrms diff HEAD "factory/$RUN"
+git -C hrms diff "HEAD...factory/$RUN"
 python3 "$F" serve --repo "$PWD/hrms" --run "$RUN" --recipe "$PWD/hrms-recipe.json"
 ```
 
-取り込む場合は、ステージされたファイルを確認してから、通常の Git 手順でマージします。
+このレシピのプレビューはファイルを配信するだけで、試作のアプリ自体は動きません。
+HRMS の `app.py` は実行されず、漫画のレシピはどのパスにも `index.html` を返すため画面は動きません。
+画面まで確かめたい場合は、レシピの起動コマンドをアプリに合わせて書いてください。
+
+取り込む前に、アプリのリポジトリにステージされた `.dark-factory/` を片付けます。
+ステージしたまま別のコミットが増えると、マージが止まることがあります。
+
+```sh
+git -C hrms status
+git -C hrms diff --cached
+```
+
+残すなら中身を確認してコミットします。残さないなら `git -C hrms restore --staged .dark-factory` で
+ステージから外します。そのあと、通常の Git 手順でマージします。
+
+```sh
+git -C hrms merge "factory/$RUN"
+```
+
 Factory は push、Pull Request の作成、デプロイをしません。本番に出す前に、移行先の運用手順で
 認証、権限、データの保存、監視、切り戻しを別に決めてください。今回の試作はどれも扱っていません。
 
-今回、別の場所に clone して取り込むと、`(895, 1000, 90)` は 89%・未達成、`(92, 100, 90)` は
+今回は別の場所に clone して取り込みを確かめ、、`(895, 1000, 90)` は 89%・未達成、`(92, 100, 90)` は
 92%・達成、`(0, 0, 90)` は判定なしになりました。
 
 ## かかった時間
@@ -469,14 +502,15 @@ Factory は push、Pull Request の作成、デプロイをしません。本番
 | 実装（手順7） | 約2分 | 約7分 |
 | プレビューからレポート（手順8） | 約10分 | 未実行 |
 
-2つを並行して実行した1回の実測です。モデル、コードの大きさ、混雑で変わります。
+手順3から7は2つを並行して実行し、HRMS の手順8は単独で実行した、1回の実測です。モデル、コードの大きさ、混雑で変わります。
 
 ## 自分の試作に置き換える
 
 1. 最初の依頼は、1つの関数や画面の振る舞いに絞る。認証、支払い、データベースの変更は後にする。
 2. 依頼の例は、境界の値（丸め、0件、想定外の人数）を含める。
 3. 画面しかない試作は、判定や計算を関数に分けてから始めると、レシピで確かめやすい。
-4. 止まったら `status` の `next_action` を先に読む（[README の「runが止まったら」](../../README-ja.md#runが止まったら)）。
+4. 検査の `argv` が変更対象のファイルを名指しすると `high` になる。検査の書き方を決める前に知っておく。
+5. 止まったら `status` の `next_action` を先に読む（[README の「runが止まったら」](../../README-ja.md#runが止まったら)）。
 
 ## 関連する資料
 

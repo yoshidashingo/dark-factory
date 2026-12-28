@@ -53,8 +53,8 @@ Three terms appear throughout. A **run** is one pass through these stages, pinne
 | --- | --- |
 | Look into an application without an Issue | `start` (`factory:start`). It stops after analysis and the source graph. |
 | Make a change from a GitHub Issue | `start --issue`. To attach an Issue to an existing run, use `issue` (`factory:issue`). |
-| Try it without filing an Issue | Pass the request as JSON with `--issue-fixture`. |
-| Split a large request | `factory:issue-refine` proposes small Issues, and `queue` processes them in order. |
+| Try it without filing an Issue | Pass `--issue owner/repo#number` together with the request as JSON in `--issue-fixture`. |
+| Split a large request | `factory:issue-refine` proposes small Issues. File them, then `queue` processes them in order. |
 
 It cannot start from an existing pull request or branch, or read Jira or Backlog ([entry points](docs/entry-points.md), in Japanese).
 

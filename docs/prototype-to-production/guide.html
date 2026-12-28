@@ -255,7 +255,7 @@ git -C hrms commit -m &quot;Record prototype&quot;</code></pre>
 <p>漫画の試作も同じ手順で
 <code>game.js</code>、<code>index.html</code>、<code>README.md</code>
 をコミットします。 認証情報らしい記述があると分析は止まります（<a
-href="../runtime-controls.md#files-that-stop-source-analysis">対処方法</a>）。</p>
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-controls.md#files-that-stop-source-analysis">対処方法</a>）。</p>
 <h2 id="2-試作が何をするかを書く">2. 試作が何をするかを書く</h2>
 <p>バイブコーディングの試作は、意図がコードにしか残っていないことがあります。README
 に
@@ -473,26 +473,44 @@ python3 dark-factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-r
 <p>今回は2件とも、依頼が
 <code>adopt</code>（採用）になり、質問は出ずに仕様が通りました。
 次へ進む前に、<code>status</code> の <code>acceptance_mapping</code>
-で、各要件がどの検査に対応するかを読んでください。
-質問で止まった場合は<a
-href="../clarification.md">要件の確認と再開</a>に従い、人が回答します。</p>
+で、各要件がどの検査に対応するかを読んでください。</p>
+<pre class="sh"><code>python3 &quot;$F&quot; status --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot;</code></pre>
+<p>レシピなしで仕様が通った run
+は、プレビューへ進めません。<code>regression_paths</code> に漏れがあると
+プレビューの前で止まり、レシピを直して新しい run
+を始める必要があります。 質問で止まった場合は<a
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/clarification.md">要件の確認と再開</a>に従い、人が回答します。</p>
 <h2 id="7-実装する">7. 実装する</h2>
 <pre class="sh"><code>python3 &quot;$F&quot; start --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; \
   --recipe &quot;$PWD/hrms-recipe.json&quot; --through implement \
   --agent-runtime claude-code --allow-model-data</code></pre>
 <h3
 id="漫画の試作はここで止まりました">漫画の試作は、ここで止まりました</h3>
-<p>実装は通りましたが、リスクは <code>high</code> でした。理由コードは
-<code>business_logic_change</code>、
-<code>conservative_runtime_scope</code>、<code>dependency_impact</code>、<code>verification_control_signal</code>
-です。 依頼した変更が小さくても <code>high</code>
-になることがあります。Python 以外のコードは、影響範囲が広めに
-判定されます（<a href="../change-risk.md">変更リスク</a>）。</p>
+<p>漫画の試作も、手順3、6、7を <code>hrms</code> から
+<code>mangaka</code> に置き換えて同じように実行します （依頼は
+<code>example/mangaka-sample#1</code>、ファイルは
+<code>mangaka-issue.json</code> と <code>mangaka-recipe.json</code>）。
+漫画の run ID は HRMS とは別です。手順3の出力を <code>MANGA_RUN</code>
+に控えます。</p>
+<p>実装は通りましたが、リスクは <code>high</code> でした。主な理由は
+<code>verification_control_signal</code> です。 このレシピの検査の
+<code>argv</code> が、変更する <code>game.js</code>
+を名指ししているためです。 <strong>検査が名指しするファイルを変更すると
+<code>high</code> になります</strong>（<a
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.md">変更リスク</a>）。
+<code>conservative_runtime_scope</code> は、Python
+以外のコードがあり影響範囲を広く取ったことを示します。
+ほかの理由コードは <code>business_logic_change</code> と
+<code>dependency_impact</code> です。</p>
 <p><code>status</code>
 は、次のような人の操作を求めます。<strong>エージェントに実行させず、人が自分の端末で</strong>
-ロールバック計画を確認し、表示されたコードを入力します。</p>
-<pre class="sh"><code>cat rollback-plan.txt | python3 &quot;$F&quot; approval approve --repo &quot;$PWD/mangaka&quot; \
-  --run &quot;$RUN&quot; --stage implement --recipe &quot;$PWD/mangaka-recipe.json&quot; --rollback-plan -</code></pre>
+ロールバック計画を確認し、表示されたコードを入力します。
+<code>rollback-plan.txt</code>
+は人が書きます。戻す対象と操作、戻したあとに確かめること、失敗時の連絡と停止の手順を
+書いてください（<a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.md">変更リスク</a>）。</p>
+<pre class="sh"><code>MANGA_RUN=漫画の手順3で出たrun_id
+cat rollback-plan.txt | python3 &quot;$F&quot; approval approve --repo &quot;$PWD/mangaka&quot; \
+  --run &quot;$MANGA_RUN&quot; --stage implement --recipe &quot;$PWD/mangaka-recipe.json&quot; --rollback-plan -</code></pre>
 <p>今回はこの承認を行っていないため、漫画の試作の手順8以降は未実行です。</p>
 <h2 id="8-プレビュー検証レポート">8. プレビュー、検証、レポート</h2>
 <pre class="sh"><code>python3 &quot;$F&quot; start --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; \
@@ -522,14 +540,27 @@ index 22358d4..50c64ae 100644
 <p>レポートの「Change summary」「Acceptance criteria」「Change
 risk」「Verification」と差分を読みます。
 検査の合格が示すのは、レシピに書いた範囲だけです。</p>
-<pre class="sh"><code>git -C hrms diff HEAD &quot;factory/$RUN&quot;
+<pre class="sh"><code>git -C hrms diff &quot;HEAD...factory/$RUN&quot;
 python3 &quot;$F&quot; serve --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; --recipe &quot;$PWD/hrms-recipe.json&quot;</code></pre>
-<p>取り込む場合は、ステージされたファイルを確認してから、通常の Git
-手順でマージします。 Factory は push、Pull Request
+<p>このレシピのプレビューはファイルを配信するだけで、試作のアプリ自体は動きません。
+HRMS の <code>app.py</code> は実行されず、漫画のレシピはどのパスにも
+<code>index.html</code> を返すため画面は動きません。
+画面まで確かめたい場合は、レシピの起動コマンドをアプリに合わせて書いてください。</p>
+<p>取り込む前に、アプリのリポジトリにステージされた
+<code>.dark-factory/</code> を片付けます。
+ステージしたまま別のコミットが増えると、マージが止まることがあります。</p>
+<pre class="sh"><code>git -C hrms status
+git -C hrms diff --cached</code></pre>
+<p>残すなら中身を確認してコミットします。残さないなら
+<code>git -C hrms restore --staged .dark-factory</code> で
+ステージから外します。そのあと、通常の Git 手順でマージします。</p>
+<pre class="sh"><code>git -C hrms merge &quot;factory/$RUN&quot;</code></pre>
+<p>Factory は push、Pull Request
 の作成、デプロイをしません。本番に出す前に、移行先の運用手順で
 認証、権限、データの保存、監視、切り戻しを別に決めてください。今回の試作はどれも扱っていません。</p>
-<p>今回、別の場所に clone して取り込むと、<code>(895, 1000, 90)</code>
-は 89%・未達成、<code>(92, 100, 90)</code> は
+<p>今回は別の場所に clone
+して取り込みを確かめ、、<code>(895, 1000, 90)</code> は
+89%・未達成、<code>(92, 100, 90)</code> は
 92%・達成、<code>(0, 0, 90)</code> は判定なしになりました。</p>
 <h2 id="かかった時間">かかった時間</h2>
 <table>
@@ -563,22 +594,25 @@ python3 &quot;$F&quot; serve --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot;
 </tr>
 </tbody>
 </table>
-<p>2つを並行して実行した1回の実測です。モデル、コードの大きさ、混雑で変わります。</p>
+<p>手順3から7は2つを並行して実行し、HRMS
+の手順8は単独で実行した、1回の実測です。モデル、コードの大きさ、混雑で変わります。</p>
 <h2 id="自分の試作に置き換える">自分の試作に置き換える</h2>
 <ol type="1">
 <li>最初の依頼は、1つの関数や画面の振る舞いに絞る。認証、支払い、データベースの変更は後にする。</li>
 <li>依頼の例は、境界の値（丸め、0件、想定外の人数）を含める。</li>
 <li>画面しかない試作は、判定や計算を関数に分けてから始めると、レシピで確かめやすい。</li>
+<li>検査の <code>argv</code> が変更対象のファイルを名指しすると
+<code>high</code> になる。検査の書き方を決める前に知っておく。</li>
 <li>止まったら <code>status</code> の <code>next_action</code>
-を先に読む（<a href="../../README-ja.md#runが止まったら">README
+を先に読む（<a href="https://github.com/yoshidashingo/dark-factory/blob/main/README-ja.md#runが止まったら">README
 の「runが止まったら」</a>）。</li>
 </ol>
 <h2 id="関連する資料">関連する資料</h2>
 <ul>
-<li><a href="../entry-points.md">依頼の始め方と、扱わない範囲</a></li>
-<li><a href="verification.md">今回の実行記録</a></li>
-<li><a href="field-master-lab/">0.14.11 向けの旧演習</a>（<a
-href="field-master-lab.zip">ZIP</a>）。この版向けには確かめていません。</li>
+<li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/entry-points.md">依頼の始め方と、扱わない範囲</a></li>
+<li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/verification.md">今回の実行記録</a></li>
+<li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/field-master-lab">0.14.11 向けの旧演習</a>（<a
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/field-master-lab.zip">ZIP</a>）。この版向けには確かめていません。</li>
 <li>このガイドの <a href="guide.html">HTML</a> 版と <a
 href="guide.pdf">PDF</a> 版</li>
 </ul>
