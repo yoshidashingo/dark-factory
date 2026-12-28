@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import test_workflow as run_tests
 from factory import cli, issue_intake
 from factory.agents import AgentRuntimeError
 from factory.sources import Repository
@@ -2128,6 +2129,127 @@ class HumanGateTests(unittest.TestCase):
         self.assertEqual(code, 1)
         release.assert_not_called()
         self.assertIn("HumanConfirmationError", stderr)
+
+    def test_only_a_typed_unread_stop_changes_the_message(self):
+        from factory.agents import UNREAD_NOT_SETTLED
+        from factory.state import ReviewUnreadError
+
+        def message(error):
+            with patch.object(cli.Store, "load", side_effect=error):
+                code, _stdout, stderr = self._run([
+                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
+                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"], lambda *_args: None)
+            self.assertEqual(code, 1)
+            return json.loads(stderr)["message"]
+
+        self.assertNotIn("PRIVATE", message(ValueError(f"PRIVATE {UNREAD_NOT_SETTLED}")))
+        self.assertIn("status", message(ValueError(f"PRIVATE {UNREAD_NOT_SETTLED}")))
+        self.assertNotIn("PRIVATE", message(ReviewUnreadError("PRIVATE")))
+        held = issue_intake.UnreadDecisionError()
+        wrapped = ValueError("PRIVATE")
+        wrapped.__cause__ = held
+        for error in (ReviewUnreadError("analyze"), ReviewUnreadError("Issue triage"), held, wrapped):
+            with self.subTest(repr(error)):
+                self.assertIn("This run stays stopped", message(error))
+                self.assertNotIn("PRIVATE", message(error))
+
+    def test_saved_unread_notice_takes_precedence_over_nested_capacity_or_scope(self):
+        from factory import branch, workflow
+        from factory.state import ReviewUnreadError
+
+        causes = (
+            branch.SnapshotCapacityError({
+                "total_bytes": 2, "limit_bytes": 1, "total_files": 1, "limit_files": 2,
+            }),
+            workflow.IssueScopeIncompleteError("context_limit", 2, 1, ["docs/file.md"]),
+        )
+        for cause in causes:
+            with self.subTest(cause=type(cause).__name__):
+                stopped = ReviewUnreadError("analyze")
+                stopped.__cause__ = cause
+                with patch.object(cli, "_load_inputs", side_effect=stopped):
+                    code, _stdout, stderr = self._run([
+                        "stage", "analyze", "--repo", str(self.root), "--run", "a" * 32,
+                        "--allow-model-data", "--agent-runtime", "codex",
+                    ], lambda *_args: None)
+                self.assertEqual(code, 1)
+                result = json.loads(stderr)
+                self.assertEqual(result["message"], stopped.notice)
+                self.assertNotIn("snapshot_capacity", result)
+                self.assertNotIn("scope_diagnostic", result)
+                self.assertNotIn("next_action", result)
+                stopped.unsaved_result = True
+                with patch.object(cli, "_load_inputs", side_effect=stopped):
+                    code, _stdout, stderr = self._run([
+                        "stage", "analyze", "--repo", str(self.root), "--run", "a" * 32,
+                        "--allow-model-data", "--agent-runtime", "codex",
+                    ], lambda *_args: None)
+                self.assertEqual(code, 1)
+                result = json.loads(stderr)
+                self.assertEqual(result["message"], cli._UNSAVED_RESULT)
+                self.assertNotIn("snapshot_capacity", result)
+                self.assertNotIn("scope_diagnostic", result)
+                self.assertNotIn("next_action", result)
+
+                wrapped = ValueError("fixed")
+                wrapped.unsaved_result = True
+                wrapped.__cause__ = cause
+                with patch.object(cli, "_load_inputs", side_effect=wrapped):
+                    code, _stdout, stderr = self._run([
+                        "stage", "analyze", "--repo", str(self.root), "--run", "a" * 32,
+                        "--allow-model-data", "--agent-runtime", "codex",
+                    ], lambda *_args: None)
+                self.assertEqual(code, 1)
+                result = json.loads(stderr)
+                self.assertEqual(result["message"], cli._UNSAVED_RESULT)
+                self.assertNotIn("snapshot_capacity", result)
+                self.assertNotIn("scope_diagnostic", result)
+                self.assertNotIn("next_action", result)
+
+    def test_a_refused_redecision_of_an_unread_hold_keeps_its_message(self):
+        runs = run_tests.WorkflowTests("run")
+        runs.setUp()
+        self.addCleanup(runs.doCleanups)
+        run_id = runs.factory.new_run()
+        runs.unread_triage(run_id)
+        with self.assertRaises(run_tests.WorkflowError) as caught:
+            runs.factory.triage_issue_intake(run_id, redecision_after_release_id="a" * 32)
+        wrapped = caught.exception
+        wrapped.args = (f"PRIVATE {wrapped}",)  # only the fixed text may be shown, not the text of the wrapper
+        with patch.object(cli.Store, "load", side_effect=wrapped):
+            code, _stdout, stderr = self._run([
+                "issue-release", "--repo", str(self.root), "--run", run_id,
+                "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"], lambda *_args: None)
+        self.assertEqual(code, 1)
+        self.assertIn("its HOLD cannot be released", json.loads(stderr)["message"])
+        self.assertNotIn("PRIVATE", stderr)
+
+    def test_release_of_an_unread_hold_is_refused_before_a_person_is_asked(self):
+        runs = run_tests.WorkflowTests("run")
+        runs.setUp()
+        self.addCleanup(runs.doCleanups)
+        run_id = runs.factory.new_run()
+        decision, _release = runs.unread_triage(run_id)
+        intake = issue_intake.IssueIntakeStore(runs.factory.repo.state_dir)
+        asked = []
+
+        def saved():
+            return (runs.factory.store.load(run_id),
+                    intake.decision_history(run_id, runs.factory.store.load(run_id)["issue_sha256"]))
+
+        before = saved()
+        code, stdout, stderr = self._run(
+            [
+                "issue-release", "--repo", str(runs.repo_root), "--run", run_id,
+                "--decision-id", decision["decision_id"], "--actor", "OPERATOR", "--basis", "checked",
+            ],
+            lambda *args: asked.append(args),
+        )
+        self.assertEqual((code, stdout, asked), (1, "", []))
+        self.assertEqual(saved(), before)
+        self.assertEqual((len(before[1]["decisions"]), before[1]["releases"]), (1, []))
+        self.assertIn("verdict is unknown", json.loads(stderr)["message"])
+        self.assertIn("This run stays stopped", json.loads(stderr)["message"])
 
     def test_queue_abandon_asks_a_person(self):
         from factory import queue_dispatch

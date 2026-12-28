@@ -13,7 +13,7 @@ import contextlib
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import agents, cli, issue_intake, queue_dispatch, workflow
+from factory import agents, cli, codekb_draft, issue_intake, queue_dispatch, workflow
 from factory.agents import AgentError, ClaudeAgents, CodexAgents
 from factory.sources import Repository
 from factory.state import Store
@@ -336,6 +336,64 @@ class ModelProcessStopTests(unittest.TestCase):
                 request=b"", timeout_seconds=30,
             )
         self.assert_stopped(self.pids())
+
+    def test_a_process_outside_the_group_that_keeps_the_pipe_does_not_hold_the_call(self):
+        script = (
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+            "open(sys.argv[1], 'w').write(str(child.pid))\n"
+            "print('received', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        started = time.monotonic()
+        try:
+            with self.assertRaises(agents.AgentTimeoutError) as caught:
+                agents._run_bounded(
+                    [sys.executable, "-c", script, str(self.pids_path)],
+                    cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                    request=b"", timeout_seconds=3,
+                )
+            self.assertLess(time.monotonic() - started, 20)
+            self.assertEqual((caught.exception.received, caught.exception.unread_output), (b"received\n", True))
+        finally:
+            for pid in self.pids():
+                os.kill(pid, signal.SIGKILL)
+
+    def _failed_output(self, script, popen=subprocess.Popen, **options):
+        with patch.object(agents.subprocess, "Popen", popen), self.assertRaises(agents.AgentError) as caught:
+            agents._run_bounded(
+                [sys.executable, "-c", script], cwd=Path(self.temporary.name), environment=os.environ.copy(),
+                request=b"", timeout_seconds=30, **options)
+        return caught.exception
+
+    def test_output_that_was_cut_or_not_readable_is_unread(self):
+        class Unreadable:
+            def __init__(self, stream):
+                self.close = stream.close
+
+            def read(self, _size):
+                raise OSError("fixed")
+
+            read1 = read
+
+        real_popen = subprocess.Popen
+
+        def unreadable(name):
+            def popen(*arguments, **options):
+                process = real_popen(*arguments, **options)
+                setattr(process, name, Unreadable(getattr(process, name)))
+                return process
+            return popen
+
+        with patch.object(agents, "MAX_STDERR_BYTES", 5):
+            for name, script, options, unread in (
+                ("stdout past the limit", "print('x' * 100)", {"stdout_limit": 20}, True),
+                ("stderr past the limit", "import sys; sys.stderr.write('x' * 100)", {}, False),
+                ("stdout not readable", "pass", {"popen": unreadable("stdout")}, True),
+                ("stderr not readable", "pass", {"popen": unreadable("stderr")}, False),
+            ):
+                with self.subTest(name):
+                    self.assertIs(self._failed_output(script, **options).unread_output, unread)
 
     def test_keyboard_interrupt_stops_the_cli_and_its_children(self):
         real_wait = subprocess.Popen.wait
@@ -1084,6 +1142,37 @@ class CodexAgentsTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentError, "did not match"):
                 CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, schema)
 
+    def test_a_block_of_a_session_that_then_failed_is_named(self):
+        answer = {"verdict": "BLOCK", "claims": [], "omissions": [], "prior": []}
+        started = b'{"type":"thread.started","thread_id":"thread-1"}\n'
+        message = json.dumps({"type": "item.completed", "item": {
+            "id": "item_0", "type": "agent_message", "text": json.dumps(answer)}}).encode() + b"\n"
+        tool = b'{"type":"item.completed","item":{"id":"item_1","type":"command_execution"}}\n'
+        written = json.dumps(answer).encode()
+        for name, options, named in (
+            ("timeout after the file", {"timeout": True, "stdout": started, "response": written}, True),
+            ("timeout after the message", {"timeout": True, "stdout": started + message, "write_response": False}, True),
+            ("failed CLI", {"returncode": 1, "stdout": started, "response": written}, True),
+            ("PASS", {"timeout": True, "stdout": started,
+                      "response": written.replace(b"BLOCK", b"PASS")}, False),
+            ("forbidden tool", {"timeout": True, "stdout": started + tool, "response": written}, False),
+        ):
+            factory, _instances = self.fake_process(**options)
+            with self.subTest(name), patch.object(agents.subprocess, "Popen", side_effect=factory), \
+                    self.assertRaises(AgentError) as caught:
+                CodexAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+
+    def test_a_block_over_the_response_limit_is_named(self):
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            answer = {"verdict": verdict, "claims": [], "omissions": [], "prior": []}
+            factory, _instances = self.fake_process(response=json.dumps(answer).encode())
+            with self.subTest(verdict), patch.object(agents, "MAX_RESPONSE_BYTES", 16), patch.object(
+                agents.subprocess, "Popen", side_effect=factory
+            ), self.assertRaisesRegex(AgentError, "response exceeded") as caught:
+                CodexAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+
     def test_request_event_and_response_byte_limits_are_enforced(self):
         with patch.object(agents, "MAX_REQUEST_BYTES", 64), patch.object(
             agents.subprocess, "Popen"
@@ -1125,7 +1214,11 @@ else:
     }}))
     if (here / "hang").exists():
         time.sleep(60)
-    sys.stdout.write((here / "events").read_text())
+    sys.stdout.buffer.write((here / "events").read_bytes())
+    sys.stdout.flush()
+    (here / "wrote").write_text("")
+    if (here / "hang-after").exists():
+        time.sleep(60)
     sys.exit(int((here / "exit").read_text()))
 """
 
@@ -1346,6 +1439,156 @@ class ClaudeAgentsTests(unittest.TestCase):
         with self.assertRaisesRegex(agents.AgentResponseContractError, "response schema"):
             self.respond()
 
+    def test_a_block_the_cli_refused_is_reported_without_its_text(self):
+        """The CLI checks the schema itself, so a refused BLOCK is only in the stream."""
+        broken = {"verdict": "BLOCK", "evidence": ["UNTRUSTED"] * 13, "reason_code": "other",
+                  "feedback_ids": ["windows_paths"]}
+        passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
+        exhausted = {"is_error": True, "subtype": "error_max_structured_output_retries",
+                     "structured_output": None}
+        refused = self.events(answer=broken)[4:6]
+
+        def respond():
+            return ClaudeAgents(True).respond(
+                "analyze", "reviewer", "Review.", {}, workflow._REVIEW_SCHEMA)
+
+        cases = {
+            "final answer": ("0", self.events(answer=broken), True),
+            "retries exhausted": ("1", self.events(answer=broken, result=exhausted), True),
+            "retries exhausted, exit 0": ("0", self.events(answer=broken, result=exhausted), True),
+            "no final answer": (
+                "0", self.events(answer=broken, result={"structured_output": None}), True),
+            "changed to PASS": ("0", self.events(answer=passed, extra=refused), True),
+            "refused PASS": (
+                "1", self.events(answer={**passed, "evidence": []}, result=exhausted), False),
+            "session not isolated": (
+                "1", self.events(answer=broken, result=exhausted, init={"tools": ["Bash"]}), False),
+        }
+        for name, (code, events, blocked) in cases.items():
+            self.put("exit", code)
+            self.put_events(*events)
+            with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
+                respond()
+            self.assertNotIn("UNTRUSTED", str(caught.exception))
+            if not blocked:
+                self.assertIsNone(caught.exception.rejected_block)
+                continue
+            block, metadata = caught.exception.rejected_block
+            self.assertEqual((block["verdict"], block["feedback_ids"]), ("BLOCK", ["windows_paths"]))
+            self.assertNotIn("UNTRUSTED", json.dumps(block))
+            self.assertEqual(metadata["session_id"], "session-1")
+        self.put("exit", "0")
+        self.put_events(*self.events(answer=passed, extra=self.events(answer=passed)[4:6]))
+        self.assertEqual(respond()[0], passed)
+
+    def test_a_refused_block_does_not_become_a_pass_in_any_review(self):
+        """These reviews cannot record such a BLOCK, so the call fails."""
+        passed = {
+            "CodeKB": (codekb_draft._REVIEW_SCHEMA,
+                       {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}),
+            "Issue triage": (issue_intake._REVIEW_SCHEMA,
+                             {"verdict": "PASS", "decision": "adopt", "rationale": "ok"}),
+            "clarification": (workflow._CLARIFICATION_REVIEW_SCHEMA, {
+                "verdict": "PASS", "materiality": "material", "necessity_after_evidence": "necessary",
+                "evidence_accuracy": "accurate", "conflict_accuracy": "accurate",
+                "recommendation": "justified", "typed_rule_consistency": "consistent",
+                "evidence": ["ok"]}),
+        }
+        for name, (schema, answer) in passed.items():
+            blocked = {**answer, "verdict": "BLOCK"}
+            refused = self.events(answer={**blocked, "extra": "UNTRUSTED"})[4:6]
+
+            def respond():
+                return ClaudeAgents(True).respond("analyze", "reviewer", "Review.", {}, schema)
+
+            self.put_events(*self.events(answer=answer, extra=refused))
+            with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
+                respond()
+            self.assertEqual(str(caught.exception),
+                             "Claude Code refused a BLOCK before the reviewer's last answer")
+            # Only a stage review can use this form of a BLOCK.
+            self.assertIsNone(caught.exception.rejected_block)
+            self.assertEqual(caught.exception.refused_block["session_id"], "session-1")
+            # A usable BLOCK, and a PASS after a refused PASS, are still answers.
+            self.put_events(*self.events(answer=blocked, extra=refused))
+            self.assertEqual(respond()[0], blocked)
+            self.put_events(*self.events(
+                answer=answer, extra=self.events(answer={**answer, "extra": 1})[4:6]))
+            self.assertEqual(respond()[0], answer)
+
+    def test_a_refused_block_in_another_spelling_does_not_become_a_pass(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        blocked = {**passed, "verdict": "BLOCK"}
+        claim = {"id": "C-1", "verdict": "unsupported", "reason": ""}
+        for name, answer, refused in (
+            ("lower case", {**blocked, "verdict": "block"}, True),
+            ("spaces", {**blocked, "verdict": " Block "}, True),
+            ("inside an object", {"review": blocked}, True),
+            ("JSON text", json.dumps(blocked), True),
+            ("JSON text inside an object", {"answer": json.dumps({"review": blocked})}, True),
+            ("bare word", "BLOCK", True),
+            ("trailing space", {**blocked, "verdict": "BLOCK "}, True),
+            ("a list of reviews", [blocked], True),
+            ("a list as the verdict", {**blocked, "verdict": ["BLOCK"]}, True),
+            ("a list of words", ["BLOCK"], True),
+            ("another case of the key", {**passed, "Verdict": "BLOCK"}, True),
+            ("another key", {**passed, "result": "BLOCK"}, False),
+            ("JSON text after prose", "Result: " + json.dumps(blocked), False),
+            ("PASS with an unsupported claim", {**passed, "claims": [claim], "extra": 1}, True),
+            ("word in prose", {**passed, "extra": "I do not BLOCK this"}, False),
+            ("another verdict", {**passed, "verdict": "FAIL"}, True),
+            ("broken PASS", {**passed, "extra": 1}, False),
+        ):
+            self.put_events(*self.events(answer=passed, extra=self.events(answer=answer)[4:6]))
+            with self.subTest(name):
+                try:
+                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                    found = False
+                except agents.AgentResponseContractError as exc:
+                    found = exc.refused_block is not None
+                self.assertEqual(found, refused)
+
+    def test_a_block_is_named_when_the_session_or_its_last_answer_is_unusable(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        refused = self.events(answer={**passed, "verdict": "BLOCK", "extra": 1})[4:6]
+        broken = {**passed, "verdict": "BLOCK", "claims": [{"id": "C-1", "verdict": "unsupported", "reason": "x\ud800"}]}
+        failed = {"is_error": True, "subtype": "error_during_execution", "structured_output": None}
+        api_error = {"type": "assistant", "session_id": "session-1", "parent_tool_use_id": None,
+                     "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}}
+        for name, code, events, limit, named in (
+            ("lone surrogate", "0", self.events(answer=broken), None, True),
+            ("CLI error", "1", self.events(answer=passed, extra=refused, result=failed), None, True),
+            ("API error", "1", [*self.events()[:4], *refused, api_error,
+                                {**self.events()[-1], **failed}], None, True),
+            ("no result", "1", [*self.events()[:4], *refused], None, True),
+            ("large answer", "0", self.events(answer={**passed, "verdict": "BLOCK"}), 16, True),
+            ("CLI error without a BLOCK", "1", self.events(answer=passed, result=failed), None, False),
+            ("not isolated", "1", self.events(answer=passed, extra=refused, result=failed,
+                                              init={"tools": ["Bash"]}), None, False),
+        ):
+            self.put("exit", code)
+            self.put_events(*events)
+            with self.subTest(name), self.assertRaises(AgentError) as caught, \
+                    patch.object(agents, "MAX_RESPONSE_BYTES", limit or agents.MAX_RESPONSE_BYTES):
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+
+    def test_every_failure_after_a_block_names_its_session(self):
+        blocked = {"verdict": "BLOCK", "claims": [], "omissions": []}
+        exhausted = {"is_error": True, "subtype": "error_max_structured_output_retries",
+                     "structured_output": None}
+        for name, code, answer, result, named in (
+            ("final answer", "0", blocked, None, True),
+            ("retries exhausted", "1", blocked, exhausted, True),
+            ("no final answer", "0", blocked, {"structured_output": None}, True),
+            ("refused PASS", "1", {**blocked, "verdict": "PASS"}, exhausted, False),
+        ):
+            self.put("exit", code)
+            self.put_events(*self.events(answer=answer, result=result))
+            with self.subTest(name), self.assertRaises(agents.AgentResponseContractError) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+
     def test_default_and_limit_timeouts_reach_the_process(self):
         waited = []
         real_wait = subprocess.Popen.wait
@@ -1381,6 +1624,224 @@ class ClaudeAgentsTests(unittest.TestCase):
         self.assertEqual(
             caught.exception.runtime_record["observed"]["executor"]["kind"], "claude-code"
         )
+
+    def test_a_block_received_before_a_timeout_or_a_stop_is_named(self):
+        passed = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+        original = agents._run_bounded
+        self.put("hang-after", "")
+
+        def shorten(argv, **kwargs):
+            if "--print" in argv:
+                kwargs["timeout_seconds"] = 3
+            return original(argv, **kwargs)
+
+        def session(verdict, tail=""):
+            events = self.events(answer={**passed, "verdict": verdict})[:-1]
+            return "".join(json.dumps(event) + "\n" for event in events) + tail
+
+        for name, text, error, named in (
+            ("BLOCK", session("BLOCK"), agents.AgentTimeoutError, True),
+            ("a cut line after it", session("BLOCK", '{"type":"assis'), agents.AgentTimeoutError, True),
+            ("PASS", session("PASS"), agents.AgentTimeoutError, False),
+            ("stopped", session("BLOCK"), agents.AgentStoppedError, True),
+        ):
+            stop = threading.Event()
+            token = agents.STOP_REQUESTED.set(stop) if name == "stopped" else None
+            if token is not None:
+                threading.Timer(2, stop.set).start()
+            self.put("events", text)
+            try:
+                with self.subTest(name), patch.object(agents, "_run_bounded", side_effect=shorten), \
+                        self.assertRaises(error) as caught:
+                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                self.assertEqual(caught.exception.refused_block is not None, named)
+            finally:
+                if token is not None:
+                    agents.STOP_REQUESTED.reset(token)
+
+    PASSED = {"verdict": "PASS", "claims": [], "omissions": [], "prior": []}
+
+    def interrupted(self, answer, *, late=0.0):
+        """Send a real Ctrl-C once the CLI has written this answer. ``late`` delays the reader."""
+        self.put("hang-after", "")
+        self.put("events", "".join(json.dumps(event) + "\n" for event in self.events(answer=answer)[:-1]))
+        wrote = self.bin / "wrote"
+        wrote.unlink(missing_ok=True)
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        start = agents.subprocess.Popen
+
+        class LatePipe:
+            def __init__(self, pipe):
+                self.pipe, self.close = pipe, pipe.close
+
+            def read(self, size):
+                data = self.pipe.read(size)
+                time.sleep(late)
+                return data
+
+            def read1(self, size):
+                data = self.pipe.read1(size)
+                time.sleep(late)
+                return data
+
+        def popen(*arguments, **options):
+            process = start(*arguments, **options)
+            if late and "--print" in arguments[0]:
+                process.stdout = LatePipe(process.stdout)
+            return process
+
+        ended = threading.Event()
+
+        def stop():
+            while not wrote.exists():
+                if ended.wait(0.01):
+                    return
+            os.kill(os.getpid(), signal.SIGINT)
+
+        thread = threading.Thread(target=stop)
+        with patch.object(agents.subprocess, "Popen", popen), self.assertRaises(KeyboardInterrupt) as caught:
+            thread.start()
+            try:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            finally:
+                ended.set()
+                thread.join()
+        error = caught.exception
+        return getattr(error, "refused_block", None) is not None, getattr(error, "unread_output", None)
+
+    def test_a_block_received_before_an_interrupt_is_named(self):
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            with self.subTest(verdict):
+                self.assertEqual(self.interrupted({**self.PASSED, "verdict": verdict}), (named, False))
+
+    def test_a_block_that_is_read_late_at_an_interrupt_is_named(self):
+        self.assertEqual(self.interrupted({**self.PASSED, "verdict": "BLOCK"}, late=0.3), (True, False))
+
+    def test_an_answer_that_is_not_read_in_time_at_an_interrupt_is_unknown(self):
+        for name, answer in (("BLOCK", {**self.PASSED, "verdict": "BLOCK"}), ("PASS", self.PASSED),
+                             ("broken BLOCK", {"verdict": "BLOCK", "extra": 1})):
+            with self.subTest(name):
+                self.assertEqual(self.interrupted(answer, late=1.6), (False, True))
+
+    def test_an_interrupt_after_the_cli_ended_still_names_the_block(self):
+        for verdict, named in (("BLOCK", True), ("PASS", False)):
+            self.put("events", "".join(json.dumps(event) + "\n" for event in self.events(
+                answer={**self.PASSED, "verdict": verdict})))
+            with self.subTest(verdict), patch.object(agents, "_claude_failure", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(getattr(caught.exception, "refused_block", None) is not None, named)
+
+    def test_a_block_past_the_output_limit_is_unknown_and_one_before_it_is_named(self):
+        note = {"type": "system", "subtype": "note", "session_id": "session-1", "text": "x" * 4_000}
+        events = self.events(answer={**self.PASSED, "verdict": "BLOCK"})
+        for name, output, named, unread in (
+            ("past", [*events[:1], note, *events[1:]], False, True), ("before", [*events[:-1], note], True, None)):
+            self.put("events", "".join(json.dumps(event) + "\n" for event in output))
+            with self.subTest(name), patch.object(agents, "MAX_CLAUDE_EVENT_BYTES", 3_500), \
+                    self.assertRaises(AgentError) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+            if unread is not None:
+                self.assertIs(caught.exception.unread_output, unread)
+
+    def test_a_review_with_too_many_event_lines_is_unknown(self):
+        for code in ("0", "1"):
+            for verdict in ("BLOCK", "PASS"):
+                self.put("exit", code)
+                self.put_events(*self.events(answer={**self.PASSED, "verdict": verdict}))
+                with self.subTest(verdict, code=code), patch.object(agents, "MAX_CLAUDE_EVENT_LINES", 3), \
+                        self.assertRaises(AgentError) as caught:
+                    ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                self.assertEqual((caught.exception.refused_block, caught.exception.unread_output), (None, True))
+
+    def test_an_interrupt_of_a_review_with_too_many_event_lines_is_unknown(self):
+        with patch.object(agents, "MAX_CLAUDE_EVENT_LINES", 3):
+            self.assertEqual(self.interrupted({**self.PASSED, "verdict": "BLOCK"}), (False, True))
+
+    def test_a_broken_event_line_hides_no_block(self):
+        events = [json.dumps(event).encode() for event in self.events(answer={**self.PASSED, "verdict": "BLOCK"})]
+        passed = [json.dumps(event).encode() for event in self.events(answer=self.PASSED)]
+        answer = next(index for index, event in enumerate(events) if b"tool_use" in event)
+        for name, broken in (("invalid JSON", b"{broken"), ("cut", events[answer][:-20]), ("not UTF-8", b'{"a":"\xff"}')):
+            for place, lines, expected in (
+                ("before a BLOCK", [*events[:answer], broken, *events[answer:]], (True, False)),
+                ("after a BLOCK", [*events, broken], (True, False)),
+                ("in place of the answer", [*events[:answer], broken], (False, True)),
+                ("beside a PASS", [*passed[:answer], broken, *passed[answer:]], (False, True)),
+                ("in place of the session start", [broken, *(e for e in events if b'"init"' not in e)], (False, True)),
+            ):
+                for code in ("0", "1"):
+                    (self.bin / "events").write_bytes(b"\n".join(lines) + b"\n")
+                    self.put("exit", code)
+                    with self.subTest(name, place=place, code=code):
+                        with self.assertRaises(AgentError) as caught:
+                            ClaudeAgents(True).respond(
+                                "codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                        self.assertEqual(
+                            (caught.exception.refused_block is not None, caught.exception.unread_output), expected)
+
+    def test_a_block_without_one_valid_session_identity_is_unknown(self):
+        def without_start(events):
+            return [event for event in events if event.get("subtype") != "init"]
+
+        def two_starts(events):
+            return [*events[:2], events[1], *events[2:]]
+
+        def empty(events):
+            return [{**event, "session_id": ""} for event in events]
+
+        def changing(events):
+            return [*events[:-1], {**events[-1], "session_id": "session-2"}]
+
+        def with_a_tool(events):
+            tool = {"type": "tool_use", "name": "Bash", "input": {}}
+            return [*events, {"type": "assistant", "message": {"model": "claude-opus-5-5", "content": [tool]}}]
+
+        for change in (without_start, two_starts, empty, changing):
+            for verdict, isolated, expected in (
+                ("BLOCK", True, (False, True)), ("PASS", True, (False, False)),
+                ("BLOCK", False, (False, False)),  # still no source of a verdict
+            ):
+                for code in ("0", "1"):
+                    events = change(self.events(answer={**self.PASSED, "verdict": verdict}))
+                    self.put("events", "".join(
+                        json.dumps(event) + "\n" for event in (events if isolated else with_a_tool(events))))
+                    self.put("exit", code)
+                    with self.subTest(change.__name__, verdict=verdict, isolated=isolated, code=code):
+                        with self.assertRaises(AgentError) as caught:
+                            ClaudeAgents(True).respond(
+                                "codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+                        self.assertEqual(
+                            (caught.exception.refused_block is not None, caught.exception.unread_output), expected)
+
+    def test_plain_text_of_a_cli_that_started_no_session_is_not_an_unread_review(self):
+        self.put("exit", "1")
+        for text in ("", "Error: rate limit reached\n"):
+            self.put("events", text)
+            with self.subTest(text), self.assertRaises(AgentError) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertFalse(caught.exception.unread_output)
+
+    def test_a_block_written_as_text_instead_of_the_answer_is_named(self):
+        for text, named in (('{"verdict": "BLOCK"}', True), ('{"verdict": "PASS"}', False),
+                            ("I would not BLOCK this.", False)):
+            events = self.events(answer=None, result={"structured_output": None})
+            said = {"type": "assistant", "session_id": "session-1", "parent_tool_use_id": None,
+                    "message": {"model": agents.CLAUDE_MODEL, "content": [{"type": "text", "text": text}]}}
+            self.put_events(*events[:-1], said, events[-1])
+            with self.subTest(text), self.assertRaises(AgentError) as caught:
+                ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+            self.assertEqual(caught.exception.refused_block is not None, named)
+            self.assertFalse(caught.exception.unread_output)
+
+    def test_an_interrupt_before_the_model_call_leaves_nothing_unread(self):
+        error = KeyboardInterrupt()
+        error.unread_output = True  # of the version check, which holds no answer
+        with patch.object(agents, "_probe_claude_runtime", side_effect=error), self.assertRaises(KeyboardInterrupt):
+            ClaudeAgents(True).respond("codekb", "reviewer", "Review.", {}, codekb_draft._REVIEW_SCHEMA)
+        self.assertIs(error.unread_output, False)
 
     def test_missing_cli_does_not_switch_to_codex(self):
         (self.bin / "claude").unlink()

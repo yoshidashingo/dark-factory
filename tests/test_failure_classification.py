@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -136,6 +137,7 @@ class FailureClassificationTests(unittest.TestCase):
                 workflow.RequirementEvidencePathMismatchError,
                 "requirement_evidence_path_mismatch",
             ),
+            (workflow.ClarificationReviewBlockedError, "unknown"),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
             (branch.SnapshotCapacityError, "snapshot_capacity_exceeded"),
@@ -409,6 +411,7 @@ class FailureClassificationTests(unittest.TestCase):
 
     def test_response_contract_edit_and_preview_boundaries_are_typed(self):
         factory = object.__new__(workflow.Factory)
+        factory._review_note = ContextVar("fixture_review_note", default=None)
         factory.agents = type(
             "InvalidAgent",
             (),

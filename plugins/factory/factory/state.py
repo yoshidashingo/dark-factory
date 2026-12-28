@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -15,10 +16,11 @@ from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources
-from .agents import STOP_REQUESTED
+from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
 
 
 STAGES = (
@@ -250,6 +252,17 @@ class BlockedArtifactReplayError(StateError):
         super().__init__("The same stage artifact was already blocked; start a fresh run or change it")
         self.factory_artifact_sha256 = artifact_digest
         self.factory_stable_artifact_sha256 = stable_digest
+
+
+class ReviewUnreadError(StateError):
+    """Raised when the verdict of an earlier review of the stage is unknown."""
+
+    def __init__(self, stage: str):
+        super().__init__(
+            f"The answer of an earlier {stage} review could not be read in full. Its verdict is unknown and may "
+            f"have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}")
+        # The CLI may show this text. It has no run data.
+        self.notice = str(self) if stage in {*STAGES, "Issue triage"} else str(ReviewUnreadError("Issue triage"))
 
 
 class RetryReasonRequiredError(StateError):
@@ -1476,6 +1489,37 @@ def _nonempty_text(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise StateError(f"{label} must be a nonempty string")
     return value
+
+
+# 0.15.0 reads any message here, so an old version can still open the run.
+INTERRUPTED_AFTER_BLOCK = "Stage execution was interrupted after a review said BLOCK"
+FAILED_AFTER_BLOCK = "The attempt failed after a review said BLOCK"
+REVIEW_UNREAD = "The answer of a review could not be read in full, so its verdict is unknown"
+
+
+def review_unread(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("cause"), dict)
+        and str(entry["cause"].get("message")).endswith(REVIEW_UNREAD)
+    )
+
+
+def ended_after_block(entry: Any) -> bool:
+    """Whether a review said BLOCK in an attempt that ended without its reason and IDs."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("status") in {"failed", "interrupted"}
+        and isinstance(entry.get("cause"), dict)
+        and str(entry["cause"].get("message")).removesuffix(f". {REVIEW_UNREAD}").endswith(
+            (INTERRUPTED_AFTER_BLOCK, FAILED_AFTER_BLOCK))
+    )
+
+
+def refuse_unread_stages(state: dict[str, Any]) -> None:
+    for name, stage in state["stages"].items():
+        if any(map(review_unread, stage.get("history", []))):
+            raise ReviewUnreadError(name)
 
 
 def _cause(exc: BaseException) -> dict[str, str]:
@@ -3325,8 +3369,13 @@ class Store:
         retry_reason: str | None = None,
         stage_retry: _StageRetry | None = None,
         codekb_use: dict[str, str] | None = None,
+        review_note: Callable[[BaseException | None], str | None] = lambda _exc: None,
     ) -> dict[str, Any]:
-        """Run one gated stage with a durable attempt record and fenced ownership."""
+        """Run one gated stage with a durable attempt record and fenced ownership.
+
+        ``review_note`` tells what a review of this attempt said when its result is not saved:
+        "BLOCK", "unread" for an unknown verdict, "BLOCK unread" for both, or None.
+        """
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
         if not callable(produce) or not callable(review):
@@ -3347,7 +3396,7 @@ class Store:
         lock_path = self.run_dir(run_id) / "stage.lock"
         token = uuid.uuid4().hex
         token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-        with _RunFileLock(lock_path):
+        with _RunFileLock(lock_path), self._ends_attempt(run_id, stage, token, review_note) as unsaved:
             with closing(self._connect(run_id)) as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
@@ -3393,6 +3442,10 @@ class Store:
                         db.commit()
                         return artifact
 
+                    # Nothing in this run can show what that review said, so no later PASS may stand for it,
+                    # also not one that 0.15.0 added.
+                    refuse_unread_stages(state)
+
                     if stage_state["status"] == "running":
                         self._mark_interrupted(state, stage, "orphaned_process")
 
@@ -3426,6 +3479,7 @@ class Store:
                     )
                     self._write_state(db, state)
                     db.commit()
+                    unsaved.attempt = attempt
                 except Exception:
                     if db.in_transaction:
                         db.rollback()
@@ -3542,6 +3596,7 @@ class Store:
                             stable_digest=None,
                             regeneration=None,
                         )
+                        unsaved.attempt = None
                         state = self.load(run_id)
                         self._emit_event(
                             event_sink,
@@ -3553,23 +3608,31 @@ class Store:
                         if isinstance(pause_error, StateError):
                             raise pause_error
                         raise StateError("Clarification pause could not be persisted") from pause_error
+                    unsaved.attempt = None
                     self._emit_event(event_sink, run_id, stage, attempt, "waiting")
                     raise clarification.ClarificationPaused(question_id_value)
                 except BaseException as exc:
                     runtime_records = self._runtime_records(runtime_provider, stage)
                     interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
-                    persisted_failure_class = self._finalize_failed_attempt(
-                        run_id,
-                        stage,
-                        token,
-                        exc,
-                        runtime_records,
-                        interrupted=interrupted,
-                        artifact_digest=artifact_digest,
-                        stable_digest=stable_digest,
-                        edit_digest=edit_digest,
-                        regeneration=regeneration,
-                    )
+                    try:
+                        persisted_failure_class = self._finalize_failed_attempt(
+                            run_id,
+                            stage,
+                            token,
+                            exc,
+                            runtime_records,
+                            interrupted=interrupted,
+                            artifact_digest=artifact_digest,
+                            stable_digest=stable_digest,
+                            edit_digest=edit_digest,
+                            regeneration=regeneration,
+                            review_note=review_note(exc),
+                        )
+                    except Exception:
+                        if not interrupted:
+                            raise
+                        raise exc from None
+                    unsaved.attempt = None
                     state = self.load(run_id)
                     terminal = state["stages"][stage]["status"]
                     self._emit_event(
@@ -3615,7 +3678,9 @@ class Store:
                 runtime_records,
                 evidence_record,
                 regeneration,
+                review_note(None),
             )
+            unsaved.attempt = None
             self._emit_event(
                 event_sink,
                 run_id,
@@ -3626,6 +3691,48 @@ class Store:
             if blocked:
                 raise StateError(f"Stage {stage} blocked by review")
             return _copy_json(artifact)
+
+    @contextlib.contextmanager
+    def _ends_attempt(
+        self, run_id: str, stage: str, token: str, review_note: Callable[[BaseException | None], str | None]
+    ) -> Iterator[SimpleNamespace]:
+        """End the attempt if an error or interrupt left it unsaved, so that what its review said is not lost.
+
+        If that fails too, the error that goes on has ``unsaved_result``, and the CLI says so.
+        """
+        unsaved = SimpleNamespace(attempt=None)
+        try:
+            yield unsaved
+        except BaseException as exc:
+            if unsaved.attempt is None:
+                raise
+            ending, saved = exc, False
+            for _ in (1, 2):  # an interrupt can still come while the first error is being saved
+                try:
+                    saved = self._end_attempt(run_id, stage, token, unsaved.attempt, ending, review_note(ending))
+                    break
+                except (KeyboardInterrupt, SystemExit) as interrupt:
+                    ending = interrupt
+                except Exception:
+                    break
+            ending.unsaved_result = not saved
+            if ending is exc:
+                raise
+            raise ending
+
+    def _end_attempt(
+        self, run_id: str, stage: str, token: str, attempt: int, exc: BaseException, review_note: str | None
+    ) -> bool:
+        """Save the end of an attempt, unless it is saved. Tell whether it is, and not discarded by another owner."""
+        record = self.load(run_id)["stages"][stage]
+        lease = record.get("active_lease")
+        if isinstance(lease, dict) and lease.get("token") == token:
+            self._finalize_failed_attempt(
+                run_id, stage, token, exc, [], interrupted=isinstance(exc, (KeyboardInterrupt, SystemExit)),
+                review_note=review_note)
+            return True
+        # A pause for a clarification takes the attempt back.
+        return all(entry.get("cause_code") != "orphaned_process" for entry in record["history"][attempt - 1:attempt])
 
     @staticmethod
     def _runtime_records(
@@ -3919,6 +4026,7 @@ class Store:
         stable_digest: str | None = None,
         edit_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
+        review_note: str | None = None,
     ) -> str | None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3927,17 +4035,26 @@ class Store:
                 self._validate_state(state, run_id)
                 record, entry, lease = self._owned_attempt(state, stage, token)
                 status = "interrupted" if interrupted else "failed"
+                notes = (review_note or "").split()
                 entry.pop("token_sha256", None)
                 entry["status"] = status
                 entry["finished_at_ms"] = int(time.time() * 1_000)
                 cause = (
                     {
                         "type": type(exc).__name__,
-                        "message": "Stage execution was interrupted",
+                        "message": (
+                            INTERRUPTED_AFTER_BLOCK
+                            if "BLOCK" in notes
+                            else "Stage execution was interrupted"
+                        ),
                     }
                     if interrupted
                     else _cause(exc)
                 )
+                if "BLOCK" in notes and not interrupted:
+                    cause["message"] = f"{cause['message']}. {FAILED_AFTER_BLOCK}"
+                if "unread" in notes:
+                    cause["message"] = f"{cause['message']}. {REVIEW_UNREAD}"
                 entry["cause"] = cause
                 if interrupted:
                     entry["cause_code"] = (
@@ -4024,6 +4141,7 @@ class Store:
         runtime_records: list[dict[str, Any]],
         evidence_record: dict[str, Any],
         regeneration: dict[str, Any] | None,
+        review_note: str | None = None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -4082,6 +4200,8 @@ class Store:
                         "type": "ReviewBlocked",
                         "message": "Independent review or deterministic gate blocked this stage",
                     }
+                    if "unread" in (review_note or "").split():
+                        entry["cause"]["message"] += f". {REVIEW_UNREAD}"
                     if stage == "spec":
                         requirements_artifact = (
                             state.get("stages", {}).get("requirements", {}).get("artifact")

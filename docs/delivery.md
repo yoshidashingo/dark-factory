@@ -81,6 +81,7 @@ way out is known, `reason_code` and `next_action` give it:
 | `receipt_not_current` | The file is damaged, edited, older than the saved run, or judged by older risk rules. Issue the receipt again. If the saved run is outdated too, that command answers `new_run_required`. |
 | `candidate_ref_changed` | The candidate branch was moved or deleted. Point it at the reviewed commit again, or start a new run for a different candidate. A new receipt or another `verify` does not help. |
 | `scenario_mismatch` | Use the unchanged scenario file that was approved, or start a new run for a different one. |
+| `review_unread` | The verdict of a stage or Issue triage review of this run is unknown and may have been BLOCK ([details](runtime-controls.md#retry-reviews)). `factory status` shows where. Do not deliver this run. This version has no command that settles that review, and a new run does not settle it either. |
 | `new_run_required` | The saved run can no longer prove the change, for example because its snapshot is missing or older risk rules judged the run itself. Start a new run. |
 
 To put a moved or deleted candidate branch back, take `branch.name` and
