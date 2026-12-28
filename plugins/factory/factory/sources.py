@@ -1625,6 +1625,15 @@ def _file_node_id(path: str) -> str:
     return "file:" + path
 
 
+def is_python_path(path: str) -> bool:
+    """Tell whether a path is Python source, with its suffix in any letter case.
+
+    Checks that skip or clear a file use this. Graph construction stays with
+    lowercase suffixes, so that reviewed graphs rebuild unchanged.
+    """
+    return path.casefold().endswith((".py", ".pyi"))
+
+
 def _module_index(files: dict[str, dict[str, Any]]) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     for path in files:

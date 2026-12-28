@@ -845,6 +845,96 @@ class ChangeRiskTests(unittest.TestCase):
                     set(report["affected_paths"]),
                 )
 
+    def _commit_sources(self, files: dict[str, str]) -> None:
+        for path, content in files.items():
+            self.write(path, content)
+        self.git("add", "--", "src")
+        self.git("commit", "-m", "add sources")
+        self.refresh()
+
+    def test_reverse_dependencies_with_mixed_case_suffixes_are_followed(self) -> None:
+        for suffix in (".PY", ".Py", ".PYI"):
+            with self.subTest(suffix=suffix):
+                base = f"src/base{suffix[1:]}"
+                reader = f"src/reader{suffix[1:]}{suffix}"
+                self._commit_sources({
+                    f"{base}.py": "VALUE = 1\n",
+                    f"src/table{suffix[1:]}.py": "# pad\n" * 800
+                    + f"from src.base{suffix[1:]} import VALUE\n" + self._LONG_LINE,
+                    reader: f"from src.table{suffix[1:]} import DATA\n",
+                    # Importers of a mixed-case module, one of them past the excerpt.
+                    f"src/outer{suffix[1:]}.py": "# pad\n" * 800 + f"import src.reader{suffix[1:]}\n",
+                })
+                expected = {reader, f"src/outer{suffix[1:]}.py", f"src/table{suffix[1:]}.py"}
+                for content in ("VALUE = 2\n", None):
+                    report = self.assess([{"path": f"{base}.py", "content": content}], repo=self.repo)
+                    self.assertLessEqual(expected, set(report["affected_paths"]), content)
+                    self.assertIsNone(risk.required_regression_check_ids(
+                        _acceptance_recipe(f"{base}.py"), report
+                    ))
+
+    def test_changed_mixed_case_file_keeps_its_old_and_new_importers(self) -> None:
+        for suffix in (".PY", ".Py", ".PYI"):
+            with self.subTest(suffix=suffix):
+                name = f"gen{suffix[1:]}"
+                user = f"src/use_{name}.py"
+                self._commit_sources({
+                    f"src/{name}{suffix}": "VALUE = 1\n",
+                    user: f"from src.{name} import VALUE\n",
+                })
+                for content in ("VALUE = 2\n", None):
+                    report = self.assess(
+                        [{"path": f"src/{name}{suffix}", "content": content}], repo=self.repo
+                    )
+                    self.assertIn(user, report["affected_paths"], content)
+                added = f"src/new_{name}{suffix}"
+                report = self.assess(
+                    [{"path": added, "content": "from src.payments import refund\n"}], repo=self.repo
+                )
+                self.assertNotEqual(report["band"], "unknown")
+                report = self.assess(
+                    [{"path": "src/payments.py", "content": None}, {"path": added, "content":
+                      "from src.payments import refund\n"}], repo=self.repo
+                )
+                self.assertIn(added, report["affected_paths"])
+
+    def test_changed_or_added_mixed_case_file_over_a_parser_bound_is_unknown(self) -> None:
+        for suffix in (".PY", ".Py", ".PYI"):
+            with self.subTest(suffix=suffix):
+                old = f"src/old{suffix[1:]}{suffix}"
+                self._commit_sources({old: "VALUE = 1\n"})
+                for path, content in (
+                    (old, self._LONG_LINE),
+                    (f"src/added{suffix[1:]}{suffix}", self._LONG_LINE),
+                    (f"src/text{suffix[1:]}{suffix}", self._HUGE_FSTRING),
+                    (f"src/bad{suffix[1:]}{suffix}", "def (:\n"),
+                ):
+                    report = self.assess([{"path": path, "content": content}], repo=self.repo)
+                    self.assertEqual(report["band"], "unknown", path)
+                    self.assertIn(path, self._omitted_paths(report, "prospective_parse_incomplete"))
+
+    def test_duplicate_module_names_never_drop_a_dependent(self) -> None:
+        self._commit_sources({
+            "src/dup.py": "VALUE = 1\n",
+            "src/dup.PY": "VALUE = 1\n",
+            "src/use.py": "from src.dup import VALUE\n",
+        })
+        for path in ("src/dup.py", "src/dup.PY"):
+            report = self.assess([{"path": path, "content": None}], repo=self.repo)
+            self.assertIn("src/use.py", report["affected_paths"], path)
+
+    def test_loader_re_exported_by_another_module_is_not_detected(self) -> None:
+        """Pin a stated limit: names are not followed across modules."""
+        self.write("src/plain.py", "VALUE = 1\n")
+        self.write("src/billing.py", "TOTAL = 1\n")
+        self.write("src/loading.py", "from importlib import import_module as load\n")
+        caller = "from src.loading import load\nload('src.plain')\n"
+        for name, tail in (("parsed", ""), ("over bound", "# pad\n" * 800 + self._LONG_LINE)):
+            with self.subTest(name):
+                self._commit_sources({"src/caller.py": caller + tail})
+                report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+                self.assertNotIn("src/billing.py", report["affected_paths"])
+
     def test_document_change_ignores_a_file_over_a_parser_bound(self) -> None:
         self._add_bystander(self._LONG_LINE)
         report = self.assess([{"path": "README.md", "content": "New notes.\n"}], repo=self.repo)

@@ -14,7 +14,6 @@ import json
 import re
 import unicodedata
 import ast
-import unicodedata
 from collections import deque
 from typing import Any
 
@@ -72,7 +71,6 @@ _DYNAMIC_LOADING_WORDS = re.compile(
     r"\b(?:importlib|builtins|__builtins__|import_module|__import__|exec|eval"
     r"|module_from_spec|exec_module|load_module)\b"
 )
-_PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
 _STATIC_DATA_SUFFIXES = frozenset(
     {".cfg", ".conf", ".csv", ".ini", ".json", ".lock", ".properties", ".toml", ".tsv", ".txt", ".yaml", ".yml"}
 )
@@ -819,6 +817,13 @@ def assess_change_risk(
             analysis, overlay, omissions, expanded_contents=expanded_contents,
             size_limited=size_limited,
         )
+        if _mixed_case_modules({item["path"]: item for item in analysis["files"]}):
+            # The graph has no edges for these files, so read the base side too.
+            prior_adjacency, _ = _prospective_adjacency(
+                analysis, {}, {}, expanded_contents=pinned_contents
+            )
+            for target, dependents in prior_adjacency.items():
+                base_adjacency.setdefault(target, set()).update(dependents)
         dynamic_imports = not has_unparsed_runtime and _has_dynamic_imports(
             analysis, overlay, pinned_contents, size_limited
         )
@@ -1037,7 +1042,7 @@ def _investigate_pinned_inputs(
         for item in entries
         if isinstance(item, dict)
         and isinstance(item.get("path"), str)
-        and item["path"].casefold().endswith(tuple(_PYTHON_SUFFIXES))
+        and sources.is_python_path(item["path"])
         and item.get("excerpt_truncated") is True
         and item["path"] not in overlay
         and item not in changed_existing
@@ -1164,10 +1169,11 @@ def _prospective_adjacency(
             }
     all_paths = set(files)
     module_index = sources._module_index(files)
+    mixed_case = _mixed_case_modules(files)
     adjacency: dict[str, set[str]] = {}
     edge_count = 0
     for path, entry in sorted(files.items()):
-        if not path.endswith((".py", ".pyi")):
+        if not sources.is_python_path(path):
             continue
         text = entry.get("excerpt")
         truncated = entry.get("excerpt_truncated", False)
@@ -1187,8 +1193,11 @@ def _prospective_adjacency(
             continue
         for fact in imports:
             targets: list[str] = []
+            modules: list[str] = []
             if fact.get("kind") == "import":
                 module = fact.get("module")
+                if isinstance(module, str):
+                    modules.append(module)
                 target = sources._resolve_module(module, module_index) if isinstance(module, str) else None
                 if target is None and isinstance(module, str) and len(module_index.get(module, set())) > 1:
                     _add_omission(omissions, "module_resolution_ambiguous", path)
@@ -1198,6 +1207,8 @@ def _prospective_adjacency(
                 level = fact.get("level", 0)
                 base = sources._relative_import_base(path, fact.get("module"), level, files)
                 if base:
+                    modules.append(base)
+                    modules.extend(f"{base}.{name}" for name in fact.get("names", []))
                     target = sources._resolve_module(base, module_index)
                     if target:
                         targets.append(target)
@@ -1215,6 +1226,12 @@ def _prospective_adjacency(
                             targets.append(child)
                         elif len(module_index.get(f"{base}.{imported_name}", set())) > 1:
                             _add_omission(omissions, "module_resolution_ambiguous", path)
+            # Extra links for mixed-case suffixes. They only add dependents.
+            for module in modules:
+                targets.extend(
+                    other for other in sorted(mixed_case.get(module, ()))
+                    if other != path and other not in targets
+                )
             for target in targets:
                 edge_count += 1
                 if edge_count > MAX_GRAPH_EDGES:
@@ -1227,6 +1244,27 @@ def _prospective_adjacency(
             break
 
     return adjacency, all_paths
+
+
+def _mixed_case_modules(files: dict[str, Any]) -> dict[str, set[str]]:
+    """Map module names to their files where a suffix is not all lowercase.
+
+    The reviewed graph resolves only lowercase suffixes. Every file of such a
+    name is linked, so an ambiguous name never drops a dependent.
+    """
+    lowered: dict[str, list[str]] = {}
+    for path in files:
+        if sources.is_python_path(path):
+            stem, dot, suffix = path.rpartition(".")
+            lowered.setdefault(stem + dot + suffix.lower(), []).append(path)
+    if all(paths == [name] for name, paths in lowered.items()):
+        return {}
+    modules: dict[str, set[str]] = {}
+    for module, names in sources._module_index(dict.fromkeys(lowered)).items():
+        paths = {path for name in names for path in lowered[name]}
+        if any(not path.endswith((".py", ".pyi")) for path in paths):
+            modules[module] = paths
+    return modules
 
 
 def _reverse_closure(
@@ -1318,12 +1356,8 @@ def _is_runtime_path(path: str) -> bool:
     return not _is_inert_document(path)
 
 
-def _is_python_path(path: str) -> bool:
-    return path.casefold().endswith(tuple(_PYTHON_SUFFIXES))
-
-
 def _is_unparsed_runtime_path(path: str) -> bool:
-    if not _is_runtime_path(path) or _is_python_path(path):
+    if not _is_runtime_path(path) or sources.is_python_path(path):
         return False
     basename = path.rsplit("/", 1)[-1].casefold()
     suffix = basename[basename.rfind(".") :] if "." in basename else ""
@@ -1353,7 +1387,7 @@ def _has_unparsed_runtime_sources(
     if any(_is_unparsed_runtime_path(path) for path in paths):
         return True
     return any(
-        content is not None and _is_runtime_path(path) and not _is_python_path(path)
+        content is not None and _is_runtime_path(path) and not sources.is_python_path(path)
         for path, content in overlay.items()
     )
 
@@ -1371,7 +1405,7 @@ def _has_dynamic_imports(
         if not isinstance(entry, dict):
             return True
         path = entry.get("path")
-        if not isinstance(path, str) or not _is_python_path(path):
+        if not isinstance(path, str) or not sources.is_python_path(path):
             continue
         text = pinned_contents.get(path, entry.get("excerpt"))
         if entry.get("excerpt_truncated") is True and path not in pinned_contents:
@@ -1381,7 +1415,7 @@ def _has_dynamic_imports(
         ):
             return True
     for path, text in overlay.items():
-        if text is not None and _is_python_path(path) and _has_dynamic_import(text, path):
+        if text is not None and sources.is_python_path(path) and _has_dynamic_import(text, path):
             return True
     return False
 

@@ -24,6 +24,12 @@ MAX_PATHS = 100
 # Text that cannot contain code, so leaving it out hides no caller.
 _DOCUMENT_SUFFIXES = {".md", ".markdown", ".rst", ".txt"}
 _STATES = ("confirmed", "needs_recheck", "inferred")
+
+
+def _analyzed_suffix(suffix: str) -> bool:
+    # The symbol index reads Python only under lowercase suffixes, so a file
+    # such as ``a.PY`` is reported as not analyzed.
+    return suffix.casefold() in _DOCUMENT_SUFFIXES or suffix in {".py", ".pyi"}
 _LIMITS = [
     "Python definitions and one step of static references are analysed.",
     "A confirmed definition contains approved evidence. Nobody has approved that it enforces the rule.",
@@ -139,9 +145,10 @@ class _Source:
         self.tracked = {name.decode("utf-8", "replace") for name in listing.stdout.split(b"\0") if name}
         others: dict[str, int] = {}
         for path in self.text:
-            suffix = PurePosixPath(path).suffix.casefold()
-            if suffix not in _DOCUMENT_SUFFIXES | {".py", ".pyi"}:
-                others[suffix or "(none)"] = others.get(suffix or "(none)", 0) + 1
+            suffix = PurePosixPath(path).suffix
+            if not _analyzed_suffix(suffix):
+                key = suffix.casefold() or "(none)"
+                others[key] = others.get(key, 0) + 1
         dynamic = sum(r["resolution"] == "dynamic" for r in self.references)
         omitted = analysis["summary"]["omissions"]
         self.report = {
@@ -183,7 +190,7 @@ class _Source:
             return "not_in_commit"
         if path not in self.text:
             return "not_analyzed"
-        if PurePosixPath(path).suffix.casefold() not in _DOCUMENT_SUFFIXES | {".py", ".pyi"}:
+        if not _analyzed_suffix(PurePosixPath(path).suffix):
             return "language_not_analyzed"
         return self.gaps.get(path, "analyzed")
 
@@ -226,7 +233,7 @@ class _Source:
                       and (i["path"], i["local"]) not in self.resolved}
             if names:
                 attribute = _attribute(names)
-                found |= {p for p in self.text if p.endswith((".py", ".pyi")) and attribute.search(self.text[p])}
+                found |= {p for p in self.text if sources.is_python_path(p) and attribute.search(self.text[p])}
             self._users[path] = found
         return self._users[path]
 
@@ -330,7 +337,7 @@ class _Tracer:
             if path is None or node["status"] != "active":
                 continue
             state = source.path_state(path)
-            if path.endswith((".py", ".pyi")) and state not in {"analyzed", "not_in_commit"}:
+            if sources.is_python_path(path) and state not in {"analyzed", "not_in_commit"}:
                 self._unknown(state, path=path)
         self.recheck(node["id"], paths)
         links = self.confirmed.get(node["id"], [])

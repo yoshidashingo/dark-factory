@@ -71,10 +71,29 @@ CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照さ�
 
 `importlib`、`builtins`、`__builtins__`、`import_module`、`__import__`、`exec`、`eval`、`module_from_spec`、`exec_module`、`load_module`
 
+#### 動的`import`の検出範囲
+
+構文解析できるファイルでは、ファイルごとに次を検出します。
+
+- `__import__`、`import_module`、`exec`、`eval`の呼び出し。`from importlib import import_module as x`や`from builtins import __import__ as x`の別名と、同じファイル内の単純な代入で移した`__import__`、`import_module`系の名前を含みます。
+- 属性としての`import_module`、`__import__`、`module_from_spec`、`exec_module`、`load_module`の呼び出し。
+- `builtins`、`__builtins__`の添字参照と、`importlib`や`builtins`に対する一部の`getattr`。
+
+次は検出しません。
+
+- 別のモジュールが読み込み関数を別名で公開し、それを呼ぶ場合（例: `a.py`が`from importlib import import_module as load`、別のファイルが`from a import load`して呼ぶ）。
+- `exec`や`eval`を別の名前に代入して呼ぶ場合、引数や辞書などに入れて渡してから呼ぶ場合。
+- `runpy`、`pkgutil.resolve_name`など、上に挙げていない読み込み手段。
+
+上限を超える変更しないファイルは、上の語がテキストに現れるかだけを調べます。別モジュールの別名だけを使うファイルは検出しません。
+
 影響範囲に加わったファイルも、受け入れ確認の`regression_paths`に対応付ける必要があります。
 対応付けがないと`preview`工程が失敗します。CLIの表示は`operation_failed`と`WorkflowError`だけなので、`status`の`change_risk.affected_paths`とrecipeを見比べてください。
 影響範囲や全文の再読込が上限を超える場合は、これまでと同じく`unknown`です。
 構文エラーなど、上限以外の理由で解析できないファイルは、変更しないファイルでも`unknown`になります。ただし、長い行か長いf文字列の上限も超えるファイルは、中身を構文解析しないため、上の表の上限を超えるファイルとして扱います。
+
+拡張子の大文字と小文字は区別せず、`.PY`や`.Pyi`もPythonとして判定します。レビュー済みgraphは小文字の拡張子の`import`だけを持つため、大文字を含む拡張子のファイルがあるリポジトリでは、判定時に変更前と変更後の両方を読み直して依存を足します。同じモジュール名のファイルが複数ある場合は、すべてを依存先とみなします。
+`factory domain`の自動抽出と対応づけは小文字の`.py`、`.pyi`だけを扱い、ほかは解析していないものとして扱います。
 
 `unknown`は欠落を隠さずに停止する状態です。
 `status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。
