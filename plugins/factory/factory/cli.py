@@ -58,6 +58,7 @@ from .state import (
     MAX_STAGE_ATTEMPTS,
     REQUIREMENT_REPAIR_GAP_KINDS,
     RETRY_REASON_CODES,
+    ReviewUnreadError,
     STAGES,
     Store,
     normalize_requirement_repair,
@@ -2715,8 +2716,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             if interruption_reason in {"orphaned_process", "keyboard_interrupt", "system_exit"}
                             else "unknown"
                         )
-                        if entry.get("review_blocked") is True:
-                            safe_attempt["review_blocked"] = True
+                    if entry.get("review_blocked") is True:
+                        safe_attempt["review_blocked"] = True
                     if entry.get("review_unread") is True:
                         safe_attempt["review_unread"] = True
                     if attempt_status == "failed":
@@ -3255,21 +3256,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "Stage execution was interrupted; confirm the prior process has stopped and review the "
                         "recorded interruption reason before explicitly retrying."
                     )
-                    if latest_attempt.get("review_blocked") is True:
-                        cause_action += (
-                            " A review said BLOCK before the interruption. Its reason is not kept; "
-                            "the next review of this stage is told that this happened."
-                        )
-                if latest_attempt.get("review_unread") is True:
-                    safe_gate["guidance_code"] = "review_unread"
-                    safe_gate["attempts_remaining"] = 0
-                    safe_gate["next_action"] = (
-                        "The answer of a review could not be read in full, so its verdict is unknown and may have "
-                        f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
+                if latest_attempt.get("review_blocked") is True:
+                    cause_action = (
+                        f"{cause_action or 'The attempt failed.'} A review said BLOCK before the "
+                        f"{'interruption' if safe_gate.get('status') == 'interrupted' else 'failure'}. Its reason is "
+                        "not kept; the next review of this stage is told that this happened."
                     )
-                    if stage == "verify" and isinstance(summary.get("verification_recovery"), dict):
-                        summary["verification_recovery"]["action"] = safe_gate["next_action"]
-                elif cause_action is not None:
+                if cause_action is not None:
                     if attempt_disposition == "limit":
                         cause_action = (
                             f"{cause_action} {_ATTEMPT_LIMIT_NEXT_ACTION.format(stage=stage, limit=MAX_STAGE_ATTEMPTS)}"
@@ -3279,6 +3272,21 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             f"{cause_action} {safe_gate['attempts_remaining']} attempts remain in this run."
                         )
                     safe_gate["next_action"] = cause_action
+        # No stage of this run starts again, whatever a later attempt or another stage shows.
+        intake = summary.get("issue_intake")
+        if isinstance(intake, dict) and intake.get("review_unread") is True or any(
+            entry.get("review_unread") is True
+            for saved in (summary.get("stages") or {}).values()
+            for entry in saved.get("history", [])
+        ):
+            safe_gate["guidance_code"] = "review_unread"
+            safe_gate["attempts_remaining"] = 0
+            safe_gate["next_action"] = (
+                "The answer of a review could not be read in full, so its verdict is unknown and may have "
+                f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
+            )
+            if stage == "verify" and isinstance(summary.get("verification_recovery"), dict):
+                summary["verification_recovery"]["action"] = safe_gate["next_action"]
     return summary
 
 
@@ -3399,6 +3407,15 @@ def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
             }
         current = current.__cause__ or current.__context__
     return {}
+
+
+def _unread_notice(error: BaseException | None) -> str | None:
+    """Return the fixed text of the stop after an unread review, also when another error wraps that stop."""
+    while error is not None:
+        if isinstance(error, (ReviewUnreadError, issue_intake.UnreadDecisionError)):
+            return error.unread_notice
+        error = error.__cause__
+    return None
 
 
 def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
@@ -4688,8 +4705,9 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
-        if UNREAD_NOT_SETTLED in str(exc):
-            diagnostic["message"] = str(exc)  # fixed sentences without run data
+        notice = _unread_notice(exc)
+        if notice is not None:
+            diagnostic["message"] = notice
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):

@@ -34,7 +34,6 @@ from .agents import (
 )
 from .sources import Repository
 from .state import (
-    INTERRUPTED_AFTER_BLOCK,
     DETERMINISTIC_REFUSAL_CODES,
     FAILURE_CLASS_CODES,
     MAX_STAGE_ATTEMPTS,
@@ -54,6 +53,7 @@ from .state import (
     spec_repair_context,
     spec_acceptance_plan_digest,
     spec_acceptance_mapping_projection,
+    ended_after_block,
     review_unread,
 )
 from .state import _FEEDBACK_PROVENANCE_CODES, _expected_stop_source
@@ -254,8 +254,8 @@ def _status_attempt(
             if cause_code in {"orphaned_process", "keyboard_interrupt", "system_exit"}
             else "unknown"
         )
-        if _interrupted_after_block(entry):
-            result["review_blocked"] = True
+    if ended_after_block(entry):
+        result["review_blocked"] = True
     if review_unread(entry):
         result["review_unread"] = True
     failures = entry.get("lease_renewal_failures")
@@ -428,19 +428,10 @@ def _clarification_review_blocked(entry: dict[str, Any]) -> bool:
         or cause == {"type": AgentError.__name__, "message": _CLARIFICATION_BLOCKED})
 
 
-def _interrupted_after_block(entry: Any) -> bool:
-    return (
-        isinstance(entry, dict)
-        and entry.get("status") == "interrupted"
-        and isinstance(entry.get("cause"), dict)
-        and entry["cause"].get("message") == INTERRUPTED_AFTER_BLOCK
-    )
-
-
 def _add_earlier_blocks(state: dict[str, Any], data: dict[str, Any]) -> str:
     """Tell a requirements review about earlier BLOCKs that no reason code can carry to it."""
     count = sum(
-        _clarification_review_blocked(entry) or _interrupted_after_block(entry)
+        _clarification_review_blocked(entry) or ended_after_block(entry)
         for entry in state.get("stages", {}).get("requirements", {}).get("history", [])
     )
     if not count:
@@ -1284,7 +1275,7 @@ def _prior_block_obligation(state: dict[str, Any], stage: str) -> dict[str, Any]
     ids: list[str] = []
     reason_code: str | None = None
     for entry in history:
-        if _interrupted_after_block(entry):
+        if ended_after_block(entry):
             reason_code = reason_code or "other"  # its reason and IDs were not kept
             continue
         if not isinstance(entry, dict) or entry.get("status") != "blocked":
@@ -3507,8 +3498,9 @@ class Factory:
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
-        # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, "interim" for a BLOCK that
-        # counts only if the last answer of its session cannot be used, or None.
+        # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, "BLOCK unread" for a BLOCK
+        # whose follow-up is unread, "interim" for a BLOCK that counts only if the last answer of its session cannot be
+        # used, or None.
         self._review_note: ContextVar[str | None] = ContextVar(
             f"factory_review_note_{id(self)}", default=None
         )
@@ -4226,6 +4218,7 @@ class Factory:
         def review_stage(
             candidate: dict[str, Any], current_state: dict[str, Any]
         ) -> dict[str, Any]:
+            self._review_note.set(None)
             return self._review(
                 stage,
                 candidate,
@@ -4233,21 +4226,6 @@ class Factory:
                 run_id,
                 issue_binding=issue_binding,
             )
-
-        def marked(callback: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
-            def call(*arguments: Any) -> dict[str, Any]:
-                self._review_note.set(None)
-                try:
-                    return callback(*arguments)
-                except BaseException as exc:
-                    note = self._review_note.get()
-                    if note == "interim":
-                        # The answer that would replace the BLOCK is not usable.
-                        note = "unread" if isinstance(exc, AgentResponseContractError) else None
-                    exc.factory_review_note = note
-                    raise
-
-            return call
 
         # Set for this call only, so a nested call cannot replace or remove it.
         material_token = self._codekb_material.set((run_id, codekb_material))
@@ -4257,18 +4235,20 @@ class Factory:
                     expected_timeout_attempt=expected_timeout_attempt
                 )
                 expected_timeout_attempt = None
+                self._review_note.set(None)
                 try:
                     # A second signal must not end the process before the attempt is saved.
                     with codekb_draft.Interrupts():
                         artifact = self.store.run_stage(
                             run_id,
                             stage,
-                            marked(produce_stage),
-                            marked(review_stage),
+                            produce_stage,
+                            review_stage,
                             event_sink=event_sink,
                             runtime_provider=effective_provider,
                             retry_reason=retry_reason,
                             stage_retry=stage_retry,
+                            review_note=self._note_after,
                             **run_stage_kwargs,
                         )
                     break
@@ -5672,17 +5652,21 @@ class Factory:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
         block: dict[str, Any] | None = None
-        if self._review_note.get() == "interim":
-            self._review_note.set(None)  # the previous answer was used
+        earlier = self._review_note.get()
+        if earlier == "interim":
+            earlier = None  # the previous answer was used
+            self._review_note.set(None)
         try:
+            if role == "reviewer":
+                self._review_note.set("unread")  # until the note below, so that no interrupt can hide the answer
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
             if role == "reviewer":
                 # A follow-up call that fails does not take back the BLOCK that asked for it.
-                if getattr(exc, "refused_block", None) is not None:
+                if getattr(exc, "refused_block", None) is not None or getattr(exc, "rejected_block", None) is not None:
                     self._review_note.set("BLOCK")
-                elif getattr(exc, "unread_output", False):
-                    self._review_note.set("unread")
+                elif not getattr(exc, "unread_output", False):
+                    self._review_note.set(earlier)
             if not isinstance(exc, Exception):
                 raise  # an interrupt ends the attempt, even if it carries a BLOCK
             rejected = getattr(exc, "rejected_block", None)
@@ -5707,6 +5691,10 @@ class Factory:
             if block is None:
                 self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
                 raise
+        if role == "reviewer":
+            blocked = block is not None or (isinstance(response, dict) and response.get("verdict") == "BLOCK")
+            interim = block is None and not blocked and interim_block(metadata)
+            self._review_note.set("BLOCK" if blocked else "interim" if interim else None)
         self._capture_runtime_call(
             metadata.get("runtime_record") if isinstance(metadata, dict) else None,
             stage,
@@ -5720,10 +5708,6 @@ class Factory:
             session_digest_sink.append(
                 _review_session_sha256(reviewer["session_id"])
             )
-        if role == "reviewer":
-            blocked = block is not None or (isinstance(response, dict) and response.get("verdict") == "BLOCK")
-            interim = block is None and not blocked and interim_block(metadata)
-            self._review_note.set("BLOCK" if blocked else "interim" if interim else None)
         if block is None:
             try:
                 if not _matches_schema(response, schema):
@@ -5739,6 +5723,7 @@ class Factory:
             except (AgentResponseContractError, WorkflowError) as exc:
                 if role != "reviewer" or not (mentions_block(response) or interim):
                     raise
+                self._review_note.set("BLOCK")
                 block = rejected_block(response, schema) or rejected_block({"verdict": "BLOCK"}, schema)
                 if block is None:
                     raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
@@ -5916,6 +5901,7 @@ class Factory:
             )
         )
         if response["verdict"] != "PASS" or not expected_fields:
+            self._review_note.set("BLOCK")
             raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED)
 
     def _requirements(
@@ -8338,7 +8324,11 @@ class Factory:
                 excluded_session_ids=(review["session_id"],),
                 session_digest_sink=followup_session_hashes,
             )
-        except Exception:
+        except BaseException as exc:
+            # The BLOCK that asked for the follow-up stands, and an unread follow-up stops the run as well.
+            self._review_note.set("BLOCK unread" if self._note_after(exc) == "unread" else "BLOCK")
+            if not isinstance(exc, Exception):
+                raise
             retry_audit["retry_status"] = "review_failed"
             review["evidence"].extend(
                 "prior_reviewer_session_sha256:" + digest
@@ -8680,6 +8670,16 @@ class Factory:
             "ids": list(ids),
             "excluded_session_sha256": list(excluded_session_sha256),
         }
+
+    def _note_after(self, exc: BaseException | None) -> str | None:
+        """Tell what the last review of the attempt said, for an attempt that ends with ``exc``."""
+        note = self._review_note.get()
+        if isinstance(exc, ClarificationReviewBlockedError):
+            return None  # its type is saved, and says so
+        if note == "interim":
+            # The answer that would replace the BLOCK is not usable.
+            return "unread" if isinstance(exc, AgentResponseContractError) else None
+        return note
 
     def _distrust_block(self) -> None:
         """Count a BLOCK from a session that answered before as unknown: it proves nothing, but a later PASS would hide it."""

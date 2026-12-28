@@ -390,6 +390,52 @@ class IssueIntakeTests(unittest.TestCase):
                 again = triage_and_record(store, run_id, issue, NoCallAgents())
                 self.assertEqual((again["status"], again["review_verdict"]), ("provisional", "BLOCK"))
 
+    def test_a_signal_after_the_answer_still_saves_the_decision(self):
+        blocked = {**review("adopt"), "verdict": "BLOCK"}
+        unread = agents.AgentTimeoutError("fixed")
+        unread.unread_output = True
+        places = ((issue_intake, "_validate_review_response"), (issue_intake, "_session_id"),
+                  (issue_intake, "canonical_sha256"), (IssueIntakeStore, "append_decision"))
+        number = 0
+        for answer, verdict in ((blocked, "BLOCK"), (unread, None)):
+            for target, name in places:
+                if answer is unread and name == "_validate_review_response":
+                    continue
+                number += 1
+                with self.subTest(name=name, verdict=verdict):
+                    store, issue, run_id = IssueIntakeStore(self.base / f"signal-{number}"), self.issue(), "4" * 32
+                    fixture, answered, real = FixtureAgents([decision("adopt")], [answer]), [], getattr(target, name)
+                    respond = fixture.respond
+
+                    def ask(stage, role, *request):
+                        if role == "reviewer":
+                            answered.append(role)
+                        return respond(stage, role, *request)
+
+                    def stop(*arguments, **options):
+                        if answered:
+                            answered.clear()
+                            signal.raise_signal(signal.SIGINT)
+                        return real(*arguments, **options)
+
+                    fixture.respond = ask
+                    with patch.object(target, name, stop), self.assertRaises(KeyboardInterrupt) as caught:
+                        triage_and_record(store, run_id, issue, fixture)
+                    self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
+                    again = triage_and_record(store, run_id, issue, NoCallAgents())
+                    self.assertEqual((again["status"], again["review_verdict"]), ("provisional", verdict))
+
+    def test_a_signal_whose_decision_cannot_be_saved_says_so(self):
+        store = IssueIntakeStore(self.base / "state")
+
+        def fail(*_arguments, **_options):
+            signal.raise_signal(signal.SIGINT)
+            raise IssueIntakeError("disk full")
+
+        with patch.object(store, "append_decision", side_effect=fail), self.assertRaises(KeyboardInterrupt) as caught:
+            triage_and_record(store, "4" * 32, self.issue(), FixtureAgents([decision("adopt")], [review("adopt")]))
+        self.assertIs(caught.exception.unsaved_result, True)
+
     def test_a_review_that_was_not_read_in_full_is_not_asked_again(self):
         for number, error in enumerate((KeyboardInterrupt(), agents.AgentTimeoutError("fixed"))):
             with self.subTest(type(error).__name__):

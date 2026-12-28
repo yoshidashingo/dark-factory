@@ -2122,6 +2122,39 @@ class HumanGateTests(unittest.TestCase):
         release.assert_not_called()
         self.assertIn("HumanConfirmationError", stderr)
 
+    def test_only_a_typed_unread_stop_changes_the_message(self):
+        from factory.agents import UNREAD_NOT_SETTLED
+        from factory.state import ReviewUnreadError
+
+        def message(error):
+            with patch.object(cli.Store, "load", side_effect=error):
+                code, _stdout, stderr = self._run([
+                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
+                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"], lambda *_args: None)
+            self.assertEqual(code, 1)
+            return json.loads(stderr)["message"]
+
+        self.assertNotIn("PRIVATE", message(ValueError(f"PRIVATE {UNREAD_NOT_SETTLED}")))
+        self.assertIn("status", message(ValueError(f"PRIVATE {UNREAD_NOT_SETTLED}")))
+        self.assertNotIn("PRIVATE", message(ReviewUnreadError("PRIVATE")))
+        held = issue_intake.UnreadDecisionError()
+        wrapped = ValueError("PRIVATE")
+        wrapped.__cause__ = held
+        for error in (ReviewUnreadError("analyze"), ReviewUnreadError("Issue triage"), held, wrapped):
+            with self.subTest(repr(error)):
+                self.assertIn("This run stays stopped", message(error))
+                self.assertNotIn("PRIVATE", message(error))
+
+    def test_a_refused_redecision_of_an_unread_hold_keeps_its_message(self):
+        runs = run_tests.WorkflowTests("run")
+        runs.setUp()
+        self.addCleanup(runs.doCleanups)
+        run_id = runs.factory.new_run()
+        runs.unread_triage(run_id)
+        with self.assertRaises(run_tests.WorkflowError) as caught:
+            runs.factory.triage_issue_intake(run_id, redecision_after_release_id="a" * 32)
+        self.assertIn("its HOLD cannot be released", cli._unread_notice(caught.exception))
+
     def test_release_of_an_unread_hold_is_refused_before_a_person_is_asked(self):
         runs = run_tests.WorkflowTests("run")
         runs.setUp()

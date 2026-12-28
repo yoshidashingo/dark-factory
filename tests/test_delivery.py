@@ -1,15 +1,18 @@
 import json
 import hashlib
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+import uuid
 import contextlib
 import io
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, delivery, preview, risk, workflow
+from factory import cli, delivery, issue_intake, preview, risk, workflow
 from factory.sources import Repository
 from factory.state import REVIEW_UNREAD
 
@@ -348,6 +351,51 @@ class DeliveryTests(unittest.TestCase):
             delivery.create_receipt(self.repo, self.store, RUN_ID)
         self.assertEqual(caught.exception.reason_code, "review_unread")
         self.assertNotIn("factory start", delivery.NEXT_ACTIONS["review_unread"])
+
+    def test_the_unread_check_only_reads_the_intake_database(self):
+        def refusal():
+            try:
+                delivery._refuse_unread(self.repo, state)
+            except delivery.DeliveryError as exc:
+                return exc.reason_code or str(exc)
+
+        invalid = "Saved issue intake evidence is invalid"
+        state = {"run_id": RUN_ID, "issue_sha256": "c" * 64, "stages": {}}
+        store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+        self.assertIsNone(refusal())
+        self.assertFalse(store.path.exists())
+        self.repo.state_dir.mkdir(exist_ok=True)
+
+        def add(*payloads):
+            with closing(sqlite3.connect(store.path)) as db, db:
+                store._schema(db)
+                db.executemany(
+                    "INSERT INTO intake_decisions (decision_id, run_id, issue_sha256, input_sha256, outcome, status, "
+                    "created_at_ms, payload) VALUES (?, ?, ?, 'x', 'hold', 'provisional', 1, ?)",
+                    [(str(uuid.uuid4()), RUN_ID, "c" * 64, payload) for payload in payloads])
+
+        passed = json.dumps({"review_verdict": "PASS", "reviewer_session_id": "reviewer"})
+        add(passed)
+        store.path.chmod(0o400)
+        self.assertIsNone(refusal())
+        store.path.chmod(0o600)
+        add(json.dumps({"review_verdict": None, "reviewer_session_id": issue_intake._UNREAD_SESSION}), passed)
+        store.path.chmod(0o400)
+        before = store.path.read_bytes()
+        self.assertEqual(refusal(), "review_unread")
+        self.assertEqual(store.path.read_bytes(), before)
+        store.path.chmod(0o600)
+        add("not JSON")
+        self.assertEqual(refusal(), invalid)
+        store.path.write_bytes(b"not a database" * 100)
+        self.assertEqual(refusal(), invalid)
+        store.path.unlink()
+        store.path.symlink_to(self.repo.state_dir / "missing.sqlite3")
+        self.assertEqual(refusal(), invalid)
+        store.path.unlink()
+        store.path.mkdir()
+        self.assertEqual(refusal(), invalid)
+        store.path.rmdir()
 
     def test_an_unread_review_stops_the_local_provider_with_and_without_an_approval(self):
         adapter = delivery.LocalProviderAdapter(self.repo, self.store, RUN_ID)

@@ -21,6 +21,7 @@ import unicodedata
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
@@ -793,17 +794,20 @@ def triage_issue(
     *,
     body_ranges: Sequence[tuple[int, int] | dict[str, int]] | None = None,
     comments: dict[str, Any] | None = None,
+    interrupts: codekb_draft.Interrupts | None = None,
 ) -> dict[str, Any]:
     """Produce a provisional or independently reviewed issue decision.
 
     The `agents` parameter is intentionally injectable. Tests and local pilot
     fixtures can exercise both roles without invoking a model or network.
+    ``interrupts``, held by the caller, are let through only during a request.
     """
 
     if not callable(getattr(agents, "respond", None)):
         raise IssueIntakeError("agents must provide the respond contract")
+    respond = agents.respond if interrupts is None else partial(interrupts.call, agents.respond)
     triage_input = build_triage_input(issue, body_ranges=body_ranges, comments=comments)
-    worker_raw, worker_meta = agents.respond(
+    worker_raw, worker_meta = respond(
         "issue_triage", "worker", _decision_instructions("worker"), triage_input, _DECISION_SCHEMA
     )
     worker = _validate_decision_response(worker_raw, triage_input)
@@ -811,7 +815,7 @@ def triage_issue(
     review_data = {"triage_input": triage_input, "worker_decision": worker}
     interrupt: BaseException | None = None
     try:
-        review_raw, reviewer_meta = agents.respond(
+        review_raw, reviewer_meta = respond(
             "issue_triage", "reviewer", _decision_instructions("reviewer"), review_data, _REVIEW_SCHEMA
         )
         reviewer = _validate_review_response(review_raw)
@@ -879,12 +883,21 @@ def review_unread(record: dict[str, Any]) -> bool:
     return record.get("review_verdict") is None and record.get("reviewer_session_id") == _UNREAD_SESSION
 
 
+class UnreadDecisionError(IssueIntakeError):
+    """Raised when no one knows whether a review of the decisions of a run said BLOCK."""
+
+    unread_notice = (
+        "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
+        f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
+
+    def __init__(self) -> None:
+        super().__init__(self.unread_notice)
+
+
 def _refuse_unread(store: IssueIntakeStore, run_id: str, issue_sha256: str) -> None:
     """Keep a run stopped when no one knows whether a review of its decisions said BLOCK."""
     if store.has_unread_review(run_id, issue_sha256):
-        raise IssueIntakeError(
-            "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
-            f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
+        raise UnreadDecisionError
 
 
 def refuse_unread_reviews(state_dir: Path, state: dict[str, Any]) -> None:
@@ -894,7 +907,7 @@ def refuse_unread_reviews(state_dir: Path, state: dict[str, Any]) -> None:
     """
     refuse_unread_stages(state)
     store, issue_sha256 = IssueIntakeStore(state_dir), state.get("issue_sha256")
-    if isinstance(issue_sha256, str) and store.path.exists() and store.has_unread_review(state["run_id"], issue_sha256):
+    if isinstance(issue_sha256, str) and store.has_unread_review(state["run_id"], issue_sha256):
         raise ReviewUnreadError("Issue triage")
 
 
@@ -1417,6 +1430,26 @@ class IssueIntakeStore:
             ],
         }
 
+    def _saved(self) -> bool:
+        """Tell whether there is a database, without creating it or following a link."""
+        try:
+            directory_info = self.state_dir.lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, RuntimeError) as exc:
+            raise IssueIntakeError("intake status is unavailable") from exc
+        if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
+            raise IssueIntakeError("intake state directory is unsafe")
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, RuntimeError) as exc:
+            raise IssueIntakeError("intake status is unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise IssueIntakeError("intake database is unsafe")
+        return True
+
     def read_only_status(
         self, run_id: str, issue_sha256: str, issue: dict[str, Any] | None = None
     ) -> dict[str, Any] | None:
@@ -1428,22 +1461,8 @@ class IssueIntakeStore:
 
         run_id = _run_id(run_id)
         issue_sha256 = _sha256(issue_sha256, "issue_sha256")
-        try:
-            directory_info = self.state_dir.lstat()
-        except FileNotFoundError:
+        if not self._saved():
             return None
-        except (OSError, RuntimeError) as exc:
-            raise IssueIntakeError("intake status is unavailable") from exc
-        if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
-            raise IssueIntakeError("intake state directory is unsafe")
-        try:
-            info = self.path.lstat()
-        except FileNotFoundError:
-            return None
-        except (OSError, RuntimeError) as exc:
-            raise IssueIntakeError("intake status is unavailable") from exc
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise IssueIntakeError("intake database is unsafe")
         try:
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
                 tables = {
@@ -1704,7 +1723,22 @@ class IssueIntakeStore:
 
     def has_unread_review(self, run_id: str, issue_sha256: str) -> bool:
         """Look at every decision: 0.15.0 can release an unread one and add a PASS after it."""
-        return any(map(review_unread, self.decision_history(run_id, issue_sha256)["decisions"]))
+        run_id, issue_sha256 = _run_id(run_id), _sha256(issue_sha256, "issue_sha256")
+        if not self._saved():
+            return False
+        try:
+            with closing(sqlite3.connect(
+                    self.path.as_uri() + "?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1_000)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_decisions'"
+                              ).fetchone() is None:
+                    return False
+                rows = db.execute(
+                    "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq",
+                    (run_id, issue_sha256),
+                ).fetchall()
+        except (OSError, sqlite3.Error) as exc:
+            raise IssueIntakeError("intake database is invalid") from exc
+        return any([review_unread(self._decode_payload(row[0])) for row in rows])
 
     def latest_release(self, run_id: str, issue_sha256: str) -> dict[str, Any] | None:
         history = self.decision_history(run_id, issue_sha256)
@@ -2177,7 +2211,8 @@ def triage_and_record(
     if hold_truncated:
         if body_ranges:
             raise IssueIntakeError("choose additional body ranges or HOLD, not both")
-        record = operator_truncation_hold(stable_issue)
+        recorded = store.append_decision(
+            run_id, issue_sha, operator_truncation_hold(stable_issue), release_id=release_id)
     else:
         triage_input = build_triage_input(
             stable_issue,
@@ -2185,14 +2220,15 @@ def triage_and_record(
             comments=comments,
         )
         store.save_snapshot(run_id, stable_issue, triage_input)
-        # A second signal must not end the process before the decision is saved.
-        with codekb_draft.Interrupts():
+        # An interrupt ends a model call, but not the work between its answer and the saved decision.
+        with codekb_draft.Interrupts() as interrupts, interrupts.hold():
             try:
                 record = triage_issue(
                     stable_issue,
                     agents,
                     body_ranges=body_ranges,
                     comments=comments,
+                    interrupts=interrupts,
                 )
             except (KeyboardInterrupt, SystemExit) as exc:
                 blocked = getattr(exc, "blocked_decision", None)
@@ -2202,12 +2238,12 @@ def triage_and_record(
                     except Exception:
                         exc.unsaved_result = True  # the CLI says so, and keeps the exit code
                 raise
-    recorded = store.append_decision(
-        run_id,
-        issue_sha,
-        record,
-        release_id=release_id,
-    )
+            try:
+                recorded = store.append_decision(run_id, issue_sha, record, release_id=release_id)
+            except Exception:
+                if interrupts.stopped is not None:
+                    interrupts.stopped.unsaved_result = True
+                raise
     recorded["reused"] = False
     return recorded
 

@@ -125,6 +125,16 @@ class Interrupts:
             if not self._holding:
                 raise
 
+    def call(self, function: Any, *arguments: Any) -> Any:
+        """Let an interrupt end ``function`` inside ``hold``. After it returns, its result cannot be lost."""
+        if self.stopped is not None:
+            raise self.stopped
+        self._holding = False
+        try:
+            return function(*arguments)
+        finally:
+            self._holding = True
+
     @contextlib.contextmanager
     def hold(self) -> Iterator[None]:
         """Raise an interrupt only when the block ends. The block can look at ``stopped``."""

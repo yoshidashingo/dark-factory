@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from factory import cli, workflow
-from factory.agents import AgentTimeoutError
+from factory.agents import AgentError, AgentTimeoutError
 from factory.state import BlockedArtifactReplayError, StateError
 from factory.workflow import Factory
 from test_analysis_full_source import _make_repo, _scoped_factory
@@ -952,6 +952,46 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
                     self.assertEqual(review["stop_source"], "both")
                 else:
                     self.assertEqual(review["reason_code"], "other")
+
+    def test_an_unread_followup_stops_the_run_and_keeps_the_block(self):
+        for mode in ("unread", "timeout-unread", "block-in-used-session", "interrupt-unread", "failure", "interrupt"):
+            with self.subTest(mode):
+                first_id: list[str] = []
+
+                def script(data: dict[str, Any], call: int):
+                    if call == 1:
+                        first_id[:] = [_catalog(data)[0]["id"]]
+                        return _review_response("BLOCK", "insufficient_context", first_id), f"{mode}-1"
+                    self.assertEqual(call, 2)
+                    if mode == "block-in-used-session":
+                        return _review_response("BLOCK", "other", []), f"{mode}-1"
+                    error = (
+                        KeyboardInterrupt() if mode.startswith("interrupt")
+                        else AgentTimeoutError("fixed") if mode == "timeout-unread" else AgentError("fixed"))
+                    error.unread_output = mode not in {"failure", "interrupt"}
+                    raise error
+
+                agent = ScriptedReviewer(script)
+                factory, run_id, _repo = self._normal_factory(
+                    f"unread-{mode}", self._normal_files(count=9, size=20), agent)
+                interrupted = mode.startswith("interrupt")
+                with self.assertRaises(KeyboardInterrupt if interrupted else StateError):
+                    factory.run_stage(run_id, "analyze")
+                state = factory.store.load(run_id)
+                self._assert_one_final_attempt(state, "interrupted" if interrupted else "blocked")
+                obligation = workflow._prior_block_obligation(state, "analyze")
+                self.assertEqual(obligation, {
+                    "reason_code": "other" if interrupted else "insufficient_context",
+                    "feedback_ids": [] if interrupted else first_id})
+                status = cli._safe_status(factory.status(run_id))
+                entry = status["stages"]["analyze"]["history"][-1]
+                unread = mode not in {"failure", "interrupt"}
+                self.assertIs(entry.get("review_unread", False), unread)
+                self.assertEqual(status["stop_gate"].get("guidance_code") == "review_unread", unread)
+                if unread:
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        factory.run_stage(run_id, "analyze", retry_reason="independent_evidence_added")
+                    self.assertEqual(len(agent.calls), 2)
 
     def test_retry_limit_is_one(self):
         """A second BLOCK, reviewer failure, or reused session never approves."""

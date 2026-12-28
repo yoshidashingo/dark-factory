@@ -691,6 +691,142 @@ class WorkflowTests(unittest.TestCase):
                     else:
                         self.factory.run_stage(run_id, stage)
 
+    def test_status_shows_the_stop_after_an_older_version_went_on(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        for passed in (False, True):  # 0.15.0 tried the stage again, without and with a PASS
+            with self.subTest(passed=passed):
+                run_id = self._interrupt_review("analyze", error)
+                with patch("factory.state.review_unread", return_value=False):
+                    if passed:
+                        self.factory.run_stage(run_id, "analyze")
+                    else:
+                        with patch.object(self.factory, "_produce", side_effect=AgentError("fixed")), \
+                                self.assertRaises(StateError):
+                            self.factory.run_stage(run_id, "analyze")
+                gate = cli._safe_status(self.factory.status(run_id))["stop_gate"]
+                self.assertEqual(
+                    (gate["stage"], gate["status"]), ("graph", "pending") if passed else ("analyze", "failed"))
+                self.assertEqual((gate.get("guidance_code"), gate.get("attempts_remaining")), ("review_unread", 0))
+                self.assertIn("This run stays stopped", gate["next_action"])
+                self.assertNotIn("attempts remain", gate["next_action"])
+
+    def test_status_shows_the_stop_after_an_unread_issue_review(self):
+        run_id = self.factory.new_run()
+        self.unread_triage(run_id)
+        gate = cli._safe_status(self.factory.status(run_id))["stop_gate"]
+        self.assertEqual((gate["stage"], gate.get("guidance_code"), gate.get("attempts_remaining")),
+                         ("requirements", "review_unread", 0))
+
+    def _blocked_review_then(self, stage, target, name, error):
+        """Let a review say BLOCK, and let ``error`` come from the host work after it."""
+        run_id = self.factory.new_run()
+        if stage != "analyze":
+            self.run_before_issue(run_id)
+            self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.factory.triage_issue_intake(run_id)
+        respond = self.agent.respond
+
+        def block(asked, role, *request):
+            answer, metadata = respond(asked, role, *request)
+            if (asked, role) == (stage, "reviewer"):
+                answer = {**answer, "verdict": "BLOCK", "reason_code": "other"}
+            return answer, metadata
+
+        self.agent.respond = block
+        with patch.object(target, name, side_effect=error), self.assertRaises(
+                type(error) if isinstance(error, (KeyboardInterrupt, SystemExit)) else StateError):
+            self.factory.run_stage(run_id, stage)
+        self.agent.respond = respond
+        return run_id
+
+    def test_a_block_is_kept_when_the_host_work_after_the_review_ends_early(self):
+        store = self.factory.store
+        places = (
+            (self.factory, "_capture_runtime_call"), (store, "_review"),
+            (state_module, "_review_attempt_record"), (store, "_finalize_reviewed_attempt"),
+        )
+        for stage in ("analyze", "requirements"):
+            for target, name in places:
+                for error in (KeyboardInterrupt(), SystemExit(143), SystemExit(129), StateError("fixed")):
+                    if stage == "requirements" and name != "_finalize_reviewed_attempt":
+                        continue  # called before this review too
+                    with self.subTest(stage=stage, name=name, error=repr(error)):
+                        run_id = self._blocked_review_then(stage, target, name, error)
+                        entry = cli._safe_status(self.factory.status(run_id))["stages"][stage]["history"][-1]
+                        self.assertEqual(entry["status"], "failed" if isinstance(error, StateError) else "interrupted")
+                        self.assertIs(entry.get("review_blocked"), True)
+                        self.assertIsNot(getattr(error, "unsaved_result", None), True)
+                        self.factory.run_stage(run_id, stage)
+                        self.assertEqual(
+                            self._review_data(stage)[-1].get("prior_block_obligation"),
+                            {"reason_code": "other", "feedback_ids": []})
+
+    def test_a_block_is_kept_when_the_issue_input_changed_during_the_review(self):
+        check = self.factory._assert_issue_binding_current
+
+        def changed(*arguments, phase):
+            if phase == "review result":
+                raise WorkflowError("fixed")
+            return check(*arguments, phase=phase)
+
+        run_id = self._blocked_review_then(
+            "requirements", self.factory, "_assert_issue_binding_current", changed)
+        self.assertEqual(self.factory.store.load(run_id)["stages"]["requirements"]["status"], "failed")
+        self.factory.run_stage(run_id, "requirements")
+        self.assertEqual(self._review_data("requirements")[-1].get("prior_block_obligation"),
+                         {"reason_code": "other", "feedback_ids": []})
+
+    def test_an_interrupt_while_a_failed_review_is_handled_hides_nothing(self):
+        for refused, unread in ((True, False), (False, True)):
+            with self.subTest(refused=refused):
+                error = AgentError("fixed")
+                error.unread_output = unread
+                error.refused_block = {"session_id": "stopped-session"} if refused else None
+                with patch.object(self.factory.store, "_runtime_records", side_effect=KeyboardInterrupt()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._interrupt_review_again("analyze", error)
+                run_id = self.interrupted_run
+                entry = cli._safe_status(self.factory.status(run_id))["stages"]["analyze"]["history"][-1]
+                self.assertEqual((entry["status"], entry.get("review_blocked"), entry.get("review_unread")),
+                                 ("interrupted", True if refused else None, True if unread else None))
+
+    def _interrupt_review_again(self, stage, error):
+        self.interrupted_run = self.factory.new_run()
+        respond = self.agent.respond
+
+        def stopped(asked, role, *request):
+            if (asked, role) == (stage, "reviewer"):
+                raise error
+            return respond(asked, role, *request)
+
+        with patch.object(self.agent, "respond", stopped):
+            self.factory.run_stage(self.interrupted_run, stage)
+
+    def test_an_interrupt_after_the_attempt_was_saved_changes_nothing(self):
+        saved = self.factory.store._finalize_reviewed_attempt
+
+        def interrupted(*arguments):
+            saved(*arguments)
+            raise KeyboardInterrupt
+
+        run_id = self.factory.new_run()
+        with patch.object(self.factory.store, "_finalize_reviewed_attempt", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.factory.run_stage(run_id, "analyze")
+        self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
+        self.assertEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
+
+    def test_an_earlier_review_note_does_not_reach_an_attempt_without_a_review(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        self._interrupt_review("analyze", error)
+        run_id = self.factory.new_run()
+        with patch.object(self.factory.store, "_artifact", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.factory.run_stage(run_id, "analyze")
+        self.factory.run_stage(run_id, "analyze")
+
     def test_status_explains_a_review_that_was_not_read_in_full(self):
         error = AgentError("fixed")
         error.unread_output = True
