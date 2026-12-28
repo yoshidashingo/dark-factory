@@ -12,8 +12,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import ast
 import unicodedata
+import ast
 from collections import deque
 from typing import Any
 
@@ -65,7 +65,12 @@ _DOC_SUFFIXES = frozenset({".adoc", ".md", ".markdown", ".rst", ".txt"})
 _DOC_TEXT_NAMES = frozenset(
     {"readme.txt", "changelog.txt", "contributing.txt", "license.txt", "notice.txt"}
 )
-_PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
+# Every name the dynamic-import check below looks for. A file over a parser
+# bound is not parsed, so any of these words in its text counts as a use.
+_DYNAMIC_LOADING_WORDS = re.compile(
+    r"\b(?:importlib|builtins|__builtins__|import_module|__import__|exec|eval"
+    r"|module_from_spec|exec_module|load_module)\b"
+)
 _STATIC_DATA_SUFFIXES = frozenset(
     {".cfg", ".conf", ".csv", ".ini", ".json", ".lock", ".properties", ".toml", ".tsv", ".txt", ".yaml", ".yml"}
 )
@@ -74,7 +79,7 @@ _STATIC_METADATA_NAMES = frozenset(
 )
 # Bump whenever a rule change can raise the band of an already saved report,
 # unless validation can recognize the affected reports by their changed paths.
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 _SENSITIVE_SIGNALS = {
     "payment_or_refund_signal": re.compile(
         r"(?i)(?<![a-z0-9])(?:payments?|refund(?:s|ed|ing|able)?|billing|billable|"
@@ -357,12 +362,24 @@ def control_file_signals(path: str) -> set[str]:
     return signals
 
 
+def _band_may_have_risen(report: dict[str, Any]) -> bool:
+    """Tell whether newer rules could raise the band of this saved report.
+
+    Version 2 added sensitive signals. Version 3 reads imports past the excerpt
+    limit, parser bounds and mixed-case suffixes, which can widen the affected
+    set, raise "medium" to "high", or leave either unresolved.
+    """
+    return report.get("schema_version") in (1, 2) and report.get("band") in ("medium", "high")
+
+
 def judged_by_older_rules(report: Any) -> bool:
     """Recognize a well-formed report whose band the current rules no longer accept."""
-    if not isinstance(report, dict) or report.get("band") not in ("low", "medium"):
+    if not isinstance(report, dict) or report.get("band") not in ("low", "medium", "high"):
         return False
-    if report.get("schema_version") == 1 and report["band"] == "medium":
+    if _band_may_have_risen(report):
         return True
+    if report["band"] == "high":
+        return False
     changed = report.get("changed_paths")
     return _ordered_paths(changed, MAX_CHANGED_PATHS) and any(control_file_signals(path) for path in changed)
 
@@ -478,7 +495,7 @@ def validate_change_risk(
         return False
     if (
         type(report.get("schema_version")) is not int
-        or report["schema_version"] not in {1, REPORT_SCHEMA_VERSION}
+        or report["schema_version"] not in {1, 2, REPORT_SCHEMA_VERSION}
         or not isinstance(report.get("band"), str)
         or report.get("band") not in _BANDS
         or report.get("base_revision") != base_revision
@@ -517,11 +534,10 @@ def validate_change_risk(
         return False
     if report["band"] == "low" and reasons != ["inert_document_only"]:
         return False
-    # Version 1 reports predate the current sensitive-signal rules, so their
-    # "medium" may hide a change that is now high.  The saved report cannot be
-    # reclassified without its sources; require a fresh assessment instead.
-    # Its other bands already carry equal or stricter gates under both versions.
-    if report["schema_version"] == 1 and report["band"] == "medium":
+    # A saved report cannot be reclassified without its sources, so require a
+    # fresh assessment where newer rules could raise it. "low" covers inert
+    # documents only, which no newer rule reads, and "unknown" already stops.
+    if _band_may_have_risen(report):
         return False
     # Reports saved before these edits were classified high by path (or
     # altered since) must not let such edits skip the high-risk approval path.
@@ -772,6 +788,9 @@ def assess_change_risk(
     expanded_contents: dict[str, str] = {}
     investigation_bytes = 0
     initial_investigation_reasons: set[str] = set()
+    # Unchanged Python files over a parser bound. Their imports are not known,
+    # so each one is taken to depend on every changed file.
+    size_limited: set[str] = set()
     needs_runtime_investigation = any(not _is_inert_document(path) for path in changed_paths)
     has_unparsed_runtime = _has_unparsed_runtime_sources(graph, analysis, overlay)
     if needs_runtime_investigation:
@@ -806,10 +825,18 @@ def assess_change_risk(
         )
         _has_analysis_coverage_gap(analysis, omissions)
         candidate_adjacency, candidate_paths = _prospective_adjacency(
-            analysis, overlay, omissions, expanded_contents=expanded_contents
+            analysis, overlay, omissions, expanded_contents=expanded_contents,
+            size_limited=size_limited,
         )
+        if _mixed_case_modules({item["path"]: item for item in analysis["files"]}):
+            # The graph has no edges for these files, so read the base side too.
+            prior_adjacency, _ = _prospective_adjacency(
+                analysis, {}, {}, expanded_contents=pinned_contents
+            )
+            for target, dependents in prior_adjacency.items():
+                base_adjacency.setdefault(target, set()).update(dependents)
         dynamic_imports = not has_unparsed_runtime and _has_dynamic_imports(
-            analysis, overlay, pinned_contents
+            analysis, overlay, pinned_contents, size_limited
         )
         if dynamic_imports:
             additional_expanded, additional_contents, reread_paths, investigation_bytes = (
@@ -829,7 +856,7 @@ def assess_change_risk(
             expanded_contents.update(additional_expanded)
             pinned_contents.update(additional_contents)
             _has_analysis_coverage_gap(analysis, omissions)
-        if initial_investigation_reasons and not omissions:
+        if initial_investigation_reasons and not omissions and not size_limited:
             reasons.add("analysis_investigation_resolved")
         reasons.update(reason for reason in omissions if reason in _REASONS)
     else:
@@ -837,8 +864,12 @@ def assess_change_risk(
         # No source-graph gap can change an inert-document-only classification.
         candidate_adjacency = {}
 
-    affected = _reverse_closure(changed_paths, base_adjacency, candidate_adjacency)
+    affected = _reverse_closure(
+        sorted(set(changed_paths) | size_limited), base_adjacency, candidate_adjacency
+    )
     if needs_runtime_investigation:
+        if size_limited:
+            reasons.add("conservative_runtime_scope")
         if has_unparsed_runtime or dynamic_imports:
             affected = sorted(
                 set(affected)
@@ -1022,7 +1053,7 @@ def _investigate_pinned_inputs(
         for item in entries
         if isinstance(item, dict)
         and isinstance(item.get("path"), str)
-        and item["path"].casefold().endswith(tuple(_PYTHON_SUFFIXES))
+        and sources.is_python_path(item["path"])
         and item.get("excerpt_truncated") is True
         and item["path"] not in overlay
         and item not in changed_existing
@@ -1113,6 +1144,7 @@ def _prospective_adjacency(
     omissions: dict[str, set[str]],
     *,
     expanded_contents: dict[str, str] | None = None,
+    size_limited: set[str] | None = None,
 ) -> tuple[dict[str, set[str]], set[str]]:
     entries = analysis.get("files")
     if not isinstance(entries, list) or len(entries) > sources.MAX_SOURCE_FILES:
@@ -1148,10 +1180,11 @@ def _prospective_adjacency(
             }
     all_paths = set(files)
     module_index = sources._module_index(files)
+    mixed_case = _mixed_case_modules(files)
     adjacency: dict[str, set[str]] = {}
     edge_count = 0
     for path, entry in sorted(files.items()):
-        if not path.endswith((".py", ".pyi")):
+        if not sources.is_python_path(path):
             continue
         text = entry.get("excerpt")
         truncated = entry.get("excerpt_truncated", False)
@@ -1159,13 +1192,23 @@ def _prospective_adjacency(
             _add_omission(omissions, "analysis_coverage_incomplete", path)
             continue
         imports, omission = sources._extract_imports(text, path)
+        if (
+            omission == "python_import_size_limit"
+            and size_limited is not None
+            and path not in overlay
+        ):
+            size_limited.add(path)
+            continue
         if omission is not None or imports is None:
             _add_omission(omissions, "prospective_parse_incomplete", path)
             continue
         for fact in imports:
             targets: list[str] = []
+            modules: list[str] = []
             if fact.get("kind") == "import":
                 module = fact.get("module")
+                if isinstance(module, str):
+                    modules.append(module)
                 target = sources._resolve_module(module, module_index) if isinstance(module, str) else None
                 if target is None and isinstance(module, str) and len(module_index.get(module, set())) > 1:
                     _add_omission(omissions, "module_resolution_ambiguous", path)
@@ -1175,6 +1218,8 @@ def _prospective_adjacency(
                 level = fact.get("level", 0)
                 base = sources._relative_import_base(path, fact.get("module"), level, files)
                 if base:
+                    modules.append(base)
+                    modules.extend(f"{base}.{name}" for name in fact.get("names", []))
                     target = sources._resolve_module(base, module_index)
                     if target:
                         targets.append(target)
@@ -1192,6 +1237,12 @@ def _prospective_adjacency(
                             targets.append(child)
                         elif len(module_index.get(f"{base}.{imported_name}", set())) > 1:
                             _add_omission(omissions, "module_resolution_ambiguous", path)
+            # Extra links for mixed-case suffixes. They only add dependents.
+            for module in modules:
+                targets.extend(
+                    other for other in sorted(mixed_case.get(module, ()))
+                    if other != path and other not in targets
+                )
             for target in targets:
                 edge_count += 1
                 if edge_count > MAX_GRAPH_EDGES:
@@ -1204,6 +1255,27 @@ def _prospective_adjacency(
             break
 
     return adjacency, all_paths
+
+
+def _mixed_case_modules(files: dict[str, Any]) -> dict[str, set[str]]:
+    """Map module names to their files where a suffix is not all lowercase.
+
+    The reviewed graph resolves only lowercase suffixes. Every file of such a
+    name is linked, so an ambiguous name never drops a dependent.
+    """
+    lowered: dict[str, list[str]] = {}
+    for path in files:
+        if sources.is_python_path(path):
+            stem, dot, suffix = path.rpartition(".")
+            lowered.setdefault(stem + dot + suffix.lower(), []).append(path)
+    if all(paths == [name] for name, paths in lowered.items()):
+        return {}
+    modules: dict[str, set[str]] = {}
+    for module, names in sources._module_index(dict.fromkeys(lowered)).items():
+        paths = {path for name in names for path in lowered[name]}
+        if any(not path.endswith((".py", ".pyi")) for path in paths):
+            modules[module] = paths
+    return modules
 
 
 def _reverse_closure(
@@ -1295,12 +1367,8 @@ def _is_runtime_path(path: str) -> bool:
     return not _is_inert_document(path)
 
 
-def _is_python_path(path: str) -> bool:
-    return path.casefold().endswith(tuple(_PYTHON_SUFFIXES))
-
-
 def _is_unparsed_runtime_path(path: str) -> bool:
-    if not _is_runtime_path(path) or _is_python_path(path):
+    if not _is_runtime_path(path) or sources.is_python_path(path):
         return False
     basename = path.rsplit("/", 1)[-1].casefold()
     suffix = basename[basename.rfind(".") :] if "." in basename else ""
@@ -1330,7 +1398,7 @@ def _has_unparsed_runtime_sources(
     if any(_is_unparsed_runtime_path(path) for path in paths):
         return True
     return any(
-        content is not None and _is_runtime_path(path) and not _is_python_path(path)
+        content is not None and _is_runtime_path(path) and not sources.is_python_path(path)
         for path, content in overlay.items()
     )
 
@@ -1339,6 +1407,7 @@ def _has_dynamic_imports(
     analysis: dict[str, Any],
     overlay: dict[str, str | None],
     pinned_contents: dict[str, str],
+    size_limited: set[str],
 ) -> bool:
     entries = analysis.get("files")
     if not isinstance(entries, list):
@@ -1347,21 +1416,43 @@ def _has_dynamic_imports(
         if not isinstance(entry, dict):
             return True
         path = entry.get("path")
-        if not isinstance(path, str) or not _is_python_path(path):
+        if not isinstance(path, str) or not sources.is_python_path(path):
             continue
         text = pinned_contents.get(path, entry.get("excerpt"))
         if entry.get("excerpt_truncated") is True and path not in pinned_contents:
             return True
-        if not isinstance(text, str) or _has_dynamic_import(text, path):
+        if not isinstance(text, str) or _has_dynamic_import(
+            text, path, None if path in overlay else size_limited
+        ):
             return True
     for path, text in overlay.items():
-        if text is not None and _is_python_path(path) and _has_dynamic_import(text, path):
+        if text is not None and sources.is_python_path(path) and _has_dynamic_import(text, path):
             return True
     return False
 
 
-def _has_dynamic_import(text: str, path: str) -> bool:
+def _names_dynamic_loading(text: str) -> bool:
+    """Scan unparsed source, comments and strings included, in linear time."""
+    if not text.isascii():
+        # Python reads identifiers in NFKC form. One character at a time gives
+        # the same ASCII letters and avoids quadratic mark reordering.
+        text = re.sub(
+            r"[^\x00-\x7f]", lambda match: unicodedata.normalize("NFKC", match.group()), text
+        )
+    return _DYNAMIC_LOADING_WORDS.search(text) is not None
+
+
+def _has_dynamic_import(
+    text: str, path: str, size_limited: set[str] | None = None
+) -> bool:
     _tree, nodes, omission = sources.parse_python_ast(text, path)
+    if omission == "python_import_size_limit" and size_limited is not None:
+        if _names_dynamic_loading(text):
+            return True
+        # The caller adds this file and its importers to the affected set, so
+        # it needs no whole-repository expansion, which could exceed the limits.
+        size_limited.add(path)
+        return False
     if omission is not None or nodes is None:
         return True
     dynamic_names = {"__import__", "import_module"}

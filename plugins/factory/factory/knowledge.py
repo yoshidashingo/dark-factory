@@ -1767,10 +1767,10 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
     elif type(graph_schema_version) is int and graph_schema_version == 1:
         expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
     elif type(graph_schema_version) is int and graph_schema_version in {
-        2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION
+        2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS
     }:
         expected_keys = {"schema_version", "revision", "nodes", "edges", "summary", "producer"}
-        if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+        if graph_schema_version in sources.SYMBOL_GRAPH_VERSIONS:
             expected_keys.add("symbol_graph")
     else:
         raise ValueError("Factory returned an unsupported graph schema")
@@ -1787,9 +1787,9 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
     if not isinstance(revision, str) or not _OBJECT_ID_RE.fullmatch(revision):
         raise ValueError("Factory returned an invalid graph revision")
     expected_summary_keys = {"node_count", "edge_count", "omitted_edges"}
-    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS}:
         expected_summary_keys.add("python_omissions")
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+    if graph_schema_version in sources.SYMBOL_GRAPH_VERSIONS:
         expected_summary_keys.add("python_symbols")
     if (
         not isinstance(summary, dict)
@@ -1806,7 +1806,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
         if type(count) is not int or not 0 <= count <= 2_147_483_647:
             raise ValueError("Factory returned invalid graph counts")
         safe_summary[key] = count
-    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+    if graph_schema_version in {sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS}:
         omissions = summary.get("python_omissions")
         if (
             not isinstance(omissions, dict)
@@ -1849,7 +1849,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
             "details_truncated": omissions["details_truncated"],
         }
     safe_symbol_graph = None
-    if graph_schema_version == sources.GRAPH_SCHEMA_VERSION:
+    if graph_schema_version in sources.SYMBOL_GRAPH_VERSIONS:
         try:
             safe_symbol_graph = validate_symbol_graph(value.get("symbol_graph"), revision)
         except KnowledgeError as exc:
@@ -1912,7 +1912,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
     edge_ids: set[str] = set()
     expected_edge_keys = {"id", "kind", "source", "target", "revision", "evidence"}
     expected_evidence_keys = {"revision", "path", "line", "text"}
-    if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+    if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS}:
         expected_evidence_keys.add("provenance")
     for edge in edges:
         if not isinstance(edge, dict) or set(edge) != expected_edge_keys:
@@ -1947,7 +1947,7 @@ def _safe_graph_export(value: Any, run_id: str) -> dict[str, Any]:
         ):
             raise ValueError("Factory returned an invalid graph edge")
         safe_evidence: dict[str, Any] = {"revision": revision, "path": evidence_path, "line": line}
-        if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, sources.GRAPH_SCHEMA_VERSION}:
+        if graph_schema_version in {2, sources.GRAPH_FILE_SCHEMA_VERSION, *sources.SYMBOL_GRAPH_VERSIONS}:
             raw_provenance = evidence.get("provenance")
             provenance = sources.graph_provenance(raw_provenance)
             if provenance is None or set(raw_provenance) != {"classification", "method"}:
