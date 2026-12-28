@@ -595,6 +595,35 @@ class RelatedTestPlanTests(unittest.TestCase):
         self.assertTrue(plan["full_required"])
         self.assertTrue(self.risk_tests <= set(plan["candidates"]))
 
+    def test_selector_refuses_refs_and_unsafe_paths(self):
+        base = self.commit()
+        # Exercise the reserved name in Git only, never on the host filesystem.
+        oid = _git(self.root, "rev-parse", base + ":" + self.risk)
+        _git(self.root, "update-index", "--add", "--cacheinfo", f"100644,{oid},tests/CON.py")
+        _git(self.root, "commit", "-m", "reserved path")
+        head = _git(self.root, "rev-parse", "HEAD")
+        for value in ("HEAD", base[:8], head):
+            with self.subTest(value=value):
+                proc = subprocess.run(
+                    [sys.executable, "-I", str(self.script), "--base", base, "--head", value],
+                    cwd=self.root, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, 2)
+                result = json.loads(proc.stdout)
+                self.assertIs(result["executed"], False)
+                self.assertTrue(result["full_required"])
+
+    def test_verification_changes_and_missing_graph_keep_mapped_candidates(self):
+        path = "scripts/factory_verify.py"
+        self.write(path)
+        base = self.commit()
+        self.write(self.risk, "# changed\n")
+        self.write(path, "# changed\n")
+        plan = self.plan(base, self.commit(), "--graph-run", "a" * 32)
+        self.assertIn("verification_control:" + path, plan["unresolved"])
+        self.assertIn("graph_unavailable", plan["unresolved"])
+        self.assertTrue(self.risk_tests <= set(plan["candidates"]))
+
     def commit_risk_only(self, base):
         # Exclude generated graph assets even if the workflow staged them.
         _git(self.root, "commit", "--only", "-m", "risk change", "--", self.risk)
