@@ -261,6 +261,17 @@ class ReviewEvaluationTests(unittest.TestCase):
                         self.assertEqual((result.returncode, result.stdout, result.stderr),
                                          (2, "", f"{script}: {message}\n"))
 
+    def test_configuration_ids_that_are_not_strings_are_input_errors(self):
+        # str(1) would match a planned "1", and str() of a deeply nested value can raise RecursionError.
+        plan = self.plan("1")
+        results = self.results("1", lambda c, _: c["expected_verdict"])
+        nested: list = []
+        for _ in range(100_000):
+            nested = [nested]
+        for name, value in (("number", 1), ("null", None), ("nested", nested)):
+            with self.subTest(name), self.assertRaisesRegex(self.tool.EvaluationError, "every planned"):
+                self.score(plan, dict(results, id=value))
+
     def test_lone_surrogates_are_input_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / f"{name}.json" for name in ("cases", "plan", "observations")]

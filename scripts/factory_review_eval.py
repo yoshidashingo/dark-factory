@@ -268,8 +268,9 @@ def evaluate(corpus_bytes: bytes, plan_bytes: bytes, observation_document: Any) 
         raise EvaluationError("Review observations were recorded under a different plan")
     submitted = observation["configurations"]
     planned = {row["id"]: row for row in plan["configurations"]}
-    if (not isinstance(submitted, list) or not all(isinstance(row, dict) for row in submitted)
-            or sorted(str(row.get("id")) for row in submitted) != sorted(planned)):
+    if (not isinstance(submitted, list)
+            or not all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in submitted)
+            or sorted(row["id"] for row in submitted) != sorted(planned)):
         raise EvaluationError("Report every planned configuration once, including those not evaluated")
     by_input = {_input_id(case): case for case in cases}
     if len(by_input) != len(cases):

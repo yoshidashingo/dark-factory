@@ -114,7 +114,8 @@ class RecipeCheckScriptTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (1, ""))
         result = json.loads(done.stdout)
         self.assertFalse(result["accepted"])
-        self.assertIn("invalid_recipe_json", result["errors"])
+        # CPython 3.14 parses this depth, so the recipe is rejected for what it lacks instead.
+        self.assertTrue({"invalid_recipe_json", "missing_required_categories"} & set(result["errors"]), result)
 
     def test_cli_preview_example_is_valid_and_has_three_distinct_categories(self):
         example = ROOT / "examples" / "cli-preview-recipe.json"
