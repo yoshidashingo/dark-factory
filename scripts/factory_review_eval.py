@@ -43,7 +43,7 @@ def _object(value: Any, fields: set[str], label: str) -> dict[str, Any]:
 
 
 def _number(value: Any, label: str, *, maximum: float, minimum: float = 0) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or not minimum <= value <= maximum:
+    if type(value) not in (int, float) or not minimum <= value <= maximum or not math.isfinite(value):
         raise EvaluationError(f"Invalid {label}")
     return value
 

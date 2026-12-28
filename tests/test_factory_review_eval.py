@@ -221,6 +221,30 @@ class ReviewEvaluationTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.tool.main(["score", "--plan", str(plan), "--observations", str(plan)]), 2)
 
+    def test_numbers_too_large_for_a_float_are_input_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_path, observations_path = Path(temporary) / "plan.json", Path(temporary) / "observations.json"
+            command = [sys.executable, "-B", str(SCRIPT), "score", "--plan", str(plan_path),
+                       "--observations", str(observations_path)]
+            for name, label in (("min_detection_rate", "detection rate limit"),
+                                ("max_false_block_rate", "false block rate limit"),
+                                ("duration_ms", "duration"), ("cost_usd", "cost")):
+                for value in (10 ** 400, -(10 ** 400)):
+                    plan = self.plan("a")
+                    results = self.results("a", lambda c, _: c["expected_verdict"])
+                    target = plan["criteria"] if name in plan["criteria"] else results["results"][0]
+                    target[name] = value
+                    raw = json.dumps(plan).encode()
+                    plan_path.write_bytes(raw)
+                    observations_path.write_text(json.dumps({
+                        "schema_version": 2, "source_kind": "model_observation",
+                        "plan_sha256": hashlib.sha256(raw).hexdigest(),
+                        "configurations": [results]}), encoding="utf-8")
+                    with self.subTest(field=name, negative=value < 0):
+                        done = subprocess.run(command, capture_output=True, text=True)
+                        self.assertEqual((done.returncode, done.stdout, done.stderr),
+                                         (2, "", f"factory_review_eval: Invalid {label}\n"))
+
     def test_numbers_and_nesting_beyond_the_json_limits_are_input_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "input.json"

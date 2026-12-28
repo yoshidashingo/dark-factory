@@ -4,6 +4,8 @@ import io
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,6 +103,18 @@ class RecipeCheckScriptTests(unittest.TestCase):
         result, code = self.module.check_recipe(self.repo.root, inside)
         self.assertEqual(code, 1)
         self.assertEqual(result["errors"], ["invalid_path_or_recipe_location"])
+
+    def test_recipe_nested_too_deeply_is_invalid_json(self):
+        self.recipe_path.write_text("[" * 30_000 + "]" * 30_000, encoding="utf-8")
+        done = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS / "factory_recipe_check.py"),
+             "--repo", str(self.repo.root), "--recipe", str(self.recipe_path)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual((done.returncode, done.stderr), (1, ""))
+        result = json.loads(done.stdout)
+        self.assertFalse(result["accepted"])
+        self.assertIn("invalid_recipe_json", result["errors"])
 
     def test_cli_preview_example_is_valid_and_has_three_distinct_categories(self):
         example = ROOT / "examples" / "cli-preview-recipe.json"
