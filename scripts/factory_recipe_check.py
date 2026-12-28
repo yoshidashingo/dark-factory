@@ -130,7 +130,7 @@ def check_recipe(repo_path: str | Path, recipe_path: str | Path) -> tuple[dict[s
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_constant,
             )
-        except (_DuplicateJsonKey, UnicodeError, ValueError, json.JSONDecodeError):
+        except (_DuplicateJsonKey, UnicodeError, ValueError, json.JSONDecodeError, RecursionError):
             document = None
             errors.append("invalid_recipe_json")
     else:

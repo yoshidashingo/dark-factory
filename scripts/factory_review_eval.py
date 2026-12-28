@@ -43,7 +43,7 @@ def _object(value: Any, fields: set[str], label: str) -> dict[str, Any]:
 
 
 def _number(value: Any, label: str, *, maximum: float, minimum: float = 0) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or not minimum <= value <= maximum:
+    if type(value) not in (int, float) or not minimum <= value <= maximum or not math.isfinite(value):
         raise EvaluationError(f"Invalid {label}")
     return value
 
@@ -268,8 +268,9 @@ def evaluate(corpus_bytes: bytes, plan_bytes: bytes, observation_document: Any) 
         raise EvaluationError("Review observations were recorded under a different plan")
     submitted = observation["configurations"]
     planned = {row["id"]: row for row in plan["configurations"]}
-    if (not isinstance(submitted, list) or not all(isinstance(row, dict) for row in submitted)
-            or sorted(str(row.get("id")) for row in submitted) != sorted(planned)):
+    if (not isinstance(submitted, list)
+            or not all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in submitted)
+            or sorted(row["id"] for row in submitted) != sorted(planned)):
         raise EvaluationError("Report every planned configuration once, including those not evaluated")
     by_input = {_input_id(case): case for case in cases}
     if len(by_input) != len(cases):
