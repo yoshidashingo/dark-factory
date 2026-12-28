@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -770,6 +771,48 @@ and closes` then [[Other]]
         self.assertEqual(
             self.entry(analysis, "fstring.py")["python_imports"]["omission"], "python_import_size_limit"
         )
+
+    def test_characters_the_parser_keeps_in_a_line_do_not_hide_a_long_f_string(self):
+        # str.splitlines() breaks on these; the parser does not.
+        head = self.PADDING + "import pkg.dep\n"
+        tail = 'x = f"""\n' + "{pkg}\n" * 12_000 + '"""\n'
+        files = {
+            f"{name}.py": head + f'y = "{char}"\n' + tail
+            for name, char in (("nel", "\x85"), ("formfeed", "\x0c"), ("separator", "\u2028"))
+        }
+        # Here the second piece would open a string that swallows the f-string.
+        files["swallow.py"] = head + 'y = "\x0c""" \x0c"\n' + tail
+        self.write("pkg/__init__.py", "")
+        self.write("pkg/dep.py", "VALUE = 1\n")
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit_all()
+        with patch("factory.sources.ast.parse", side_effect=AssertionError("parsed")):
+            analysis = analyze(self.repo, "HEAD")
+        for path in files:
+            with self.subTest(path=path):
+                self.assertIn(
+                    self.entry(analysis, path)["python_imports"].get("omission"),
+                    {"python_import_size_limit", "python_syntax_error"},
+                )
+
+    def test_a_tokenizer_failure_records_an_omission_without_parsing(self):
+        for name, error in (("system", SystemError), ("token", tokenize.TokenError)):
+            with self.subTest(error=name), \
+                    patch("factory.sources.tokenize.generate_tokens", side_effect=error("x")), \
+                    patch("factory.sources.ast.parse", side_effect=AssertionError("parsed")):
+                analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"}) \
+                    if name == "system" else analyze(self.repo, "HEAD")
+                self.assertEqual(
+                    self.entry(analysis, "app.py")["python_imports"]["omission"], "python_syntax_error"
+                )
+
+    def test_source_that_crashes_the_313_tokenizer_is_omitted(self):
+        analysis = self.large_python_analysis({"app.py": "# pad\n" * 900 + ')!\r f"\ufeff{): '})
+        self.assertEqual(
+            self.entry(analysis, "app.py")["python_imports"]["omission"], "python_syntax_error"
+        )
+        build_graph(analysis)
 
     def test_the_line_bound_and_the_total_parse_bound_keep_earlier_files(self):
         longest = "#" * 8_192 + "\r\n"

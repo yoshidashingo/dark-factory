@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import bisect
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -1657,11 +1658,15 @@ def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) ->
 
     ``max_fstring_chars`` also rejects a longer f-string literal. It is one
     STRING token before Python 3.12 and a start/end token pair from 3.12.
+    With it set, source that cannot be tokenized is rejected too, so that
+    ``ast.parse`` never sees an unchecked f-string.
     """
 
     nesting = 0
     operator_run = 0
-    pieces = text.splitlines(keepends=True)
+    # Split lines as the parser does; str.splitlines() also splits on form
+    # feed, U+0085, U+2028 and others, which breaks tokenizing valid source.
+    pieces = io.StringIO(text, newline=None).readlines()
     offsets = [0]
     for piece in pieces:
         offsets.append(offsets[-1] + len(piece))
@@ -1670,6 +1675,10 @@ def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) ->
         tokens = tokenize.generate_tokens(iter(pieces).__next__)
         for token in tokens:
             if max_fstring_chars is not None:
+                # Before 3.12 an unmatched quote does not raise, and the
+                # tokens after it can hide an f-string.
+                if token.type == tokenize.ERRORTOKEN and token.string in {'"', "'"}:
+                    return "python_syntax_error"
                 name = tokenize.tok_name[token.type]
                 length = 0
                 if name == "STRING" and "f" in token.string[:2].lower():
@@ -1694,8 +1703,9 @@ def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) ->
                     return "python_ast_depth_limit"
             else:
                 operator_run = 0
-    except (tokenize.TokenError, IndentationError, SyntaxError, StopIteration):
-        return None
+    except (tokenize.TokenError, SyntaxError, StopIteration, SystemError, ValueError):
+        # CPython 3.13 can raise SystemError or ValueError on malformed source.
+        return None if max_fstring_chars is None else "python_syntax_error"
     return None
 
 
@@ -1805,7 +1815,7 @@ def parse_python_ast(
     try:
         tree = ast.parse(text, filename=path)
         nodes = list(_bounded_ast_nodes(tree))
-    except (SyntaxError, ValueError, TypeError):
+    except (SyntaxError, SystemError, ValueError, TypeError):
         return None, None, "python_syntax_error"
     except (RecursionError, MemoryError):
         return None, None, "python_ast_resource_limit"
