@@ -2465,9 +2465,32 @@ _SCOPE_EXCLUDED_PREFIX = re.compile(
     re.I,
 )
 _SCOPE_EXCLUDED_SUFFIX = re.compile(
-    r"^\s*(?:(?:is|are|remains?|must be)\s+)?(?:out[ -]of[ -]scope|not in scope|excluded)\b|"
     r"^\s*(?:(?:は|を|が|も)\s*)?(?:対象外|(?:除外|除く|変更しない|修正しない|更新しない)(?!しない|しません|せず))",
     re.I,
+)
+_SCOPE_ENGLISH_EXCLUDED_SUFFIX = re.compile(
+    r"^\s*(?:(?:is|are|remains?|must be)\s+)?"
+    r"(?:out[ -]of[ -]scope|not in scope|excluded(?:\s+from\s+(?:(?:the|this)\s+)?scope)?)\s*$",
+    re.I,
+)
+_SCOPE_CONDITIONAL_PREFIX = re.compile(
+    r"(?:^|,)\s*(?:only\s+(?:if|when)|if|unless|when|whenever|provided|in case)\b", re.I,
+)
+_SCOPE_OWN_PREDICATE = re.compile(
+    r"^\s*(?:is|are|should|must|will|shall|may|can|needs?|has|have|remains?)\b", re.I,
+)
+_SCOPE_CONDITIONAL_SUFFIX = re.compile(
+    r"^\s*(?:,\s*)?(?:(?:if|unless|when|whenever|provided|only if|except)\b|"
+    r"(?:but|however|yet)\s+(?:(?:it|this|that|they|these|those)\s+)?"
+    r"(?:is|are|should|must|will|shall|needs?|update|edit|modify|change|touch|include)\b)", re.I,
+)
+_SCOPE_SENTENCE_END = re.compile(r"[.!?](?=\s|$)|[;。]")
+_SCOPE_SENTENCE_CODE = re.compile(r"`[^`\n]*(?:`|$)")
+_SCOPE_CONTRAST = re.compile(r",|\bbut\b", re.I)
+_SCOPE_UPDATE_PREFIX = re.compile(r"^(?:update|edit|modify|change|touch|include)\s+(?:the\s+)?", re.I)
+_SCOPE_UPDATE_PREDICATE = re.compile(
+    r"^\s*(?:should|must|will|shall|needs? to)\s+(?:be\s+)?"
+    r"(?:updated|modified|edited|changed|touched|included|update|modify|edit|change|touch|include)\b", re.I,
 )
 _SCOPE_REFERENCE_PREFIX = re.compile(
     r"(?:\b(?:see|reference|refer to|example)\s+(?:the\s+)?|(?:参考|参照)\s*(?:[:：]\s*)?)$",
@@ -2475,6 +2498,10 @@ _SCOPE_REFERENCE_PREFIX = re.compile(
 )
 _SCOPE_NEGATED_PREFIX = re.compile(r"\b(?:do not|don't|must not|never|not)\b", re.I)
 _SCOPE_JAPANESE_ENDING = re.compile(r"^\s*(?:(?:です|である|とする|とします|にする|にします|する|します)\s*)?$")
+_SCOPE_JAPANESE_CONTRAST = re.compile(r"[、,]\s*ただし[、,\s]*")
+_SCOPE_JAPANESE_CLAUSE = re.compile(r"^\s*[、,]\s*")
+_SCOPE_JAPANESE_ACTION = re.compile(r"^\s*(?:更新|修正|変更|編集)(?:する|します|すべき|しなければならない)\s*$")
+_SCOPE_JAPANESE_UPDATE = re.compile(r"^\s*を\s*(?:更新|修正|変更|編集)(?:する|します|すべき|しなければならない)\s*$")
 
 
 def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[str]:
@@ -2529,6 +2556,32 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
         is_glob = any(c in token for c in "*?[]") and ("/" in token or "." in token)
         return token if token and (token.endswith("/") or is_glob) else None
 
+    def distinct_update(tail: str, current: str) -> bool:
+        """Recognize an explicit action on the immediately following path."""
+        tail = tail.lstrip()
+        action = _SCOPE_UPDATE_PREFIX.match(tail)
+        target = tail[action.end():] if action else tail
+        first = next(_scope_tokens(target), None)
+        if not first or first[0] != 0:
+            return False
+        other = scope_token(first, target)
+        return bool(other and other != current and (
+            action or _SCOPE_UPDATE_PREDICATE.match(target[first[1]:])
+        ))
+
+    def distinct_japanese_update(tail: str, current: str) -> bool:
+        """Recognize a contrast that explicitly updates a different path."""
+        contrast = _SCOPE_JAPANESE_CONTRAST.match(tail)
+        if not contrast:
+            return False
+        target = tail[contrast.end():]
+        first = next(_scope_tokens(target), None)
+        if not first or first[0] != 0:
+            return False
+        other = scope_token(first, target)
+        return bool(other and other != current
+                    and _SCOPE_JAPANESE_UPDATE.fullmatch(target[first[1]:]))
+
     result: list[str] = []
     declaration_count = 0
     title_ranges = [(0, len(selected_title))] if selected_title else []
@@ -2566,6 +2619,7 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
                     offset = line_end
                     continue
                 masked = mask_references(line)
+                sentence_text = _SCOPE_SENTENCE_CODE.sub(lambda m: " " * len(m.group()), masked)
                 for match in _scope_tokens(masked):
                     token = scope_token(match, masked)
                     if token is None:
@@ -2579,16 +2633,58 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
                     before = re.sub(r"\b(?:and|or)\b", " ", _mask_scope_tokens(before), flags=re.I)
                     prefix = _SCOPE_EXCLUDED_PREFIX.search(before)
                     suffix = _SCOPE_EXCLUDED_SUFFIX.search(after)
+                    # Inspect the whole local continuation before splitting at
+                    # commas or "but". A qualified or contrasting exclusion
+                    # cannot remove a declared path from the required scope.
+                    sentence_end = _SCOPE_SENTENCE_END.search(sentence_text, match[1])
+                    continuation = masked[match[1]:sentence_end.start() if sentence_end else len(masked)]
+                    sentence_start = 0
+                    for stop in _SCOPE_SENTENCE_END.finditer(sentence_text, 0, match[0]):
+                        sentence_start = stop.end()
+                    conditional_prefix = _SCOPE_CONDITIONAL_PREFIX.search(sentence_text[sentence_start:match[0]])
+                    prefix_complete = complete_start or sentence_start > 0
+                    english_complete = bool(sentence_end) or complete_end
+                    contrast = _SCOPE_CONTRAST.search(sentence_text, match[1], sentence_end.start() if sentence_end else len(masked))
+                    if contrast:
+                        contrast = (contrast.start() - match[1], contrast.end() - match[1])
+                    separate_update = bool(contrast and distinct_update(continuation[contrast[1]:], token))
+                    excluded_clause = continuation[:contrast[0]] if contrast and separate_update else continuation
+                    english_suffix = (prefix_complete and english_complete and not conditional_prefix
+                        and _SCOPE_ENGLISH_EXCLUDED_SUFFIX.fullmatch(excluded_clause))
                     # A partial line may have lost a negation or other
                     # qualifier at either edge. Conservatively retain scope.
-                    prefix_complete = complete_start or len(re.split(boundary, masked[:match[0]])) > 1
-                    suffix_complete = complete_end or len(after_parts) > 1
-                    excluded_prefix = (prefix_complete and prefix
-                        and not _SCOPE_NEGATED_PREFIX.search(before[:prefix.start()]))
-                    excluded_suffix = suffix_complete and suffix and (
-                        not re.search(r"[\u3040-\u9fff]", suffix.group())
-                        or _SCOPE_JAPANESE_ENDING.fullmatch(after[suffix.end():])
+                    # A selected span ending mid-sentence cannot establish an
+                    # exclusion. A semicolon alone does not end the sentence.
+                    sentence_complete = complete_end or (
+                        sentence_end is not None and sentence_end.group() != ";"
                     )
+                    excluded_prefix = (prefix_complete and sentence_complete and prefix
+                        and not _SCOPE_NEGATED_PREFIX.search(before[:prefix.start()])
+                        and not conditional_prefix
+                        and not _SCOPE_OWN_PREDICATE.match(continuation)
+                        and (not _SCOPE_CONDITIONAL_SUFFIX.match(continuation) or separate_update))
+                    japanese_suffix = False
+                    if (prefix_complete and sentence_complete and suffix
+                            and (complete_end or len(after_parts) > 1)
+                            and _SCOPE_JAPANESE_ENDING.fullmatch(after[suffix.end():])):
+                        contrast_at = _SCOPE_JAPANESE_CONTRAST.search(continuation, suffix.end())
+                        if contrast_at:
+                            japanese_suffix = bool(
+                                _SCOPE_JAPANESE_ENDING.fullmatch(continuation[suffix.end():contrast_at.start()])
+                                and distinct_japanese_update(continuation[contrast_at.start():], token)
+                            )
+                        else:
+                            clause = _SCOPE_JAPANESE_CLAUSE.match(continuation[suffix.end():])
+                            target = continuation[suffix.end() + clause.end():] if clause else ""
+                            first = next(_scope_tokens(target), None)
+                            same_path_update = bool(
+                                first and first[0] == 0 and scope_token(first, target) == token
+                                and _SCOPE_JAPANESE_UPDATE.fullmatch(target[first[1]:])
+                            )
+                            japanese_suffix = not (
+                                _SCOPE_JAPANESE_ACTION.fullmatch(target) or same_path_update
+                            )
+                    excluded_suffix = english_suffix or japanese_suffix
                     reference = prefix_complete and _SCOPE_REFERENCE_PREFIX.search(before)
                     if excluded_prefix or excluded_suffix or reference:
                         continue

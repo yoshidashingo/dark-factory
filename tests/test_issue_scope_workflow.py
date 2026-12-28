@@ -877,6 +877,118 @@ print(json.dumps(results))
                 context = {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]}
                 self.assertEqual(workflow._scope_declarations(issue, context), expected)
 
+    def test_scope_deletion_exclusion_does_not_hide_ninth_file(self):
+        self.assert_negated_exclusion_stops_before_requirements(
+            "`docs/knowledge/` is excluded from deletion but must be updated."
+        )
+
+    def test_scope_positive_contrast_does_not_hide_ninth_file(self):
+        self.assert_negated_exclusion_stops_before_requirements(
+            "Do not modify `docs/old/` and `docs/knowledge/` should be updated."
+        )
+
+    def test_scope_english_conditional_and_contrast_continuations(self):
+        cases = (
+            ("`docs/knowledge/` is excluded from scope, unless updated.", ["docs/knowledge/"]),
+            ("`docs/knowledge/` is excluded unless updated.", ["docs/knowledge/"]),
+            ("`docs/knowledge/` is excluded but must be updated.", ["docs/knowledge/"]),
+            ("`docs/knowledge/` is out of scope for tests.", ["docs/knowledge/"]),
+            ("If archived, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("Do not modify `docs/knowledge/` unless requested.", ["docs/knowledge/"]),
+            ("Do not modify `docs/old/` and `docs/knowledge/` should be updated.", ["docs/knowledge/"]),
+            ("Do not modify `docs/old/` but `docs/knowledge/` should be updated.", ["docs/knowledge/"]),
+            ("Do not modify `docs/old/` or `docs/knowledge/`.", []),
+            ("If `migration` fails, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("If CI/CD fails, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("If " + "a long condition " * 30 + "fails, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("Only if tests fail, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("Only when tests fail, do not modify `docs/knowledge/`.", ["docs/knowledge/"]),
+            ("If `a; b` fails, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("If `a. b` fails, do not modify `docs/knowledge/`.", ["docs/knowledge/"]),
+            ("Do not modify `docs/knowledge/` but it must be updated.", ["docs/knowledge/"]),
+            ("Do not modify `docs/knowledge/` but update it.", ["docs/knowledge/"]),
+            ("Do not modify `docs/old/` but update `docs/knowledge/`.", ["docs/knowledge/"]),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(workflow._scope_declarations(
+                    {"title": "Fixture", "body": body},
+                    {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]},
+                ), expected)
+
+    def test_scope_english_unconditional_exclusion_controls(self):
+        cases = (
+            ("`docs/knowledge/` is excluded.", []),
+            ("`docs/knowledge/` is excluded from scope.", []),
+            ("`docs/knowledge/` is excluded from the scope.", []),
+            ("`docs/knowledge/` is excluded from this scope.", []),
+            ("`docs/knowledge/` is out of scope.", []),
+            ("`docs/knowledge/` is not in scope.", []),
+            ("Do not modify `docs/knowledge/`.", []),
+            ("`docs/old/` is excluded, update `docs/knowledge/`.", ["docs/knowledge/"]),
+            ("`docs/old/` is excluded but update `docs/knowledge/`.", ["docs/knowledge/"]),
+            ("`docs/old/` is excluded but `docs/knowledge/` must be updated.", ["docs/knowledge/"]),
+            ("If `a; b` fails, update `docs/knowledge/`. `docs/old/` is excluded.", ["docs/knowledge/"]),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(workflow._scope_declarations(
+                    {"title": "Fixture", "body": body},
+                    {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]},
+                ), expected)
+
+    def test_japanese_same_path_contrast_does_not_hide_ninth_file(self):
+        self.assert_negated_exclusion_stops_before_requirements(
+            "`docs/knowledge/` は対象外、ただし更新する。"
+        )
+
+    def test_partial_exclusion_at_saved_prefix_does_not_hide_ninth_file(self):
+        clause = "Do not modify `docs/knowledge/`"
+        body = ("x" * (3999 - len(clause)) + "\n" + clause
+                + " unless requested.\n" + "x" * 13_000 + "\nBackground.")
+        tail_start = body.rindex("Background.")
+        factory, agents, run_id = self.prepare(
+            self.files(9), body, body_ranges=[(tail_start, len(body))]
+        )
+        state = factory.store.load(run_id)
+        saved = factory._issue_intake_context(run_id, state["issue"])
+        self.assertEqual(saved["body_included_ranges"], [
+            {"start": 0, "end": 4000}, {"start": tail_start, "end": len(body)}
+        ])
+        self.assertTrue(body[4000:].startswith(" unless requested."))
+        before = len(agents.calls)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        self.assertEqual(code, 1, (stdout, stderr, len(agents.calls) - before))
+        failure = json.loads(stderr)
+        self.assertEqual(failure["reason_code"], "issue_scope_incomplete")
+        self.assertEqual(failure["scope_diagnostic"]["reason_code"], "context_limit")
+        self.assertEqual(failure["scope_diagnostic"]["matched_count"], 9)
+        self.assertEqual(failure["scope_diagnostic"]["omitted_count"], 1)
+        self.assertEqual(len(agents.calls), before)
+
+    def test_japanese_distinct_path_contrast_and_complete_sentence_controls(self):
+        cases = (
+            ("`docs/old/` は対象外、ただし `docs/knowledge/` を更新する。", ["docs/knowledge/"]),
+            ("`docs/old/` は対象外  、ただし `docs/knowledge/` を更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外  、ただし更新する。", ["docs/knowledge/"]),
+            ("`docs/old/` は対象外、`docs/knowledge/` を更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外、ただし更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外、更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外、`docs/knowledge/` を更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外。", []),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(workflow._scope_declarations(
+                    {"title": "Fixture", "body": body},
+                    {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]},
+                ), expected)
+        body = "Do not modify `docs/knowledge/`. Unselected continuation."
+        self.assertEqual(workflow._scope_declarations(
+            {"title": "Fixture", "body": body},
+            {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": body.index(" Unselected")}]},
+        ), [])
+
     def assert_negated_exclusion_stops_before_requirements(self, body):
         factory, agents, run_id = self.prepare(self.files(9), body)
         before = len(agents.calls)
