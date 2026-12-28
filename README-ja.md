@@ -1,4 +1,4 @@
-<h1 align="center">dark-factory</h1>
+<h1 align="center">AI Dark Factory</h1>
 
 <p align="center">
 GitHub Issueからローカルのレビュー用ブランチと検証レポートを作るAIソフトウェアファクトリーです。
@@ -9,7 +9,17 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="README-ja.md">日本語</a>
 </p>
 
-dark-factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude CodeとCodexからも使えます。
+<p align="center">
+<a href="#依頼の始め方">依頼の始め方</a> •
+<a href="#クイックスタート">クイックスタート</a> •
+<a href="#issueからレポートまで">使い方</a> •
+<a href="#runが止まったら">止まったら</a> •
+<a href="#安全と承認">安全と承認</a> •
+<a href="#コードの場所">コード</a> •
+<a href="#ガイド">ガイド</a>
+</p>
+
+AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude CodeとCodexからも使えます。
 
 ```mermaid
 flowchart TB
@@ -36,6 +46,19 @@ flowchart TB
 - **最後に判断するのは人です**: レビューや検査にも見落としはあります。期待どおりに動くかどうかは、現場の具体例を使って人が確認してください。
 
 この文書でよく使う用語は3つです。**run**は、特定のコミットを対象に上の工程を進める1回分の実行です。**ゲート**は、次の工程へ進むために満たす必要がある条件です。**レシピ**は、アプリをDockerでプレビューし、テストする方法を利用者が書いたJSONファイルです。
+
+## 依頼の始め方
+
+| やりたいこと | 始め方 |
+| --- | --- |
+| Issueを決めずにアプリを調べる | `start`（`factory:start`）。分析とソースグラフの作成で止まります。 |
+| GitHub Issueから変更を作る | `start --issue`。途中のrunには `issue`（`factory:issue`）でIssueを結び付けます。 |
+| Issueを立てずに試す | `--issue owner/repo#番号` と一緒に、`--issue-fixture` で依頼内容のJSONを渡します。 |
+| 大きな依頼を分ける | `factory:issue-refine` で小さなIssueの案に分けます。案をIssueにしてから、`queue` で順に処理します。 |
+
+既存のPull Requestやブランチからの開始、JiraやBacklogの直接読み込みはできません（[依頼の始め方と、扱わない範囲](docs/entry-points.md)）。
+
+すでにプロトタイプを作ったアプリに導入する場合は、[AI Dark Factory導入ガイド](docs/prototype-to-production/README.md)から始めてください。
 
 ## 始める前に
 
@@ -79,7 +102,18 @@ python3 plugins/factory/bin/factory graph query \
 
 ## Issueからレポートまで
 
-**1. レシピを用意する。** アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。`examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。
+| 手順 | すること | できるもの |
+| --- | --- | --- |
+| 1 | レシピを用意する | プレビューと検査の方法を書いたJSON |
+| 2 | 仕様を作る | レビュー済みの要件と仕様 |
+| 3 | 実装する | 変更案の差分とリスク評価 |
+| 4 | 高リスクの変更を承認する（必要な場合だけ） | 人のロールバック承認 |
+| 5 | プレビュー、検証、報告まで進める | レビュー用ブランチとレポート |
+| 6 | 結果を確認する | 採用するかどうかの判断 |
+
+### 1. レシピを用意する
+
+アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。`examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。
 
 通常の文書だけの変更を除き、`acceptance` の検査には、影響するすべてのファイルを `regression_paths` に正確なパスで列挙します（ワイルドカードは使えません）。変更したコードに依存するファイルも含みます。不足があるとプレビューの前で止まり、レシピを直して新しいrunを始める必要があります。次のコマンドではこの不足を検出できません。書き方は[受け入れ確認と影響範囲](docs/change-risk.md)を参照してください。
 
@@ -88,7 +122,9 @@ python3 scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
 
-**2. 仕様を作る。** レシピはこの時点で指定します。レシピなしで仕様がゲートを通過したrunは、プレビューへ進めません。
+### 2. 仕様を作る
+
+レシピはこの時点で指定します。レシピなしで仕様がゲートを通過したrunは、プレビューへ進めません。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -100,7 +136,9 @@ python3 plugins/factory/bin/factory start \
 
 担当エージェントと独立レビュアーの両方が `adopt`（採用）と判定しなければ、runは止まります。Factoryが読むのは、指定したIssueと、選んだコメントだけです。JiraやBacklogは直接読めません。Issueに内容を転記する前に公開範囲を確認し、共有してよい内容だけを書いてください。詳しくは[Issue受付](docs/issue-intake.md)を参照してください。
 
-**3. 実装する。** 仕様の結果を確認してから、`--issue` を付けずに同じrunを続けます。変更案の差分とリスク評価ができます。
+### 3. 実装する
+
+仕様の結果を確認してから、`--issue` を付けずに同じrunを続けます。変更案の差分とリスク評価ができます。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -108,7 +146,9 @@ python3 plugins/factory/bin/factory start \
   --recipe /path/to/recipe.json --through implement --allow-model-data
 ```
 
-**4. 高リスクの変更を承認する。** `status` にロールバック承認が必要と表示された場合だけ行います。人が自分の端末で実行し、表示されたコードを入力してください。ロールバック計画に書く内容は[変更リスク](docs/change-risk.md)を参照してください。`recipe_required` とだけ表示された場合は、レシピを指定する手順5へ進んでください。
+### 4. 高リスクの変更を承認する
+
+`status` にロールバック承認が必要と表示された場合だけ行います。人が自分の端末で実行し、表示されたコードを入力してください。ロールバック計画に書く内容は[変更リスク](docs/change-risk.md)を参照してください。`recipe_required` とだけ表示された場合は、レシピを指定する手順5へ進んでください。
 
 ```sh
 cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
@@ -116,7 +156,9 @@ cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval ap
   --recipe /path/to/recipe.json --rollback-plan -
 ```
 
-**5. プレビュー、検証、報告まで進める。** レビュー用ブランチを作り、レシピの検査をDockerで実行して、レポートを書き出します。
+### 5. プレビュー、検証、報告まで進める
+
+レビュー用ブランチを作り、レシピの検査をDockerで実行して、レポートを書き出します。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -124,7 +166,9 @@ python3 plugins/factory/bin/factory start \
   --recipe /path/to/recipe.json --through report --allow-model-data
 ```
 
-**6. 結果を確認する。** レポートの場所は、`status` の `report_path` に表示されます。`serve` は手元のコンピューターからだけ見られるプレビューを開き、既定では1時間で終了します。
+### 6. 結果を確認する
+
+レポートの場所は、`status` の `report_path` に表示されます。`serve` は手元のコンピューターからだけ見られるプレビューを開き、既定では1時間で終了します。
 
 ```sh
 python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
@@ -155,6 +199,9 @@ codex plugin add factory@dark-factory
 
 アプリのリポジトリを開き、普段の言葉で依頼します。どちらのクライアントでも、Claude Codeでの実行を指定しない限り、各工程はCodex CLIで動きます。
 
+<details>
+<summary>使えるスキルと依頼の例</summary>
+
 | スキル | 依頼の例 |
 | --- | --- |
 | `factory:start` | このアプリをIssueなしで分析し、ソースグラフができたら止めてください。 |
@@ -166,16 +213,58 @@ codex plugin add factory@dark-factory
 | `factory:issue-refine` | この依頼を、依存関係のある小さなIssueの案に分けてください。 |
 | `factory:knowledge-update` | この資料からドメイン知識の案を作ってください。 |
 
+</details>
+
 ## runが止まったら
 
-まず `status` を確認します。`stop_gate.reason` に止まった理由が、`next_action` がある場合は次にすることが表示されます。`status` は状態を読むだけで、runの再開や承認はしません。
+まず `status` を確認します。`stop_gate.reason` に止まった理由が出ます。`next_action`（`stop_gate` の中か、出力の最上位）がある場合は、下の表より優先して従ってください。`status` は状態を読むだけで、runの再開や承認はしません。
 
-- **質問への回答を待っている**: 質問は1回のrunで最大6問です。選択肢と推奨案を添えて、1問ずつ尋ねます。軽微な曖昧さは仮定として記録しますが、曖昧さをすべて検出できるとは限りません。回答したら、`start --run RUN_ID` で再開します。`--through` や `--recipe` などは元の指定に揃え、`--issue` は付けません（[要件の確認と再開](docs/clarification.md)）。
-- **レビューが `BLOCK` になった**: 原因を直し、`stage` に `--retry-reason` を付けてその工程を再実行します。次のレビュアーが、以前の `BLOCK` と、IDが記録された指摘をすべて解消済みと判定するまで、先へ進めません。[IDが記録されない指摘](docs/runtime-controls.md#retry-reviews)もあります。1つの工程を試せるのは、1回のrunで3回までです（[再試行](docs/runtime-controls.md#timeouts-attempts-and-progress)）。
-- **Issueが `hold`（保留）になった**: 人が `issue-release` で解除し、そのあと改めて判定を依頼します。解除だけでは先へ進みません（[Issue受付](docs/issue-intake.md)）。
-- **アプリのコミットが進んだ**: runの対象は開始時のコミットのままです。新しいコミットを対象にするには、新しいrunを始めてください。
+| 状況 | すること |
+| --- | --- |
+| **レビューの回答を読み切れなかった**（`guidance_code` が `review_unread`） | 再試行や `issue-release` をせず、runは止めたままにします。判定が `BLOCK` だった可能性があります。新しいrunは、この判定も未解決の指摘も引き継がないため、安全な復旧にはなりません（[詳細](docs/runtime-controls.md#retry-reviews)）。 |
+| **質問への回答を待っている** | 人が自分の端末で回答してから、同じrunを元の範囲で再開します（下記）。 |
+| **レビューが `BLOCK` になった** | 原因を直してから、条件を確認してその工程を再実行します（下記）。 |
+| **Issueが `hold`（保留）になった** | 人が `issue-release` で解除し、そのあと改めて判定を依頼します。解除だけでは先へ進みません（[Issue受付](docs/issue-intake.md)）。 |
+| **アプリのコミットが進んだ** | runの対象は開始時のコミットのままです。新しいコミットを対象にするには、新しいrunを始めてください。 |
 
-`status.acceptance_mapping` では、各要件をどのテストで確かめるかが分かります。状態は `approved`（承認済み）、`proposed`（仕様が `BLOCK` になった未承認の案）、`unevaluated`（レシピがないなどの理由で未評価）、`unavailable`（表示不可。理由は `reason` を参照）の4つです。
+### 質問に回答して再開する
+
+- `clarify show` で質問を確認し、`clarify answer` で回答します（[要件の確認と再開](docs/clarification.md)）。
+- 元が単独の `stage requirements` だった場合は、同じrunでその工程だけを再実行します。
+- それ以外は `start --run RUN_ID` を使います。`--through` は元の値に揃え、指定していなかった場合は省略します。`--issue` は付けません。
+- `--recipe`、`--self-host-grant`、`--agent-runtime` は元の指定に揃えます。`--allow-model-data` は、すでにある同意が同じ操作を対象にする場合だけ付けます。
+- 質問は1回のrunで最大6問です。選択肢と推奨案を添えて、1問ずつ尋ねます。軽微な曖昧さは仮定として記録しますが、曖昧さをすべて検出できるとは限りません。
+
+### `BLOCK` のあとに再実行する
+
+`--retry-reason` は `start` ではなく `stage` に付けます。
+
+```sh
+python3 plugins/factory/bin/factory stage STAGE \
+  --repo /path/to/application --run RUN_ID \
+  --retry-reason review_feedback_applied --allow-model-data
+```
+
+- レシピなど、元の指定も付けてください。
+- 理由は固定の値から選びます。`status` の `stages.STAGE.history` で最後の `blocked` を見て、`feedback_ids` か `failed_check_ids` にIDがあれば `review_feedback_applied`、どちらもなければ `independent_evidence_added` を使います。
+- 成果物が `BLOCK` されたものと同じままなら、再レビューされずに止まります。理由の指定がない、または合わない場合も止まります。
+- 1つの工程を試せるのは、1回のrunで3回までです。上のように止まった場合も1回に数えます。
+- レポートは保存済みの記録から作るため、通常は内容が変わりません。再実行の前に[再試行の条件](docs/runtime-controls.md#timeouts-attempts-and-progress)を確認してください。
+- 次のレビュアーが、以前の `BLOCK` と、IDが記録された指摘をすべて解消済みと判定するまで、先へ進めません。[IDが記録されない指摘](docs/runtime-controls.md#retry-reviews)もあります。
+
+<details>
+<summary><code>status.acceptance_mapping</code> の読み方</summary>
+
+各要件をどのテストで確かめるかが分かります。
+
+| 状態 | 意味 |
+| --- | --- |
+| `approved` | 承認済み |
+| `proposed` | 仕様が `BLOCK` になった未承認の案 |
+| `unevaluated` | レシピがないなどの理由で未評価 |
+| `unavailable` | 表示不可。理由は `reason` を参照 |
+
+</details>
 
 ## 安全と承認
 
@@ -207,17 +296,77 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 - [CodeKB](docs/codekb.md): リポジトリを説明する文書を作り、レビューして保存します。文書が最新かどうかも確認できます。
 - [ローカルのキュー](docs/issue-intake.md#automatic-dispatch): 複数のIssueを依存関係の順に処理します。止まったrunは確認のために保留し、関係のないIssueの処理は続けます。モデルへの送信の同意と人の承認は、通常どおり必要です。
 
+## コードの場所
+
+| 場所 | 内容 |
+| --- | --- |
+| [`plugins/factory/factory/`](plugins/factory/factory) | 本体のPythonパッケージ |
+| [`plugins/factory/bin/factory`](plugins/factory/bin/factory) | コマンドラインの入口 |
+| [`plugins/factory/skills/`](plugins/factory/skills) | Claude CodeとCodexから使うスキル |
+| [`scripts/`](scripts) | 事前診断、レシピ確認、配布物の作成などの補助ツール |
+| [`tests/`](tests) | テスト |
+| [`formal/`](formal) | Leanのモデルと証明 |
+| [`examples/`](examples) | レシピの例 |
+| [`docs/`](docs) | ガイド |
+
+コードを読み始めるなら、次のファイルが手がかりになります（いずれも `plugins/factory/factory/` にあります）。
+
+| 知りたいこと | ファイル |
+| --- | --- |
+| コマンドと引数 | [`cli.py`](plugins/factory/factory/cli.py) |
+| 工程とゲートの進み方 | [`workflow.py`](plugins/factory/factory/workflow.py) |
+| runの状態の保存 | [`state.py`](plugins/factory/factory/state.py) |
+| モデルの呼び出し | [`agents.py`](plugins/factory/factory/agents.py) |
+| ソースの読み取りとグラフ | [`sources.py`](plugins/factory/factory/sources.py)、[`knowledge.py`](plugins/factory/factory/knowledge.py) |
+| 変更リスクの判定 | [`risk.py`](plugins/factory/factory/risk.py) |
+| レビュー用ブランチの作成 | [`branch.py`](plugins/factory/factory/branch.py) |
+| Dockerでのプレビュー | [`preview.py`](plugins/factory/factory/preview.py) |
+
 ## ガイド
 
-ガイドの多くは日本語です。英語のものには**（英語）**と付けています。[プロトタイプから本番への移行ガイド](docs/prototype-to-production/README.md)は、0.14.11向けに書かれた演習です。
+ガイドの多くは日本語です。英語のものには**（英語）**と付けています。
 
-| 計画と受付 | 運用と受け渡し | 検証と配布 |
-| --- | --- | --- |
-| [ソースグラフとツール](docs/source-tools.md)（英語） | [運用コマンド](docs/operator-tools.md) | [評価用コーパス](docs/evaluation.md) |
-| [Issue受付](docs/issue-intake.md)（英語） | [実行時の制御](docs/runtime-controls.md)（英語） | [Issue別の実装対応](docs/issue-coverage.md) |
-| [要件の確認と再開](docs/clarification.md) | [自己ホスト運用](docs/self-hosting.md) | [検証範囲](docs/verification.md) |
-| [業務ルール](docs/business-rules.md) | [自己ホスト移行](docs/self-host-migration.md) | [Leanモデルの境界](docs/lean.md)（Lean 4.31.0が必要） |
-| [根拠情報の事前取得](docs/evidence-learning.md)（英語） | [受け渡し記録](docs/delivery.md)（英語） | [配布物の作成](docs/packaging.md)（英語） |
-| [変更リスクとゲート](docs/change-risk.md) | [ローカルCIの契約](docs/local-ci-contract.md) | [版管理](docs/release-versioning.md)（英語） |
-| [受け入れの根拠](docs/acceptance-evidence.md) | [追跡の照会](docs/traceability.md) | [runの振り返りと改善候補](docs/run-review.md) |
-| [CodeKB](docs/codekb.md) | [依頼の始め方](docs/entry-points.md) | [互換性の確認結果](docs/compatibility.md) |
+### はじめて使う
+
+| ガイド | 内容 |
+| --- | --- |
+| [依頼の始め方](docs/entry-points.md) | 依頼の種類ごとの入口と、扱わない範囲 |
+| [AI Dark Factory導入ガイド](docs/prototype-to-production/README.md) | プロトタイプで作ったアプリに導入する手順 |
+
+### 計画と受付
+
+| ガイド | 内容 |
+| --- | --- |
+| [ソースグラフとツール](docs/source-tools.md)（英語） | 固定したコミットの読み取り、影響の確認、知識の記録 |
+| [Issue受付](docs/issue-intake.md)（英語） | 採用・保留・却下の判定と、ローカルのキュー |
+| [要件の確認と再開](docs/clarification.md) | 質問への答え方と再開 |
+| [業務ルール](docs/business-rules.md) | 型付きの業務ルールの承認と検査 |
+| [根拠情報の事前取得](docs/evidence-learning.md)（英語） | 分析レビューに先に渡すファイルの学習 |
+| [CodeKB](docs/codekb.md) | リポジトリを説明する文書 |
+
+### 運用と受け渡し
+
+| ガイド | 内容 |
+| --- | --- |
+| [運用コマンド](docs/operator-tools.md) | 事前診断、runの一覧、メトリクス |
+| [実行時の制御](docs/runtime-controls.md)（英語） | 制限時間、再試行、実行環境、プレビュー |
+| [変更リスクとゲート](docs/change-risk.md) | リスク帯と追加の条件 |
+| [受け入れの根拠](docs/acceptance-evidence.md) | 条件ごとの確認状況と、事前に決める期待値 |
+| [受け渡し記録](docs/delivery.md)（英語） | 検証の受領記録と、オフラインのDraft PR計画 |
+| [runの振り返りと改善候補](docs/run-review.md) | 人の操作の記録と振り返り |
+| [追跡の照会](docs/traceability.md) | 要求、業務知識、実装の対応をたどる |
+| [自己ホスト運用](docs/self-hosting.md) | dark-factory自身の変更候補を作る |
+| [自己ホスト移行](docs/self-host-migration.md) | 自己ホストの候補を独立検証して昇格する |
+
+### 検証と配布
+
+| ガイド | 内容 |
+| --- | --- |
+| [検証範囲](docs/verification.md) | 過去の版の検証記録 |
+| [ローカルCIの契約](docs/local-ci-contract.md) | 同じ検証を手元で再現する |
+| [評価用コーパス](docs/evaluation.md) | 固定した小さな変更例による評価 |
+| [Leanモデルの境界](docs/lean.md) | 形式化した範囲（Lean 4.31.0が必要） |
+| [Issue別の実装対応](docs/issue-coverage.md) | Issueごとのファイルとテストの索引 |
+| [互換性の確認結果](docs/compatibility.md) | 導入と更新を確かめた環境 |
+| [配布物の作成](docs/packaging.md)（英語） | 配布ZIPの作り方 |
+| [版管理](docs/release-versioning.md)（英語） | 版番号と配布物の来歴 |
