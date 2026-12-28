@@ -11,7 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import clarification, cli, issue_intake
+from factory import clarification, cli, issue_intake, workflow
+from factory.agents import AgentResponseContractError
 from factory.sources import Repository
 from factory.state import StateError
 from factory.workflow import AgentError, Factory, WorkflowError, build_clarification_binding
@@ -123,12 +124,20 @@ class ClarificationAgents:
                     )
                     conflict = "accept any amount" in prose.casefold()
                     blocked_question = (
-                        self.clarification_review_mode == "block_question"
+                        self.clarification_review_mode in {"block_question", "reuse_worker_session_block"}
                         and question_present
                     )
                     conflict = conflict or self.clarification_review_mode == "block_rule"
-                    if self.clarification_review_mode == "reuse_worker_session":
+                    if self.clarification_review_mode.startswith("reuse_worker_session"):
                         metadata["session_id"] = self.calls[-2]["session_id"]
+                    if self.clarification_review_mode == "interrupted_block":
+                        interrupt = KeyboardInterrupt()
+                        interrupt.refused_block = metadata
+                        raise interrupt
+                    if self.clarification_review_mode == "refused_block":
+                        error = AgentResponseContractError("fixed")
+                        error.refused_block = metadata
+                        raise error
                     return (
                         {
                             "verdict": "BLOCK" if blocked_question or conflict else "PASS",
@@ -362,6 +371,15 @@ class ClarificationAgents:
 
 
 class ClarificationCLITests(unittest.TestCase):
+    TYPED_PLAN = {
+        "requirement_id": "REQ-990",
+        "criterion_id": "AC-990",
+        "binding": {"origin": {"path": "README.md", "blob": "a" * 40}, "dependency_paths": ["README.md"]},
+        "scope": {"system": "checkout"},
+        "predicate": {"metric": "amount_minor", "min_minor": 0, "max_minor": 500, "currency": "USD",
+                      "limit_minor": 250},
+    }
+
     def setUp(self):
         self.human_confirmations = []
         self.temporary = tempfile.TemporaryDirectory()
@@ -701,7 +719,7 @@ class ClarificationCLITests(unittest.TestCase):
             )
 
     def test_unapproved_or_same_session_question_review_never_saves_a_question(self):
-        for mode in ("block_question", "reuse_worker_session"):
+        for mode in ("block_question", "reuse_worker_session", "refused_block"):
             with self.subTest(mode=mode):
                 self.agents = ClarificationAgents(clarification_review_mode=mode)
                 code, _payload, stderr = self.start(through="requirements", events=False)
@@ -710,6 +728,109 @@ class ClarificationCLITests(unittest.TestCase):
                 saved = self.factories[-1].store.load(failure["run_id"])
                 self.assertNotIn("clarification", saved)
                 self.assertEqual(saved["stages"]["requirements"]["status"], "failed")
+                self.assertEqual([item["status"] for item in saved["stages"]["requirements"]["history"]], ["failed"])
+
+    def test_a_clarification_block_from_the_session_of_the_worker_stops_the_run(self):
+        for mode, stopped in (("reuse_worker_session_block", True), ("reuse_worker_session", False)):
+            with self.subTest(mode=mode):
+                self.agents = ClarificationAgents(clarification_review_mode=mode)
+                _code, _payload, stderr = self.start(through="requirements", events=False)
+                run_id, calls = json.loads(stderr)["run_id"], len(self.agents.calls)
+                self.agents.clarification_review_mode = "pass"
+                _code, _payload, stderr = self.start(through="requirements", events=False, run_id=run_id)
+                self.assertEqual("verdict is unknown" in stderr, stopped)
+                self.assertEqual(len(self.agents.calls) == calls, stopped)
+
+    def test_the_next_clarification_review_is_told_about_a_block(self):
+        for mode in ("block_question", "refused_block"):
+            with self.subTest(mode=mode):
+                self.agents = ClarificationAgents(clarification_review_mode=mode)
+                _code, _payload, stderr = self.start(through="requirements", events=False)
+                run_id = json.loads(stderr)["run_id"]
+                factory = self.factories[-1]
+                self.agents.clarification_review_mode = "pass"
+                factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+                saved = factory.store.load(run_id)
+                self.assertEqual(saved["clarification"]["status"], "pending")
+                # 0.15.0 refuses a run with a class that it does not know.
+                self.assertEqual([item["failure_class"] for item in saved["stages"]["requirements"]["history"]],
+                                 ["unknown"])
+                status = cli._safe_status(factory.status(run_id))
+                self.assertIs(status["stages"]["requirements"]["history"][0].get("clarification_review_blocked"), True)
+                first, second = [item for item in self.agents.calls
+                                 if item["role"] == "reviewer" and "question_review_required" in item["data"]]
+                self.assertNotIn("earlier_blocked_reviews", first["data"])
+                self.assertEqual(second["data"]["earlier_blocked_reviews"], 1)
+
+    def test_the_ordinary_review_is_told_about_a_clarification_block(self):
+        for mode in ("block_question", "block_rule"):
+            with self.subTest(mode=mode):
+                self.agents = ClarificationAgents(clarification_review_mode=mode)
+                if mode == "block_rule":
+                    self.agents.mode = "assumption"
+                bundle = {"plans": [self.TYPED_PLAN], "plan_sha256": "b" * 64}
+                rules = patch("factory.workflow._business_rule_bundle", return_value=(bundle, [self.TYPED_PLAN]))
+                with rules if mode == "block_rule" else contextlib.nullcontext():
+                    _code, _payload, stderr = self.start(through="requirements", events=False)
+                run_id = json.loads(stderr)["run_id"]
+                factory = self.factories[-1]
+                # The next candidate has no question and no typed rules, so only the ordinary review runs.
+                self.agents.mode, self.agents.clarification_review_mode = "assumption", "pass"
+                factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+                self.assertEqual(factory.store.load(run_id)["stages"]["requirements"]["status"], "passed")
+                reviews = [item for item in self.agents.calls
+                           if item["role"] == "reviewer" and item["stage"] == "requirements"]
+                self.assertEqual(["question_review_required" in item["data"] for item in reviews], [True, False])
+                self.assertEqual(reviews[-1]["data"].get("earlier_blocked_reviews"), 1)
+
+    def test_a_block_received_before_an_interrupt_is_counted_for_the_question_review(self):
+        self.agents = ClarificationAgents(clarification_review_mode="interrupted_block")
+        with self.assertRaises(KeyboardInterrupt):
+            self.start(through="requirements", events=False)
+        run_id = next(self.factories[-1].store.runs_dir.iterdir()).name
+        self.agents.clarification_review_mode = "pass"
+        self.start(through="requirements", events=False, run_id=run_id)
+        told = [item["data"].get("earlier_blocked_reviews") for item in self.agents.calls
+                if item["role"] == "reviewer" and "question_review_required" in item["data"]]
+        self.assertEqual(told[:2], [None, 1])
+
+    def test_a_block_that_an_earlier_version_saved_is_counted(self):
+        blocked = "Independent requirements clarification review blocked this candidate"
+        for cause, told in (
+            ({"type": "AgentError", "message": blocked}, 1),  # the form of 0.15.0
+            ({"type": "AgentError", "message": "Codex runtime verification failed"}, None),
+            ({"type": "AgentWireResponseContractError", "message": "Codex response did not match the response schema"},
+             None),
+        ):
+            with self.subTest(cause=cause["message"]):
+                data = {}
+                history = [{"attempt": 1, "status": "failed", "failure_class": "unknown", "cause": cause}]
+                text = workflow._add_earlier_blocks({"stages": {"requirements": {"history": history}}}, data)
+                self.assertEqual((data.get("earlier_blocked_reviews"), bool(text)), (told, told is not None))
+                self.assertEqual(
+                    workflow._status_attempt("requirements", history[0]).get("clarification_review_blocked"),
+                    told and True)
+
+    def test_the_next_review_of_a_candidate_with_typed_rules_is_told_about_each_block(self):
+        self.agents = ClarificationAgents(clarification_review_mode="block_rule")
+        self.agents.mode = "assumption"
+        bundle = {"plans": [self.TYPED_PLAN], "plan_sha256": "b" * 64}
+        with patch("factory.workflow._business_rule_bundle", return_value=(bundle, [self.TYPED_PLAN])):
+            _code, _payload, stderr = self.start(through="requirements", events=False)
+            run_id = json.loads(stderr)["run_id"]
+            factory = self.factories[-1]
+            with self.assertRaisesRegex(StateError, "clarification review blocked"):
+                factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+            blocked = cli._safe_status(factory.status(run_id))
+            self.agents.clarification_review_mode = "pass"
+            factory.run_stage(run_id, "requirements", retry_reason="independent_evidence_added")
+        told = [item["data"].get("earlier_blocked_reviews") for item in self.agents.calls
+                if item["role"] == "reviewer" and "question_review_required" in item["data"]]
+        self.assertEqual(told, [None, 1, 2])
+        self.assertIn("the next review of this stage is told that this happened", json.dumps(blocked))
+        history = cli._safe_status(factory.status(run_id))["stages"]["requirements"]["history"]
+        self.assertEqual([(item["status"], item.get("clarification_review_blocked")) for item in history],
+                         [("failed", True), ("failed", True), ("passed", None)])
 
     def test_free_text_answers_of_all_lengths_are_checked_without_blocking_ids(self):
         question_id = "q-" + "a" * 24

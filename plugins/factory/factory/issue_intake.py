@@ -21,14 +21,18 @@ import unicodedata
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
 from . import codekb_draft, sources
+from .agents import UNREAD_NOT_SETTLED, AgentError, interim_block, mentions_block
+from .state import ReviewUnreadError, refuse_unread_stages
 
 
 MAX_ISSUE_CHARS = 4_000
+_UNREAD_SESSION = "unavailable"
 MAX_SELECTED_BODY_CHARS = 12_000
 MAX_BODY_RANGES = 8
 MAX_SELECTED_COMMENTS = 10
@@ -61,6 +65,7 @@ _URI_TOKEN_RE = re.compile(
 _BRANCH_RE = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]+\Z")
 _DB_NAME = "issue-intake.sqlite3"
 _BUSY_TIMEOUT_MS = 30_000
+_SQLITE_READONLY_ROLLBACK = 776  # the sqlite3 module of Python 3.11 may not name it
 
 
 class IssueIntakeError(ValueError):
@@ -790,26 +795,48 @@ def triage_issue(
     *,
     body_ranges: Sequence[tuple[int, int] | dict[str, int]] | None = None,
     comments: dict[str, Any] | None = None,
+    interrupts: codekb_draft.Interrupts | None = None,
 ) -> dict[str, Any]:
     """Produce a provisional or independently reviewed issue decision.
 
     The `agents` parameter is intentionally injectable. Tests and local pilot
     fixtures can exercise both roles without invoking a model or network.
+    ``interrupts``, held by the caller, are let through only during a request.
     """
 
     if not callable(getattr(agents, "respond", None)):
         raise IssueIntakeError("agents must provide the respond contract")
+    respond = agents.respond if interrupts is None else partial(interrupts.call, agents.respond)
     triage_input = build_triage_input(issue, body_ranges=body_ranges, comments=comments)
-    worker_raw, worker_meta = agents.respond(
+    worker_raw, worker_meta = respond(
         "issue_triage", "worker", _decision_instructions("worker"), triage_input, _DECISION_SCHEMA
     )
     worker = _validate_decision_response(worker_raw, triage_input)
     worker_session = _session_id(worker_meta, "worker")
     review_data = {"triage_input": triage_input, "worker_decision": worker}
-    review_raw, reviewer_meta = agents.respond(
-        "issue_triage", "reviewer", _decision_instructions("reviewer"), review_data, _REVIEW_SCHEMA
-    )
-    reviewer = _validate_review_response(review_raw)
+    interrupt: BaseException | None = None
+    try:
+        review_raw, reviewer_meta = respond(
+            "issue_triage", "reviewer", _decision_instructions("reviewer"), review_data, _REVIEW_SCHEMA
+        )
+        reviewer = _validate_review_response(review_raw)
+        reviewer["rationale"].encode("utf-8")  # a lone surrogate cannot be saved
+    except (AgentError, IssueIntakeError, UnicodeError, KeyboardInterrupt, SystemExit) as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            interrupt, reviewer_meta = exc, getattr(exc, "refused_block", None)
+        elif isinstance(exc, AgentError):
+            reviewer_meta = exc.refused_block
+        elif not mentions_block(review_raw) and not interim_block(reviewer_meta):
+            reviewer_meta = None
+        # Without this, the same run could ask again, and nothing would show the BLOCK.
+        reviewer = {"verdict": "BLOCK", "decision": None,
+                    "rationale": "The reviewer returned BLOCK in a response that broke the review contract."}
+        if reviewer_meta is None:
+            if not getattr(exc, "unread_output", False):
+                raise
+            reviewer_meta = {"session_id": _UNREAD_SESSION}
+            reviewer.update(verdict=None, rationale=(
+                "The answer of the reviewer could not be read in full, so its verdict is unknown."))
     reviewer_session = _session_id(reviewer_meta, "reviewer")
     normalized_deps = [normalize_issue_id(item) for item in worker["dependencies"]]
     normalized_worker = {**worker, "dependencies": normalized_deps}
@@ -819,7 +846,7 @@ def triage_issue(
         and reviewer["decision"] == worker["decision"]
     )
     status = "reviewed" if matched else "provisional"
-    return {
+    record = {
         "candidate_check_id": "triage-pilot",
         "schema_version": 1,
         "decision": worker["decision"],
@@ -846,6 +873,54 @@ def triage_issue(
         ),
         "created_at_ms": int(time.time() * 1_000),
     }
+    if interrupt is not None:
+        interrupt.blocked_decision = record  # saved before the interrupt goes on
+        raise interrupt
+    return record
+
+
+def review_unread(record: dict[str, Any]) -> bool:
+    """Whether the reviewer's answer could not be read in full, so its verdict is unknown."""
+    return record.get("review_verdict") is None and record.get("reviewer_session_id") == _UNREAD_SESSION
+
+
+class UnreadDecisionError(IssueIntakeError):
+    """Raised when no one knows whether a review of the decisions of a run said BLOCK."""
+
+    notice = (
+        "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
+        f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
+
+    def __init__(self) -> None:
+        super().__init__(self.notice)
+
+
+class UnfinishedChangeError(IssueIntakeError):
+    """Raised when a process ended during a change of the database, and this one may not undo that change."""
+
+    notice = (
+        "The intake database has an unfinished change, and Factory may not undo it. Make the database and its "
+        "directory writable, then run the command again.")
+
+    def __init__(self) -> None:
+        super().__init__(self.notice)
+
+
+def _refuse_unread(store: IssueIntakeStore, run_id: str, issue_sha256: str) -> None:
+    """Keep a run stopped when no one knows whether a review of its decisions said BLOCK."""
+    if store.has_unread_review(run_id, issue_sha256):
+        raise UnreadDecisionError
+
+
+def refuse_unread_reviews(state_dir: Path, state: dict[str, Any]) -> None:
+    """Refuse to go on with a run, or to deliver it, while the verdict of any of its reviews is unknown.
+
+    Version 0.15.0 does not know this stop and may have added a PASS after such a review.
+    """
+    refuse_unread_stages(state)
+    store, issue_sha256 = IssueIntakeStore(state_dir), state.get("issue_sha256")
+    if isinstance(issue_sha256, str) and store.has_unread_review(state["run_id"], issue_sha256):
+        raise ReviewUnreadError("Issue triage")
 
 
 def operator_truncation_hold(issue: dict[str, Any]) -> dict[str, Any]:
@@ -1367,6 +1442,26 @@ class IssueIntakeStore:
             ],
         }
 
+    def _saved(self) -> bool:
+        """Tell whether there is a database, without creating it or following a link."""
+        try:
+            directory_info = self.state_dir.lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, RuntimeError) as exc:
+            raise IssueIntakeError("intake status is unavailable") from exc
+        if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
+            raise IssueIntakeError("intake state directory is unsafe")
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, RuntimeError) as exc:
+            raise IssueIntakeError("intake status is unavailable") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise IssueIntakeError("intake database is unsafe")
+        return True
+
     def read_only_status(
         self, run_id: str, issue_sha256: str, issue: dict[str, Any] | None = None
     ) -> dict[str, Any] | None:
@@ -1378,22 +1473,8 @@ class IssueIntakeStore:
 
         run_id = _run_id(run_id)
         issue_sha256 = _sha256(issue_sha256, "issue_sha256")
-        try:
-            directory_info = self.state_dir.lstat()
-        except FileNotFoundError:
+        if not self._saved():
             return None
-        except (OSError, RuntimeError) as exc:
-            raise IssueIntakeError("intake status is unavailable") from exc
-        if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
-            raise IssueIntakeError("intake state directory is unsafe")
-        try:
-            info = self.path.lstat()
-        except FileNotFoundError:
-            return None
-        except (OSError, RuntimeError) as exc:
-            raise IssueIntakeError("intake status is unavailable") from exc
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise IssueIntakeError("intake database is unsafe")
         try:
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
                 tables = {
@@ -1404,18 +1485,19 @@ class IssueIntakeStore:
                 }
                 if "intake_decisions" not in tables:
                     return None
-                row = db.execute(
-                    "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq DESC LIMIT 1",
+                rows = db.execute(
+                    "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq",
                     (run_id, issue_sha256),
-                ).fetchone()
-                if row is None:
+                ).fetchall()
+                if not rows:
                     return {
                         "candidate_check_id": "triage-pilot",
                         "status": "not_started",
                         "gate": {"allowed": False, "reason": "issue_decision_required"},
                         "release_available": False,
                     }
-                decision = self._decode_payload(row[0])
+                decisions = [self._decode_payload(row[0]) for row in rows]
+                decision = decisions[-1]
                 release_rows = db.execute(
                     "SELECT release_id, decision_id FROM intake_releases WHERE run_id=? AND issue_sha256=? ORDER BY created_at_ms, release_id",
                     (run_id, issue_sha256),
@@ -1460,6 +1542,10 @@ class IssueIntakeStore:
             if decision.get("release_id") not in {item[0] for item in release_rows}:
                 allowed = False
                 gate_reason = "hold_release_history_missing"
+        unread = any(map(review_unread, decisions))
+        if allowed and unread:
+            allowed = False
+            gate_reason = "issue_review_unread"
         current_released = any(item[1] == decision.get("decision_id") for item in release_rows)
         return {
             "candidate_check_id": "triage-pilot",
@@ -1469,6 +1555,7 @@ class IssueIntakeStore:
             "review_verdict": decision.get("review_verdict"),
             "review_decision": decision.get("review_decision"),
             "review_match": decision.get("review_match"),
+            **({"review_unread": True} if unread else {}),
             "issue_sha256": decision.get("issue_sha256"),
             "input_sha256": decision.get("input_sha256"),
             "decision_sha256": decision.get("decision_sha256"),
@@ -1478,7 +1565,9 @@ class IssueIntakeStore:
             "estimate_minutes": decision.get("estimate_minutes"),
             "reconsideration": decision.get("reconsideration"),
             "gate": {"allowed": allowed, "reason": gate_reason},
-            "release_available": decision.get("decision") == "hold" and not current_released,
+            "release_available": (
+                decision.get("decision") == "hold" and not current_released and not unread
+            ),
             "release_count": len(release_rows),
         }
 
@@ -1602,6 +1691,7 @@ class IssueIntakeStore:
         basis = _text(basis, "release basis", maximum=500)
         if sources._contains_obvious_secret(actor) or sources._contains_obvious_secret(basis):
             raise IssueIntakeError("operator release contains protected data")
+        _refuse_unread(self, run_id, issue_sha256)
         now = int(time.time() * 1_000)
         release = {
             "release_id": uuid.uuid4().hex,
@@ -1642,6 +1732,35 @@ class IssueIntakeStore:
             except Exception:
                 db.rollback()
                 raise
+
+    def has_unread_review(self, run_id: str, issue_sha256: str) -> bool:
+        """Look at every decision: 0.15.0 can release an unread one and add a PASS after it."""
+        run_id, issue_sha256 = _run_id(run_id), _sha256(issue_sha256, "issue_sha256")
+        if not self._saved():
+            return False
+        try:
+            try:
+                payloads = self._decision_payloads("ro", run_id, issue_sha256)
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != _SQLITE_READONLY_ROLLBACK:
+                    raise
+                # Only a writable connection undoes the change of a process that was killed.
+                if not (os.access(self.path, os.W_OK) and os.access(self.path.parent, os.W_OK)):
+                    raise UnfinishedChangeError from exc
+                payloads = self._decision_payloads("rw", run_id, issue_sha256)
+        except (OSError, sqlite3.Error) as exc:
+            raise IssueIntakeError("intake database is invalid") from exc
+        return any([review_unread(self._decode_payload(payload)) for payload in payloads])
+
+    def _decision_payloads(self, mode: str, run_id: str, issue_sha256: str) -> list[str]:
+        with closing(sqlite3.connect(
+                f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=_BUSY_TIMEOUT_MS / 1_000)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_decisions'"
+                          ).fetchone() is None:
+                return []
+            return [row[0] for row in db.execute(
+                "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq",
+                (run_id, issue_sha256))]
 
     def latest_release(self, run_id: str, issue_sha256: str) -> dict[str, Any] | None:
         history = self.decision_history(run_id, issue_sha256)
@@ -1685,6 +1804,8 @@ class IssueIntakeStore:
             release_ids = {item["release_id"] for item in history["releases"]}
             if latest.get("release_id") not in release_ids:
                 return {"allowed": False, "reason": "hold_release_history_missing", "latest_decision": latest}
+        if self.has_unread_review(run_id, issue_sha256):
+            return {"allowed": False, "reason": "issue_review_unread", "latest_decision": latest}
         return {"allowed": True, "reason": "independently_reviewed_adopt", "latest_decision": latest}
 
     def ensure_implementation_allowed(self, run_id: str, issue_sha256: str) -> dict[str, Any]:
@@ -2091,6 +2212,7 @@ def triage_and_record(
             reused = dict(latest)
             reused["reused"] = True
             return reused
+        _refuse_unread(store, run_id, issue_sha)
         release = store.latest_release(run_id, issue_sha)
         if release is None or release.get("release_id") != redecision_after_release_id:
             raise IssueIntakeError("fresh redecision requires the current operator HOLD release")
@@ -2111,7 +2233,8 @@ def triage_and_record(
     if hold_truncated:
         if body_ranges:
             raise IssueIntakeError("choose additional body ranges or HOLD, not both")
-        record = operator_truncation_hold(stable_issue)
+        recorded = store.append_decision(
+            run_id, issue_sha, operator_truncation_hold(stable_issue), release_id=release_id)
     else:
         triage_input = build_triage_input(
             stable_issue,
@@ -2119,18 +2242,29 @@ def triage_and_record(
             comments=comments,
         )
         store.save_snapshot(run_id, stable_issue, triage_input)
-        record = triage_issue(
-            stable_issue,
-            agents,
-            body_ranges=body_ranges,
-            comments=comments,
-        )
-    recorded = store.append_decision(
-        run_id,
-        issue_sha,
-        record,
-        release_id=release_id,
-    )
+        # An interrupt ends a model call, but not the work between its answer and the saved decision.
+        with codekb_draft.Interrupts() as interrupts, interrupts.hold():
+            try:
+                record = triage_issue(
+                    stable_issue,
+                    agents,
+                    body_ranges=body_ranges,
+                    comments=comments,
+                    interrupts=interrupts,
+                )
+            except (KeyboardInterrupt, SystemExit) as exc:
+                blocked = getattr(exc, "blocked_decision", None)
+                if blocked is not None:
+                    try:
+                        store.append_decision(run_id, issue_sha, blocked, release_id=release_id)
+                    except Exception:
+                        exc.unsaved_result = True  # the CLI says so, and keeps the exit code
+                raise
+            try:
+                recorded = store.append_decision(run_id, issue_sha, record, release_id=release_id)
+            except Exception as exc:
+                (interrupts.stopped or exc).unsaved_result = True
+                raise
     recorded["reused"] = False
     return recorded
 

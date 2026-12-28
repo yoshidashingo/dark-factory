@@ -2,6 +2,7 @@ import contextlib
 import collections
 import copy
 import io
+import itertools
 import json
 import os
 import random
@@ -21,6 +22,7 @@ from unittest.mock import patch
 import test_agents as agent_tests
 import test_clarification as clarification_tests
 import test_codekb as store_tests
+import test_review_attempt_history as history_tests
 import test_workflow as run_tests
 from factory import state as run_state
 from factory import agents, cli, codekb, codekb_draft, runtime_profile, sources
@@ -412,8 +414,8 @@ class DraftTests(DraftCase):
         self.assertEqual(second["claims"][1]["previous"]["text"], "serverがordersを使う")
         self.assertIn("Do not search for anything else that is missing", fake.calls[-1][1])
         self.assertEqual(result["review"]["rounds"], [
-            {"round": 1, "judged": len(before), "accepted_earlier": 0, "open": 2},
-            {"round": 2, "judged": 2, "accepted_earlier": len(before) - 2, "open": 0}])
+            {"round": 1, "judged": len(before), "accepted_earlier": 0, "open": 2, "unexplained": 0},
+            {"round": 2, "judged": 2, "accepted_earlier": len(before) - 2, "open": 0, "unexplained": 0}])
         self.assertEqual(len(set(result["review"]["reviewer_sessions"])), 2)
 
     def test_an_accepted_statement_is_not_judged_again(self):
@@ -458,6 +460,94 @@ class DraftTests(DraftCase):
         self.assertEqual([len(data["prior"]) for _, data in reviews], [0, 1, 1, 1, 1])
         fake = block(1)
         self.assertEqual((self.draft(fake)["status"], fake.turn), ("ready_for_approval", 2))
+
+    def broken_blocks(self):
+        """Return the ways in which the first review can say BLOCK without a usable answer."""
+        def blocked(answer):
+            answer["claims"][0].update(verdict="unsupported", reason="private-marker")
+            return {**answer, "verdict": "BLOCK"}
+
+        def refused(answer, data, turn):
+            if turn > 1:
+                return answer
+            error = agents.AgentResponseContractError("fixed")
+            error.refused_block = {"session_id": "refused-session"}
+            raise error
+
+        def wrong_form(answer, data, turn):
+            return answer if turn > 1 else {**blocked(answer), "extra": "private-marker"}
+
+        def missing_claim(answer, data, turn):
+            return answer if turn > 1 else {**blocked(answer), "claims": answer["claims"][1:]}
+
+        def lower_case(answer, data, turn):
+            return answer if turn > 1 else {**blocked(answer), "verdict": "block"}
+
+        return refused, wrong_form, missing_claim, lower_case
+
+    def test_a_block_of_the_wrong_form_is_kept_as_one_without_a_reason(self):
+        for review in self.broken_blocks():
+            with self.subTest(review.__name__):
+                lines = []
+                fake = FakeAgents(self.candidate(), review=review)
+                result = codekb_draft.draft(self.repo, fake, language="ja", allow_model_data=True,
+                                            progress=lines.append, restart=True)
+                self.assertEqual((result["status"], result["review"]["round"]), ("ready_for_approval", 2))
+                self.assertEqual([(item["open"], item["unexplained"]) for item in result["review"]["rounds"]],
+                                 [(1, 1), (0, 0)])
+                first, second = fake.of("reviewer", "prior")
+                self.assertEqual([item["kind"] for item in second["prior"]], ["unexplained_block"])
+                self.assertEqual(second["claims"], first["claims"])
+                self.assertIn("counts as a BLOCK without a reason", "\n".join(lines))
+                self.assertNotIn("response_contract", "\n".join(lines))
+                self.assertNotIn("private-marker", "\n".join(lines) + self.record_path(result).read_text())
+
+    def test_a_person_sees_a_block_without_a_usable_reason_before_and_after_the_save(self):
+        note = "1 reviews said BLOCK without a usable reason"
+        result = self.draft(FakeAgents(self.candidate(), review=self.broken_blocks()[0]))
+        self.assertIn(note, result["judged"])
+        self.assertIn(note, codekb_draft.show(self.repo, result["draft"])["judged"])
+        self.assertIsNone(codekb_draft.approved_review(self.repo))
+        asked = []
+        self.save(result, lambda action, details: asked.append(details))
+        self.assertTrue(asked and all(note in details for details in asked))
+        self.assertEqual(codekb_draft.approved_review(self.repo),
+                         {"draft": result["draft"], "judged": result["judged"]})
+        self.assertEqual(self.command("status")[1]["review"]["draft"], result["draft"])
+        self.record_path(result).unlink()
+        self.assertIsNone(codekb_draft.approved_review(self.repo))
+
+    def test_a_count_that_contradicts_the_review_is_refused(self):
+        result = self.draft(FakeAgents(self.candidate(), review=self.broken_blocks()[0]))
+        original = self.record_path(result).read_bytes()
+        for name, change in {
+            "round removed": lambda review: review["rounds"].pop(0),
+            "more than the batches": lambda review: review["rounds"][0].update(unexplained=2),
+            "nothing open": lambda review: review["rounds"][1].update(unexplained=1),
+        }.items():
+            with self.subTest(name):
+                try:
+                    self.rewrite(result, lambda record: change(record["review"]), digest=True)
+                    self.refused("draft_changed", codekb_draft.show, self.repo, result["draft"])
+                finally:
+                    self.record_path(result).write_bytes(original)
+        blocked = self.draft(FakeAgents(self.candidate(), review=lambda answer, data, turn: {
+            **answer, "verdict": "BLOCK"}))
+        self.rewrite(blocked, lambda record: [item.update(unexplained=0) for item in record["review"]["rounds"]],
+                     digest=True)
+        self.refused("draft_changed", codekb_draft.show, self.repo, blocked["draft"])
+
+    def test_a_block_of_the_wrong_form_does_not_solve_an_earlier_problem(self):
+        def review(answer, data, turn):
+            if turn == 1:
+                answer["claims"][0].update(verdict="unsupported", reason="wrong")
+                return {**answer, "verdict": "BLOCK"}
+            return {**answer, "verdict": "BLOCK", "extra": 1}
+
+        result = self.draft(FakeAgents(self.candidate(), review=review))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual([item["kind"] for item in result["review"]["problems"]],
+                         ["unsupported", "unexplained_block"])
 
     def test_all_refused_documents_are_repaired_at_once(self):
         def documents(value, attempt):
@@ -1065,6 +1155,67 @@ class ResumeTests(DraftCase):
     def saved(self):
         return sorted(path.name for path in self.answers.glob("*/*"))
 
+    def blocking(self, answer):
+        answer["claims"][0].update(verdict="unsupported", reason="private-marker")
+        return {**answer, "verdict": "BLOCK"}
+
+    def test_a_block_beside_a_broken_event_line_outlasts_a_later_failure(self):
+        count = itertools.count(1)
+
+        def broken(answer, data, turn):
+            if turn > 1:
+                raise agents.AgentError("fixed")
+            lines = [json.dumps(event).encode() for event in agent_tests.ClaudeAgentsTests("run").events(
+                answer=self.blocking(answer))]
+            error = agents.AgentError("fixed")
+            output = b"\n".join([*lines[:3], b"{broken", *lines[3:]]).replace(b"session-1", f"cli-{next(count)}".encode())
+            agents._note_refused_block(error, output, codekb_draft._REVIEW_SCHEMA)
+            raise error
+
+        first = FakeAgents(self.candidate(), review=broken)
+        with self.assertRaises(codekb.CodeKBError):
+            self.run_draft(first)
+        again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+        rounds = self.run_draft(again)["review"]["rounds"]
+        self.assertEqual([item["unexplained"] for item in rounds], [2, 0])
+
+    def test_a_block_from_a_session_that_answered_before_stops_the_draft(self):
+        def refused(answer, data, turn):
+            error = agents.AgentResponseContractError("fixed")
+            error.refused_block = {"session_id": "session-1"}
+            raise error
+
+        for name, review, stopped in (
+            ("BLOCK", lambda answer, data, turn: self.blocking(answer), True), ("unusable BLOCK", refused, True),
+            ("PASS", lambda answer, data, turn: answer, False),
+        ):
+            with self.subTest(name):
+                used = FakeAgents(self.candidate(), review=review, sessions=lambda number, role: (
+                    "session-1" if role == "reviewer" else f"session-{number}"))
+                self.refused("session_reused", lambda: self.run_draft(used, restart=True))
+                again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+                if stopped:
+                    self.refused("review_unread", self.run_draft, again)
+                    self.assertFalse([call for call in again.calls if call[0] == "reviewer"])
+                else:
+                    self.assertEqual(self.run_draft(again)["status"], "ready_for_approval")
+
+    def test_a_review_that_was_not_read_in_full_is_not_asked_again(self):
+        def unread(answer, data, turn):
+            error = agents.AgentTimeoutError("fixed")
+            error.unread_output = True
+            raise error
+
+        with self.assertRaises(codekb.CodeKBError):
+            self.run_draft(FakeAgents(self.candidate(), review=unread))
+        again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+        self.refused("review_unread", self.run_draft, again)
+        self.assertFalse([call for call in again.calls if call[0] == "reviewer"])
+        self.assertIn("This draft stays stopped", self.lines[-1])
+        self.assertIn("takes over neither", self.lines[-1])
+        self.assertNotIn("begin again", self.lines[-1])
+        self.assertEqual(self.run_draft(again, restart=True)["status"], "ready_for_approval")
+
     @staticmethod
     def block_once(answer, data, attempt):
         if attempt == 1:
@@ -1115,6 +1266,29 @@ class ResumeTests(DraftCase):
         self.assertGreaterEqual(len(asked), 9)
         self.assertTrue(all(f"\nmodel answers: {total}, {total - 1} reused from 1 earlier runs\n" in details
                             for details in asked))
+
+    def test_a_second_run_keeps_a_block_of_the_wrong_form(self):
+        for review in DraftTests.broken_blocks(self):
+            with self.subTest(review.__name__):
+                fake = FakeAgents(self.candidate(), review=review)
+                self.stop_at(fake, 2 + WRITTEN + 2, restart=True)  # between the two reviews of round 1
+                again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+                result = self.run_draft(again)
+                self.assertEqual([item["open"] for item in result["review"]["rounds"]], [1, 0])
+                self.assertEqual([[item["kind"] for item in data["prior"]] for data in again.of("reviewer", "prior")],
+                                 [[], ["unexplained_block"]])
+
+    def test_a_failure_beside_a_block_of_the_wrong_form_keeps_the_block(self):
+        """The first batch says BLOCK, and then the call for the second one fails for good."""
+        fake = FakeAgents(self.candidate(), review=DraftTests.broken_blocks(self)[0])
+        error = self.stop_at(fake, 2 + WRITTEN + 2, stop=agents.AgentResponseContractError("fixed"))
+        self.assertEqual(error.reason_code, "response_contract")
+        self.assertIn("counts as a BLOCK without a reason", "\n".join(self.lines))
+        again = FakeAgents(self.candidate(), sessions=lambda number, role: f"again-{number}")
+        result = self.run_draft(again)
+        self.assertEqual([role for role, _, _ in again.calls], ["reviewer"] * 2)
+        self.assertEqual([item["unexplained"] for item in result["review"]["rounds"]], [1, 0])
+        self.assertIn("said BLOCK without a usable reason", result["judged"])
 
     def test_a_restart_does_not_add_rounds(self):
         def block(answer, data, turn):
@@ -2328,6 +2502,19 @@ class ContinueTests(DraftCase):
 
         return {**result, "digest": self.rewrite(result, change, digest=True)}
 
+    def test_an_open_block_without_a_reason_of_version_1_stays_open(self):
+        old = self.as_version_1(self.blocked(review=lambda answer, data, turn: {**answer, "verdict": "BLOCK"}))
+
+        def unresolved(answer, data, turn):
+            answer["prior"] = [{**item, "disposition": "unresolved"} for item in answer["prior"]]
+            return answer
+
+        result = self.go_on(old, FakeAgents(
+            self.candidate(), review=unresolved, sessions=lambda number, role: f"second-{number}"))
+        self.assertEqual((result["status"], [item["kind"] for item in result["review"]["problems"]]),
+                         ("blocked", ["unexplained_block"]))
+        self.assertEqual(codekb_draft.show(self.repo, result["draft"])["review"], result["review"])
+
     def test_a_blocked_draft_can_be_continued_to_a_pass(self):
         for version in (2, 1):
             with self.subTest(version=version):
@@ -2348,7 +2535,8 @@ class ContinueTests(DraftCase):
                 self.assertEqual({before[digest]["topic"] for digest in set(before) - set(after)}, {self.TOPIC})
                 self.assertEqual([claim["topic"] for claim in fake.of("reviewer", "claims")[0]["claims"]], [self.TOPIC])
                 self.assertEqual(result["review"]["rounds"][-1], {
-                    "round": 6 if version == 2 else 4, "judged": 1, "accepted_earlier": len(before) - 1, "open": 0})
+                    "round": 6 if version == 2 else 4, "judged": 1, "accepted_earlier": len(before) - 1, "open": 0,
+                    "unexplained": 0})
                 first = codekb_draft._load(self.repo, old["draft"])[0]["review"]
                 for role in ("worker_sessions", "reviewer_sessions"):
                     self.assertEqual(result["review"][role][:-1], first[role])
@@ -3660,6 +3848,203 @@ class WorkflowReferenceTests(unittest.TestCase):
         with self.assertRaises(StateError):
             self.factory.store.load(self.factory.store.create(
                 self.repo.revision, codekb_reference={"status": "available", "sha256": "x"}))
+
+
+CREDENTIAL_TEXT = "gh" + "p_" + "A1b2C3d4" * 5  # assembled, so that this file holds no credential-like text
+
+
+def without_last_claim(answer):
+    return {**answer, "claims": answer["claims"][:-1]}
+
+
+# How the session ends, given the PASS that the reviewer meant.
+CODEX_ENDINGS = {
+    "no response file": lambda answer: {"written": ""},
+    "cut-off response file": lambda answer: {"written": json.dumps(answer)[:12]},
+    "another shape": lambda answer: {"written": '{"note": "x"}'},
+    "exit code": lambda answer: {"failure": agents.AgentError("fixed")},
+    "timeout": lambda answer: {"failure": agents.AgentTimeoutError("fixed")},
+}
+
+
+# What the events say, given the PASS in the response file. None of them ends with a PASS.
+CODEX_CONTRADICTIONS = {
+    "BLOCK alone": lambda answer: {"said": [{**answer, "verdict": "BLOCK"}]},
+    "PASS, then BLOCK": lambda answer: {"said": [answer, {**answer, "verdict": "BLOCK"}]},
+    "BLOCK, then no answer": lambda answer: {"said": [{**answer, "verdict": "BLOCK"}, "done"]},
+}
+
+
+class CodexInterimBlockTests(unittest.TestCase):
+    """Codex said BLOCK during a review, and then ended it in each possible way.
+
+    Factory takes the last answer of the session. An earlier BLOCK counts only when that answer cannot be used.
+    If the events and the response file do not agree on the last answer, the verdict is unknown.
+    """
+
+    def through_codex(self, respond, wanted, ending):
+        """Send the first review that ``wanted`` selects through the Codex adapter."""
+        self.told = []
+
+        def call(stage, role, instructions, data, schema):
+            answer, metadata = respond(stage, role, instructions, data, schema)
+            if role != "reviewer" or not wanted(stage, data):
+                return answer, metadata
+            self.told.append(data)
+            if len(self.told) > 1:
+                return answer, metadata
+            options = ending(answer) if ending else {}
+            final = options.pop("final", answer)
+            said = options.pop("said", [{**answer, "verdict": "BLOCK"}, final])
+            with tempfile.TemporaryDirectory() as directory:
+                return history_tests.RejectedBlockTests.codex_respond(
+                    directory, final, "interim-session", stage, role, instructions, data, schema,
+                    said=said, **options)
+
+        return call
+
+    def fixture(self, case, method="run"):
+        fixture = case(method)
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def stage_run(self, stage, ending):
+        runs = self.fixture(run_tests.WorkflowTests)
+        run_id = runs.factory.new_run()
+        if stage == "requirements":
+            runs.run_before_issue(run_id)
+            runs.factory.bind_issue(run_id, "example/project#7", runs.fixture)
+            runs.factory.triage_issue_intake(run_id)
+        runs.agent.respond = self.through_codex(runs.agent.respond, lambda asked, _data: asked == stage, ending)
+        return runs.factory, run_id
+
+    def test_a_stage_takes_the_final_pass(self):
+        for stage in ("analyze", "requirements"):
+            with self.subTest(stage=stage):
+                factory, run_id = self.stage_run(stage, None)
+                factory.run_stage(run_id, stage)
+                self.assertEqual(factory.store.load(run_id)["stages"][stage]["status"], "passed")
+                self.assertEqual(len(self.told), 1)
+
+    def test_a_stage_records_the_block_when_the_final_answer_fails(self):
+        endings = {**CODEX_ENDINGS, "text that cannot be saved": lambda answer: {
+            "final": {**answer, "evidence": [CREDENTIAL_TEXT]}}}
+        for stage in ("analyze", "requirements"):
+            for name, ending in endings.items():
+                with self.subTest(stage=stage, ending=name):
+                    factory, run_id = self.stage_run(stage, ending)
+                    for refusal in ("blocked by review", "already blocked"):  # a retry must change the artifact
+                        with self.assertRaisesRegex(StateError, refusal):
+                            factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+                    self.assertEqual(len(self.told), 1)
+
+    def test_a_stage_stops_when_the_final_pass_contradicts_itself(self):
+        for name, change in (("reason", {"reason_code": "other"}), ("unknown ID", {"feedback_ids": ["foreign_id"]})):
+            for stage in ("analyze", "requirements"):
+                with self.subTest(stage=stage, change=name):
+                    factory, run_id = self.stage_run(stage, lambda answer: {"final": {**answer, **change}})
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, stage)
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+
+    def test_a_stage_stops_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            for stage in ("analyze", "requirements"):
+                with self.subTest(stage=stage, events=name):
+                    factory, run_id = self.stage_run(stage, ending)
+                    with self.assertRaises(StateError):
+                        factory.run_stage(run_id, stage)
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+                    self.assertEqual(len(self.told), 1)
+
+    def triage_run(self, ending):
+        runs = self.fixture(run_tests.WorkflowTests)
+        run_id = runs.factory.new_run()
+        runs.run_before_issue(run_id)
+        runs.factory.bind_issue(run_id, "example/project#7", runs.fixture)
+        runs.agent.respond = self.through_codex(
+            runs.agent.respond, lambda asked, _data: asked == "issue_triage", ending)
+        with contextlib.suppress(UnicodeError):  # a first call that fails must not let the second one PASS
+            runs.factory.triage_issue_intake(run_id)
+        return runs.factory.triage_issue_intake(run_id)
+
+    def test_issue_triage_takes_the_final_pass(self):
+        decision = self.triage_run(None)
+        self.assertEqual((decision["status"], decision["review_verdict"]), ("reviewed", "PASS"))
+
+    def test_issue_triage_keeps_the_block_when_the_final_answer_fails(self):
+        endings = {**CODEX_ENDINGS, "text that cannot be saved": lambda answer: {
+            "final": {**answer, "rationale": "x\ud800"}}}
+        for name, ending in endings.items():
+            with self.subTest(ending=name):
+                decision = self.triage_run(ending)
+                self.assertEqual((decision["status"], decision["review_verdict"]), ("provisional", "BLOCK"))
+                self.assertEqual(len(self.told), 1)
+
+    def test_issue_triage_stops_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            with self.subTest(events=name):
+                decision = self.triage_run(ending)
+                self.assertEqual((decision["status"], decision["review_verdict"]), ("provisional", None))
+                self.assertEqual(len(self.told), 1)
+
+    def clarification_run(self, ending):
+        """Run requirements twice; the first review of the question goes through Codex."""
+        runs = self.fixture(clarification_tests.ClarificationCLITests)
+        runs.agents.respond = self.through_codex(
+            runs.agents.respond, lambda _stage, data: "question_review_required" in data, ending)
+        code, payload, stderr = runs.start(through="requirements", events=False)
+        return runs, code, payload, stderr
+
+    def test_a_question_review_takes_the_final_pass(self):
+        _runs, code, payload, _stderr = self.clarification_run(None)
+        self.assertEqual((code, payload["state"]), (0, "waiting_for_clarification"))
+
+    def test_the_next_question_review_is_told_about_the_block_when_the_final_answer_fails(self):
+        for name, ending in CODEX_ENDINGS.items():
+            with self.subTest(ending=name):
+                runs, code, _payload, stderr = self.clarification_run(ending)
+                self.assertEqual(code, 1)
+                runs.start(through="requirements", events=False, run_id=json.loads(stderr)["run_id"])
+                self.assertEqual(self.told[-1].get("earlier_blocked_reviews"), 1)
+
+    def test_a_question_review_stops_the_run_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            with self.subTest(events=name):
+                runs, code, _payload, stderr = self.clarification_run(ending)
+                self.assertEqual(code, 1)
+                code, _payload, stderr = runs.start(
+                    through="requirements", events=False, run_id=json.loads(stderr)["run_id"])
+                self.assertEqual((code, len(self.told)), (1, 1))
+                self.assertIn("verdict is unknown", stderr)
+
+    def draft_run(self, ending):
+        drafts = self.fixture(ResumeTests)
+        fake = FakeAgents(drafts.candidate())
+        with patch.object(fake, "respond", self.through_codex(fake.respond, lambda _stage, _data: True, ending)):
+            with contextlib.suppress(codekb.CodeKBError):  # the same for the next run of a draft that stopped
+                return drafts.run_draft(fake)
+        return drafts.run_draft(FakeAgents(drafts.candidate(), sessions=lambda number, role: f"again-{number}"))
+
+    def test_a_codekb_draft_takes_the_final_pass(self):
+        self.assertEqual([item["unexplained"] for item in self.draft_run(None)["review"]["rounds"]], [0])
+
+    def test_a_codekb_draft_keeps_the_block_when_the_final_answer_fails(self):
+        endings = {**CODEX_ENDINGS, "a claim is missing": lambda answer: {"final": without_last_claim(answer)}}
+        for name, ending in endings.items():
+            with self.subTest(ending=name):
+                rounds = self.draft_run(ending)["review"]["rounds"]
+                self.assertEqual([item["unexplained"] for item in rounds], [1, 0])
+
+    def test_a_codekb_draft_stops_when_the_events_contradict_the_final_pass(self):
+        for name, ending in CODEX_CONTRADICTIONS.items():
+            with self.subTest(events=name):
+                with self.assertRaises(codekb.CodeKBError) as caught:
+                    self.draft_run(ending)
+                self.assertEqual(caught.exception.reason_code, "review_unread")
 
 
 if __name__ == "__main__":

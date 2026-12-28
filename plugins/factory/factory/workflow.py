@@ -28,6 +28,9 @@ from .agents import (
     AgentResponseContractError,
     AgentTimeoutError,
     AgentWireResponseContractError,
+    interim_block,
+    mentions_block,
+    rejected_block,
 )
 from .sources import Repository
 from .state import (
@@ -50,6 +53,8 @@ from .state import (
     spec_repair_context,
     spec_acceptance_plan_digest,
     spec_acceptance_mapping_projection,
+    ended_after_block,
+    review_unread,
 )
 from .state import _FEEDBACK_PROVENANCE_CODES, _expected_stop_source
 from . import runtime_profile
@@ -240,6 +245,8 @@ def _status_attempt(
             if isinstance(failure_class, str) and failure_class in FAILURE_CLASS_CODES
             else "unknown"
         )
+        if _clarification_review_blocked(entry):
+            result["clarification_review_blocked"] = True
     if entry["status"] == "interrupted":
         cause_code = entry.get("cause_code")
         result["interruption_reason"] = (
@@ -247,6 +254,10 @@ def _status_attempt(
             if cause_code in {"orphaned_process", "keyboard_interrupt", "system_exit"}
             else "unknown"
         )
+    if ended_after_block(entry):
+        result["review_blocked"] = True
+    if review_unread(entry):
+        result["review_unread"] = True
     failures = entry.get("lease_renewal_failures")
     if type(failures) is int and failures > 0:
         result["lease_renewal_failures"] = failures
@@ -397,6 +408,40 @@ def _cited_unapproved_path_last_time(state: dict[str, Any]) -> bool:
             continue  # "unknown" includes a model CLI that did not start or answer
         return entry.get("failure_class") == RequirementEvidencePathMismatchError.factory_failure_class
     return False
+
+
+_CLARIFICATION_BLOCKED = "Independent requirements clarification review blocked this candidate"
+
+
+class ClarificationReviewBlockedError(AgentError):
+    """Raised when the review of a requirements candidate or question said BLOCK.
+
+    A run keeps it as the type of the cause, because 0.15.0 refuses a run with an unknown failure class.
+    """
+
+
+def _clarification_review_blocked(entry: dict[str, Any]) -> bool:
+    cause = entry.get("cause")
+    return isinstance(cause, dict) and (
+        cause.get("type") == ClarificationReviewBlockedError.__name__
+        # Versions before 0.16.0 saved a usable BLOCK of this review in this form.
+        or cause == {"type": AgentError.__name__, "message": _CLARIFICATION_BLOCKED})
+
+
+def _add_earlier_blocks(state: dict[str, Any], data: dict[str, Any]) -> str:
+    """Tell a requirements review about earlier BLOCKs that no reason code can carry to it."""
+    count = sum(
+        _clarification_review_blocked(entry) or ended_after_block(entry)
+        for entry in state.get("stages", {}).get("requirements", {}).get("history", [])
+    )
+    if not count:
+        return ""
+    data["earlier_blocked_reviews"] = count
+    return (
+        " earlier_blocked_reviews counts earlier reviews of a requirements candidate or its question that said "
+        "BLOCK in this run. Their reasons were not kept, and the candidate may be unchanged. Judge the whole "
+        "candidate anew against every condition, and return PASS only when you find each of them met."
+    )
 
 
 class EditRejectedError(WorkflowError):
@@ -590,8 +635,14 @@ def _review_feedback_registry(
     artifact: dict[str, Any],
     checks: list[dict[str, Any]],
     source_catalog: list[dict[str, Any]],
+    *,
+    graph_summary: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Build the finite per-attempt set of IDs that may be returned as feedback."""
+    """Build the finite per-attempt set of IDs that may be returned as feedback.
+
+    Over the cap, ``graph_summary`` (the graph data sent to the reviewer) decides
+    which graph IDs stay. Without it the sorted list is cut, as older versions did.
+    """
     entries: set[tuple[str, str]] = set()
 
     def add(value: Any, provenance: str, *, check_id: bool = False) -> None:
@@ -655,6 +706,24 @@ def _review_feedback_registry(
                 add(item.get("id"), "pinned_graph", check_id=True)
 
     ordered = sorted(entries)
+    if graph_summary is not None and len(ordered) > MAX_REVIEW_CHECK_IDS:
+        shown = {
+            item.get("id")
+            for name in ("nodes", "edges", "node_inventory")
+            for item in graph_summary[name]["items"]
+        }
+        node_ids = {item.get("id") for item in artifact.get("nodes", []) if isinstance(item, dict)}
+
+        def rank(entry: tuple[str, str]) -> int:
+            identifier, provenance = entry
+            if provenance != "pinned_graph":
+                return 0
+            if identifier in shown:
+                return 1
+            return 2 if identifier in node_ids else 3
+
+        # The state store accepts only a sorted registry, so sort the kept IDs again.
+        ordered = sorted(sorted(ordered, key=rank)[:MAX_REVIEW_CHECK_IDS])
     return [{"id": identifier, "provenance": provenance} for identifier, provenance in ordered[:MAX_REVIEW_CHECK_IDS]]
 
 
@@ -916,7 +985,9 @@ _REVIEW_SCHEMA = _object(
             ),
         },
         "feedback_ids": {
-            **_array(_string(64), 10),
+            # No length limit here: a response that fails the schema is lost as a whole,
+            # and a BLOCK must be recorded even when it names an invalid ID.
+            **_array({"type": "string"}, 10),
             "description": (
                 "Use exact current feedback_registry IDs only. PASS requires an empty list; "
                 "an empty list alone is never evidence for PASS."
@@ -1204,6 +1275,9 @@ def _prior_block_obligation(state: dict[str, Any], stage: str) -> dict[str, Any]
     ids: list[str] = []
     reason_code: str | None = None
     for entry in history:
+        if ended_after_block(entry):
+            reason_code = reason_code or "other"  # its reason and IDs were not kept
+            continue
         if not isinstance(entry, dict) or entry.get("status") != "blocked":
             continue
         if entry.get("reviewer_verdict", "BLOCK") != "BLOCK":
@@ -1270,6 +1344,18 @@ def _validate_prior_block_resolution(
             {"id": item["id"], "disposition": item["disposition"]} for item in feedback
         ],
     }
+
+
+def _prior_block_audit(
+    response: dict[str, Any], obligation: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Validate the resolution of the previous BLOCK; a new BLOCK stands without a valid one."""
+    try:
+        return _validate_prior_block_resolution(response, obligation)
+    except AgentResponseContractError:
+        if response["verdict"] != "BLOCK":
+            raise
+        return None
 
 
 _GRAPH_RECHECK_REVIEW_SCHEMA = _object(
@@ -3412,6 +3498,12 @@ class Factory:
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
+        # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, "BLOCK unread" for a BLOCK
+        # whose follow-up is unread, "interim" for a BLOCK that counts only if the last answer of its session cannot be
+        # used, or None.
+        self._review_note: ContextVar[str | None] = ContextVar(
+            f"factory_review_note_{id(self)}", default=None
+        )
         if recipe is None:
             self.recipe: dict[str, Any] | None = None
             self.recipe_digest: str | None = None
@@ -4043,6 +4135,8 @@ class Factory:
             raise sources.UnsupportedPlatformError("Preview and verify require macOS or Linux")
         state = self.store.load(run_id)
         self._check_self_host(state["revision"], state)
+        if state["stages"][stage].get("status") != "passed":
+            issue_intake.refuse_unread_reviews(self.repo.state_dir, state)
         if STAGES.index(stage) > STAGES.index("graph") and (
             state["stages"]["graph"].get("status") == "passed"
             and (stage == "requirements" or state["stages"]["requirements"].get("status") != "passed")
@@ -4124,6 +4218,7 @@ class Factory:
         def review_stage(
             candidate: dict[str, Any], current_state: dict[str, Any]
         ) -> dict[str, Any]:
+            self._review_note.set(None)
             return self._review(
                 stage,
                 candidate,
@@ -4140,18 +4235,22 @@ class Factory:
                     expected_timeout_attempt=expected_timeout_attempt
                 )
                 expected_timeout_attempt = None
+                self._review_note.set(None)
                 try:
-                    artifact = self.store.run_stage(
-                        run_id,
-                        stage,
-                        produce_stage,
-                        review_stage,
-                        event_sink=event_sink,
-                        runtime_provider=effective_provider,
-                        retry_reason=retry_reason,
-                        stage_retry=stage_retry,
-                        **run_stage_kwargs,
-                    )
+                    # A second signal must not end the process before the attempt is saved.
+                    with codekb_draft.Interrupts():
+                        artifact = self.store.run_stage(
+                            run_id,
+                            stage,
+                            produce_stage,
+                            review_stage,
+                            event_sink=event_sink,
+                            runtime_provider=effective_provider,
+                            retry_reason=retry_reason,
+                            stage_retry=stage_retry,
+                            review_note=self._note_after,
+                            **run_stage_kwargs,
+                        )
                     break
                 except clarification.ClarificationPaused as exc:
                     return {
@@ -5344,6 +5443,7 @@ class Factory:
         for stage in STAGES[: STAGES.index("verify") + 1]:
             if state["stages"][stage].get("status") != "passed":
                 raise WorkflowError("Self-host receipt requires every stage through verify to pass")
+        issue_intake.refuse_unread_reviews(self.repo.state_dir, state)
         implementation = self.store.get_artifact(run_id, "implement")
         pinned = self.store.get_artifact(run_id, "preview")
         verified = self.store.get_artifact(run_id, "verify")
@@ -5551,10 +5651,34 @@ class Factory:
         capture_failed_session: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
+        block: dict[str, Any] | None = None
+        earlier = self._review_note.get()
+        if earlier == "interim":
+            earlier = None  # the previous answer was used
+            self._review_note.set(None)
         try:
+            if role == "reviewer":
+                self._review_note.set("unread")  # until the note below, so that no interrupt can hide the answer
             response, metadata = self.agents.respond(stage, role, instructions, data, schema)
         except BaseException as exc:
-            if (
+            if role == "reviewer":
+                # A follow-up call that fails does not take back the BLOCK that asked for it.
+                if getattr(exc, "refused_block", None) is not None or getattr(exc, "rejected_block", None) is not None:
+                    self._review_note.set("BLOCK")
+                elif not getattr(exc, "unread_output", False):
+                    self._review_note.set(earlier)
+            if not isinstance(exc, Exception):
+                raise  # an interrupt ends the attempt, even if it carries a BLOCK
+            rejected = getattr(exc, "rejected_block", None)
+            refused = getattr(exc, "refused_block", None)
+            if rejected is None and refused is not None:
+                # It said BLOCK in a form that shows no reason. Reviews without one get the exception.
+                unexplained = rejected_block({"verdict": "BLOCK"}, schema)
+                rejected = None if unexplained is None else (unexplained, refused)
+            if role == "reviewer" and rejected is not None:
+                block, metadata = rejected
+                metadata = {**metadata, "runtime_record": getattr(exc, "runtime_record", None)}
+            elif (
                 stage == "graph"
                 and role == "reviewer"
                 and (schema is _GRAPH_RECHECK_REVIEW_SCHEMA or capture_failed_session)
@@ -5564,8 +5688,13 @@ class Factory:
                 digest = getattr(exc, "session_sha256", None)
                 if isinstance(digest, str) and _SHA256_RE.fullmatch(digest):
                     session_digest_sink.append(digest)
-            self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
-            raise
+            if block is None:
+                self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
+                raise
+        if role == "reviewer":
+            blocked = block is not None or (isinstance(response, dict) and response.get("verdict") == "BLOCK")
+            interim = block is None and not blocked and interim_block(metadata)
+            self._review_note.set("BLOCK" if blocked else "interim" if interim else None)
         self._capture_runtime_call(
             metadata.get("runtime_record") if isinstance(metadata, dict) else None,
             stage,
@@ -5579,12 +5708,29 @@ class Factory:
             session_digest_sink.append(
                 _review_session_sha256(reviewer["session_id"])
             )
-        if not _matches_schema(response, schema):
-            raise AgentResponseContractError(
-                f"{stage} {role} response failed strict schema validation"
-            )
-        _assert_no_obvious_secret(response, f"{stage} {role} response")
-        return response, reviewer or _safe_session(metadata, stage, role)
+        if block is None:
+            try:
+                if not _matches_schema(response, schema):
+                    raise AgentResponseContractError(
+                        f"{stage} {role} response failed strict schema validation"
+                    )
+                _assert_no_obvious_secret(response, f"{stage} {role} response")
+                if role == "reviewer":
+                    try:
+                        json.dumps(response, ensure_ascii=False).encode("utf-8")
+                    except UnicodeError as exc:
+                        raise AgentResponseContractError(f"{stage} review cannot be saved as UTF-8") from exc
+            except (AgentResponseContractError, WorkflowError) as exc:
+                if role != "reviewer" or not (mentions_block(response) or interim):
+                    raise
+                self._review_note.set("BLOCK")
+                block = rejected_block(response, schema) or rejected_block({"verdict": "BLOCK"}, schema)
+                if block is None:
+                    raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
+        return (
+            response if block is None else block,
+            reviewer or _safe_session(metadata, stage, role),
+        )
 
     def _capture_runtime_call(self, value: Any, stage: str) -> None:
         runtime_records = getattr(self, "_runtime_call_records", None)
@@ -5630,6 +5776,7 @@ class Factory:
         question: dict[str, Any] | None,
         business_rule_bundle: dict[str, Any] | None,
         worker: dict[str, Any],
+        state: dict[str, Any],
     ) -> None:
         """Require an independent, bounded review before a question can be shown."""
         evidence_context: list[dict[str, Any]] = []
@@ -5712,16 +5859,23 @@ class Factory:
             "or broadens a typed rule. Return uncertain or conflict if any comparison is unresolved. When no "
             "typed rules are present, return not_applicable for typed_rule_consistency. Do not quote source text."
         )
+        instructions += _add_earlier_blocks(state, data)
         instructions += self._add_codekb_reference(binding["run_id"], data)
-        response, reviewer = self._respond(
-            "requirements",
-            "reviewer",
-            instructions,
-            data,
-            _CLARIFICATION_REVIEW_SCHEMA,
-        )
+        try:
+            response, reviewer = self._respond(
+                "requirements",
+                "reviewer",
+                instructions,
+                data,
+                _CLARIFICATION_REVIEW_SCHEMA,
+            )
+        except AgentError as exc:
+            if exc.refused_block is None:
+                raise
+            raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
         worker_session = worker.get("session_id") if isinstance(worker, dict) else None
         if not isinstance(worker_session, str) or reviewer["session_id"] == worker_session:
+            self._distrust_block()
             raise AgentError(
                 "Requirements clarification reviewer must use an independent session"
             )
@@ -5747,9 +5901,8 @@ class Factory:
             )
         )
         if response["verdict"] != "PASS" or not expected_fields:
-            raise AgentError(
-                "Independent requirements clarification review blocked this candidate"
-            )
+            self._review_note.set("BLOCK")
+            raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED)
 
     def _requirements(
         self,
@@ -6009,6 +6162,7 @@ class Factory:
                 question=open_questions[0],
                 business_rule_bundle=business_rule_bundle,
                 worker=worker,
+                state=state,
             )
             raise clarification.ClarificationRequest(
                 binding=binding,
@@ -6034,6 +6188,7 @@ class Factory:
                 question=None,
                 business_rule_bundle=business_rule_bundle,
                 worker=worker,
+                state=state,
             )
         requirement_ids = {item["id"] for item in requirements}
         try:
@@ -8169,7 +8324,11 @@ class Factory:
                 excluded_session_ids=(review["session_id"],),
                 session_digest_sink=followup_session_hashes,
             )
-        except Exception:
+        except BaseException as exc:
+            # The BLOCK that asked for the follow-up stands, and an unread follow-up stops the run as well.
+            self._review_note.set("BLOCK unread" if self._note_after(exc) == "unread" else "BLOCK")
+            if not isinstance(exc, Exception):
+                raise
             retry_audit["retry_status"] = "review_failed"
             review["evidence"].extend(
                 "prior_reviewer_session_sha256:" + digest
@@ -8512,6 +8671,24 @@ class Factory:
             "excluded_session_sha256": list(excluded_session_sha256),
         }
 
+    def _note_after(self, exc: BaseException | None) -> str | None:
+        """Tell what the last review of the attempt said, for an attempt that ends with ``exc``."""
+        note = self._review_note.get()
+        if isinstance(exc, ClarificationReviewBlockedError):
+            return None  # its type is saved, and says so
+        if note != "interim":
+            return note
+        while exc is not None:
+            if isinstance(exc, AgentResponseContractError):
+                return "unread"  # the answer that would replace the BLOCK is not usable
+            exc = exc.__context__  # another error or an interrupt can come while that one is being saved
+        return None
+
+    def _distrust_block(self) -> None:
+        """Count a BLOCK from a session that answered before as unknown: it proves nothing, but a later PASS would hide it."""
+        if self._review_note.get() in {"BLOCK", "interim"}:
+            self._review_note.set("unread")
+
     def _assert_review_session_fresh(
         self,
         stage: str,
@@ -8566,12 +8743,14 @@ class Factory:
                 prior_session_hashes.add(digest)
         reviewer_digest = _review_session_sha256(reviewer["session_id"])
         if reviewer["session_id"] in prior_sessions or reviewer_digest in prior_session_hashes:
+            self._distrust_block()
             raise AgentError("Reviewer session identity was reused across runtime stages")
         artifact_agent = artifact.get("agent")
         if (
             isinstance(artifact_agent, dict)
             and reviewer["session_id"] == artifact_agent.get("session_id")
         ):
+            self._distrust_block()
             raise AgentError("Worker and reviewer session identities must differ")
 
     def _run_graph_recheck(
@@ -8667,16 +8846,15 @@ class Factory:
                 not item.strip() for item in response["evidence"]
             ):
                 raise AgentResponseContractError("Graph recheck evidence must be nonblank")
-            rechecked = response["rechecked_feedback"]
+            rechecked = response.get("rechecked_feedback", [])
             rechecked_ids = [item["id"] for item in rechecked]
-            if rechecked_ids != ids or any(not item["evidence"].strip() for item in rechecked):
+            complete = rechecked_ids == ids and all(item["evidence"].strip() for item in rechecked)
+            if response["verdict"] == "PASS" and not complete:
                 raise AgentResponseContractError("Graph recheck dispositions do not match the pending IDs")
             response_ids = response["feedback_ids"]
             recognized_response_ids, _response_ids_exact = self._graph_recheck_registry_ids(
                 registry, response_ids
             )
-            if any(not _FEEDBACK_ID_RE.fullmatch(item) for item in response_ids):
-                raise AgentResponseContractError("Graph recheck feedback IDs are syntactically invalid")
             dispositions = {item["id"]: item["disposition"] for item in rechecked}
             required_block_ids = {
                 identifier
@@ -8691,22 +8869,29 @@ class Factory:
                 ):
                     raise AgentResponseContractError("Graph recheck PASS contradicts its evidence or dispositions")
             else:
-                # Unknown and repeated extras are omitted. Keep every exact, uniquely
+                # Invalid, unknown and repeated extras are omitted. Keep every exact, uniquely
                 # registered ID so a genuine BLOCK is not weakened by one bad extra.
                 response_ids = recognized_response_ids
-                response["feedback_ids"] = response_ids
-                if not required_block_ids.issubset(response_ids):
-                    raise AgentResponseContractError("Graph recheck BLOCK omitted a confirmed or unresolved ID")
-                if any(
-                    dispositions.get(identifier) == "cleared"
-                    for identifier in response_ids
-                    if identifier in dispositions
+                if (
+                    not complete
+                    or not required_block_ids.issubset(response_ids)
+                    or any(dispositions.get(identifier) == "cleared" for identifier in response_ids)
                 ):
-                    raise AgentResponseContractError("Graph recheck BLOCK includes a cleared ID")
+                    # The answers contradict the BLOCK or are missing, so they clear nothing.
+                    rechecked = [
+                        {
+                            "id": identifier,
+                            "disposition": "unresolved",
+                            "evidence": "The reviewer returned BLOCK without usable recheck answers.",
+                        }
+                        for identifier in ids
+                    ]
+                    response_ids = list(dict.fromkeys([*ids, *response_ids]))
+                response["feedback_ids"] = response_ids[:10]
             if prior_block_obligation is not None:
                 # Validate inside this handler so a rejected resolution persists the
                 # attempted session in the exclusion checkpoint before any retry.
-                _validate_prior_block_resolution(response, prior_block_obligation)
+                _prior_block_audit(response, prior_block_obligation)
 
             reviewer_digest = _review_session_sha256(reviewer["session_id"])
             excluded_hashes = self._graph_recheck_excluded_hashes(
@@ -8985,9 +9170,27 @@ class Factory:
             prerequisites.get("recipe_digest"),
             deterministic_checks,
         )
-        feedback_registry = _review_feedback_registry(
-            stage, state, artifact, deterministic_checks, source_catalog
+        graph_recheck_pending = (
+            self.store.pending_graph_recheck(state) if stage == "graph" else None
         )
+        feedback_registry = _review_feedback_registry(
+            stage,
+            state,
+            artifact,
+            deterministic_checks,
+            source_catalog,
+            graph_summary=artifact_summary if stage == "graph" else None,
+        )
+        if (
+            graph_recheck_pending is not None
+            and graph_recheck_pending["registry_sha256"] != _canonical_digest(feedback_registry)
+        ):
+            # An older version may have pinned this recheck to the plain sorted cut.
+            older_registry = _review_feedback_registry(
+                stage, state, artifact, deterministic_checks, source_catalog
+            )
+            if graph_recheck_pending["registry_sha256"] == _canonical_digest(older_registry):
+                feedback_registry = older_registry
         prior_attempt_feedback = self._retry_feedback(state, stage)
         prior_block_obligation = _prior_block_obligation(state, stage)
         data = {
@@ -9013,9 +9216,6 @@ class Factory:
                 ),
                 "requirements": copy.deepcopy(spec_repair_projection["requirements"]),
             }
-        graph_recheck_pending = (
-            self.store.pending_graph_recheck(state) if stage == "graph" else None
-        )
         if stage == "graph" and session_digest_sink is None:
             session_digest_sink = []
         review_scope = {
@@ -9280,6 +9480,8 @@ class Factory:
                         "means the host could not compare them. Do not clear a finding because its old "
                         "ID now names different text."
                     )
+        if stage == "requirements":
+            base_instructions += _add_earlier_blocks(state, data)
         base_instructions += self._add_codekb_reference(run_id, data)
         prior_block_audit: dict[str, Any] | None = None
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
@@ -9302,7 +9504,7 @@ class Factory:
                 prior_block_obligation=prior_block_obligation,
             )
             if prior_block_obligation is not None:
-                prior_block_audit = _validate_prior_block_resolution(
+                prior_block_audit = _prior_block_audit(
                     response, prior_block_obligation
                 )
         else:
@@ -9322,8 +9524,20 @@ class Factory:
                 excluded_session_ids=excluded_session_ids,
             )
             if prior_block_obligation is not None:
-                prior_block_audit = _validate_prior_block_resolution(
+                prior_block_audit = _prior_block_audit(
                     response, prior_block_obligation
+                )
+            if response.get("rejected"):
+                if not include_evidence_catalog:
+                    # This follow-up fails, and the caller keeps the BLOCK that asked for it.
+                    raise AgentResponseContractError("Evidence follow-up review broke its contract")
+                # Keep only IDs the host issued, and never answer a broken evidence request.
+                response["feedback_ids"] = (
+                    []
+                    if stage == "analyze" and response["reason_code"] == "insufficient_context"
+                    else self._graph_recheck_registry_ids(
+                        feedback_registry, response["feedback_ids"]
+                    )[0][:10]
                 )
             if (
                 stage == "graph"
@@ -9354,7 +9568,7 @@ class Factory:
                         prior_block_obligation=prior_block_obligation,
                     )
                     if prior_block_obligation is not None:
-                        prior_block_audit = _validate_prior_block_resolution(
+                        prior_block_audit = _prior_block_audit(
                             response, prior_block_obligation
                         )
                 else:
@@ -9387,8 +9601,14 @@ class Factory:
             not item.strip() for item in response["evidence"]
         ):
             raise AgentResponseContractError("Review evidence must be nonblank")
-        if any(not _FEEDBACK_ID_RE.fullmatch(value) for value in response["feedback_ids"]):
-            raise AgentResponseContractError("Reviewer feedback must use bounded IDs, not free-form text")
+        valid_ids = [value for value in response["feedback_ids"] if _FEEDBACK_ID_RE.fullmatch(value)]
+        if len(valid_ids) != len(response["feedback_ids"]):
+            if response["verdict"] == "PASS":
+                raise AgentResponseContractError("Reviewer feedback must use bounded IDs, not free-form text")
+            # Record the BLOCK without its invalid IDs. A mixed evidence request stays whole,
+            # so that it is unidentified below and retrieves nothing.
+            if stage != "analyze" or response["reason_code"] != "insufficient_context":
+                response["feedback_ids"] = valid_ids
         if response["verdict"] == "PASS" and response["reason_code"] != "none":
             raise AgentResponseContractError("Passing review must use reason_code none")
         if response["verdict"] == "PASS" and response["feedback_ids"]:
@@ -9460,7 +9680,10 @@ class Factory:
                 else "unidentified"
             )
         else:
-            reason_code = response["reason_code"] if response["reason_code"] != "none" else "other"
+            reason_code = response["reason_code"]
+            if reason_code == "none":
+                # A BLOCK without a known reason must not replace the one still to be resolved.
+                reason_code = (prior_block_obligation or {}).get("reason_code", "other")
             feedback_ids = normalized_feedback
             feedback_evidence_status = feedback_status
         if verdict == "BLOCK":

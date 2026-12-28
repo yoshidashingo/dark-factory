@@ -454,6 +454,12 @@ class RecoveryCliTests(unittest.TestCase):
         )
         self.assertEqual(safe["verification_recovery"]["action"], action)
 
+        value["stages"]["verify"]["history"][-1]["review_unread"] = True
+        safe = cli._safe_status(value)
+        for action in (safe["stop_gate"]["next_action"], safe["verification_recovery"]["action"]):
+            self.assertIn("This run stays stopped", action)
+            self.assertNotIn("retry", action.lower())
+
         unknown_verify = _status()
         unknown_verify["stages"]["verify"] = {
             "status": "blocked",

@@ -1885,6 +1885,26 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(new_context["recipe_digest"], new_recipe_factory.recipe_digest)
             self.assertNotEqual(new_context["recipe_digest"], old_context["recipe_digest"])
 
+    def test_spec_block_with_only_an_invalid_id_keeps_its_structured_findings(self) -> None:
+        recipe, requirements, findings, _feedback_ids = self._structured_spec_repair_fixture()
+        with tempfile.TemporaryDirectory() as td:
+            agent = StructuredSpecRepairFlowAgent(
+                findings_by_review=[findings[0]],
+                feedback_ids_by_review=[["src/other.py"]],
+                candidate_counts=[9],
+            )
+            factory = workflow.Factory(_repository(Path(td)), agent, recipe)
+            run_id = factory.new_run()
+            self._seed_spec_run(factory, run_id, requirements)
+            code, _stdout, _stderr = self._cli_stage(factory, run_id, "spec")
+            self.assertNotEqual(code, 0)
+            entry = factory.store.load(run_id)["stages"]["spec"]["history"][-1]
+            self.assertEqual(entry["status"], "blocked")
+            # As with an empty list, the validated findings supply the retry IDs.
+            self.assertEqual(entry["feedback_ids"], ["AC-002"])
+            self.assertEqual(entry["feedback_status"], "identified")
+            self.assertEqual(entry["spec_repair_findings"], findings[0])
+
     def test_legacy_spec_block_without_repair_context_can_retry_normally(self) -> None:
         class LegacyFlatBlockAgent(SpecRepairAgent):
             def respond(self, stage, role, instructions, data, schema):
@@ -2094,6 +2114,31 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(
                 missing_state["reviews"]["requirements"]["feedback_ids"], []
             )
+
+    def test_requirements_block_without_a_known_reason_keeps_the_earlier_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            factory, agent = self._factory(_repository(Path(td)), "BLOCK", "requirement_mismatch")
+            run_id = factory.new_run()
+            self._seed_before(factory, run_id, "requirements")
+            self._run_blocked(factory, agent, run_id, "requirements", _requirements(("REQ-001",)))
+            agent.reason_code = "UNTRUSTED_REASON"
+            agent.feedback_ids = ["REQ-002"]
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                factory.store.run_stage(
+                    run_id,
+                    "requirements",
+                    lambda _state: _requirements(("REQ-002",)),
+                    lambda candidate, state: factory._review("requirements", candidate, state, run_id),
+                    retry_reason="independent_evidence_added",
+                )
+            state = factory.store.load(run_id)
+            entry = state["stages"]["requirements"]["history"][-1]
+            self.assertEqual(entry["reason_code"], "requirement_mismatch")
+            self.assertEqual(entry["feedback_ids"], ["REQ-002"])
+            self.assertEqual(entry["requirement_repair"]["findings"], [])
+            self.assertNotIn("UNTRUSTED_REASON", json.dumps(state))
+            code, _stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
 
     def test_requirements_mismatch_rejects_approved_ids_collisions_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as td:

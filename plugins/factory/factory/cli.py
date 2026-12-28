@@ -21,6 +21,7 @@ from .agents import (
     CodexAgents,
     create_agents,
     require_same_agent_runtime,
+    UNREAD_NOT_SETTLED,
 )
 from . import (
     clarification,
@@ -57,6 +58,7 @@ from .state import (
     MAX_STAGE_ATTEMPTS,
     REQUIREMENT_REPAIR_GAP_KINDS,
     RETRY_REASON_CODES,
+    ReviewUnreadError,
     STAGES,
     Store,
     normalize_requirement_repair,
@@ -2714,6 +2716,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             if interruption_reason in {"orphaned_process", "keyboard_interrupt", "system_exit"}
                             else "unknown"
                         )
+                    if entry.get("review_blocked") is True:
+                        safe_attempt["review_blocked"] = True
+                    if entry.get("review_unread") is True:
+                        safe_attempt["review_unread"] = True
                     if attempt_status == "failed":
                         failure_class = entry.get("failure_class")
                         safe_attempt["failure_class"] = (
@@ -2722,6 +2728,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             and failure_class in FAILURE_CLASS_CODES
                             else "unknown"
                         )
+                        if entry.get("clarification_review_blocked") is True:
+                            safe_attempt["clarification_review_blocked"] = True
                     raw_reviewer = entry.get("reviewer_verdict")
                     raw_checks = entry.get("checks_verdict")
                     raw_source = entry.get("stop_source")
@@ -3224,6 +3232,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
                                 "reference using saved bounded diagnostics before an explicit retry; do not resend "
                                 "the unchanged requirements request."
                             )
+                        elif latest_attempt.get("clarification_review_blocked"):
+                            safe_gate["guidance_code"] = "clarification_review_blocked"
+                            cause_action = (
+                                "The independent review of the requirements candidate or its question said BLOCK. "
+                                "Its reason is not kept. Check the issue and its evidence before an explicit retry; "
+                                "the next review of this stage is told that this happened."
+                            )
                         elif failure_class == "model_timeout":
                             safe_gate["guidance_code"] = failure_class
                             cause_action = (
@@ -3241,6 +3256,12 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         "Stage execution was interrupted; confirm the prior process has stopped and review the "
                         "recorded interruption reason before explicitly retrying."
                     )
+                if latest_attempt.get("review_blocked") is True:
+                    cause_action = (
+                        f"{cause_action or 'The attempt failed.'} A review said BLOCK before the "
+                        f"{'interruption' if safe_gate.get('status') == 'interrupted' else 'failure'}. Its reason is "
+                        "not kept; the next review of this stage is told that this happened."
+                    )
                 if cause_action is not None:
                     if attempt_disposition == "limit":
                         cause_action = (
@@ -3251,6 +3272,23 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             f"{cause_action} {safe_gate['attempts_remaining']} attempts remain in this run."
                         )
                     safe_gate["next_action"] = cause_action
+    # No stage of this run starts again, whatever a later attempt or another stage shows.
+    intake = summary.get("issue_intake")
+    if isinstance(intake, dict) and intake.get("review_unread") is True or any(
+        entry.get("review_unread") is True
+        for saved in (summary.get("stages") or {}).values()
+        for entry in saved.get("history", [])
+    ):
+        # A run that another version completed has no gate.
+        stop = safe_gate if isinstance(safe_gate, dict) else summary
+        stop["guidance_code"] = "review_unread"
+        stop["attempts_remaining"] = 0
+        stop["next_action"] = (
+            "The answer of a review could not be read in full, so its verdict is unknown and may have "
+            f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
+        )
+        if stop.get("stage") == "verify" and isinstance(summary.get("verification_recovery"), dict):
+            summary["verification_recovery"]["action"] = stop["next_action"]
     return summary
 
 
@@ -3371,6 +3409,31 @@ def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
             }
         current = current.__cause__ or current.__context__
     return {}
+
+
+def _fixed_notice(error: BaseException | None) -> str | None:
+    """Return the fixed text of an error that has one, also when another error wraps it."""
+    while error is not None:
+        if isinstance(error, (
+                ReviewUnreadError, issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)):
+            return error.notice
+        error = error.__cause__
+    return None
+
+
+_UNSAVED_RESULT = (
+    "The result of the work could not be saved. A review may have said BLOCK, and the "
+    "next one in this run will not be told, so do not take its PASS as an answer to that. "
+    "A new run is not told either."
+)
+
+
+def _result_unsaved(error: BaseException | None) -> bool:
+    while error is not None:
+        if getattr(error, "unsaved_result", False) is True:
+            return True
+        error = error.__cause__
+    return False
 
 
 def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
@@ -3553,6 +3616,8 @@ def _safe_issue_triage(value: Any) -> dict[str, Any]:
         result["review_verdict"] = value.get("review_verdict")
     if value.get("review_decision") in {None, "adopt", "hold", "reject"}:
         result["review_decision"] = value.get("review_decision")
+    if value.get("review_unread") is True or issue_intake.review_unread(value):
+        result["review_unread"] = True
     if type(value.get("review_match")) is bool:
         result["review_match"] = value["review_match"]
     for key in ("rationale", "review_rationale", "reconsideration"):
@@ -3629,6 +3694,7 @@ def _safe_issue_triage(value: Any) -> dict[str, Any]:
             "issue_input_snapshot_missing",
             "issue_input_snapshot_invalid",
             "issue_intake_unavailable",
+            "issue_review_unread",
         }:
             result["gate"] = {"allowed": gate["allowed"], "reason": reason}
     return result
@@ -3695,7 +3761,10 @@ def _pause_for_issue_triage(
         if isinstance(getattr(factory, "agents", None), ClaudeAgents)
         else []
     )
-    if result.get("decision") == "hold" and result.get("decision_id"):
+    if safe_result.get("review_unread") is True:
+        next_step = {"action": "The answer of the reviewer could not be read in full, so its verdict is unknown and "
+                               f"may have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"}
+    elif result.get("decision") == "hold" and result.get("decision_id"):
         release_command = " ".join(
             shlex.quote(item)
             for item in (
@@ -3966,7 +4035,8 @@ def _dispatch(
             elif args.codekb_action == "save":
                 _emit(codekb_draft.save(Repository(args.repo), args.draft, args.approve, confirm=confirm_human))
             else:
-                _emit(codekb.status(Repository(args.repo)))
+                repo = Repository(args.repo)
+                _emit({**codekb.status(repo), "review": codekb_draft.approved_review(repo)})
             return 0
         if args.command in _RUN_REVIEW_COMMANDS:
             repo = Repository(args.repo)
@@ -4166,11 +4236,13 @@ def _dispatch(
             state = Store(repo.state_dir).load(run_id)
             if not isinstance(state.get("issue"), dict):
                 raise ValueError("Run has no bound issue")
+            intake = issue_intake.IssueIntakeStore(repo.state_dir)
+            issue_intake._refuse_unread(intake, run_id, state["issue_sha256"])
             confirm_human(
                 f"release issue HOLD {args.decision_id} for run {run_id}",
                 f"actor: {args.actor}\nbasis: {args.basis}",
             )
-            release = issue_intake.IssueIntakeStore(repo.state_dir).release_hold(
+            release = intake.release_hold(
                 run_id,
                 state["issue_sha256"],
                 args.decision_id,
@@ -4651,6 +4723,9 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
+        notice = _fixed_notice(exc)
+        if notice is not None:
+            diagnostic["message"] = notice
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
@@ -4711,6 +4786,8 @@ def _dispatch(
         leftover = _preview_leftover(exc)
         if leftover is not None:
             diagnostic["preview_leftover"] = leftover
+        if _result_unsaved(exc):
+            diagnostic["message"] = _UNSAVED_RESULT
         _emit(diagnostic, sys.stderr)
         return 1
 
@@ -4730,9 +4807,12 @@ def main(
         return _dispatch(args, factory_factory)
     except (KeyboardInterrupt, SystemExit) as exc:
         leftover = _preview_leftover(exc)
-        if leftover is not None:
+        details: dict[str, Any] = {} if leftover is None else {"preview_leftover": leftover}
+        if _result_unsaved(exc):
+            details["message"] = _UNSAVED_RESULT
+        if details:
             try:
-                _emit({"error": "interrupted", "preview_leftover": leftover}, sys.stderr)
+                _emit({"error": "interrupted", **details}, sys.stderr)
                 if sys.stderr is not None:
                     sys.stderr.flush()
             except OSError:

@@ -588,18 +588,41 @@ class ReviewAttemptHistoryTests(unittest.TestCase):
             )
             self.assertNotIn(private_marker, json.dumps(safe_malformed))
 
+            invalid_ids = ("free text with spaces", "src/other.py", "x" * 65, "")
             invalid_temporary, invalid_factory, invalid_run_id = make_factory(
-                [("BLOCK", "insufficient_context", ["free text with spaces"])]
+                [("BLOCK", "other", ["windows_paths", *invalid_ids])]
+                + [("BLOCK", "other", [value]) for value in invalid_ids]
+                + [("PASS", "none", [value]) for value in invalid_ids]
             )
             try:
                 invalid_state = invalid_factory.store.load(invalid_run_id)
                 invalid_artifact = invalid_factory._produce(
                     invalid_run_id, "analyze", invalid_state
                 )
-                with self.assertRaisesRegex(agents.AgentError, "bounded IDs"):
-                    invalid_factory._review(
+
+                def invalid_review():
+                    return invalid_factory._review(
                         "analyze", invalid_artifact, invalid_state, invalid_run_id
                     )
+
+                # A BLOCK is recorded without its invalid IDs.
+                review = invalid_review()
+                self.assertEqual(review["verdict"], "BLOCK")
+                self.assertEqual(review["feedback_ids"], ["windows_paths"])
+                self.assertEqual(review["feedback_status"], "identified")
+                for value in invalid_ids:
+                    with self.subTest(blocked=value):
+                        review = invalid_review()
+                        self.assertEqual(review["verdict"], "BLOCK")
+                        self.assertEqual(review["feedback_ids"], [])
+                        self.assertEqual(review["feedback_status"], "unidentified")
+                # A PASS with one is still refused.
+                for value in invalid_ids:
+                    with (
+                        self.subTest(passed=value),
+                        self.assertRaisesRegex(agents.AgentError, "bounded IDs"),
+                    ):
+                        invalid_review()
             finally:
                 invalid_temporary.cleanup()
         finally:
@@ -2320,6 +2343,407 @@ class PriorBlockResolutionTests(unittest.TestCase):
                 self.assertNotEqual(
                     saved.get("reviews", {}).get("analyze", {}).get("verdict"), "PASS"
                 )
+
+
+class RejectedBlockTests(unittest.TestCase):
+    """A review that breaks its contract but says BLOCK still blocks the artifact."""
+
+    MARKER = "UNTRUSTED_REJECTED_BLOCK_TEXT"
+    # Assembled here so that no credential-like text is stored in this file.
+    SECRET = "gh" + "p_" + "A1b2C3d4" * 5
+
+    def broken_responses(self):
+        base = {
+            "evidence": [self.MARKER],
+            "reason_code": "other",
+            "feedback_ids": ["windows_paths"],
+        }
+        return {
+            "eleven_ids": {**base, "feedback_ids": ["windows_paths", *(f"x{i}" for i in range(10))]},
+            "thirteen_evidence_items": {**base, "evidence": [self.MARKER] * 13},
+            "long_evidence": {**base, "evidence": [self.MARKER + "x" * 500]},
+            "secret_evidence": {**base, "evidence": [f"{self.MARKER} {self.SECRET}"]},
+            "secret_id": {**base, "feedback_ids": ["windows_paths", self.SECRET]},
+            "unknown_reason": {**base, "reason_code": self.MARKER},
+            "extra_field": {**base, "note": self.MARKER},
+            "missing_evidence": {k: v for k, v in base.items() if k != "evidence"},
+        }
+
+    def run_attempt(self, response, *, adapter=False, retry=None):
+        """Run one analyze attempt with this response, then ``retry`` as the next review."""
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        data = []
+        queue = [response, *([retry] if retry else [])]
+
+        class Agents:
+            def respond(_self, stage, role, instructions, payload, schema):
+                data.append(copy.deepcopy(payload))
+                answer = queue.pop(0)
+                if callable(answer):
+                    answer = answer(payload)
+                if adapter:
+                    return self.codex_respond(
+                        temporary.name, answer, f"rejected-{len(data)}",
+                        stage, role, instructions, payload, schema)
+                return answer, {"session_id": f"rejected-{len(data)}"}
+
+        factory.agents = Agents()
+        attempt = PriorBlockCarryForwardTests._attempt
+        with self.assertRaises(StateError) as raised:
+            attempt(self, factory, run_id, violation="first")
+        first = factory.store.load(run_id)
+        if retry:
+            entry = first["stages"]["analyze"]["history"][-1]
+            attempt(self, factory, run_id, retry_reason=(
+                "review_feedback_applied"
+                if entry.get("feedback_ids") or entry.get("failed_check_ids")
+                else "independent_evidence_added"))
+        return str(raised.exception), first, factory.store.load(run_id), data
+
+    @staticmethod
+    def codex_respond(directory, answer, session, *request, said=(), written=None, failure=None, change=None):
+        """``said`` are the messages in the events, ``written`` replaces the response file ("" for none),
+        and ``change`` edits the event lines."""
+        events = b"".join(
+            json.dumps(event).encode() + b"\n"
+            for event in (
+                {"type": "thread.started", "thread_id": session},
+                *({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(message)}}
+                  for message in said),
+                {"type": "turn.completed"},
+            )
+        )
+        if change is not None:
+            events = b"\n".join(change(events.splitlines())) + b"\n"
+
+        def run_bounded(argv, **_kwargs):
+            text = json.dumps(answer) if written is None else written
+            if text:
+                Path(argv[argv.index("-o") + 1]).write_text(text, encoding="utf-8")
+            if failure is not None:
+                failure.received = events
+                raise failure
+            return 0, events, b""
+
+        with (
+            patch.object(agents, "_minimal_environment", return_value=("codex", {"PATH": "/fixture"})),
+            patch.object(agents, "_neutral_temp_dir",
+                         side_effect=lambda: tempfile.TemporaryDirectory(dir=directory)),
+            patch.object(agents, "_probe_codex_runtime",
+                         return_value={"version": agents.SUPPORTED_CODEX_VERSION}),
+            patch.object(agents, "_run_bounded", side_effect=run_bounded),
+        ):
+            return agents.CodexAgents(True).respond(*request)
+
+    def assert_no_untrusted_text(self, value):
+        text = json.dumps(value)
+        self.assertNotIn(self.MARKER, text)
+        self.assertNotIn(self.SECRET, text)
+
+    def test_contract_breaking_block_is_recorded_and_binds_the_retry(self):
+        def passing(payload):
+            return {
+                "verdict": "PASS", "evidence": ["checked"], "reason_code": "none", "feedback_ids": [],
+                "prior_block_resolution": _prior_block_resolution(payload, "PASS"),
+            }
+
+        for adapter in (False, True):
+            for name, fields in self.broken_responses().items():
+                with self.subTest(case=name, adapter=adapter):
+                    message, first, final, data = self.run_attempt(
+                        {"verdict": "BLOCK", **fields}, adapter=adapter, retry=passing)
+                    self.assertIn("blocked by review", message)
+                    entry = first["stages"]["analyze"]["history"][-1]
+                    self.assertEqual(entry["status"], "blocked")
+                    self.assertEqual(entry["reviewer_verdict"], "BLOCK")
+                    self.assertEqual(entry["reason_code"], "other")
+                    self.assertEqual(entry["feedback_ids"], ["windows_paths"])
+                    self.assertEqual(
+                        data[1]["prior_block_obligation"],
+                        {"reason_code": "other", "feedback_ids": ["windows_paths"]})
+                    self.assertEqual(final["stages"]["analyze"]["status"], "passed")
+                    self.assert_no_untrusted_text([first, final, data, message])
+
+    def test_contract_breaking_pass_or_unreadable_verdict_is_still_refused(self):
+        for name, fields in self.broken_responses().items():
+            for verdict in ("PASS", None):
+                for adapter in (False, True):
+                    with self.subTest(case=name, verdict=verdict, adapter=adapter):
+                        response = {**fields, "verdict": verdict}
+                        if verdict == "PASS":
+                            response["reason_code"] = (
+                                "none" if fields["reason_code"] == "other" else fields["reason_code"])
+                        message, saved, _final, _data = self.run_attempt(response, adapter=adapter)
+                        self.assertNotIn("blocked by review", message)
+                        self.assertEqual(
+                            saved["stages"]["analyze"]["history"][-1]["status"], "failed")
+                        self.assertNotIn("analyze", saved.get("reviews", {}))
+                        self.assert_no_untrusted_text([saved, message])
+
+    def test_a_block_in_another_form_is_recorded_without_its_reason(self):
+        def passing(payload):
+            return {
+                "verdict": "PASS", "evidence": ["checked"], "reason_code": "none", "feedback_ids": [],
+                "prior_block_resolution": _prior_block_resolution(payload, "PASS"),
+            }
+
+        block = {"verdict": "BLOCK", "evidence": [self.MARKER], "reason_code": "other",
+                 "feedback_ids": ["windows_paths"]}
+        for name, response in {
+            "lower case": {**block, "verdict": "block"}, "list": {**block, "verdict": ["BLOCK"]},
+            "inside an object": {"review": block}, "JSON text": json.dumps(block),
+        }.items():
+            for adapter in (False, True):
+                with self.subTest(case=name, adapter=adapter):
+                    message, first, final, data = self.run_attempt(response, adapter=adapter, retry=passing)
+                    self.assertIn("blocked by review", message)
+                    entry = first["stages"]["analyze"]["history"][-1]
+                    self.assertEqual((entry["status"], entry["reviewer_verdict"], entry["feedback_ids"]),
+                                     ("blocked", "BLOCK", []))
+                    self.assertEqual(data[1]["prior_block_obligation"], {"reason_code": "other", "feedback_ids": []})
+                    self.assertEqual(final["stages"]["analyze"]["status"], "passed")
+                    self.assert_no_untrusted_text([first, final, data, message])
+
+    def test_a_block_received_before_a_timeout_is_recorded(self):
+        def timed_out(payload):
+            error = agents.AgentTimeoutError("fixed")
+            error.refused_block = {"session_id": "timed-out-session"}
+            raise error
+
+        message, first, _final, _data = self.run_attempt(timed_out)
+        self.assertIn("blocked by review", message)
+        entry = first["stages"]["analyze"]["history"][-1]
+        self.assertEqual((entry["status"], entry["reviewer_verdict"]), ("blocked", "BLOCK"))
+
+    def test_an_interrupt_after_codex_ended_still_names_the_block(self):
+        answer = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(KeyboardInterrupt) as caught, \
+                patch.object(agents, "make_call_record", side_effect=KeyboardInterrupt):
+            self.codex_respond(directory, answer, "codex-session", "analyze", "reviewer", "Review.", {},
+                               workflow._REVIEW_SCHEMA)
+        self.assertIsNotNone(getattr(caught.exception, "refused_block", None))
+
+    def test_a_codex_answer_too_long_to_read_is_unknown(self):
+        answer = {"verdict": "BLOCK", "evidence": ["x" * 200], "reason_code": "other", "feedback_ids": []}
+        for limit, named in ((100, False), (1_000, True)):
+            with self.subTest(limit), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(agents, "MAX_RESPONSE_BYTES", 50), \
+                    patch.object(agents, "MAX_CLAUDE_EVENT_BYTES", limit), \
+                    self.assertRaises(agents.AgentError) as caught:
+                self.codex_respond(directory, answer, "codex-session", "analyze", "reviewer", "Review.", {},
+                                   workflow._REVIEW_SCHEMA)
+            self.assertEqual(
+                (caught.exception.refused_block is not None, caught.exception.unread_output), (named, not named))
+
+    def codex_failure(self, **options):
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(agents.AgentError) as caught:
+            self.codex_respond(directory, None, "codex-session", "analyze", "reviewer", "Review.", {},
+                               workflow._REVIEW_SCHEMA, **options)
+        return caught.exception.refused_block is not None, caught.exception.unread_output
+
+    def test_a_codex_block_in_the_events_counts_when_the_response_file_does_not(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        for name, written in (("no file", ""), ("not JSON", '{"verdict": "BL'), ("another shape", "{}")):
+            with self.subTest(name):
+                self.assertTrue(self.codex_failure(said=[block], written=written)[0])
+        with self.subTest("a failed call with a half-written file"):
+            self.assertTrue(self.codex_failure(
+                said=[block], written='{"verdict": "BL', failure=agents.AgentTimeoutError("fixed"))[0])
+
+    def test_a_codex_review_without_a_response_file_is_unknown(self):
+        passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
+        for said in ([], [passed]):
+            with self.subTest(said=said):
+                self.assertEqual(self.codex_failure(said=said, written=""), (False, True))
+
+    def test_a_codex_turn_that_completed_without_any_answer_is_unknown(self):
+        for change, unread in ((None, True), (lambda lines: lines[:1], False)):
+            with self.subTest(unread=unread):
+                self.assertEqual(self.codex_failure(
+                    written="", failure=agents.AgentError("fixed"), change=change), (False, unread))
+
+    def test_a_block_in_a_codex_answer_that_is_not_json_is_named(self):
+        for text, named in (('{"verdict": "BLOCK", "evidence": ["ga', True), ('{"verdict" : "block"', True),
+                            ('{"verdict": "PASS", "evidence": ["ga', False), ("not a BLOCK", False)):
+            with self.subTest(text):
+                self.assertEqual(self.codex_failure(written=text), (named, False))
+
+    def test_a_broken_codex_event_line_hides_no_block(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
+        for name, broken in (("invalid JSON", b"{broken"), ("cut", b'{"type":"item.completed","item":{"type":"ag'),
+                             ("not UTF-8", b'{"a":"\xff"}')):
+            for place, said, change, expected in (
+                ("before a BLOCK", block, lambda e: [e[0], broken, *e[1:]], (True, False)),
+                ("after a BLOCK", block, lambda e: [*e, broken], (True, False)),
+                ("in place of the answer", block, lambda e: [e[0], broken, e[2]], (False, True)),
+                ("beside a PASS", passed, lambda e: [e[0], broken, *e[1:]], (False, True)),
+                ("in place of the session start", block, lambda e: [broken, *e[1:]], (False, True)),
+            ):
+                for failure in (None, agents.AgentTimeoutError("fixed")):
+                    with self.subTest(name, place=place, failed=failure is not None):
+                        self.assertEqual(self.codex_failure(
+                            said=[said], written="", failure=failure, change=change), expected)
+
+    def test_a_codex_block_without_one_valid_session_identity_is_unknown(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        passed = {**block, "verdict": "PASS", "reason_code": "none"}
+        tool = b'{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}'
+        for name, change in (
+            ("none", lambda e: e[1:]), ("two", lambda e: [e[0], *e]),
+            ("empty", lambda e: [b'{"type":"thread.started","thread_id":""}', *e[1:]]),
+        ):
+            for failed in (False, True):
+                with self.subTest(name, failed=failed):
+                    for said, text, expected in (
+                        ([block], json.dumps(block), (False, True)), ([block], "", (False, True)),
+                        ([], json.dumps(block), (False, True)), ([passed], json.dumps(passed), (False, False)),
+                    ):
+                        self.assertEqual(self.codex_failure(
+                            said=said, written=text, change=change,
+                            failure=agents.AgentTimeoutError("fixed") if failed else None), expected)
+                    # A session that was not isolated is still no source of a verdict.
+                    self.assertEqual(self.codex_failure(
+                        said=[block], written=json.dumps(block),
+                        failure=agents.AgentTimeoutError("fixed") if failed else None,
+                        change=lambda e: [*change(e), tool]), (False, False))
+
+    def test_a_codex_review_with_too_many_event_lines_is_unknown(self):
+        block = {"verdict": "BLOCK", "evidence": ["gap"], "reason_code": "other", "feedback_ids": []}
+        for failure in (None, agents.AgentTimeoutError("fixed")):
+            with self.subTest(failure=failure), patch.object(agents, "MAX_EVENT_LINES", 2):
+                self.assertEqual(self.codex_failure(said=[block], failure=failure), (False, True))
+
+    def test_an_interrupt_after_a_block_stays_an_interrupt(self):
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+
+        class Agents:
+            def respond(_self, *_request):
+                error = KeyboardInterrupt()
+                error.refused_block = {"session_id": "interrupted-session"}
+                raise error
+
+        factory.agents = Agents()
+        with self.assertRaises(KeyboardInterrupt):
+            PriorBlockCarryForwardTests._attempt(self, factory, run_id, violation="first")
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["history"][-1]["status"], "interrupted")
+
+    def test_a_block_with_a_lone_surrogate_is_recorded(self):
+        for adapter in (False, True):
+            with self.subTest(adapter=adapter):
+                message, first, _final, _data = self.run_attempt(
+                    {"verdict": "BLOCK", "evidence": ["x\ud800"], "reason_code": "other",
+                     "feedback_ids": ["windows_paths"]}, adapter=adapter)
+                self.assertIn("blocked by review", message)
+                self.assertEqual(first["stages"]["analyze"]["history"][-1]["feedback_ids"], ["windows_paths"])
+
+    def test_block_with_a_broken_prior_block_resolution_is_recorded(self):
+        for name, resolution in {
+            "omitted": None,
+            "wrong_reason": lambda o: {**_resolution("unresolved", "unresolved")(o), "reason_code": "wrong"},
+            "missing_id": _resolution("unresolved", "unresolved", ids=[]),
+            "contradiction": _resolution("resolved", "confirmed"),
+        }.items():
+            with self.subTest(case=name):
+                temporary, factory, run_id = make_factory([])
+                self.addCleanup(temporary.cleanup)
+                fixture = PriorBlockAgents(
+                    [
+                        ("BLOCK", "other", ["windows_paths"]),
+                        ("BLOCK", "other", ["pinned_revision"]),
+                        ("PASS", "none", []),
+                    ],
+                    [resolution, _resolution("resolved", "cleared")],
+                )
+                factory.agents = fixture
+                attempt = PriorBlockCarryForwardTests._attempt
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    attempt(self, factory, run_id, violation="first")
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    attempt(self, factory, run_id, violation="second",
+                            retry_reason="review_feedback_applied")
+                saved = factory.store.load(run_id)
+                self.assertNotIn("prior_block_resolution", saved["reviews"]["analyze"])
+                attempt(self, factory, run_id, retry_reason="review_feedback_applied")
+                self.assertEqual(
+                    fixture.data[2]["prior_block_obligation"]["feedback_ids"],
+                    ["windows_paths", "pinned_revision"])
+
+    def run_reason_sequence(self, first, second, *, adapter=False, third_reason=None):
+        """BLOCK with ``first``, BLOCK with ``second``, then PASS; return the state and requests."""
+        temporary, factory, run_id = make_factory([])
+        self.addCleanup(temporary.cleanup)
+        data = []
+
+        def passing(payload):
+            resolution = _prior_block_resolution(payload, "PASS")
+            if third_reason is not None:
+                resolution["reason_code"] = third_reason
+            return {
+                "verdict": "PASS", "evidence": ["checked"], "reason_code": "none", "feedback_ids": [],
+                "prior_block_resolution": resolution,
+            }
+
+        queue = [first, second, passing]
+
+        class Agents:
+            def respond(_self, stage, role, instructions, payload, schema):
+                data.append(copy.deepcopy(payload))
+                answer = queue.pop(0)
+                answer = answer(payload) if callable(answer) else answer
+                if adapter:
+                    return self.codex_respond(
+                        temporary.name, answer, f"reason-{len(data)}",
+                        stage, role, instructions, payload, schema)
+                return answer, {"session_id": f"reason-{len(data)}"}
+
+        factory.agents = Agents()
+        attempt = PriorBlockCarryForwardTests._attempt
+        for violation, retry_reason in (("first", None), ("second", "independent_evidence_added")):
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                attempt(self, factory, run_id, violation=violation, retry_reason=retry_reason)
+        try:
+            attempt(self, factory, run_id, retry_reason="independent_evidence_added")
+        except StateError:
+            pass
+        return factory.store.load(run_id), data
+
+    NO_IDS = {"verdict": "BLOCK", "evidence": ["e"], "reason_code": "insufficient_context", "feedback_ids": []}
+
+    def test_block_without_a_known_reason_keeps_the_earlier_reason(self):
+        base = {**self.NO_IDS, "evidence": [self.MARKER]}
+        cases = {
+            "unknown": {**base, "reason_code": self.MARKER},
+            "missing": {k: v for k, v in base.items() if k != "reason_code"},
+            "none": {**base, "reason_code": "none"},
+            "unknown_with_id": {**base, "reason_code": self.MARKER, "feedback_ids": ["windows_paths"]},
+        }
+        for adapter in (False, True):
+            for name, second in cases.items():
+                with self.subTest(case=name, adapter=adapter):
+                    saved, data = self.run_reason_sequence(self.NO_IDS, second, adapter=adapter)
+                    self.assertEqual(
+                        data[2]["prior_block_obligation"],
+                        {"reason_code": "insufficient_context", "feedback_ids": second["feedback_ids"]})
+                    # The kept reason must not turn the cited ID into an evidence request.
+                    self.assertEqual(len(data), 3)
+                    self.assertEqual(saved["stages"]["analyze"]["status"], "passed")
+                    self.assert_no_untrusted_text([saved, data])
+
+    def test_known_other_reason_still_replaces_the_earlier_reason(self):
+        for name, extra in (("valid", {}), ("broken", {"note": self.MARKER})):
+            with self.subTest(case=name):
+                _saved, data = self.run_reason_sequence(
+                    self.NO_IDS, {**self.NO_IDS, "reason_code": "other", **extra})
+                self.assertEqual(data[2]["prior_block_obligation"]["reason_code"], "other")
+
+    def test_pass_must_resolve_the_kept_reason(self):
+        saved, _data = self.run_reason_sequence(
+            self.NO_IDS, {**self.NO_IDS, "reason_code": self.MARKER}, third_reason="other")
+        self.assertEqual(saved["stages"]["analyze"]["status"], "failed")
+        self.assertNotIn("analyze", saved.get("reviews", {}))
 
 
 class PriorBlockCarryForwardTests(unittest.TestCase):

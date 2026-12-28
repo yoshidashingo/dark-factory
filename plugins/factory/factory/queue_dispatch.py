@@ -501,7 +501,8 @@ def reconcile(repo, queue_id):
                 raise intake.IssueIntakeError("saved issue binding is invalid")
             decision = store.latest_decision(run_id, issue_sha)
             from . import cli
-            if not isinstance(decision, dict) or not cli._issue_triage_allows_work(decision):
+            if not isinstance(decision, dict) or not cli._issue_triage_allows_work(decision) \
+                    or store.has_unread_review(run_id, issue_sha):
                 raise intake.IssueIntakeError("saved issue decision is not approved")
             snapshot = store.decision_input_snapshot(run_id, state["issue"])
             if not isinstance(snapshot, dict) or snapshot.get("intake_input_sha256") != decision.get("input_sha256"):
