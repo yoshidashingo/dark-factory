@@ -478,7 +478,8 @@ python3 dark-factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-r
 <p>レシピなしで仕様が通った run
 は、プレビューへ進めません。<code>regression_paths</code> に漏れがあると
 プレビューの前で止まり、レシピを直して新しい run
-を始める必要があります。 質問で止まった場合は<a
+を始める必要があります。</p>
+<p>質問で止まった場合は<a
 href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/clarification.md">要件の確認と再開</a>に従い、人が回答します。</p>
 <h2 id="7-実装する">7. 実装する</h2>
 <pre class="sh"><code>python3 &quot;$F&quot; start --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; \
@@ -486,12 +487,14 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/clarification
   --agent-runtime claude-code --allow-model-data</code></pre>
 <h3
 id="漫画の試作はここで止まりました">漫画の試作は、ここで止まりました</h3>
-<p>漫画の試作も、手順3、6、7を <code>hrms</code> から
-<code>mangaka</code> に置き換えて同じように実行します （依頼は
+<p>漫画の試作も、手順3、6、7を同じように実行します。そのとき
+<code>hrms</code> を <code>mangaka</code> に、 <code>$RUN</code> を
+<code>$MANGA_RUN</code> に置き換えます（依頼は
 <code>example/mangaka-sample#1</code>、ファイルは
-<code>mangaka-issue.json</code> と <code>mangaka-recipe.json</code>）。
-漫画の run ID は HRMS とは別です。手順3の出力を <code>MANGA_RUN</code>
-に控えます。</p>
+<code>mangaka-issue.json</code> と
+<code>mangaka-recipe.json</code>）。手順3の出力の run ID
+を、次のように入れてから 手順6、7を実行してください。</p>
+<pre class="sh"><code>MANGA_RUN=漫画の手順3で出たrun_id</code></pre>
 <p>実装は通りましたが、リスクは <code>high</code> でした。主な理由は
 <code>verification_control_signal</code> です。 このレシピの検査の
 <code>argv</code> が、変更する <code>game.js</code>
@@ -508,8 +511,7 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.m
 <code>rollback-plan.txt</code>
 は人が書きます。戻す対象と操作、戻したあとに確かめること、失敗時の連絡と停止の手順を
 書いてください（<a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.md">変更リスク</a>）。</p>
-<pre class="sh"><code>MANGA_RUN=漫画の手順3で出たrun_id
-cat rollback-plan.txt | python3 &quot;$F&quot; approval approve --repo &quot;$PWD/mangaka&quot; \
+<pre class="sh"><code>cat rollback-plan.txt | python3 &quot;$F&quot; approval approve --repo &quot;$PWD/mangaka&quot; \
   --run &quot;$MANGA_RUN&quot; --stage implement --recipe &quot;$PWD/mangaka-recipe.json&quot; --rollback-plan -</code></pre>
 <p>今回はこの承認を行っていないため、漫画の試作の手順8以降は未実行です。</p>
 <h2 id="8-プレビュー検証レポート">8. プレビュー、検証、レポート</h2>
@@ -545,7 +547,8 @@ python3 &quot;$F&quot; serve --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot;
 <p>このレシピのプレビューはファイルを配信するだけで、試作のアプリ自体は動きません。
 HRMS の <code>app.py</code> は実行されず、漫画のレシピはどのパスにも
 <code>index.html</code> を返すため画面は動きません。
-画面まで確かめたい場合は、レシピの起動コマンドをアプリに合わせて書いてください。</p>
+画面まで確かめたい場合は、手順5の時点でレシピの起動コマンドをアプリに合わせて書いてください。
+仕様の承認後にレシピを変えると、新しい run が必要です。</p>
 <p>取り込む前に、アプリのリポジトリにステージされた
 <code>.dark-factory/</code> を片付けます。
 ステージしたまま別のコミットが増えると、マージが止まることがあります。</p>
@@ -559,7 +562,7 @@ git -C hrms diff --cached</code></pre>
 の作成、デプロイをしません。本番に出す前に、移行先の運用手順で
 認証、権限、データの保存、監視、切り戻しを別に決めてください。今回の試作はどれも扱っていません。</p>
 <p>今回は別の場所に clone
-して取り込みを確かめ、、<code>(895, 1000, 90)</code> は
+して取り込みを確かめました。<code>(895, 1000, 90)</code> は
 89%・未達成、<code>(92, 100, 90)</code> は
 92%・達成、<code>(0, 0, 90)</code> は判定なしになりました。</p>
 <h2 id="かかった時間">かかった時間</h2>

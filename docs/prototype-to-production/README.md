@@ -392,6 +392,7 @@ python3 "$F" status --repo "$PWD/hrms" --run "$RUN"
 
 レシピなしで仕様が通った run は、プレビューへ進めません。`regression_paths` に漏れがあると
 プレビューの前で止まり、レシピを直して新しい run を始める必要があります。
+
 質問で止まった場合は[要件の確認と再開](../clarification.md)に従い、人が回答します。
 
 ## 7. 実装する
@@ -404,9 +405,14 @@ python3 "$F" start --repo "$PWD/hrms" --run "$RUN" \
 
 ### 漫画の試作は、ここで止まりました
 
-漫画の試作も、手順3、6、7を `hrms` から `mangaka` に置き換えて同じように実行します
-（依頼は `example/mangaka-sample#1`、ファイルは `mangaka-issue.json` と `mangaka-recipe.json`）。
-漫画の run ID は HRMS とは別です。手順3の出力を `MANGA_RUN` に控えます。
+漫画の試作も、手順3、6、7を同じように実行します。そのとき `hrms` を `mangaka` に、
+`$RUN` を `$MANGA_RUN` に置き換えます（依頼は `example/mangaka-sample#1`、ファイルは
+`mangaka-issue.json` と `mangaka-recipe.json`）。手順3の出力の run ID を、次のように入れてから
+手順6、7を実行してください。
+
+```sh
+MANGA_RUN=漫画の手順3で出たrun_id
+```
 
 実装は通りましたが、リスクは `high` でした。主な理由は `verification_control_signal` です。
 このレシピの検査の `argv` が、変更する `game.js` を名指ししているためです。
@@ -420,7 +426,6 @@ python3 "$F" start --repo "$PWD/hrms" --run "$RUN" \
 書いてください（[変更リスク](../change-risk.md)）。
 
 ```sh
-MANGA_RUN=漫画の手順3で出たrun_id
 cat rollback-plan.txt | python3 "$F" approval approve --repo "$PWD/mangaka" \
   --run "$MANGA_RUN" --stage implement --recipe "$PWD/mangaka-recipe.json" --rollback-plan -
 ```
@@ -470,7 +475,8 @@ python3 "$F" serve --repo "$PWD/hrms" --run "$RUN" --recipe "$PWD/hrms-recipe.js
 
 このレシピのプレビューはファイルを配信するだけで、試作のアプリ自体は動きません。
 HRMS の `app.py` は実行されず、漫画のレシピはどのパスにも `index.html` を返すため画面は動きません。
-画面まで確かめたい場合は、レシピの起動コマンドをアプリに合わせて書いてください。
+画面まで確かめたい場合は、手順5の時点でレシピの起動コマンドをアプリに合わせて書いてください。
+仕様の承認後にレシピを変えると、新しい run が必要です。
 
 取り込む前に、アプリのリポジトリにステージされた `.dark-factory/` を片付けます。
 ステージしたまま別のコミットが増えると、マージが止まることがあります。
@@ -490,7 +496,7 @@ git -C hrms merge "factory/$RUN"
 Factory は push、Pull Request の作成、デプロイをしません。本番に出す前に、移行先の運用手順で
 認証、権限、データの保存、監視、切り戻しを別に決めてください。今回の試作はどれも扱っていません。
 
-今回は別の場所に clone して取り込みを確かめ、、`(895, 1000, 90)` は 89%・未達成、`(92, 100, 90)` は
+今回は別の場所に clone して取り込みを確かめました。`(895, 1000, 90)` は 89%・未達成、`(92, 100, 90)` は
 92%・達成、`(0, 0, 90)` は判定なしになりました。
 
 ## かかった時間
