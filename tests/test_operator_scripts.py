@@ -531,6 +531,36 @@ class RelatedTestPlanTests(unittest.TestCase):
         self.assertTrue(self.risk_tests <= set(plan["candidates"]))
         self.assertTrue(plan["full_required"])
 
+    def test_planner_dependencies_and_shared_fixtures_individually_require_full(self):
+        paths = [self.package + name + ".py" for name in ("sources", "state", "knowledge", "workflow")]
+        paths.append("tests/test_workflow.py")
+        for path in paths:
+            self.write(path)
+        base = self.commit()
+        for path in paths:
+            with self.subTest(path=path):
+                self.write(path, "# changed\n")
+                head = self.commit()
+                plan = self.plan(base, head)
+                self.assertEqual(plan["changed_paths"], [path])
+                self.assertIn("test_operator_scripts", plan["candidates"])
+                self.assertIn("base_map:" + path, plan["reasons"]["test_operator_scripts"])
+                if path == self.package + "workflow.py":
+                    self.assertIn("test_risk_approval", plan["candidates"])
+                self.assertIn("verification_control:" + path, plan["unresolved"])
+                self.assertTrue(plan["full_required"])
+            base = head
+
+    def test_prior_map_stays_authoritative_when_planner_dependency_changes(self):
+        path = self.package + "workflow.py"
+        self.write(path)
+        self.write(self.planner, f"TEST_MAP = {{'{path}': ['test_workflow']}}\n")
+        base = self.commit()
+        self.write(path, "# changed\n")
+        plan = self.plan(base, self.commit())
+        self.assertEqual(plan["candidates"], ["test_workflow"])
+        self.assertTrue(plan["full_required"])
+
     def test_pr_151_evaluation(self):
         plan = self.replay([self.evaluation, "scripts/factory_recipe_check.py", "scripts/factory_review_eval.py"],
                            ["test_factory_review_eval", "test_operator_scripts"])
@@ -669,6 +699,7 @@ class RelatedTestPlanTests(unittest.TestCase):
         self.write(self.risk, "# changed\n")
         plan = self.plan(base, self.commit_risk_only(base), "--graph-run", run)
         self.assertEqual(plan["changed_paths"], [self.risk])
+        self.assertIn("graph_depth_limit", plan["unresolved"])
         self.assertTrue(plan["full_required"])
         self.assertTrue(self.risk_tests <= set(plan["candidates"]))
 

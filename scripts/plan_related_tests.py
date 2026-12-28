@@ -18,19 +18,34 @@ PLANNER = "scripts/plan_related_tests.py"
 MODULE = re.compile(r"test_[A-Za-z0-9_]+")
 TEST_PATH = re.compile(rf"tests/({MODULE.pattern})\.py")
 REGULAR = {"100644", "100755"}
+# Tighten the fallback even when an earlier base predates a mapping.
+VERIFICATION_CONTROLS = {
+    PLANNER, "scripts/factory_verify.py", "plugins/factory/factory/self_host.py",
+    "tests/test_local_ci_contract.py", "tests/test_workflow.py",  # Shared FixtureAgents and recipe.
+    "plugins/factory/factory/knowledge.py", "plugins/factory/factory/sources.py",
+    "plugins/factory/factory/state.py", "plugins/factory/factory/workflow.py",
+}
 # Keep this a literal. The planner reads the reviewed base blob, never the head's map.
 TEST_MAP = {
     "plugins/factory/factory/branch.py": ["test_branch", "test_workflow"],
     "plugins/factory/factory/cli.py": ["test_cli", "test_operator_scripts"],
-    "plugins/factory/factory/knowledge.py": ["test_source_knowledge", "test_source_workflow"],
+    "plugins/factory/factory/knowledge.py": ["test_source_knowledge", "test_source_workflow", "test_operator_scripts"],
     "plugins/factory/factory/knowledge_trace.py": ["test_knowledge_trace"],
     "plugins/factory/factory/risk.py": [
         "test_change_risk", "test_risk_approval", "test_recipe_approval", "test_receipt_recovery"
     ],
     "plugins/factory/factory/self_host.py": ["test_self_host_policy", "test_self_host_runner"],
-    "plugins/factory/factory/sources.py": ["test_sources", "test_source_workflow", "test_change_risk"],
-    "plugins/factory/factory/state.py": ["test_state", "test_failure_classification", "test_risk_approval"],
-    "plugins/factory/factory/workflow.py": ["test_workflow", "test_business_workflow", "test_issue_scope_workflow"],
+    "plugins/factory/factory/sources.py": [
+        "test_sources", "test_source_workflow", "test_change_risk", "test_operator_scripts"
+    ],
+    "plugins/factory/factory/state.py": [
+        "test_state", "test_failure_classification", "test_risk_approval", "test_operator_scripts"
+    ],
+    "plugins/factory/factory/workflow.py": [
+        "test_workflow", "test_business_workflow", "test_issue_scope_workflow",
+        "test_risk_approval", "test_operator_scripts"
+    ],
+    "tests/test_workflow.py": ["test_operator_scripts"],
     "scripts/factory_eval.py": ["test_factory_eval", "test_factory_review_eval", "test_mutation_check"],
     "scripts/factory_recipe_check.py": ["test_operator_scripts"],
     "scripts/factory_review_eval.py": ["test_factory_review_eval", "test_operator_scripts"],
@@ -145,8 +160,7 @@ def plan(base, head, graph_run):
             unresolved.add("deleted_or_renamed:" + path)
         if any(path in files and files[path][0] not in REGULAR for files in (before, after)):
             unresolved.add("unsupported_entry:" + path)
-        if path in {PLANNER, "scripts/factory_verify.py", "plugins/factory/factory/self_host.py",
-                    "tests/test_local_ci_contract.py"}:
+        if path in VERIFICATION_CONTROLS:
             unresolved.add("verification_control:" + path)
         test = TEST_PATH.fullmatch(path)
         if test:
