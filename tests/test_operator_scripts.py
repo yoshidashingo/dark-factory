@@ -595,6 +595,13 @@ class RelatedTestPlanTests(unittest.TestCase):
         self.assertTrue(plan["full_required"])
         self.assertTrue(self.risk_tests <= set(plan["candidates"]))
 
+    def commit_risk_only(self, base):
+        # Exclude generated graph assets even if the workflow staged them.
+        _git(self.root, "commit", "--only", "-m", "risk change", "--", self.risk)
+        head = _git(self.root, "rev-parse", "HEAD")
+        self.assertEqual(_git(self.root, "diff", "--name-only", base, head), self.risk)
+        return head
+
     def graph(self):
         from factory.workflow import Factory
         from test_workflow import FixtureAgents, recipe
@@ -611,12 +618,14 @@ class RelatedTestPlanTests(unittest.TestCase):
         base = self.commit()
         run = self.graph()
         self.write(self.risk, "# changed\n")
-        head = self.commit()
+        head = self.commit_risk_only(base)
         plan = self.plan(base, head, "--graph-run", run)
+        self.assertEqual(plan["changed_paths"], [self.risk])
         self.assertEqual(set(plan["candidates"]), self.risk_tests | {"test_neighbor"})
         self.assertFalse(plan["full_required"], plan["unresolved"])
         self.write(self.risk, "# changed twice\n")
-        stale = self.plan(head, self.commit(), "--graph-run", run)
+        stale = self.plan(head, self.commit_risk_only(head), "--graph-run", run)
+        self.assertEqual(stale["changed_paths"], [self.risk])
         self.assertTrue(stale["full_required"])
         self.assertEqual(set(stale["candidates"]), self.risk_tests)
 
@@ -629,7 +638,8 @@ class RelatedTestPlanTests(unittest.TestCase):
         base = self.commit()
         run = self.graph()
         self.write(self.risk, "# changed\n")
-        plan = self.plan(base, self.commit(), "--graph-run", run)
+        plan = self.plan(base, self.commit_risk_only(base), "--graph-run", run)
+        self.assertEqual(plan["changed_paths"], [self.risk])
         self.assertTrue(plan["full_required"])
         self.assertTrue(self.risk_tests <= set(plan["candidates"]))
 
