@@ -9,6 +9,15 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="README-ja.md">日本語</a>
 </p>
 
+<p align="center">
+<a href="#quick-start">Quick start</a> •
+<a href="#from-an-issue-to-a-report">Issue to report</a> •
+<a href="#when-a-run-stops">When a run stops</a> •
+<a href="#safety-and-approvals">Safety</a> •
+<a href="#where-the-code-is">Code</a> •
+<a href="#guides">Guides</a>
+</p>
+
 dark-factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code or Codex.
 
 ```mermaid
@@ -79,7 +88,18 @@ python3 plugins/factory/bin/factory graph query \
 
 ## From an Issue to a report
 
-**1. Write a recipe.** Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json`, which tests dark-factory itself.
+| Step | What you do | What you get |
+| --- | --- | --- |
+| 1 | Write a recipe | A JSON file that says how to preview and test |
+| 2 | Create the specification | Reviewed requirements and specification |
+| 3 | Implement | A proposed diff and a risk assessment |
+| 4 | Approve a high-risk change (only if asked) | A person's rollback approval |
+| 5 | Preview, verify and report | The review branch and the report |
+| 6 | Look at the result | Your decision to accept it or not |
+
+### 1. Write a recipe
+
+Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json`, which tests dark-factory itself.
 
 For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [acceptance checks and affected files](docs/change-risk.md).
 
@@ -88,7 +108,9 @@ python3 scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
 
-**2. Create the specification.** Pass the recipe now: a run whose specification passed without one cannot reach preview.
+### 2. Create the specification
+
+Pass the recipe now: a run whose specification passed without one cannot reach preview.
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -100,7 +122,9 @@ To continue the run from the quick start, use `issue --run RUN_ID` in place of `
 
 An agent and an independent reviewer must both decide `adopt`; otherwise the run stops. Factory reads only that Issue and the comments you select. It cannot read Jira or Backlog. Before you copy anything into an Issue, check who can see it, and copy only what may be shared. See [Issue intake](docs/issue-intake.md).
 
-**3. Implement.** Read the specification result, then continue the same run without `--issue`. This produces a proposed diff and a risk assessment.
+### 3. Implement
+
+Read the specification result, then continue the same run without `--issue`. This produces a proposed diff and a risk assessment.
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -108,7 +132,9 @@ python3 plugins/factory/bin/factory start \
   --recipe /path/to/recipe.json --through implement --allow-model-data
 ```
 
-**4. Approve a high-risk change.** Skip this step unless `status` reports that rollback approval is required. A person runs it in their own terminal and types the code shown there. See [change risk](docs/change-risk.md) for what the plan must say. If it reports only `recipe_required`, go to step 5, which supplies the recipe.
+### 4. Approve a high-risk change
+
+Skip this step unless `status` reports that rollback approval is required. A person runs it in their own terminal and types the code shown there. See [change risk](docs/change-risk.md) for what the plan must say. If it reports only `recipe_required`, go to step 5, which supplies the recipe.
 
 ```sh
 cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
@@ -116,7 +142,9 @@ cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval ap
   --recipe /path/to/recipe.json --rollback-plan -
 ```
 
-**5. Preview, verify and report.** This creates the review branch, runs the recipe's checks in Docker and writes the report.
+### 5. Preview, verify and report
+
+This creates the review branch, runs the recipe's checks in Docker and writes the report.
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -124,7 +152,9 @@ python3 plugins/factory/bin/factory start \
   --recipe /path/to/recipe.json --through report --allow-model-data
 ```
 
-**6. Look at the result.** `status` prints the location of the report as `report_path`. `serve` opens the preview on your computer only and stops after one hour by default.
+### 6. Look at the result
+
+`status` prints the location of the report as `report_path`. `serve` opens the preview on your computer only and stops after one hour by default.
 
 ```sh
 python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
@@ -155,6 +185,9 @@ codex plugin add factory@dark-factory
 
 Open the application repository and ask in plain language. Both clients run the stages through Codex CLI unless you ask for the Claude Code runtime.
 
+<details>
+<summary>Skills and example requests</summary>
+
 | Skill | Example request |
 | --- | --- |
 | `factory:start` | Analyze this application without an Issue and stop after the source graph. |
@@ -166,16 +199,35 @@ Open the application repository and ask in plain language. Both clients run the 
 | `factory:issue-refine` | Split this request into small, dependent Issue proposals. |
 | `factory:knowledge-update` | Propose domain knowledge from this document. |
 
+</details>
+
 ## When a run stops
 
 Start with `status`. `stop_gate.reason` says why the run stopped, and `next_action`, when present, says what to do. `status` only reads; it never resumes or approves a run.
 
-- **A question is waiting.** Factory asks up to six per run, one at a time, each with choices and a recommendation. It records minor uncertainties as assumptions and may miss some ambiguities. Answer, then resume with `start --run RUN_ID`, using the same `--through`, `--recipe` and other options but no `--issue` ([clarification](docs/clarification.md)).
-- **A review returned `BLOCK`.** Fix the cause, then rerun that stage with `stage` and a `--retry-reason`. The next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews). A stage has three attempts per run ([retries](docs/runtime-controls.md#timeouts-attempts-and-progress)).
-- **The Issue was put on `hold`.** A person can release it with `issue-release`, then request a new decision; the release alone does not continue the run ([Issue intake](docs/issue-intake.md)).
-- **The application changed.** A run stays on its original commit. Start a new run to use a newer one.
+| Situation | What to do |
+| --- | --- |
+| **A question is waiting** | Answer, then resume with `start --run RUN_ID`, using the same `--through`, `--recipe` and other options but no `--issue` ([clarification](docs/clarification.md)). |
+| **A review returned `BLOCK`** | Fix the cause, then rerun that stage with `stage` and a `--retry-reason` ([retries](docs/runtime-controls.md#timeouts-attempts-and-progress)). |
+| **The Issue was put on `hold`** | A person releases it with `issue-release`, then requests a new decision. The release alone does not continue the run ([Issue intake](docs/issue-intake.md)). |
+| **The application changed** | A run stays on its original commit. Start a new run to use a newer one. |
 
-`status.acceptance_mapping` shows which tests cover each requirement: `approved`, `proposed` (the specification was blocked), `unevaluated` (for example, no recipe) or `unavailable` (see its `reason`).
+- Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It records minor uncertainties as assumptions and may miss some ambiguities.
+- After a `BLOCK`, the next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews). A stage has three attempts per run.
+
+<details>
+<summary>How to read <code>status.acceptance_mapping</code></summary>
+
+It shows which tests cover each requirement.
+
+| State | Meaning |
+| --- | --- |
+| `approved` | Approved |
+| `proposed` | The specification was blocked, so this is not approved |
+| `unevaluated` | Not evaluated, for example because there is no recipe |
+| `unavailable` | Cannot be shown; see its `reason` |
+
+</details>
 
 ## Safety and approvals
 
@@ -207,17 +259,77 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 - [CodeKB](docs/codekb.md): generate, review and save documents that explain a repository, and check whether they are current.
 - [Local queue](docs/issue-intake.md#automatic-dispatch): process several Issues in dependency order. A stopped run is held for inspection while independent entries continue. Model-data consent and human approvals still apply.
 
+## Where the code is
+
+| Path | Contents |
+| --- | --- |
+| `plugins/factory/factory/` | The Python package that does the work |
+| `plugins/factory/bin/factory` | Command-line entry point |
+| `plugins/factory/skills/` | Skills for Claude Code and Codex |
+| `scripts/` | Helper tools, such as the doctor, the recipe check and the packager |
+| `tests/` | Tests |
+| `formal/` | Lean models and proofs |
+| `examples/` | Example recipes |
+| `docs/` | Guides |
+
+To start reading the code, pick a file in `plugins/factory/factory/`.
+
+| You want to know about | File |
+| --- | --- |
+| Commands and options | `cli.py` |
+| How stages and gates advance | `workflow.py` |
+| How run state is saved | `state.py` |
+| Model calls | `agents.py` |
+| Reading sources and the graph | `sources.py`, `knowledge.py` |
+| Change risk | `risk.py` |
+| Creating the review branch | `branch.py` |
+| Docker previews | `preview.py` |
+
 ## Guides
 
-Most guides are in Japanese. **(EN)** marks those in English. The [prototype-to-production guide](docs/prototype-to-production/README.md) is a hands-on exercise written for version 0.14.11.
+Most guides are in Japanese. **(EN)** marks those in English.
 
-| Planning and intake | Operation and delivery | Verification and release |
-| --- | --- | --- |
-| [Source graph and tools](docs/source-tools.md) (EN) | [Operator commands](docs/operator-tools.md) | [Evaluation corpus](docs/evaluation.md) |
-| [Issue intake](docs/issue-intake.md) (EN) | [Runtime controls](docs/runtime-controls.md) (EN) | [Issue implementation coverage](docs/issue-coverage.md) |
-| [Clarification and resuming](docs/clarification.md) | [Self-host operations](docs/self-hosting.md) | [Verification scope](docs/verification.md) |
-| [Business rules](docs/business-rules.md) | [Self-host migration](docs/self-host-migration.md) | [Lean model boundary](docs/lean.md) (needs Lean 4.31.0) |
-| [Evidence prefetch](docs/evidence-learning.md) (EN) | [Delivery records](docs/delivery.md) (EN) | [Packaging](docs/packaging.md) (EN) |
-| [Change risk and gates](docs/change-risk.md) | [Local CI contract](docs/local-ci-contract.md) | [Release versioning](docs/release-versioning.md) (EN) |
-| [Acceptance evidence](docs/acceptance-evidence.md) | [Traceability queries](docs/traceability.md) | [Run review and improvements](docs/run-review.md) |
-| [CodeKB](docs/codekb.md) | [Entry points](docs/entry-points.md) | [Compatibility results](docs/compatibility.md) |
+### First steps
+
+| Guide | What it covers |
+| --- | --- |
+| [Prototype-to-production guide](docs/prototype-to-production/README.md) | Hands-on exercise written for version 0.14.11 |
+| [Entry points](docs/entry-points.md) | Where each kind of request starts, and what is out of scope |
+
+### Planning and intake
+
+| Guide | What it covers |
+| --- | --- |
+| [Source graph and tools](docs/source-tools.md) (EN) | Reading a pinned commit, reviewing impact, recording knowledge |
+| [Issue intake](docs/issue-intake.md) (EN) | Adopt, hold or reject, and the local queue |
+| [Clarification and resuming](docs/clarification.md) | Answering questions and resuming |
+| [Business rules](docs/business-rules.md) | Approving and checking typed business rules |
+| [Evidence prefetch](docs/evidence-learning.md) (EN) | Learning which file to give the analyze reviewer first |
+| [CodeKB](docs/codekb.md) | Documents that explain a repository |
+
+### Operation and delivery
+
+| Guide | What it covers |
+| --- | --- |
+| [Operator commands](docs/operator-tools.md) | Doctor, run list and metrics |
+| [Runtime controls](docs/runtime-controls.md) (EN) | Timeouts, retries, agent runtime and preview |
+| [Change risk and gates](docs/change-risk.md) | Risk levels and extra conditions |
+| [Acceptance evidence](docs/acceptance-evidence.md) | Evidence per condition, and results fixed in advance |
+| [Delivery records](docs/delivery.md) (EN) | Verification receipts and an offline Draft PR plan |
+| [Run review and improvements](docs/run-review.md) | Recording human operations and looking back |
+| [Traceability queries](docs/traceability.md) | Following requirements, knowledge and code |
+| [Self-host operations](docs/self-hosting.md) | Making changes to dark-factory with itself |
+| [Self-host migration](docs/self-host-migration.md) | Verifying and promoting a self-host candidate |
+
+### Verification and release
+
+| Guide | What it covers |
+| --- | --- |
+| [Verification scope](docs/verification.md) | Verification records of earlier versions |
+| [Local CI contract](docs/local-ci-contract.md) | Reproducing the same checks locally |
+| [Evaluation corpus](docs/evaluation.md) | Evaluation with fixed small changes |
+| [Lean model boundary](docs/lean.md) | What is formalized (needs Lean 4.31.0) |
+| [Issue implementation coverage](docs/issue-coverage.md) | Index of files and tests per Issue |
+| [Compatibility results](docs/compatibility.md) | Where install and update were checked |
+| [Packaging](docs/packaging.md) (EN) | Building the distribution ZIPs |
+| [Release versioning](docs/release-versioning.md) (EN) | Version numbers and provenance |
