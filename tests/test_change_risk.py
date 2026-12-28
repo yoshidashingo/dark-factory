@@ -815,6 +815,17 @@ class ChangeRiskTests(unittest.TestCase):
                     risk.required_regression_check_ids(_acceptance_recipe("src/plain.py"), report)
                 )
 
+    def test_fixing_or_deleting_a_file_over_a_parser_bound_covers_every_file(self) -> None:
+        self._add_bystander(self._LONG_LINE)
+        for content in ("DATA = []\n", None):
+            with self.subTest(content=content):
+                report = self.assess([{"path": "src/table.py", "content": content}], repo=self.repo)
+                self.assertNotEqual(report["band"], "unknown")
+                self.assertLessEqual(
+                    {"src/payments.py", "src/plain.py", *self._BYSTANDERS},
+                    set(report["affected_paths"]),
+                )
+
     def test_document_change_ignores_a_file_over_a_parser_bound(self) -> None:
         self._add_bystander(self._LONG_LINE)
         report = self.assess([{"path": "README.md", "content": "New notes.\n"}], repo=self.repo)

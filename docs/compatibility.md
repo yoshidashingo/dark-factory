@@ -106,7 +106,7 @@
 
 構文解析できない内容（トークンに分けられないもの）は`python_syntax_error`を記録します。
 
-1行の長さとf文字列の上限は、`analyze`だけでなく、変更リスクの判定と業務知識の自動抽出の構文解析にも適用します。判定では`unknown`になり（[変更リスク](change-risk.md)）、自動抽出は「Python source cannot be parsed safely」で止まります。合計の上限は`analyze`だけです。
+1行の長さとf文字列の上限は、`analyze`だけでなく、変更リスクの判定と業務知識の自動抽出の構文解析にも適用します。判定では、変更しないファイルは影響範囲に加えて続け、変更後の内容が上限を超える場合は`unknown`になります（[変更リスク](change-risk.md)）。`factory domain`で`paths`を指定する自動抽出は、指定したファイルに1つでも上限を超える`.py`があると、「Python source cannot be parsed safely」で指定全体が止まります。そのファイルを`paths`から外せば、ほかのファイルは抽出できます。合計の上限は`analyze`だけです。
 
 合計の上限いっぱいの不利な内容（f文字列などでノードが多い1 MiBのファイル8個）で`analyze`を測ると、Linux x86_64のPython 3.12で約90秒から120秒かかりました。測定値であり、上限の保証ではありません。内容と環境によってはさらに長くかかります。
 
@@ -138,29 +138,49 @@
 
 まず、版5に対応する版へ戻してください。ファイルを変える必要はありません。対応前の版を使い続ける場合だけ、次の手順で`graph.json`の1ファイルを扱います。`.dark-factory`全体の削除や、`git reset`をディレクトリに対して実行することはしないでください。CodeKBなど、ほかの内容やコミット前の変更が失われることがあります。
 
+コマンドは、リポジトリのルートで、同じ端末（bashかzsh）から順に実行します。
+
 1. 状態を確かめます。
    ```console
    git status --short --untracked-files=all -- .dark-factory/graphs/graph.json
    ```
-2. リポジトリの外へ控えを取ります。
+2. リポジトリの外へ控えを取ります。`mktemp`は新しい名前のファイルを作るので、以前の控えは上書きしません。
    ```console
-   cp .dark-factory/graphs/graph.json ../graph.json.v5-backup
+   backup=$(mktemp ../graph.json.v5-backup.XXXXXX) && command cp .dark-factory/graphs/graph.json "$backup" && cmp .dark-factory/graphs/graph.json "$backup" && echo "控え: $backup" || { unset backup; echo "控えを取れませんでした。ここで中止してください"; }
    ```
-3. 1の表示に合わせて、どれか1つを実行します。2文字目に`M`がある場合（ステージ後の手元の編集）や、ここにない表示の場合は、何も消さずに対応する版を使ってください。
+   `控え:`とファイル名が表示されない場合は、**ここで中止**し、何も消さずに対応する版を使ってください。途中まで書いたファイルが残った場合、それは控えではありません。
+3. 1の表示に合わせて、下のどれか1つを実行します。2文字目に`M`がある場合（ステージ後の手元の編集）や、ここにない表示の場合は、何も消さずに対応する版を使ってください。
 
-`M `の場合は、コミット済みのグラフの版を確かめます。
+どのコマンドも、先頭の`cmp`で、控えが今の`graph.json`と同じ内容であることを確かめます。控えがない場合や内容が違う場合は、`cmp`がエラーを出し、後ろのコマンドは実行されません。別の端末を開いた場合も同じなので、2からやり直してください。
+
+`A `（ステージしただけで、コミットしたことがない）の場合:
+```console
+cmp .dark-factory/graphs/graph.json "$backup" && git restore --staged -- .dark-factory/graphs/graph.json && rm .dark-factory/graphs/graph.json
+```
+
+`M `の場合は、まずコミット済みのグラフの版を確かめます。
 ```console
 git show HEAD:.dark-factory/graphs/graph.json | grep '"graph_schema_version"'
 ```
 
-| 1の表示 | 状態 | 実行するコマンド |
-|---|---|---|
-| `A ` | ステージしただけで、コミットしたことがない | `git restore --staged -- .dark-factory/graphs/graph.json`のあと`rm .dark-factory/graphs/graph.json` |
-| `M `（`HEAD`の版が4） | コミット済みの版4の上に、版5をステージした | `git restore --staged --worktree -- .dark-factory/graphs/graph.json` |
-| `M `（`HEAD`の版が5） | コミット済みの版5の上に、更新をステージした | `git restore --staged --worktree -- .dark-factory/graphs/graph.json`のあと、下の「版5をコミット済み」の2つのコマンド |
-| 表示なし | 版5をコミット済み | `git rm -- .dark-factory/graphs/graph.json`のあと`git commit -m "Remove schema 5 graph" -- .dark-factory/graphs/graph.json` |
+`M `で、`HEAD`の版が4（コミット済みの版4の上に、版5をステージした）の場合:
+```console
+cmp .dark-factory/graphs/graph.json "$backup" && git restore --staged --worktree -- .dark-factory/graphs/graph.json
+```
 
-コマンドの末尾の`-- .dark-factory/graphs/graph.json`を省かないでください。省くと、ほかのステージ済みの変更もコミットされます。4つの状態とも、隔離したコピーで`.dark-factory`のほかのファイル（追跡、未追跡）、ステージ済みの変更、手元の編集が残り、v0.16.0と`e74d7cd`の`start`ができることを確かめました。`git rm`は`.dark-factory/graphs`が空になるとそのディレクトリも消します。
+`M `で、`HEAD`の版が5（コミット済みの版5の上に、更新をステージした）の場合:
+```console
+cmp .dark-factory/graphs/graph.json "$backup" && git restore --staged --worktree -- .dark-factory/graphs/graph.json && git rm -- .dark-factory/graphs/graph.json && git commit -m "Remove schema 5 graph" -- .dark-factory/graphs/graph.json
+```
+
+表示がない（版5をコミット済み）場合:
+```console
+cmp .dark-factory/graphs/graph.json "$backup" && git rm -- .dark-factory/graphs/graph.json && git commit -m "Remove schema 5 graph" -- .dark-factory/graphs/graph.json
+```
+
+コマンドの`-- .dark-factory/graphs/graph.json`を省かないでください。省くと、ほかのステージ済みの変更もコミットされます。`git rm`は`.dark-factory/graphs`が空になるとそのディレクトリも消します。
+
+この手順は、上のコマンドをそのまま隔離したコピーで実行して確かめました（Linux x86_64、bash、GNU coreutils）。4つの状態で、`.dark-factory`のほかのファイル（追跡、未追跡）、ステージ済みの変更、手元の編集、以前の控えが残り、v0.16.0と`e74d7cd`の`start`ができました。控えのコピーが失敗した場合は、どのコマンドも`graph.json`を変えませんでした。macOSとzshでは確かめていません。
 
 対応する版では、Issueで指定していない任意のファイルのうち、各工程へ送るものが変わる場合があります。`import`でつながるファイルが、語の一致より優先されるためです。このリポジトリでは、`9c7e03a`で本文を`Fix the bug in plugins/factory/factory/sources.py now`としたIssueで、全文5件と省略3件が、全文3件と省略5件になりました。ディレクトリやglobで宣言した範囲は影響を受けません。本文に名前を挙げただけのファイルは、バイト上限に当たると、省略されるものが変わることがあります。
 

@@ -58,12 +58,24 @@ CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照さ�
 省略されたPythonファイルが今回の変更・削除対象だけの場合は、graph側の省略がなくなることで、調査記録の理由`analysis_investigation_resolved`が出なくなることがあります。判定の区分は変わりません。
 
 1行が8,192文字を超えるか、65,536文字を超えるf文字列があるPythonの内容は、固定revisionの再読込でも変更後の内容でも構文解析しません。
-変更が文書だけでない場合は`prospective_parse_incomplete`で`unknown`になり、影響範囲は実行時のファイル全体に広げます。
-該当する行がリポジトリにある間は、対象外のファイルの変更でも同じです（4,000文字を超えるファイルは毎回読み直すためです）。
+扱いは、そのファイルを今回変えるかどうかで分かれます。文書だけの変更には影響しません。
+
+| 上限を超えるファイル | 扱い |
+|---|---|
+| 今回変更しないファイル | `import`が分からないため、変更するすべてのファイルに依存するとみなします。そのファイルと、そのファイルを`import`するファイル（間接も含む）を影響範囲に加え、理由`conservative_runtime_scope`を記録します。中身は高リスクの兆候の判定にも使います。これだけでは`unknown`にも、全ファイルへの拡大にもなりません |
+| 変更後の内容が上限を超える（追加、または変更後も超える） | `prospective_parse_incomplete`で`unknown`になります |
+| 変更前だけが上限を超える（直す、または削除する） | 変更前の依存が分からないため、固定済み解析に含まれる文書以外の全ファイルを影響範囲にします |
+
+影響範囲に加わったファイルも、受け入れ確認の`regression_paths`に対応付ける必要があります。
+対応付けがないと`preview`工程が失敗します。CLIの表示は`operation_failed`と`WorkflowError`だけなので、`status`の`change_risk.affected_paths`とrecipeを見比べてください。
+影響範囲や全文の再読込が上限を超える場合は、これまでと同じく`unknown`です。
+構文エラーなど、上限以外の理由で解析できないファイルは、変更しないファイルでも`unknown`になります。
 
 `unknown`は欠落を隠さずに停止する状態です。
 `status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。
 `stop_gate.next_action`にも次の手順を示します。
+止まるのは`preview`以降です。`implement`工程は`unknown`でも完了し、risk reportを記録します。
+`preview`は、承認の前も後も開始できません。CLIの表示は`operation_failed`と`StateError`だけです。`status`の`stop_gate.reason`は`change-risk coverage is unresolved; operator approval cannot waive it`になります。
 
 ## 受け入れ確認と影響範囲
 
