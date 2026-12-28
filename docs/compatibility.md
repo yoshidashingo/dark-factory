@@ -70,6 +70,7 @@
 
 - 0.15.0で動かした後に0.14.14へ戻さないでください。0.15.0で `implement` を始めたrun、CodeKBを使うrun、期待値を承認したrunは、0.14.14では読めません。0.14.14は処理を止めますが、表示は `operation_failed` と `StateError` だけで、版の違いが原因だとは分かりません。
 - 0.14.14で作ったrunは、新しい版で読み込んで続けられます。
+- ソースグラフの版5に対応する版から、v0.16.0以前へ戻す場合は、[版5の節](#ソースグラフの版54000文字を超えるpythonファイルのimport)を確認してください。
 - 0.16.0から0.15.0へ戻すときは、次の節を確認してください。
 
 ### 0.16.0から0.15.0へ戻すとき
@@ -91,7 +92,9 @@
 
 ## ソースグラフの版5（4,000文字を超えるPythonファイルのimport）
 
-解析に4,000文字を超えるPythonファイルがあるrunは、ファイル全体から読んだ`import`を解析結果の`python_imports`に保存し、`schema_version` 5のグラフを作ります。ほかのrunは版4のままです。版4のグラフと、`python_imports`のない解析結果は、新しい版でも読めます。
+解析に4,000文字を超えるPythonファイルがあるrunは、ファイル全体から読んだ`import`を解析結果の`python_imports`に保存し、`schema_version` 5のグラフを作ります。ほかのrunは版4のままです。版4のグラフと、`python_imports`のない解析結果は、新しい版でも読めます。版5になるのは、対応する版で`analyze`と`graph`を実行したrunだけです。以前の版が作ったrunのグラフは作り直さないので、版5の辺が必要な場合は新しいrunを始めてください。
+
+版5に対応するリリースは、まだありません。v0.16.0とそれ以前は対応していません。開発中の版の版番号も0.16.0のままなので、版番号では対応の有無を区別できません。最初に対応するリリースの版番号は、リリースするときにここへ記載します。
 
 構文解析の時間を抑えるため、次のいずれかに当たるファイルは`import`を読まず、省略理由`python_import_size_limit`を記録します。辺は一つも作りません。根拠の文字列には、元の行ではなく、構文解析の結果から組み立てた`import`文だけを保存します。コメントや同じ行の別の文は含みません。
 
@@ -107,11 +110,11 @@
 
 合計の上限いっぱいの不利な内容（f文字列などでノードが多い1 MiBのファイル8個）で`analyze`を測ると、Linux x86_64のPython 3.12で約90秒から120秒かかりました。測定値であり、上限の保証ではありません。内容と環境によってはさらに長くかかります。
 
-版5に対応する版から戻した場合、対応前の版は次のように動きます。リリース済みのv0.16.0は対応前の版です。現在の`main`は版番号が同じなので、版番号だけでは対応の有無を区別できません。
+版5に対応する版から戻した場合、対応前の版は次のように動きます。すべての操作が停止するわけではありません。
 
 | 対象 | 対応前の版の動き |
 |---|---|
-| 版5のグラフのレビュー、`graph export`、保存 | 拒否する |
+| 版5のグラフのレビュー（`stage graph`）、`graph export`、保存 | 拒否する |
 | 版5のグラフの`graph query` | エラーを出さずに成功する。結果から`graph_schema_version`と辺の`provenance`が抜ける |
 | グラフのレビューを通過した版5のrunを`start --run`（READMEの再開コマンド）で再開する | `graph`工程が`ValueError`で失敗する。runの状態は変わらず、対応する版に戻せば再開できる |
 | グラフのレビューを通過し、`requirements`をまだ通過していないrunを`stage`で進める | `requirements`、`spec`、`implement`が止まる。表示は`operation_failed`と`ValueError`だけで、版の違いが原因だとは分からない |
@@ -119,7 +122,39 @@
 | `analyze`の後で止めたrunを再開する | `python_imports`を無視して版4のグラフを作る。対応する版は後でこのグラフを警告なしで受け付ける。Pythonの`import`の辺は欠けたまま |
 | コミット済みの版5の`.dark-factory/graphs/graph.json` | 保存と、保存済みの内容の表示（`assets show`、`graph materialize`）が止まる。新しく`start`したrunも`graph`工程が`GraphPublicationError`で止まる |
 
-`start`は`.dark-factory/graphs/graph.json`を自動でステージします。ステージしただけでコミットしていない版5のファイルでも、対応前の版の新しいrunは止まりました。コミット済みの場合は、v0.16.0で`git rm`してコミットすると`start`できました。ステージしただけの場合は、v0.16.0と`e74d7cd`で`git reset -- .dark-factory`のあとにそのディレクトリを削除すると`start`できました（ほかに必要な内容が`.dark-factory`にないことを先に確認してください）。
+対応する版へ戻した後は、runのグラフをどちらの版が作ったかで変わります。
+
+| runの状態 | 対応する版での扱い |
+|---|---|
+| 対応する版が作り、レビューを通過した版5のグラフ | そのまま使える。`analyze`と`graph`のレビューはやり直さない |
+| 対応前の版が作った版4のグラフ（解析結果がどちらの版のものでも） | 警告なしで受け付け、`graph`を再実行しても作り直しもレビューもしない。抜粋より後の`import`の辺は欠けたまま |
+| 辺を補いたい場合 | 同じリポジトリで新しいrunを始める。版5のグラフを作り、レビューも新しく行う |
+
+この2つの表のうち、`graph query`、`graph export`、`graph materialize`、`stage graph`、`start --run`、対応する版へ戻した後の扱いは、v0.16.0（`2583e74`）と`e74d7cd`で、模擬のモデルと小さな合成リポジトリを使って確かめました（Linux x86_64、Python 3.13）。
+
+#### 版5の`graph.json`が残って対応前の版の`start`が止まるとき
+
+`start`は`.dark-factory/graphs/graph.json`を自動でステージします。コミットしていなくても、対応前の版の新しいrunは`GraphPublicationError`で止まります。
+
+まず、版5に対応する版へ戻してください。ファイルを変える必要はありません。対応前の版を使い続ける場合だけ、次の手順で`graph.json`の1ファイルを扱います。`.dark-factory`全体の削除や、`git reset`をディレクトリに対して実行することはしないでください。CodeKBなど、ほかの内容やコミット前の変更が失われることがあります。
+
+1. 状態を確かめます。
+   ```console
+   git status --short --untracked-files=all -- .dark-factory/graphs/graph.json
+   ```
+2. リポジトリの外へ控えを取ります。
+   ```console
+   cp .dark-factory/graphs/graph.json ../graph.json.v5-backup
+   ```
+3. 1の表示に合わせて、どれか1つを実行します。2文字目に`M`がある場合（ステージ後の手元の編集）や、ここにない表示の場合は、何も消さずに対応する版を使ってください。
+
+| 1の表示 | 状態 | 実行するコマンド |
+|---|---|---|
+| `A ` | ステージしただけで、コミットしたことがない | `git restore --staged -- .dark-factory/graphs/graph.json`のあと`rm .dark-factory/graphs/graph.json` |
+| `M ` | コミット済みの版4の上に、版5をステージした | `git restore --staged --worktree -- .dark-factory/graphs/graph.json` |
+| 表示なし | 版5をコミット済み | `git rm -- .dark-factory/graphs/graph.json`のあと`git commit -m "Remove schema 5 graph" -- .dark-factory/graphs/graph.json` |
+
+コマンドの末尾の`-- .dark-factory/graphs/graph.json`を省かないでください。省くと、ほかのステージ済みの変更もコミットされます。3つの状態とも、隔離したコピーで`.dark-factory`のほかのファイル（追跡、未追跡）、ステージ済みの変更、手元の編集が残り、v0.16.0と`e74d7cd`の`start`ができることを確かめました。`git rm`は`.dark-factory/graphs`が空になるとそのディレクトリも消します。
 
 対応する版では、Issueで指定していない任意のファイルのうち、各工程へ送るものが変わる場合があります。`import`でつながるファイルが、語の一致より優先されるためです。このリポジトリでは、`9c7e03a`で本文を`Fix the bug in plugins/factory/factory/sources.py now`としたIssueで、全文5件と省略3件が、全文3件と省略5件になりました。ディレクトリやglobで宣言した範囲は影響を受けません。本文に名前を挙げただけのファイルは、バイト上限に当たると、省略されるものが変わることがあります。
 
