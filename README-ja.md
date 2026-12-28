@@ -1,4 +1,4 @@
-<h1 align="center">dark-factory</h1>
+<h1 align="center">AI Dark Factory</h1>
 
 <p align="center">
 GitHub Issueからローカルのレビュー用ブランチと検証レポートを作るAIソフトウェアファクトリーです。
@@ -10,6 +10,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 </p>
 
 <p align="center">
+<a href="#依頼の始め方">依頼の始め方</a> •
 <a href="#クイックスタート">クイックスタート</a> •
 <a href="#issueからレポートまで">使い方</a> •
 <a href="#runが止まったら">止まったら</a> •
@@ -18,7 +19,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="#ガイド">ガイド</a>
 </p>
 
-dark-factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude CodeとCodexからも使えます。
+AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude CodeとCodexからも使えます。
 
 ```mermaid
 flowchart TB
@@ -45,6 +46,19 @@ flowchart TB
 - **最後に判断するのは人です**: レビューや検査にも見落としはあります。期待どおりに動くかどうかは、現場の具体例を使って人が確認してください。
 
 この文書でよく使う用語は3つです。**run**は、特定のコミットを対象に上の工程を進める1回分の実行です。**ゲート**は、次の工程へ進むために満たす必要がある条件です。**レシピ**は、アプリをDockerでプレビューし、テストする方法を利用者が書いたJSONファイルです。
+
+## 依頼の始め方
+
+| やりたいこと | 始め方 |
+| --- | --- |
+| Issueを決めずにアプリを調べる | `start`（`factory:start`）。分析とソースグラフの作成で止まります。 |
+| GitHub Issueから変更を作る | `start --issue`。途中のrunには `issue`（`factory:issue`）でIssueを結び付けます。 |
+| Issueを立てずに試す | `--issue-fixture` に依頼内容のJSONを渡します。 |
+| 大きな依頼を分ける | `factory:issue-refine` で小さなIssueの案に分け、`queue` で順に処理します。 |
+
+既存のPull Requestやブランチからの開始、JiraやBacklogの直接読み込みはできません（[依頼の始め方と、扱わない範囲](docs/entry-points.md)）。
+
+すでにプロトタイプを作ったアプリに導入する場合は、[AI Dark Factory導入ガイド](docs/prototype-to-production/README.md)から始めてください。
 
 ## 始める前に
 
@@ -316,8 +330,8 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 
 | ガイド | 内容 |
 | --- | --- |
-| [プロトタイプから本番への移行ガイド](docs/prototype-to-production/README.md) | 0.14.11向けに書かれた演習 |
 | [依頼の始め方](docs/entry-points.md) | 依頼の種類ごとの入口と、扱わない範囲 |
+| [AI Dark Factory導入ガイド](docs/prototype-to-production/README.md) | プロトタイプで作ったアプリに導入する手順 |
 
 ### 計画と受付
 

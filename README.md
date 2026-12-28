@@ -1,4 +1,4 @@
-<h1 align="center">dark-factory</h1>
+<h1 align="center">AI Dark Factory</h1>
 
 <p align="center">
 An AI software factory that turns a GitHub issue into a local review branch and a verification report.
@@ -10,6 +10,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 </p>
 
 <p align="center">
+<a href="#ways-to-start-a-request">Ways to start</a> •
 <a href="#quick-start">Quick start</a> •
 <a href="#from-an-issue-to-a-report">Issue to report</a> •
 <a href="#when-a-run-stops">When a run stops</a> •
@@ -18,7 +19,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="#guides">Guides</a>
 </p>
 
-dark-factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code or Codex.
+AI Dark Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code or Codex.
 
 ```mermaid
 flowchart TB
@@ -45,6 +46,19 @@ flowchart TB
 - **You still decide.** Reviews and checks can miss problems. Have a person confirm the behavior against real-world examples.
 
 Three terms appear throughout. A **run** is one pass through these stages, pinned to one commit. A **gate** is a condition that must pass before the next stage. A **recipe** is a JSON file you write that says how to preview and test your application in Docker.
+
+## Ways to start a request
+
+| What you want | How to start |
+| --- | --- |
+| Look into an application without an Issue | `start` (`factory:start`). It stops after analysis and the source graph. |
+| Make a change from a GitHub Issue | `start --issue`. To attach an Issue to an existing run, use `issue` (`factory:issue`). |
+| Try it without filing an Issue | Pass the request as JSON with `--issue-fixture`. |
+| Split a large request | `factory:issue-refine` proposes small Issues, and `queue` processes them in order. |
+
+It cannot start from an existing pull request or branch, or read Jira or Backlog ([entry points](docs/entry-points.md), in Japanese).
+
+If you already built a prototype, start with the [adoption guide](docs/prototype-to-production/README.md) (in Japanese).
 
 ## Before you start
 
@@ -316,8 +330,8 @@ Most guides are in Japanese. **(EN)** marks those in English.
 
 | Guide | What it covers |
 | --- | --- |
-| [Prototype-to-production guide](docs/prototype-to-production/README.md) | Hands-on exercise written for version 0.14.11 |
 | [Entry points](docs/entry-points.md) | Where each kind of request starts, and what is out of scope |
+| [Adoption guide](docs/prototype-to-production/README.md) | Bringing AI Dark Factory to an app you prototyped |
 
 ### Planning and intake
 
