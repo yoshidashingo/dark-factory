@@ -772,6 +772,9 @@ def assess_change_risk(
     expanded_contents: dict[str, str] = {}
     investigation_bytes = 0
     initial_investigation_reasons: set[str] = set()
+    # Unchanged Python files over a parser bound. Their imports are not known,
+    # so each one is taken to depend on every changed file.
+    size_limited: set[str] = set()
     needs_runtime_investigation = any(not _is_inert_document(path) for path in changed_paths)
     has_unparsed_runtime = _has_unparsed_runtime_sources(graph, analysis, overlay)
     if needs_runtime_investigation:
@@ -806,10 +809,11 @@ def assess_change_risk(
         )
         _has_analysis_coverage_gap(analysis, omissions)
         candidate_adjacency, candidate_paths = _prospective_adjacency(
-            analysis, overlay, omissions, expanded_contents=expanded_contents
+            analysis, overlay, omissions, expanded_contents=expanded_contents,
+            size_limited=size_limited,
         )
         dynamic_imports = not has_unparsed_runtime and _has_dynamic_imports(
-            analysis, overlay, pinned_contents
+            analysis, overlay, pinned_contents, size_limited
         )
         if dynamic_imports:
             additional_expanded, additional_contents, reread_paths, investigation_bytes = (
@@ -829,7 +833,7 @@ def assess_change_risk(
             expanded_contents.update(additional_expanded)
             pinned_contents.update(additional_contents)
             _has_analysis_coverage_gap(analysis, omissions)
-        if initial_investigation_reasons and not omissions:
+        if initial_investigation_reasons and not omissions and not size_limited:
             reasons.add("analysis_investigation_resolved")
         reasons.update(reason for reason in omissions if reason in _REASONS)
     else:
@@ -837,8 +841,12 @@ def assess_change_risk(
         # No source-graph gap can change an inert-document-only classification.
         candidate_adjacency = {}
 
-    affected = _reverse_closure(changed_paths, base_adjacency, candidate_adjacency)
+    affected = _reverse_closure(
+        sorted(set(changed_paths) | size_limited), base_adjacency, candidate_adjacency
+    )
     if needs_runtime_investigation:
+        if size_limited:
+            reasons.add("conservative_runtime_scope")
         if has_unparsed_runtime or dynamic_imports:
             affected = sorted(
                 set(affected)
@@ -1113,6 +1121,7 @@ def _prospective_adjacency(
     omissions: dict[str, set[str]],
     *,
     expanded_contents: dict[str, str] | None = None,
+    size_limited: set[str] | None = None,
 ) -> tuple[dict[str, set[str]], set[str]]:
     entries = analysis.get("files")
     if not isinstance(entries, list) or len(entries) > sources.MAX_SOURCE_FILES:
@@ -1159,6 +1168,13 @@ def _prospective_adjacency(
             _add_omission(omissions, "analysis_coverage_incomplete", path)
             continue
         imports, omission = sources._extract_imports(text, path)
+        if (
+            omission == "python_import_size_limit"
+            and size_limited is not None
+            and path not in overlay
+        ):
+            size_limited.add(path)
+            continue
         if omission is not None or imports is None:
             _add_omission(omissions, "prospective_parse_incomplete", path)
             continue
@@ -1339,6 +1355,7 @@ def _has_dynamic_imports(
     analysis: dict[str, Any],
     overlay: dict[str, str | None],
     pinned_contents: dict[str, str],
+    size_limited: set[str],
 ) -> bool:
     entries = analysis.get("files")
     if not isinstance(entries, list):
@@ -1352,7 +1369,9 @@ def _has_dynamic_imports(
         text = pinned_contents.get(path, entry.get("excerpt"))
         if entry.get("excerpt_truncated") is True and path not in pinned_contents:
             return True
-        if not isinstance(text, str) or _has_dynamic_import(text, path):
+        if not isinstance(text, str) or _has_dynamic_import(
+            text, path, None if path in overlay else size_limited
+        ):
             return True
     for path, text in overlay.items():
         if text is not None and _is_python_path(path) and _has_dynamic_import(text, path):
@@ -1360,8 +1379,15 @@ def _has_dynamic_imports(
     return False
 
 
-def _has_dynamic_import(text: str, path: str) -> bool:
+def _has_dynamic_import(
+    text: str, path: str, size_limited: set[str] | None = None
+) -> bool:
     _tree, nodes, omission = sources.parse_python_ast(text, path)
+    if omission == "python_import_size_limit" and size_limited is not None:
+        # The caller adds this file and its importers to the affected set, so
+        # it needs no whole-repository expansion, which could exceed the limits.
+        size_limited.add(path)
+        return False
     if omission is not None or nodes is None:
         return True
     dynamic_names = {"__import__", "import_module"}
