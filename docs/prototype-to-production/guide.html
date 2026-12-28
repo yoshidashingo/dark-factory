@@ -54,7 +54,10 @@ Factory を入れて、 次の変更をレビューできる形で受け取る�
 <p><strong>版について。</strong> このガイドは 0.17.0 向けです。0.17.0
 は未公開のため、実行結果は <code>main</code> の
 <code>e74d7cd</code>（版番号 0.16.0）で確かめました。0.17.0
-の公開後に再確認が必要です。 公開後は
+の公開後に再確認が必要です。 その後 <a
+href="https://github.com/yoshidashingo/dark-factory/pull/142">#142</a>
+がマージされた <code>main</code>（<code>382a96a</code>）では、
+モデルを使う工程を再実行していません。 公開後は
 <code>git clone --branch v0.17.0</code> で版を固定してください。</p>
 </blockquote>
 <h2 id="結論どこまで進んだか">結論：どこまで進んだか</h2>
@@ -271,7 +274,9 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-contr
 <code>run_id</code> を控えます。今回は
 <code>paused_for_issue</code>（依頼待ち）で止まりました。 アプリには
 <code>.dark-factory/graphs/graph.json</code>
-がステージされます。コミットするかは中身を見て決めてください。</p>
+がステージされます。コミットするかは中身を見て決めてください。
+4,000文字を超える Python ファイルがあるとグラフは版5になり、v0.16.0
+以前では扱えません （<a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/compatibility.md">互換性</a>）。</p>
 <pre class="sh"><code>RUN=出力のrun_id
 python3 &quot;$F&quot; graph query --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; progress</code></pre>
 <h2 id="4-変更の依頼を1件書く">4. 変更の依頼を1件書く</h2>

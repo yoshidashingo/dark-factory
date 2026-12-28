@@ -6,6 +6,8 @@ AIとの対話で作った試作（バイブコーディングの成果物）に
 
 > **版について。** このガイドは 0.17.0 向けです。0.17.0 は未公開のため、実行結果は
 > `main` の `e74d7cd`（版番号 0.16.0）で確かめました。0.17.0 の公開後に再確認が必要です。
+> その後 [#142](https://github.com/yoshidashingo/dark-factory/pull/142) がマージされた `main`（`382a96a`）では、
+> モデルを使う工程を再実行していません。
 > 公開後は `git clone --branch v0.17.0` で版を固定してください。
 
 ## 結論：どこまで進んだか
@@ -181,6 +183,8 @@ python3 "$F" start --repo "$PWD/hrms" --through graph \
 `--allow-model-data` は、コードなどをモデルに送ることへの同意です。
 出力の `run_id` を控えます。今回は `paused_for_issue`（依頼待ち）で止まりました。
 アプリには `.dark-factory/graphs/graph.json` がステージされます。コミットするかは中身を見て決めてください。
+4,000文字を超える Python ファイルがあるとグラフは版5になり、v0.16.0 以前では扱えません
+（[互換性](../compatibility.md)）。
 
 ```sh
 RUN=出力のrun_id
