@@ -203,17 +203,40 @@ Open the application repository and ask in plain language. Both clients run the 
 
 ## When a run stops
 
-Start with `status`. `stop_gate.reason` says why the run stopped, and `next_action`, when present, says what to do. `status` only reads; it never resumes or approves a run.
+Start with `status`. `stop_gate.reason` says why the run stopped. When there is a `next_action`, in `stop_gate` or at the top level of the output, follow it over the table below. `status` only reads; it never resumes or approves a run.
 
 | Situation | What to do |
 | --- | --- |
-| **A question is waiting** | Answer, then resume with `start --run RUN_ID`, using the same `--through`, `--recipe` and other options but no `--issue` ([clarification](docs/clarification.md)). |
-| **A review returned `BLOCK`** | Fix the cause, then rerun that stage with `stage` and a `--retry-reason` ([retries](docs/runtime-controls.md#timeouts-attempts-and-progress)). |
+| **A review answer could not be read in full** (`guidance_code` is `review_unread`) | Do not retry or use `issue-release`; leave the run stopped. The verdict may have been `BLOCK`. A new run takes over neither that verdict nor any open finding, so it is not a safe recovery ([details](docs/runtime-controls.md#retry-reviews)). |
+| **A question is waiting** | A person answers in their own terminal, then you resume the same run with its original scope (below). |
+| **A review returned `BLOCK`** | Fix the cause, then check the conditions below before rerunning that stage. |
 | **The Issue was put on `hold`** | A person releases it with `issue-release`, then requests a new decision. The release alone does not continue the run ([Issue intake](docs/issue-intake.md)). |
 | **The application changed** | A run stays on its original commit. Start a new run to use a newer one. |
 
+### Answer a question and resume
+
+- Read the question with `clarify show` and answer with `clarify answer` ([clarification](docs/clarification.md)).
+- If you had run only `stage requirements`, rerun only that stage in the same run.
+- Otherwise use `start --run RUN_ID` with the original `--through`, or without it if you gave none. Do not give `--issue` again.
+- Keep the original `--recipe`, `--self-host-grant` and `--agent-runtime`. Add `--allow-model-data` only if your existing consent covers this same operation.
 - Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It records minor uncertainties as assumptions and may miss some ambiguities.
-- After a `BLOCK`, the next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews). A stage has three attempts per run.
+
+### Rerun a stage after a `BLOCK`
+
+`--retry-reason` belongs to `stage`, not to `start`.
+
+```sh
+python3 plugins/factory/bin/factory stage STAGE \
+  --repo /path/to/application --run RUN_ID \
+  --retry-reason review_feedback_applied --allow-model-data
+```
+
+- Also give the original options, such as the recipe.
+- The reason is a fixed value. In `status`, find the last `blocked` entry in `stages.STAGE.history`. If `feedback_ids` or `failed_check_ids` names an ID, use `review_feedback_applied`; if neither does, use `independent_evidence_added`.
+- If the artifact is still the same as a blocked one, the run stops without another review. A missing or unsuitable reason also stops it.
+- A stage has three attempts per run, and a stop like the ones above still uses one.
+- The report is built from the saved run, so it normally does not change. Read the [retry conditions](docs/runtime-controls.md#timeouts-attempts-and-progress) before rerunning it.
+- The next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews).
 
 <details>
 <summary>How to read <code>status.acceptance_mapping</code></summary>
@@ -263,27 +286,27 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 
 | Path | Contents |
 | --- | --- |
-| `plugins/factory/factory/` | The Python package that does the work |
-| `plugins/factory/bin/factory` | Command-line entry point |
-| `plugins/factory/skills/` | Skills for Claude Code and Codex |
-| `scripts/` | Helper tools, such as the doctor, the recipe check and the packager |
-| `tests/` | Tests |
-| `formal/` | Lean models and proofs |
-| `examples/` | Example recipes |
-| `docs/` | Guides |
+| [`plugins/factory/factory/`](plugins/factory/factory) | The Python package that does the work |
+| [`plugins/factory/bin/factory`](plugins/factory/bin/factory) | Command-line entry point |
+| [`plugins/factory/skills/`](plugins/factory/skills) | Skills for Claude Code and Codex |
+| [`scripts/`](scripts) | Helper tools, such as the doctor, the recipe check and the packager |
+| [`tests/`](tests) | Tests |
+| [`formal/`](formal) | Lean models and proofs |
+| [`examples/`](examples) | Example recipes |
+| [`docs/`](docs) | Guides |
 
 To start reading the code, pick a file in `plugins/factory/factory/`.
 
 | You want to know about | File |
 | --- | --- |
-| Commands and options | `cli.py` |
-| How stages and gates advance | `workflow.py` |
-| How run state is saved | `state.py` |
-| Model calls | `agents.py` |
-| Reading sources and the graph | `sources.py`, `knowledge.py` |
-| Change risk | `risk.py` |
-| Creating the review branch | `branch.py` |
-| Docker previews | `preview.py` |
+| Commands and options | [`cli.py`](plugins/factory/factory/cli.py) |
+| How stages and gates advance | [`workflow.py`](plugins/factory/factory/workflow.py) |
+| How run state is saved | [`state.py`](plugins/factory/factory/state.py) |
+| Model calls | [`agents.py`](plugins/factory/factory/agents.py) |
+| Reading sources and the graph | [`sources.py`](plugins/factory/factory/sources.py), [`knowledge.py`](plugins/factory/factory/knowledge.py) |
+| Change risk | [`risk.py`](plugins/factory/factory/risk.py) |
+| Creating the review branch | [`branch.py`](plugins/factory/factory/branch.py) |
+| Docker previews | [`preview.py`](plugins/factory/factory/preview.py) |
 
 ## Guides
 

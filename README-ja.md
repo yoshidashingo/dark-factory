@@ -203,17 +203,40 @@ codex plugin add factory@dark-factory
 
 ## runが止まったら
 
-まず `status` を確認します。`stop_gate.reason` に止まった理由が、`next_action` がある場合は次にすることが表示されます。`status` は状態を読むだけで、runの再開や承認はしません。
+まず `status` を確認します。`stop_gate.reason` に止まった理由が出ます。`next_action`（`stop_gate` の中か、出力の最上位）がある場合は、下の表より優先して従ってください。`status` は状態を読むだけで、runの再開や承認はしません。
 
 | 状況 | すること |
 | --- | --- |
-| **質問への回答を待っている** | 回答したら、`start --run RUN_ID` で再開します。`--through` や `--recipe` などは元の指定に揃え、`--issue` は付けません（[要件の確認と再開](docs/clarification.md)）。 |
-| **レビューが `BLOCK` になった** | 原因を直し、`stage` に `--retry-reason` を付けてその工程を再実行します（[再試行](docs/runtime-controls.md#timeouts-attempts-and-progress)）。 |
+| **レビューの回答を読み切れなかった**（`guidance_code` が `review_unread`） | 再試行や `issue-release` をせず、runは止めたままにします。判定が `BLOCK` だった可能性があります。新しいrunは、この判定も未解決の指摘も引き継がないため、安全な復旧にはなりません（[詳細](docs/runtime-controls.md#retry-reviews)）。 |
+| **質問への回答を待っている** | 人が自分の端末で回答してから、同じrunを元の範囲で再開します（下記）。 |
+| **レビューが `BLOCK` になった** | 原因を直してから、条件を確認してその工程を再実行します（下記）。 |
 | **Issueが `hold`（保留）になった** | 人が `issue-release` で解除し、そのあと改めて判定を依頼します。解除だけでは先へ進みません（[Issue受付](docs/issue-intake.md)）。 |
 | **アプリのコミットが進んだ** | runの対象は開始時のコミットのままです。新しいコミットを対象にするには、新しいrunを始めてください。 |
 
+### 質問に回答して再開する
+
+- `clarify show` で質問を確認し、`clarify answer` で回答します（[要件の確認と再開](docs/clarification.md)）。
+- 元が単独の `stage requirements` だった場合は、同じrunでその工程だけを再実行します。
+- それ以外は `start --run RUN_ID` を使います。`--through` は元の値に揃え、指定していなかった場合は省略します。`--issue` は付けません。
+- `--recipe`、`--self-host-grant`、`--agent-runtime` は元の指定に揃えます。`--allow-model-data` は、すでにある同意が同じ操作を対象にする場合だけ付けます。
 - 質問は1回のrunで最大6問です。選択肢と推奨案を添えて、1問ずつ尋ねます。軽微な曖昧さは仮定として記録しますが、曖昧さをすべて検出できるとは限りません。
-- `BLOCK` のあとは、次のレビュアーが、以前の `BLOCK` と、IDが記録された指摘をすべて解消済みと判定するまで、先へ進めません。[IDが記録されない指摘](docs/runtime-controls.md#retry-reviews)もあります。1つの工程を試せるのは、1回のrunで3回までです。
+
+### `BLOCK` のあとに再実行する
+
+`--retry-reason` は `start` ではなく `stage` に付けます。
+
+```sh
+python3 plugins/factory/bin/factory stage STAGE \
+  --repo /path/to/application --run RUN_ID \
+  --retry-reason review_feedback_applied --allow-model-data
+```
+
+- レシピなど、元の指定も付けてください。
+- 理由は固定の値から選びます。`status` の `stages.STAGE.history` で最後の `blocked` を見て、`feedback_ids` か `failed_check_ids` にIDがあれば `review_feedback_applied`、どちらもなければ `independent_evidence_added` を使います。
+- 成果物が `BLOCK` されたものと同じままなら、再レビューされずに止まります。理由の指定がない、または合わない場合も止まります。
+- 1つの工程を試せるのは、1回のrunで3回までです。上のように止まった場合も1回に数えます。
+- レポートは保存済みの記録から作るため、通常は内容が変わりません。再実行の前に[再試行の条件](docs/runtime-controls.md#timeouts-attempts-and-progress)を確認してください。
+- 次のレビュアーが、以前の `BLOCK` と、IDが記録された指摘をすべて解消済みと判定するまで、先へ進めません。[IDが記録されない指摘](docs/runtime-controls.md#retry-reviews)もあります。
 
 <details>
 <summary><code>status.acceptance_mapping</code> の読み方</summary>
@@ -263,27 +286,27 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 
 | 場所 | 内容 |
 | --- | --- |
-| `plugins/factory/factory/` | 本体のPythonパッケージ |
-| `plugins/factory/bin/factory` | コマンドラインの入口 |
-| `plugins/factory/skills/` | Claude CodeとCodexから使うスキル |
-| `scripts/` | 事前診断、レシピ確認、配布物の作成などの補助ツール |
-| `tests/` | テスト |
-| `formal/` | Leanのモデルと証明 |
-| `examples/` | レシピの例 |
-| `docs/` | ガイド |
+| [`plugins/factory/factory/`](plugins/factory/factory) | 本体のPythonパッケージ |
+| [`plugins/factory/bin/factory`](plugins/factory/bin/factory) | コマンドラインの入口 |
+| [`plugins/factory/skills/`](plugins/factory/skills) | Claude CodeとCodexから使うスキル |
+| [`scripts/`](scripts) | 事前診断、レシピ確認、配布物の作成などの補助ツール |
+| [`tests/`](tests) | テスト |
+| [`formal/`](formal) | Leanのモデルと証明 |
+| [`examples/`](examples) | レシピの例 |
+| [`docs/`](docs) | ガイド |
 
 コードを読み始めるなら、次のファイルが手がかりになります（いずれも `plugins/factory/factory/` にあります）。
 
 | 知りたいこと | ファイル |
 | --- | --- |
-| コマンドと引数 | `cli.py` |
-| 工程とゲートの進み方 | `workflow.py` |
-| runの状態の保存 | `state.py` |
-| モデルの呼び出し | `agents.py` |
-| ソースの読み取りとグラフ | `sources.py`、`knowledge.py` |
-| 変更リスクの判定 | `risk.py` |
-| レビュー用ブランチの作成 | `branch.py` |
-| Dockerでのプレビュー | `preview.py` |
+| コマンドと引数 | [`cli.py`](plugins/factory/factory/cli.py) |
+| 工程とゲートの進み方 | [`workflow.py`](plugins/factory/factory/workflow.py) |
+| runの状態の保存 | [`state.py`](plugins/factory/factory/state.py) |
+| モデルの呼び出し | [`agents.py`](plugins/factory/factory/agents.py) |
+| ソースの読み取りとグラフ | [`sources.py`](plugins/factory/factory/sources.py)、[`knowledge.py`](plugins/factory/factory/knowledge.py) |
+| 変更リスクの判定 | [`risk.py`](plugins/factory/factory/risk.py) |
+| レビュー用ブランチの作成 | [`branch.py`](plugins/factory/factory/branch.py) |
+| Dockerでのプレビュー | [`preview.py`](plugins/factory/factory/preview.py) |
 
 ## ガイド
 
