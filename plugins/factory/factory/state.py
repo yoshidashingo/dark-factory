@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -15,10 +16,11 @@ from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources
-from .agents import STOP_REQUESTED
+from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
 
 
 STAGES = (
@@ -46,18 +48,52 @@ FAILURE_CLASS_CODES = frozenset(
         "git_index_rejected",
         "git_tree_mismatch",
         "preview_start_failed",
+        "snapshot_capacity_exceeded",
         "blocked_artifact_replay",
         "retry_reason_required",
         "requirement_evidence_path_mismatch",
+        "issue_scope_incomplete",
         "unknown_check_id",
         "unknown",
     }
 )
+
+
+def snapshot_capacity_record(value: Any) -> dict[str, int] | None:
+    """Accept only bounded numeric evidence of a capacity refusal."""
+    keys = {"total_bytes", "limit_bytes", "total_files", "limit_files"}
+    if (
+        not isinstance(value, dict) or set(value) != keys
+        or any(type(value[k]) is not int or not 0 <= value[k] < 2**127 for k in keys)
+        or value["limit_bytes"] < 1 or value["limit_files"] < 1
+        or (value["total_bytes"] <= value["limit_bytes"]
+            and value["total_files"] <= value["limit_files"])
+    ):
+        return None
+    return {key: value[key] for key in ("total_bytes", "limit_bytes", "total_files", "limit_files")}
+
+
 DETERMINISTIC_REFUSAL_CODES = frozenset({"edit_rejected", "unknown_check_id"})
 MAX_FAILURE_REFERENCE_IDS = 10
 _MAX_FAILURE_REFERENCE_BYTES = 1_536
 MAX_RISK_ROLLBACK_PLAN_BYTES = 8_192
 _FAILURE_REFERENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,1023}\Z")
+SCOPE_REASON_CODES = frozenset({
+    "invalid_declaration", "unselected_declaration", "no_match",
+    "unsafe_or_unavailable", "context_limit", "grant_boundary",
+})
+MAX_SCOPE_DIAGNOSTIC_PATHS = 20
+_SCOPE_CREDENTIAL_RE = re.compile(
+    r"github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}"
+    r"|AIza[A-Za-z0-9_-]{20,}|A[KS]IA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{16,}"
+    r"|(?<![A-Za-z])sk[-_](?:[A-Za-z0-9_-]{30,}|(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{16,})"
+    r"|(?i:(?:key|token|secret|password|passwd|pwd|credentials?|authorization|cookie)[\"']?\s*[:=]\s*[^\s/])"
+    r"|[^/\s:]+:[^/\s@]+@"
+)
+_SCOPE_BLANK_RE = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+)
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -216,6 +252,17 @@ class BlockedArtifactReplayError(StateError):
         super().__init__("The same stage artifact was already blocked; start a fresh run or change it")
         self.factory_artifact_sha256 = artifact_digest
         self.factory_stable_artifact_sha256 = stable_digest
+
+
+class ReviewUnreadError(StateError):
+    """Raised when the verdict of an earlier review of the stage is unknown."""
+
+    def __init__(self, stage: str):
+        super().__init__(
+            f"The answer of an earlier {stage} review could not be read in full. Its verdict is unknown and may "
+            f"have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}")
+        # The CLI may show this text. It has no run data.
+        self.notice = str(self) if stage in {*STAGES, "Issue triage"} else str(ReviewUnreadError("Issue triage"))
 
 
 class RetryReasonRequiredError(StateError):
@@ -1444,12 +1491,114 @@ def _nonempty_text(value: Any, label: str) -> str:
     return value
 
 
+# 0.15.0 reads any message here, so an old version can still open the run.
+INTERRUPTED_AFTER_BLOCK = "Stage execution was interrupted after a review said BLOCK"
+FAILED_AFTER_BLOCK = "The attempt failed after a review said BLOCK"
+REVIEW_UNREAD = "The answer of a review could not be read in full, so its verdict is unknown"
+
+
+def review_unread(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("cause"), dict)
+        and str(entry["cause"].get("message")).endswith(REVIEW_UNREAD)
+    )
+
+
+def ended_after_block(entry: Any) -> bool:
+    """Whether a review said BLOCK in an attempt that ended without its reason and IDs."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("status") in {"failed", "interrupted"}
+        and isinstance(entry.get("cause"), dict)
+        and str(entry["cause"].get("message")).removesuffix(f". {REVIEW_UNREAD}").endswith(
+            (INTERRUPTED_AFTER_BLOCK, FAILED_AFTER_BLOCK))
+    )
+
+
+def refuse_unread_stages(state: dict[str, Any]) -> None:
+    for name, stage in state["stages"].items():
+        if any(map(review_unread, stage.get("history", []))):
+            raise ReviewUnreadError(name)
+
+
 def _cause(exc: BaseException) -> dict[str, str]:
+    if _scope_error(exc) is not None:
+        return {"type": "IssueScopeIncompleteError", "message": "Issue file scope is incomplete"}
     message = str(exc).strip() or type(exc).__name__
     return {
         "type": type(exc).__name__,
         "message": message[:_MAX_CAUSE_LENGTH],
     }
+
+
+def _safe_scope_path(value: Any) -> bool:
+    """Accept only displayable, non-sensitive repository-relative names."""
+    if (
+        not isinstance(value, str)
+        or len(value) > 1_024
+        or not sources._safe_relative_path(value)
+        or sources._is_sensitive_path(value)
+        or sources._contains_obvious_secret(value)
+        or _SCOPE_CREDENTIAL_RE.search(value)
+        or _SCOPE_BLANK_RE.search(value)
+        or any(not char.isprintable() for char in value)
+    ):
+        return False
+    parts = value.split("/")
+    return (
+        len(parts) <= 32
+        and all(
+            len(part) <= 255
+            and not sources._windows_component_violations(part)
+            and not sources._is_sensitive_path(part)
+            and (part.casefold() == ".gitignore" or not part.casefold().startswith(".git"))
+            for part in parts
+        )
+    )
+
+
+def bounded_scope_diagnostic(value: Any) -> dict[str, Any] | None:
+    """Project scope diagnostics to a fixed, bounded, credential-safe schema."""
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("reason_code"), str)
+        or value["reason_code"] not in SCOPE_REASON_CODES
+        or any(
+            type(value.get(key)) is not int or not 0 <= value[key] <= 2_147_483_647
+            for key in ("matched_count", "omitted_count")
+        )
+        or value["omitted_count"] > value["matched_count"]
+        or not isinstance(value.get("omitted_paths"), list)
+    ):
+        return None
+    paths: list[str] = []
+    # Names outside a self-host grant must never be disclosed to the caller.
+    candidates = [] if value["reason_code"] == "grant_boundary" else value["omitted_paths"]
+    for path in candidates[:MAX_SCOPE_DIAGNOSTIC_PATHS]:
+        if _safe_scope_path(path) and path not in paths:
+            paths.append(path)
+    if len(paths) > value["omitted_count"]:
+        return None
+    return {
+        "reason_code": value["reason_code"],
+        "matched_count": value["matched_count"],
+        "omitted_count": value["omitted_count"],
+        "omitted_paths": paths,
+    }
+
+
+def _scope_error(exc: BaseException) -> BaseException | None:
+    for candidate in (exc, exc.__cause__):
+        if candidate is not None and getattr(type(candidate), "factory_failure_class", None) == "issue_scope_incomplete":
+            return candidate
+    return None
+
+
+def scope_diagnostic_from_error(exc: BaseException) -> dict[str, Any] | None:
+    """Read a typed scope refusal through at most one workflow wrapper."""
+    candidate = _scope_error(exc)
+    return bounded_scope_diagnostic(getattr(candidate, "scope_diagnostic", None))
 
 
 def _failure_class(exc: BaseException) -> str:
@@ -1459,7 +1608,23 @@ def _failure_class(exc: BaseException) -> str:
         value = getattr(exc, "factory_failure_class", None)
     if not isinstance(value, str):
         value = getattr(exc, "reason_code", None)
+    if scope_diagnostic_from_error(exc) is not None:
+        return "issue_scope_incomplete"
+    if value == "issue_scope_incomplete":
+        return "unknown"
     return value if isinstance(value, str) and value in FAILURE_CLASS_CODES else "unknown"
+
+
+def _stage_failure_class(exc: BaseException, stage: str) -> str:
+    """Restrict evidence-bearing failures to the stages that can validate them."""
+    failure_class = _failure_class(exc)
+    if failure_class == "snapshot_capacity_exceeded" and (
+        stage != "preview" or snapshot_capacity_record(getattr(exc, "snapshot_capacity", None)) is None
+    ):
+        return "unknown"
+    if failure_class == "issue_scope_incomplete" and stage not in {"requirements", "implement"}:
+        return "unknown"
+    return failure_class
 
 
 def _bounded_failure_reference_ids(value: Any) -> list[str]:
@@ -2237,6 +2402,32 @@ class Store:
                     pass
                 raise
         raise StateError("Unable to allocate a unique run ID")
+
+    def record_snapshot_preflight(
+        self, run_id: str, capacity: dict[str, int] | None, *, self_host: dict[str, Any] | None = None
+    ) -> None:
+        """Record or clear a run-level preflight refusal without consuming an attempt."""
+        if capacity is not None and snapshot_capacity_record(capacity) is None:
+            raise StateError("Snapshot capacity evidence is invalid")
+        with self.hold_stage_admission(run_id):
+            with closing(self._connect(run_id)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    state = self._read_state(db, run_id)
+                    self._validate_state(state, run_id)
+                    self._check_self_host_scope(state, self_host)
+                    if capacity is None:
+                        state.pop("snapshot_preflight", None)
+                    else:
+                        state["snapshot_preflight"] = {
+                            "failure_class": "snapshot_capacity_exceeded",
+                            "snapshot_capacity": snapshot_capacity_record(capacity),
+                        }
+                    self._write_state(db, state)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
 
     def load(self, run_id: str) -> dict[str, Any]:
         """Load and validate a run snapshot, including saved stage digests."""
@@ -3178,8 +3369,13 @@ class Store:
         retry_reason: str | None = None,
         stage_retry: _StageRetry | None = None,
         codekb_use: dict[str, str] | None = None,
+        review_note: Callable[[BaseException | None], str | None] = lambda _exc: None,
     ) -> dict[str, Any]:
-        """Run one gated stage with a durable attempt record and fenced ownership."""
+        """Run one gated stage with a durable attempt record and fenced ownership.
+
+        ``review_note`` tells what a review of this attempt said when its result is not saved:
+        "BLOCK", "unread" for an unknown verdict, "BLOCK unread" for both, or None.
+        """
         if stage not in STAGES:
             raise StateError(f"Unknown stage: {stage!r}")
         if not callable(produce) or not callable(review):
@@ -3200,7 +3396,7 @@ class Store:
         lock_path = self.run_dir(run_id) / "stage.lock"
         token = uuid.uuid4().hex
         token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-        with _RunFileLock(lock_path):
+        with _RunFileLock(lock_path), self._ends_attempt(run_id, stage, token, review_note) as unsaved:
             with closing(self._connect(run_id)) as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
@@ -3246,6 +3442,10 @@ class Store:
                         db.commit()
                         return artifact
 
+                    # Nothing in this run can show what that review said, so no later PASS may stand for it,
+                    # also not one that 0.15.0 added.
+                    refuse_unread_stages(state)
+
                     if stage_state["status"] == "running":
                         self._mark_interrupted(state, stage, "orphaned_process")
 
@@ -3279,6 +3479,7 @@ class Store:
                     )
                     self._write_state(db, state)
                     db.commit()
+                    unsaved.attempt = attempt
                 except Exception:
                     if db.in_transaction:
                         db.rollback()
@@ -3395,6 +3596,7 @@ class Store:
                             stable_digest=None,
                             regeneration=None,
                         )
+                        unsaved.attempt = None
                         state = self.load(run_id)
                         self._emit_event(
                             event_sink,
@@ -3406,23 +3608,31 @@ class Store:
                         if isinstance(pause_error, StateError):
                             raise pause_error
                         raise StateError("Clarification pause could not be persisted") from pause_error
+                    unsaved.attempt = None
                     self._emit_event(event_sink, run_id, stage, attempt, "waiting")
                     raise clarification.ClarificationPaused(question_id_value)
                 except BaseException as exc:
                     runtime_records = self._runtime_records(runtime_provider, stage)
                     interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
-                    persisted_failure_class = self._finalize_failed_attempt(
-                        run_id,
-                        stage,
-                        token,
-                        exc,
-                        runtime_records,
-                        interrupted=interrupted,
-                        artifact_digest=artifact_digest,
-                        stable_digest=stable_digest,
-                        edit_digest=edit_digest,
-                        regeneration=regeneration,
-                    )
+                    try:
+                        persisted_failure_class = self._finalize_failed_attempt(
+                            run_id,
+                            stage,
+                            token,
+                            exc,
+                            runtime_records,
+                            interrupted=interrupted,
+                            artifact_digest=artifact_digest,
+                            stable_digest=stable_digest,
+                            edit_digest=edit_digest,
+                            regeneration=regeneration,
+                            review_note=review_note(exc),
+                        )
+                    except Exception:
+                        if not interrupted:
+                            raise
+                        raise exc from None
+                    unsaved.attempt = None
                     state = self.load(run_id)
                     terminal = state["stages"][stage]["status"]
                     self._emit_event(
@@ -3468,7 +3678,9 @@ class Store:
                 runtime_records,
                 evidence_record,
                 regeneration,
+                review_note(None),
             )
+            unsaved.attempt = None
             self._emit_event(
                 event_sink,
                 run_id,
@@ -3479,6 +3691,48 @@ class Store:
             if blocked:
                 raise StateError(f"Stage {stage} blocked by review")
             return _copy_json(artifact)
+
+    @contextlib.contextmanager
+    def _ends_attempt(
+        self, run_id: str, stage: str, token: str, review_note: Callable[[BaseException | None], str | None]
+    ) -> Iterator[SimpleNamespace]:
+        """End the attempt if an error or interrupt left it unsaved, so that what its review said is not lost.
+
+        If that fails too, the error that goes on has ``unsaved_result``, and the CLI says so.
+        """
+        unsaved = SimpleNamespace(attempt=None)
+        try:
+            yield unsaved
+        except BaseException as exc:
+            if unsaved.attempt is None:
+                raise
+            ending, saved = exc, False
+            for _ in (1, 2):  # an interrupt can still come while the first error is being saved
+                try:
+                    saved = self._end_attempt(run_id, stage, token, unsaved.attempt, ending, review_note(ending))
+                    break
+                except (KeyboardInterrupt, SystemExit) as interrupt:
+                    ending = interrupt
+                except Exception:
+                    break
+            ending.unsaved_result = not saved
+            if ending is exc:
+                raise
+            raise ending
+
+    def _end_attempt(
+        self, run_id: str, stage: str, token: str, attempt: int, exc: BaseException, review_note: str | None
+    ) -> bool:
+        """Save the end of an attempt, unless it is saved. Tell whether it is, and not discarded by another owner."""
+        record = self.load(run_id)["stages"][stage]
+        lease = record.get("active_lease")
+        if isinstance(lease, dict) and lease.get("token") == token:
+            self._finalize_failed_attempt(
+                run_id, stage, token, exc, [], interrupted=isinstance(exc, (KeyboardInterrupt, SystemExit)),
+                review_note=review_note)
+            return True
+        # A pause for a clarification takes the attempt back.
+        return all(entry.get("cause_code") != "orphaned_process" for entry in record["history"][attempt - 1:attempt])
 
     @staticmethod
     def _runtime_records(
@@ -3772,6 +4026,7 @@ class Store:
         stable_digest: str | None = None,
         edit_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
+        review_note: str | None = None,
     ) -> str | None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3780,17 +4035,26 @@ class Store:
                 self._validate_state(state, run_id)
                 record, entry, lease = self._owned_attempt(state, stage, token)
                 status = "interrupted" if interrupted else "failed"
+                notes = (review_note or "").split()
                 entry.pop("token_sha256", None)
                 entry["status"] = status
                 entry["finished_at_ms"] = int(time.time() * 1_000)
                 cause = (
                     {
                         "type": type(exc).__name__,
-                        "message": "Stage execution was interrupted",
+                        "message": (
+                            INTERRUPTED_AFTER_BLOCK
+                            if "BLOCK" in notes
+                            else "Stage execution was interrupted"
+                        ),
                     }
                     if interrupted
                     else _cause(exc)
                 )
+                if "BLOCK" in notes and not interrupted:
+                    cause["message"] = f"{cause['message']}. {FAILED_AFTER_BLOCK}"
+                if "unread" in notes:
+                    cause["message"] = f"{cause['message']}. {REVIEW_UNREAD}"
                 entry["cause"] = cause
                 if interrupted:
                     entry["cause_code"] = (
@@ -3798,8 +4062,15 @@ class Store:
                     )
                     failure_class = None
                 else:
-                    failure_class = _failure_class(exc)
+                    failure_class = _stage_failure_class(exc, stage)
                     entry["failure_class"] = failure_class
+                    if failure_class == "snapshot_capacity_exceeded" and stage == "preview":
+                        capacity = snapshot_capacity_record(getattr(exc, "snapshot_capacity", None))
+                        if capacity is None:
+                            raise StateError("Snapshot capacity evidence is invalid")
+                        entry["snapshot_capacity"] = capacity
+                    if failure_class == "issue_scope_incomplete":
+                        entry["scope_diagnostic"] = scope_diagnostic_from_error(exc)
                     refs = _failure_reference_ids(exc, failure_class)
                     if refs is not None:
                         entry["reference_ids"] = refs
@@ -3870,6 +4141,7 @@ class Store:
         runtime_records: list[dict[str, Any]],
         evidence_record: dict[str, Any],
         regeneration: dict[str, Any] | None,
+        review_note: str | None = None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3928,6 +4200,8 @@ class Store:
                         "type": "ReviewBlocked",
                         "message": "Independent review or deterministic gate blocked this stage",
                     }
+                    if "unread" in (review_note or "").split():
+                        entry["cause"]["message"] += f". {REVIEW_UNREAD}"
                     if stage == "spec":
                         requirements_artifact = (
                             state.get("stages", {}).get("requirements", {}).get("artifact")
@@ -4175,6 +4449,16 @@ class Store:
             raise StateError("Unsupported run state schema version")
         if version == _SELF_HOST_SCHEMA_VERSION:
             required.add("self_host_scope")
+        if "snapshot_preflight" in state:
+            required.add("snapshot_preflight")
+            preflight = state["snapshot_preflight"]
+            if (
+                not isinstance(preflight, dict)
+                or set(preflight) != {"failure_class", "snapshot_capacity"}
+                or preflight.get("failure_class") != "snapshot_capacity_exceeded"
+                or snapshot_capacity_record(preflight.get("snapshot_capacity")) is None
+            ):
+                raise StateError("Snapshot preflight record is invalid")
         if "recovery" in state:
             required.add("recovery")
         if "codekb_reference" in state:
@@ -4436,6 +4720,26 @@ class Store:
                     or entry["failure_class"] not in FAILURE_CLASS_CODES
                 ):
                     raise StateError(f"Invalid failure classification for stage {stage}")
+                if "snapshot_capacity" in entry and (
+                    stage != "preview" or entry["status"] != "failed"
+                    or entry.get("failure_class") != "snapshot_capacity_exceeded"
+                    or snapshot_capacity_record(entry["snapshot_capacity"]) is None
+                ):
+                    raise StateError(f"Invalid snapshot capacity record for stage {stage}")
+                if entry.get("failure_class") == "snapshot_capacity_exceeded" and (
+                    stage != "preview" or "snapshot_capacity" not in entry
+                ):
+                    raise StateError(f"Missing snapshot capacity record for stage {stage}")
+                if entry.get("failure_class") == "issue_scope_incomplete" or "scope_diagnostic" in entry:
+                    diagnostic = entry.get("scope_diagnostic")
+                    if (
+                        entry["status"] != "failed"
+                        or stage not in {"requirements", "implement"}
+                        or entry.get("failure_class") != "issue_scope_incomplete"
+                        or diagnostic is None
+                        or bounded_scope_diagnostic(diagnostic) != diagnostic
+                    ):
+                        raise StateError(f"Invalid scope diagnostic for stage {stage}")
                 if "reference_ids" in entry:
                     references = entry["reference_ids"]
                     if (
@@ -4491,6 +4795,10 @@ class Store:
                     }
                 if "reference_ids" in entry:
                     allowed_history_keys.add("reference_ids")
+                if "snapshot_capacity" in entry:
+                    allowed_history_keys.add("snapshot_capacity")
+                if "scope_diagnostic" in entry:
+                    allowed_history_keys.add("scope_diagnostic")
                 if "lease_renewal_failures" in entry:
                     failures = entry["lease_renewal_failures"]
                     if type(failures) is not int or not 1 <= failures <= _MAX_RENEWAL_FAILURES:
@@ -4991,7 +5299,7 @@ class Store:
     def _record_failure(
         self, state: dict[str, Any], stage: str, exc: BaseException
     ) -> None:
-        failure_class = _failure_class(exc)
+        failure_class = _stage_failure_class(exc, stage)
         self._record_attempt(
             state,
             stage,
@@ -4999,6 +5307,11 @@ class Store:
             cause=_cause(exc),
             failure_class=failure_class,
             reference_ids=_failure_reference_ids(exc, failure_class),
+            scope_diagnostic=scope_diagnostic_from_error(exc) if failure_class == "issue_scope_incomplete" else None,
+            snapshot_capacity=(
+                snapshot_capacity_record(getattr(exc, "snapshot_capacity", None))
+                if failure_class == "snapshot_capacity_exceeded" else None
+            ),
         )
 
     @staticmethod
@@ -5014,6 +5327,8 @@ class Store:
         prerequisites: dict[str, str] | None = None,
         failure_class: str | None = None,
         reference_ids: list[str] | None = None,
+        scope_diagnostic: dict[str, Any] | None = None,
+        snapshot_capacity: dict[str, int] | None = None,
         review_attempt: dict[str, Any] | None = None,
     ) -> None:
         if status == "failed":
@@ -5024,6 +5339,22 @@ class Store:
                 raise StateError("Failed attempt requires a known failure classification")
         elif failure_class is not None:
             raise StateError("Only failed attempts may carry a failure classification")
+        if failure_class == "snapshot_capacity_exceeded" or snapshot_capacity is not None:
+            if (
+                status != "failed" or stage != "preview"
+                or failure_class != "snapshot_capacity_exceeded"
+                or snapshot_capacity_record(snapshot_capacity) is None
+            ):
+                raise StateError("Only preview capacity failures may carry valid capacity evidence")
+        if failure_class == "issue_scope_incomplete" or scope_diagnostic is not None:
+            if (
+                status != "failed"
+                or stage not in {"requirements", "implement"}
+                or failure_class != "issue_scope_incomplete"
+                or scope_diagnostic is None
+                or bounded_scope_diagnostic(scope_diagnostic) != scope_diagnostic
+            ):
+                raise StateError("Only scope failures may carry a valid scope diagnostic")
         if reference_ids is not None:
             if (
                 status != "failed"
@@ -5043,6 +5374,10 @@ class Store:
             entry["failure_class"] = failure_class
         if reference_ids is not None:
             entry["reference_ids"] = list(reference_ids)
+        if scope_diagnostic is not None:
+            entry["scope_diagnostic"] = scope_diagnostic
+        if snapshot_capacity is not None:
+            entry["snapshot_capacity"] = snapshot_capacity
         if artifact_sha256 is not None:
             entry["artifact_sha256"] = artifact_sha256
         if review_sha256 is not None:

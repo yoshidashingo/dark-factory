@@ -4,6 +4,7 @@ import json
 import io
 import contextlib
 import os
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, issue_intake, knowledge, preview, workflow
+from factory import cli, delivery, issue_intake, knowledge, preview, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
@@ -23,6 +24,7 @@ from factory import state as state_module
 from factory.sources import Repository
 from factory.state import STAGES, StateError
 from factory.workflow import Factory, WorkflowError
+from test_branch import isolate_git_environment
 
 
 _IMAGE_ID = "sha256:" + "a" * 64
@@ -418,12 +420,13 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        template = isolate_git_environment(self, self.root)
         FakeDeployment.instances = []
         FakeDeployment.checks_pass = True
         self.preview_patch = patch("factory.workflow.preview.deployment", FakeDeployment)
         self.preview_patch.start()
         self.addCleanup(self.preview_patch.stop)
-        self.root = Path(self.temporary.name)
         self.snapshot_root_patch = patch(
             "factory.workflow._default_snapshot_root",
             return_value=self.root / "persistent-snapshots",
@@ -445,6 +448,7 @@ class WorkflowTests(unittest.TestCase):
         self.repo_root = self.root / "repo"
         self.repo_root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.email", "factory-tests@example.invalid")
         self.git("config", "user.name", "Factory Tests")
         (self.repo_root / "index.html").write_text("<h1>Checkout</h1>\n", encoding="utf-8")
@@ -521,6 +525,453 @@ class WorkflowTests(unittest.TestCase):
         factory.run_stage(run_id, "analyze")
         return factory, agents, run_id
 
+    def _interrupt_review(self, stage, interrupt):
+        """Stop the next review of ``stage`` and return the run, its history and a retry function."""
+        run_id = self.factory.new_run()
+        if stage != "analyze":
+            self.run_before_issue(run_id)
+            self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.factory.triage_issue_intake(run_id)
+        respond = self.agent.respond
+
+        def stopped(asked, role, *request):
+            answer = respond(asked, role, *request)
+            if (asked, role) == (stage, "reviewer"):
+                raise interrupt
+            return answer
+
+        self.agent.respond = stopped
+        # A failure of the review ends the stage with an error of the store.
+        with self.assertRaises(type(interrupt) if not isinstance(interrupt, Exception) else StateError):
+            self.factory.run_stage(run_id, stage)
+        self.agent.respond = respond
+        return run_id
+
+    def _review_data(self, stage):
+        return [call["data"] for call in self.agent.calls if (call["stage"], call["role"]) == (stage, "reviewer")]
+
+    def test_a_block_received_before_an_interrupt_binds_the_next_review(self):
+        for stage in ("analyze", "requirements"):
+            for interrupt in (KeyboardInterrupt(), SystemExit(143)):
+                with self.subTest(stage=stage, interrupt=type(interrupt).__name__):
+                    interrupt.refused_block = {"session_id": "stopped-session"}
+                    run_id = self._interrupt_review(stage, interrupt)
+                    self.factory.run_stage(run_id, stage)
+                    self.assertEqual(
+                        self._review_data(stage)[-1].get("prior_block_obligation"),
+                        {"reason_code": "other", "feedback_ids": []})
+
+    def test_status_shows_a_block_received_before_an_interrupt(self):
+        interrupt = KeyboardInterrupt()
+        interrupt.refused_block = {"session_id": "stopped-session"}
+        run_id = self._interrupt_review("analyze", interrupt)
+        status = cli._safe_status(self.factory.status(run_id))
+        entry = status["stages"]["analyze"]["history"][-1]
+        self.assertEqual((entry["status"], entry.get("review_blocked")), ("interrupted", True))
+        self.assertIn("said BLOCK", json.dumps(status))
+
+    def test_the_review_after_an_interrupted_block_cannot_pass_with_it_unresolved(self):
+        interrupt = KeyboardInterrupt()
+        interrupt.refused_block = {"session_id": "stopped-session"}
+        run_id = self._interrupt_review("analyze", interrupt)
+        respond = self.agent.respond
+
+        def unresolved(*request):
+            answer, metadata = respond(*request)
+            if "prior_block_resolution" in answer:
+                answer["prior_block_resolution"] = _prior_block_resolution(request[3], "BLOCK")
+            return answer, metadata
+
+        self.agent.respond = unresolved
+        with self.assertRaises(StateError):
+            self.factory.run_stage(run_id, "analyze")
+        self.assertNotEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
+
+    def test_a_stage_whose_review_was_not_read_in_full_does_not_run_again(self):
+        for error in (KeyboardInterrupt(), AgentError("fixed")):
+            for stage in ("analyze", "requirements"):
+                with self.subTest(stage=stage, error=type(error).__name__):
+                    error.unread_output = True
+                    run_id = self._interrupt_review(stage, error)
+                    calls = len(self.agent.calls)
+                    for _ in range(2):
+                        with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                            self.factory.run_stage(run_id, stage)
+                    self.assertEqual(len(self.agent.calls), calls)
+
+    def test_a_pass_that_an_older_version_added_after_an_unread_review_starts_no_later_stage(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        run_id = self._interrupt_review("analyze", error)
+        with patch("factory.state.review_unread", return_value=False):  # as 0.15.0 goes on
+            self.factory.run_stage(run_id, "analyze", retry_reason="independent_evidence_added")
+        calls = len(self.agent.calls)
+        with self.assertRaisesRegex(StateError, "earlier analyze review"):
+            self.factory.run_stage(run_id, "graph")
+        self.assertEqual(len(self.agent.calls), calls)
+
+    def test_snapshot_preflight_does_not_override_a_saved_unread_review(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        stage_run = self._interrupt_review("analyze", error)
+        triage_run = self.factory.new_run()
+        self.unread_triage(triage_run, passed_by_older_version=True)
+        for run_id in (stage_run, triage_run):
+            with self.subTest(run_id=run_id):
+                before = self.factory.store.load(run_id)
+                with patch.object(workflow.branch, "check_snapshot_capacity") as capacity:
+                    with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                        self.factory.preflight_snapshot_capacity(run_id)
+                    capacity.assert_not_called()
+                self.assertEqual(self.factory.store.load(run_id), before)
+
+    def unread_triage(self, run_id, *, passed_by_older_version=False):
+        """Leave the review of a HOLD unread, and let 0.15.0 release it and add a PASS if asked."""
+        respond = self.agent.respond
+
+        def hold(asked, role, *request):
+            answer, metadata = respond(asked, role, *request)
+            if (asked, role) == ("issue_triage", "worker"):
+                answer = {**answer, "decision": "hold"}
+            elif asked == "issue_triage":
+                error = AgentError("fixed")
+                error.unread_output = True
+                raise error
+            return answer, metadata
+
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.agent.respond = hold
+        decision = self.factory.triage_issue_intake(run_id)
+        self.agent.respond = respond
+        if not passed_by_older_version:
+            return decision, None
+        store = issue_intake.IssueIntakeStore(self.repo.state_dir)
+        with patch.object(issue_intake, "review_unread", return_value=False):
+            release = store.release_hold(
+                run_id, self.factory.store.load(run_id)["issue_sha256"], decision["decision_id"], "operator", "checked")
+            self.factory.triage_issue_intake(run_id, redecision_after_release_id=release["release_id"])
+        return decision, release
+
+    def test_no_stage_starts_after_an_unread_issue_review_that_an_older_version_passed(self):
+        run_id = self.factory.new_run()
+        self.unread_triage(run_id, passed_by_older_version=True)
+        for stage in STAGES[2:]:
+            with self.subTest(stage=stage):
+                calls = len(self.agent.calls)
+                with self.assertRaisesRegex((StateError, WorkflowError), "review_unread|verdict is unknown"):
+                    self.factory.run_stage(run_id, stage)
+                self.assertEqual(len(self.agent.calls), calls)
+                self.assertEqual(self.factory.store.load(run_id)["stages"][stage]["attempts"], 0)
+            with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 goes on
+                self.factory.run_stage(run_id, stage)
+        for name, deliver in (
+            ("receipt", lambda: delivery.create_receipt(self.repo, self.factory.store, run_id)),
+            ("pull request plan", lambda: delivery.create_draft_pr_plan(
+                self.repo, self.factory.store, run_id, target_repository="example/project", target_ref="main",
+                target_sha=self.repo.revision)),
+        ):
+            with self.subTest(name), self.assertRaises(delivery.DeliveryError) as caught:
+                deliver()
+            self.assertEqual(caught.exception.reason_code, "review_unread")
+
+    def test_a_block_from_a_session_that_answered_before_stops_the_stage(self):
+        respond = self.agent.respond
+        for stage in ("graph", "requirements"):  # used by an earlier review, and by the worker
+            for verdict in ("BLOCK", "PASS"):
+                with self.subTest(stage=stage, verdict=verdict):
+                    used = []
+
+                    def reuse(asked, role, *request):
+                        answer, metadata = respond(asked, role, *request)
+                        if (asked, role) == (stage, "reviewer"):
+                            answer = {**answer, "verdict": verdict}
+                            if verdict == "BLOCK":
+                                answer["reason_code"] = "other"
+                            metadata = {**metadata, "session_id": used[-1]}
+                        used.append(metadata["session_id"])
+                        return answer, metadata
+
+                    self.agent.respond = reuse
+                    run_id = self.factory.new_run()
+                    if stage == "graph":
+                        self.factory.run_stage(run_id, "analyze")
+                    else:
+                        self.run_before_issue(run_id)
+                        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+                        self.factory.triage_issue_intake(run_id)
+                    with self.assertRaisesRegex(StateError, "session identit"):
+                        self.factory.run_stage(run_id, stage)
+                    self.agent.respond = respond
+                    if verdict == "BLOCK":
+                        with self.assertRaisesRegex(StateError, "verdict is unknown"):
+                            self.factory.run_stage(run_id, stage, retry_reason="independent_evidence_added")
+                    else:
+                        self.factory.run_stage(run_id, stage)
+
+    def test_status_shows_the_stop_after_an_older_version_went_on(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        for passed in (False, True):  # 0.15.0 tried the stage again, without and with a PASS
+            with self.subTest(passed=passed):
+                run_id = self._interrupt_review("analyze", error)
+                with patch("factory.state.review_unread", return_value=False):
+                    if passed:
+                        self.factory.run_stage(run_id, "analyze")
+                    else:
+                        with patch.object(self.factory, "_produce", side_effect=AgentError("fixed")), \
+                                self.assertRaises(StateError):
+                            self.factory.run_stage(run_id, "analyze")
+                gate = cli._safe_status(self.factory.status(run_id))["stop_gate"]
+                self.assertEqual(
+                    (gate["stage"], gate["status"]), ("graph", "pending") if passed else ("analyze", "failed"))
+                self.assertEqual((gate.get("guidance_code"), gate.get("attempts_remaining")), ("review_unread", 0))
+                self.assertIn("This run stays stopped", gate["next_action"])
+                self.assertNotIn("attempts remain", gate["next_action"])
+
+    def test_status_shows_the_stop_after_an_unread_issue_review(self):
+        run_id = self.factory.new_run()
+        self.unread_triage(run_id)
+        gate = cli._safe_status(self.factory.status(run_id))["stop_gate"]
+        self.assertEqual((gate["stage"], gate.get("guidance_code"), gate.get("attempts_remaining")),
+                         ("requirements", "review_unread", 0))
+
+    def _blocked_review_then(self, stage, target, name, error):
+        """Let a review say BLOCK, and let ``error`` come from the host work after it."""
+        run_id = self.factory.new_run()
+        if stage != "analyze":
+            self.run_before_issue(run_id)
+            self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.factory.triage_issue_intake(run_id)
+        respond = self.agent.respond
+
+        def block(asked, role, *request):
+            answer, metadata = respond(asked, role, *request)
+            if (asked, role) == (stage, "reviewer"):
+                answer = {**answer, "verdict": "BLOCK", "reason_code": "other"}
+            return answer, metadata
+
+        self.agent.respond = block
+        with patch.object(target, name, side_effect=error), self.assertRaises(
+                type(error) if isinstance(error, (KeyboardInterrupt, SystemExit)) else StateError):
+            self.factory.run_stage(run_id, stage)
+        self.agent.respond = respond
+        return run_id
+
+    def test_a_block_is_kept_when_the_host_work_after_the_review_ends_early(self):
+        store = self.factory.store
+        places = (
+            (self.factory, "_capture_runtime_call"), (store, "_review"),
+            (state_module, "_review_attempt_record"), (store, "_finalize_reviewed_attempt"),
+        )
+        for stage in ("analyze", "requirements"):
+            for target, name in places:
+                for error in (KeyboardInterrupt(), SystemExit(143), SystemExit(129), StateError("fixed")):
+                    if stage == "requirements" and name != "_finalize_reviewed_attempt":
+                        continue  # called before this review too
+                    with self.subTest(stage=stage, name=name, error=repr(error)):
+                        run_id = self._blocked_review_then(stage, target, name, error)
+                        entry = cli._safe_status(self.factory.status(run_id))["stages"][stage]["history"][-1]
+                        self.assertEqual(entry["status"], "failed" if isinstance(error, StateError) else "interrupted")
+                        self.assertIs(entry.get("review_blocked"), True)
+                        self.assertIsNot(getattr(error, "unsaved_result", None), True)
+                        self.factory.run_stage(run_id, stage)
+                        self.assertEqual(
+                            self._review_data(stage)[-1].get("prior_block_obligation"),
+                            {"reason_code": "other", "feedback_ids": []})
+
+    def test_a_block_is_kept_when_the_issue_input_changed_during_the_review(self):
+        check = self.factory._assert_issue_binding_current
+
+        def changed(*arguments, phase):
+            if phase == "review result":
+                raise WorkflowError("fixed")
+            return check(*arguments, phase=phase)
+
+        run_id = self._blocked_review_then(
+            "requirements", self.factory, "_assert_issue_binding_current", changed)
+        self.assertEqual(self.factory.store.load(run_id)["stages"]["requirements"]["status"], "failed")
+        self.factory.run_stage(run_id, "requirements")
+        self.assertEqual(self._review_data("requirements")[-1].get("prior_block_obligation"),
+                         {"reason_code": "other", "feedback_ids": []})
+
+    def test_an_interrupt_while_a_failed_review_is_handled_hides_nothing(self):
+        for refused, unread in ((True, False), (False, True)):
+            with self.subTest(refused=refused):
+                error = AgentError("fixed")
+                error.unread_output = unread
+                error.refused_block = {"session_id": "stopped-session"} if refused else None
+                with patch.object(self.factory.store, "_runtime_records", side_effect=KeyboardInterrupt()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._interrupt_review_again("analyze", error)
+                run_id = self.interrupted_run
+                entry = cli._safe_status(self.factory.status(run_id))["stages"]["analyze"]["history"][-1]
+                self.assertEqual((entry["status"], entry.get("review_blocked"), entry.get("review_unread")),
+                                 ("interrupted", True if refused else None, True if unread else None))
+
+    def _interrupt_review_again(self, stage, error):
+        self.interrupted_run = self.factory.new_run()
+        respond = self.agent.respond
+
+        def stopped(asked, role, *request):
+            if (asked, role) == (stage, "reviewer"):
+                raise error
+            return respond(asked, role, *request)
+
+        with patch.object(self.agent, "respond", stopped):
+            self.factory.run_stage(self.interrupted_run, stage)
+
+    def test_a_result_that_cannot_be_saved_is_reported_for_every_error(self):
+        store = self.factory.store
+        for error in (StateError("disk full"), sqlite3.OperationalError("disk full"), KeyboardInterrupt()):
+            with self.subTest(repr(error)):
+                run_id = self.factory.new_run()
+                stderr = io.StringIO()
+                with patch.object(store, "_finalize_reviewed_attempt", side_effect=error), \
+                        patch.object(store, "_finalize_failed_attempt", side_effect=StateError("disk full")), \
+                        contextlib.redirect_stderr(stderr), contextlib.suppress(KeyboardInterrupt):
+                    cli.main(
+                        ["stage", "analyze", "--repo", str(self.repo_root), "--run", run_id, "--allow-model-data"],
+                        factory_factory=lambda *_args, **_kwargs: self.factory)
+                self.assertEqual(store.load(run_id)["stages"]["analyze"]["status"], "running")
+                self.assertIn("could not be saved. A review may have said BLOCK", json.loads(stderr.getvalue())["message"])
+
+    def test_a_saved_failure_is_not_reported_as_unsaved(self):
+        run_id = self.factory.new_run()
+        with patch.object(self.factory, "_produce", side_effect=WorkflowError("fixed")), \
+                self.assertRaises(StateError) as caught:
+            self.factory.run_stage(run_id, "analyze")
+        self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
+
+    def test_a_result_that_another_owner_discarded_is_reported(self):
+        store = self.factory.store
+
+        def lost(run_id, stage, *_arguments):
+            with closing(store._connect(run_id)) as db, db:
+                state = store._read_state(db, run_id)
+                store._mark_interrupted(state, stage, "orphaned_process")
+                store._write_state(db, state)
+            raise state_module.StageOwnershipLostError("fixed")
+
+        with patch.object(store, "_finalize_reviewed_attempt", side_effect=lost), \
+                self.assertRaises(StateError) as caught:
+            self.factory.run_stage(self.factory.new_run(), "analyze")
+        self.assertIs(getattr(caught.exception, "unsaved_result", None), True)
+
+    def test_a_signal_while_an_error_is_being_saved_keeps_the_block(self):
+        store, save = self.factory.store, self.factory.store._finalize_failed_attempt
+        for works in (True, False):
+            with self.subTest(works=works):
+                calls = []
+
+                def interrupted(*arguments, **options):
+                    calls.append(arguments)
+                    if len(calls) == 1:
+                        signal.raise_signal(signal.SIGINT)
+                    if not works:
+                        raise StateError("disk full")
+                    return save(*arguments, **options)
+
+                with patch.object(store, "_finalize_failed_attempt", side_effect=interrupted):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        self._blocked_review_then(
+                            "analyze", store, "_finalize_reviewed_attempt", StateError("disk full"))
+                self.agent.respond = type(self.agent).respond.__get__(self.agent)
+                self.assertIs(getattr(caught.exception, "unsaved_result", None), not works)
+                if works:
+                    entry = store.load(calls[0][0])["stages"]["analyze"]["history"][-1]
+                    self.assertEqual(entry["status"], "interrupted")
+                    self.assertTrue(state_module.ended_after_block(entry))
+
+    def test_an_error_while_saving_does_not_hide_that_the_last_answer_was_unusable(self):
+        self.factory._review_note.set("interim")
+        later = StateError("disk full")
+        later.__context__ = AgentResponseContractError("fixed")
+        self.assertEqual(self.factory._note_after(later), "unread")
+        self.assertIsNone(self.factory._note_after(StateError("disk full")))
+
+    def test_status_shows_the_stop_of_a_run_that_an_older_version_completed(self):
+        run_id = self.factory.new_run()
+        self.unread_triage(run_id, passed_by_older_version=True)
+        with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 goes on
+            for stage in STAGES[2:]:
+                self.factory.run_stage(run_id, stage)
+        triage = self.factory.status(run_id)
+        self.assertIsNone(triage["stop_gate"])
+        stage = copy.deepcopy(triage)
+        del stage["issue_intake"]["review_unread"]
+        self.assertNotIn("guidance_code", cli._safe_status(stage))
+        stage["stages"]["analyze"]["history"][0]["review_unread"] = True
+        for name, value in (("triage", triage), ("stage", stage)):
+            with self.subTest(name):
+                status = cli._safe_status(value)
+                self.assertIsNone(status["stop_gate"])
+                self.assertEqual(status.get("guidance_code"), "review_unread")
+                self.assertIn("This run stays stopped", status["next_action"])
+
+    def test_an_interrupt_after_the_attempt_was_saved_changes_nothing(self):
+        saved = self.factory.store._finalize_reviewed_attempt
+
+        def interrupted(*arguments):
+            saved(*arguments)
+            raise KeyboardInterrupt
+
+        run_id = self.factory.new_run()
+        with patch.object(self.factory.store, "_finalize_reviewed_attempt", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.factory.run_stage(run_id, "analyze")
+        self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
+        self.assertEqual(self.factory.store.load(run_id)["stages"]["analyze"]["status"], "passed")
+
+    def test_an_earlier_review_note_does_not_reach_an_attempt_without_a_review(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        self._interrupt_review("analyze", error)
+        run_id = self.factory.new_run()
+        with patch.object(self.factory.store, "_artifact", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.factory.run_stage(run_id, "analyze")
+        self.factory.run_stage(run_id, "analyze")
+
+    def test_status_explains_a_review_that_was_not_read_in_full(self):
+        error = AgentError("fixed")
+        error.unread_output = True
+        run_id = self._interrupt_review("analyze", error)
+        status = cli._safe_status(self.factory.status(run_id))
+        entry = status["stages"]["analyze"]["history"][-1]
+        self.assertEqual((entry.get("review_unread"), entry.get("review_blocked")), (True, None))
+        gate = json.dumps(status)
+        self.assertIn("This run stays stopped", gate)
+        self.assertIn("takes over neither", gate)
+        self.assertNotIn("start a new run", gate)
+        self.assertNotIn("attempts remain in this run", gate)
+
+    def test_a_second_signal_cannot_end_the_process_before_an_attempt_is_saved(self):
+        finalize, handlers = self.factory.store._finalize_failed_attempt, []
+
+        def save(*arguments, **options):
+            handlers.append(signal.getsignal(signal.SIGTERM))
+            return finalize(*arguments, **options)
+
+        with patch.object(self.factory.store, "_finalize_failed_attempt", side_effect=save):
+            self._interrupt_review("analyze", SystemExit(143))
+        self.assertEqual(len(handlers), 1)
+        self.assertNotEqual(handlers, [signal.SIG_DFL])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_an_interrupt_stays_one_when_its_attempt_cannot_be_saved(self):
+        error = SystemExit(143)
+        with patch.object(self.factory.store, "_finalize_failed_attempt", side_effect=StateError("disk full")):
+            self._interrupt_review("analyze", error)
+        self.assertIs(getattr(error, "unsaved_result", None), True)
+
+    def test_an_interrupt_without_a_block_leaves_the_next_review_free(self):
+        run_id = self._interrupt_review("analyze", KeyboardInterrupt())
+        entry = cli._safe_status(self.factory.status(run_id))["stages"]["analyze"]["history"][-1]
+        self.assertNotIn("review_blocked", entry)
+        self.factory.run_stage(run_id, "analyze")
+        self.assertNotIn("prior_block_obligation", self._review_data("analyze")[-1])
+
     def test_unsupported_platform_stops_before_a_model_call(self):
         run_id = self.factory.new_run()
         self.factory.run_stage(run_id, "analyze")
@@ -562,6 +1013,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["review_verdict"], "PASS")
         self.assertNotEqual(result["worker_session_id"], result["reviewer_session_id"])
         return result
+
+    def test_a_triage_block_with_an_unusable_reason_stops_every_later_cli_attempt(self):
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        respond, asked = self.agent.respond, []
+
+        def blocked_once(stage, role, instructions, data, schema):
+            answer, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "issue_triage" and role == "reviewer":
+                asked.append(role)
+                if len(asked) == 1:
+                    answer = {"verdict": "BLOCK", "decision": "hold", "rationale": "  "}
+            return answer, metadata
+
+        statuses, outputs = [], []
+        with patch.object(self.agent, "respond", side_effect=blocked_once):
+            for _attempt in range(2):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                    cli.main(["stage", "requirements", "--run", run_id, "--allow-model-data",
+                              "--repo", str(self.repo_root)], factory_factory=lambda *_a, **_k: self.factory)
+                outputs.append(output.getvalue())
+                statuses.append(self.factory.store.load(run_id)["stages"]["requirements"]["status"])
+        self.assertEqual(statuses, ["pending", "pending"])
+        self.assertEqual([json.loads(text)["issue_intake"]["review_verdict"] for text in outputs], ["BLOCK", "BLOCK"])
+        self.assertEqual(asked, ["reviewer"])
 
     def _long_issue_operator_hold(self, agents=None):
         tail = "Acceptance: keep the final checkout confirmation visible."
@@ -2318,6 +2796,9 @@ class WorkflowTests(unittest.TestCase):
             refs_before = self.git_text("for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/factory/")
             deployments_before = len(FakeDeployment.instances)
             receipt = factory.self_host_receipt(run_id)
+            with patch.object(issue_intake, "review_unread", return_value=True), self.assertRaisesRegex(
+                    StateError, "earlier Issue triage review"):
+                factory.self_host_receipt(run_id)
             self.assertEqual(receipt["base_revision"], self.repo.revision)
             self.assertEqual(receipt["commit"], preview_artifact["commit"])
             self.assertEqual(receipt["tree"], preview_artifact["tree"])
@@ -2965,6 +3446,95 @@ class WorkflowTests(unittest.TestCase):
             expected_residue="absent",
         )
 
+    def test_preview_candidate_growth_is_classified_and_cleans_up_before_docker(self):
+        run_id = self.factory.new_run()
+        self.run_through_implementation(run_id)
+        base_bytes = sum(
+            len(self.git("show", f"{self.repo.revision}:{path}").stdout)
+            for path in ("index.html", "README.md")
+        )
+        candidate_bytes = base_bytes - len(b"<h1>Checkout</h1>\n") + len(b"<h1>Checkout review</h1>\n")
+        recipe_path = self.root / "preview-recipe.json"
+        recipe_path.write_text(json.dumps(recipe()), encoding="utf-8")
+        calls_before = len(self.agent.calls)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(workflow.branch, "MAX_SNAPSHOT_TOTAL_BYTES", base_bytes),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                ["stage", "preview", "--repo", str(self.repo_root), "--run", run_id,
+                 "--recipe", str(recipe_path), "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: self.factory,
+            )
+        self.assertNotEqual(code, 0)
+        diagnostic = json.loads(stderr.getvalue())
+        self.assertEqual(diagnostic["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(diagnostic["snapshot_capacity"], {
+            "total_bytes": candidate_bytes, "limit_bytes": base_bytes,
+            "total_files": 2, "limit_files": 2_000,
+        })
+        self.assertEqual(len(self.agent.calls), calls_before)
+        self.assertEqual(FakeDeployment.instances, [])
+        saved = self.factory.store.load(run_id)["stages"]["preview"]
+        self.assertEqual(saved["status"], "failed")
+        self.assertNotIn("artifact", saved)
+        self.assertEqual(saved["history"][-1]["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(saved["history"][-1]["snapshot_capacity"], {
+            "total_bytes": candidate_bytes, "limit_bytes": base_bytes,
+            "total_files": 2, "limit_files": 2_000,
+        })
+        self.assertEqual(self.factory.status(run_id)["branch_residue"]["status"], "absent")
+        self.assertEqual(list(self.factory._snapshot_parent(run_id).iterdir()), [])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["status", "--repo", str(self.repo_root), "--run", run_id],
+                factory_factory=lambda *_args, **_kwargs: self.factory,
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        status = json.loads(stdout.getvalue())["status"]["stages"]["preview"]
+        self.assertEqual(status["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(status["history"][-1]["snapshot_capacity"], saved["history"][-1]["snapshot_capacity"])
+        for invalid in (True, -1, "PRIVATE", 2**127):
+            with self.subTest(invalid=invalid):
+                corrupt = copy.deepcopy(self.factory.store.load(run_id))
+                corrupt["stages"]["preview"]["history"][-1]["snapshot_capacity"]["total_bytes"] = invalid
+                with self.assertRaises(StateError):
+                    self.factory.store._validate_state(corrupt, run_id)
+
+    def test_direct_preview_refuses_oversized_base_before_edits_and_docker(self):
+        run_id = self.factory.new_run()
+        self.run_through_implementation(run_id)
+        recipe_path = self.root / "preview-recipe.json"
+        recipe_path.write_text(json.dumps(recipe()), encoding="utf-8")
+        calls_before = len(self.agent.calls)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(workflow.branch, "MAX_SNAPSHOT_FILES", 1),
+            patch.object(workflow.branch, "validate_edits") as validate,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(
+                ["stage", "preview", "--repo", str(self.repo_root), "--run", run_id,
+                 "--recipe", str(recipe_path), "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: self.factory,
+            )
+        self.assertNotEqual(code, 0)
+        diagnostic = json.loads(stderr.getvalue())
+        self.assertEqual(diagnostic["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(diagnostic["snapshot_capacity"]["total_files"], 2)
+        self.assertEqual(diagnostic["snapshot_capacity"]["limit_files"], 1)
+        saved = self.factory.store.load(run_id)["stages"]["preview"]
+        self.assertEqual(saved["history"][-1]["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(saved["history"][-1]["snapshot_capacity"], diagnostic["snapshot_capacity"])
+        validate.assert_not_called()
+        self.assertEqual(len(self.agent.calls), calls_before)
+        self.assertEqual(FakeDeployment.instances, [])
+        self.assertEqual(self.factory.status(run_id)["branch_residue"]["status"], "absent")
+
     def test_deterministic_test_failure_blocks_reviewer_pass_and_retry_reuses_branch(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -3180,6 +3750,226 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("rechecked_feedback", analyze_review["schema"]["properties"])
         self.assertNotIn("recheck_feedback_ids", analyze_review["instructions"])
 
+    @staticmethod
+    def _registry_graph(edge_count, node_count=30):
+        nodes = [
+            {"id": f"file:m{index}.py", "kind": "file", "path": f"m{index}.py",
+             "blob": "a" * 40, "size": 1}
+            for index in range(node_count)
+        ]
+        edges = [
+            {"id": f"edge:{index:024x}", "kind": "imports",
+             "source": nodes[index % node_count]["id"],
+             "target": nodes[(index + 1) % node_count]["id"]}
+            for index in range(edge_count)
+        ]
+        return {"revision": "b" * 40, "nodes": nodes, "edges": edges, "summary": {}}
+
+    @staticmethod
+    def _graph_registry(graph, *, older=False, state=None, checks=None):
+        # Older versions cut the sorted list, which is still the result without a summary.
+        summary = {} if older else {"graph_summary": workflow._review_summary("graph", graph)}
+        return workflow._review_feedback_registry(
+            "graph",
+            state or {"stages": {}},
+            graph,
+            checks or [{"id": "graph_revision"}],
+            [],
+            **summary,
+        )
+
+    def _commit_over_cap_graph(self):
+        for index in range(16):
+            (self.repo_root / f"lib{index}.py").write_text(f"VALUE = {index}\n", encoding="utf-8")
+        imports = "".join(f"import lib{index}\n" for index in range(16))
+        for index in range(20):
+            (self.repo_root / f"app{index}.py").write_text(imports, encoding="utf-8")
+        self.git("add", "--", "*.py")
+        self.git("commit", "-m", "add a graph with more than 256 edges")
+        self.repo = Repository(self.repo_root)
+        graph = workflow.sources.build_graph(
+            workflow.sources.analyze(self.repo, self.repo.revision)
+        )
+        self.assertGreater(len(graph["edges"]), workflow.MAX_REVIEW_CHECK_IDS)
+        return graph
+
+    def test_feedback_registry_under_the_cap_matches_the_older_bytes(self):
+        graph = self._registry_graph(2, node_count=3)
+        registry = workflow._review_feedback_registry(
+            "graph", {"stages": {}}, graph,
+            [{"id": "graph_revision"}, {"id": "test:unit"}], [{"id": "ev-1"}],
+            graph_summary=workflow._review_summary("graph", graph),
+        )
+        # Digest recorded from the code before graph IDs were ranked.
+        self.assertEqual(
+            workflow._canonical_digest(registry),
+            "56b94af2fdea56166c91812da07fb6fee174cc9739b11cec22fdea2006344116",
+        )
+        full = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 31)
+        self.assertEqual(len(self._graph_registry(full)), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertEqual(self._graph_registry(full), self._graph_registry(full, older=True))
+        over = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 30)
+        self.assertEqual(len(self._graph_registry(over)), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertNotEqual(self._graph_registry(over), self._graph_registry(over, older=True))
+
+    def test_feedback_registry_over_the_cap_keeps_checks_requirements_and_shown_graph_ids(self):
+        graph = self._registry_graph(400)
+        # The last edge in ID order is the first one shown to the reviewer.
+        graph["edges"].reverse()
+        state = {"stages": {
+            "requirements": {"artifact": {"requirements": [{"id": "REQ-001"}]}},
+            "spec": {"artifact": {"criteria": [
+                {"id": "AC-001", "requirement_id": "REQ-001", "check_ids": ["unit"]}
+            ]}},
+        }}
+        checks = [{"id": "graph_revision"}, {"id": "test:unit"}]
+        registry = self._graph_registry(graph, state=state, checks=checks)
+        self.assertEqual(state_module._feedback_registry_record(registry, "graph"), registry)
+        self.assertEqual(len(registry), workflow.MAX_REVIEW_CHECK_IDS)
+        ids = {item["id"] for item in registry}
+        summary = workflow._review_summary("graph", graph)
+        self.assertTrue(summary["edges"]["items"])
+        shown = {
+            item["id"]
+            for name in ("nodes", "edges", "node_inventory") for item in summary[name]["items"]
+        }
+        self.assertLessEqual(
+            shown | {"graph_revision", "test:unit", "unit", "REQ-001", "AC-001"}, ids
+        )
+        other_edges = sorted({item["id"] for item in graph["edges"]} - shown)
+        kept = sorted(ids.intersection(other_edges))
+        self.assertTrue(kept)
+        self.assertEqual(kept, other_edges[:len(kept)])
+
+    def test_graph_over_the_cap_can_recheck_a_deterministic_check_id(self):
+        self._commit_over_cap_graph()
+        finding = {
+            "verdict": "PASS", "evidence": ["A check needs another look."],
+            "reason_code": "none", "feedback_ids": ["graph_revision"],
+        }
+        cleared = {
+            "verdict": "PASS", "evidence": ["The revisions match."],
+            "reason_code": "none", "feedback_ids": [],
+            "rechecked_feedback": [{
+                "id": "graph_revision", "disposition": "cleared",
+                "evidence": "The graph revision matches the approved analysis.",
+            }],
+        }
+        factory, agents, run_id = self._synthetic_graph_run([finding, cleared])
+        factory.run_stage(run_id, "graph")
+        state = factory.store.load(run_id)
+        self.assertEqual(state["stages"]["graph"]["status"], "passed")
+        data = [
+            call for call in agents.calls if call["stage"] == "graph" and call["role"] == "reviewer"
+        ][0]["data"]
+        registered = {item["id"] for item in data["feedback_registry"]}
+        for name in ("nodes", "edges"):
+            self.assertLessEqual({item["id"] for item in data["artifact"][name]["items"]}, registered)
+
+    def test_pending_graph_recheck_saved_with_the_older_cut_can_finish(self):
+        graph = self._commit_over_cap_graph()
+        older = {item["id"] for item in self._graph_registry(graph, older=True)}
+        current = {item["id"] for item in self._graph_registry(graph)}
+        dropped = min(older - current)
+        finding = {
+            "verdict": "PASS", "evidence": ["An edge needs another look."],
+            "reason_code": "none", "feedback_ids": [dropped],
+        }
+        cleared = {
+            "verdict": "PASS", "evidence": ["The edge matches the pinned import."],
+            "reason_code": "none", "feedback_ids": [],
+            "rechecked_feedback": [{
+                "id": dropped, "disposition": "cleared",
+                "evidence": "The edge matches the pinned import.",
+            }],
+        }
+        contradictory = {**cleared, "feedback_ids": [dropped]}
+        factory, agents, run_id = self._synthetic_graph_run([finding, contradictory, cleared])
+        build = workflow._review_feedback_registry
+        with patch.object(
+            workflow, "_review_feedback_registry",
+            side_effect=lambda *args, **_kwargs: build(*args),
+        ):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "graph")
+        pending = factory.store.pending_graph_recheck(factory.store.load(run_id))
+        self.assertEqual(pending["ids"], [dropped])
+
+        factory.run_stage(run_id, "graph")
+
+        state = factory.store.load(run_id)
+        review = state["reviews"]["graph"]
+        self.assertEqual(state["stages"]["graph"]["status"], "passed")
+        self.assertIsNone(factory.store.pending_graph_recheck(state))
+        self.assertEqual(
+            workflow._canonical_digest(review["feedback_registry"]), pending["registry_sha256"]
+        )
+        self.assertEqual(agents.calls[-1]["data"]["feedback_registry"], review["feedback_registry"])
+
+    def test_block_with_an_invalid_id_is_recorded_and_binds_the_retry_review(self):
+        (self.repo_root / "src").mkdir()
+        (self.repo_root / "src/index.html").write_text("<h1>Checkout</h1>\n", encoding="utf-8")
+        self.git("add", "--", "src")
+        self.git("commit", "-m", "add a file in a subdirectory")
+        self.repo = Repository(self.repo_root)
+        test = self
+
+        class Agents(FixtureAgents):
+            def __init__(self, edited, cited):
+                super().__init__()
+                self.scoped_source_path = edited
+                self.cited = cited
+
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                calls = [c for c in self.calls if (c["stage"], c["role"]) == (stage, role)]
+                if stage == "implement" and role == "worker":
+                    response["edits"][0]["content"] = f"<h1>Version {len(calls)}</h1>\n"
+                if stage == "implement" and role == "reviewer" and len(calls) == 1:
+                    response.update(verdict="BLOCK", reason_code="unsafe_edit", feedback_ids=self.cited)
+                    test.assertTrue(agent_module._matches_schema(response, schema))
+                return response, metadata
+
+        unlisted, overlong = "src/other.py", "src/" + "deep/" * 20 + "page.html"
+        for edited, cited, kept in (
+            ("index.html", [unlisted], []),
+            ("index.html", [overlong], []),
+            ("index.html", [unlisted, "index.html", overlong], ["index.html"]),
+            # The host issues no ID for an edited file whose path has a "/".
+            ("src/index.html", ["src/index.html"], []),
+        ):
+            with self.subTest(edited=edited, cited=cited):
+                agents = Agents(edited, cited)
+                factory = Factory(self.repo, agents, recipe())
+                run_id = factory.new_run()
+                factory.run_stage(run_id, "analyze")
+                factory.run_stage(run_id, "graph")
+                factory.bind_issue(run_id, "example/project#7", self.fixture)
+                self.triage_bound_issue(factory, run_id)
+                factory.run_stage(run_id, "requirements")
+                factory.run_stage(run_id, "spec")
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    factory.run_stage(run_id, "implement")
+                state = factory.store.load(run_id)
+                entry = state["stages"]["implement"]["history"][-1]
+                self.assertEqual(entry["status"], "blocked")
+                self.assertEqual(entry["feedback_ids"], kept)
+                self.assertEqual(entry["feedback_status"], "identified" if kept else "unidentified")
+                self.assertNotIn(unlisted, json.dumps(state))
+                factory.run_stage(
+                    run_id,
+                    "implement",
+                    retry_reason=(
+                        "review_feedback_applied" if kept else "independent_evidence_added"),
+                )
+                review = [
+                    call for call in agents.calls
+                    if (call["stage"], call["role"]) == ("implement", "reviewer")
+                ][-1]
+                self.assertEqual(
+                    review["data"]["prior_block_obligation"],
+                    {"reason_code": "unsafe_edit", "feedback_ids": kept})
+
     def test_graph_block_with_none_reason_and_known_id_stays_blocked_without_recheck(self):
         blocked = {
             "verdict": "BLOCK",
@@ -3301,7 +4091,8 @@ class WorkflowTests(unittest.TestCase):
             "verdict": "BLOCK",
             "evidence": ["The registered concern remains unresolved."],
             "reason_code": "other",
-            "feedback_ids": ["graph_revision", "unregistered_fixture_finding"],
+            "feedback_ids": [
+                "graph_revision", "unregistered_fixture_finding", "src/other.py", "x" * 65],
             "rechecked_feedback": [
                 {
                     "id": "graph_revision",
@@ -3325,6 +4116,52 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(review["feedback_ids"], ["graph_revision"])
         self.assertEqual(review["graph_recheck"]["dispositions"][0]["disposition"], "unresolved")
         self.assertEqual(len(calls), 2)
+
+    def test_graph_recheck_block_with_unusable_answers_keeps_every_pending_id(self):
+        initial = {
+            "verdict": "PASS",
+            "evidence": ["Synthetic registered concern."],
+            "reason_code": "none",
+            "feedback_ids": ["graph_revision"],
+        }
+        row = {
+            "id": "graph_revision",
+            "disposition": "unresolved",
+            "evidence": "The concern remains.",
+        }
+        block = {
+            "verdict": "BLOCK",
+            "evidence": ["The concern remains."],
+            "reason_code": "other",
+            "feedback_ids": ["graph_revision"],
+            "rechecked_feedback": [row],
+        }
+        cases = {
+            "only_invalid_ids": {**block, "feedback_ids": ["src/other.py", "x" * 65]},
+            "required_id_omitted": {**block, "feedback_ids": ["file:index.html"]},
+            "cleared_id_cited": {**block, "rechecked_feedback": [{**row, "disposition": "cleared"}]},
+            "blank_answer": {**block, "rechecked_feedback": [{**row, "evidence": " "}]},
+            "other_id_answered": {**block, "rechecked_feedback": [{**row, "id": "other"}]},
+            "answers_missing": {k: v for k, v in block.items() if k != "rechecked_feedback"},
+            "eleven_ids": {**block, "feedback_ids": [f"x{i}" for i in range(11)]},
+        }
+        for name, followup in cases.items():
+            with self.subTest(case=name):
+                factory, _agents, run_id = self._synthetic_graph_run([initial, followup])
+                with self.assertRaisesRegex(StateError, "blocked by review"):
+                    factory.run_stage(run_id, "graph")
+                state = factory.store.load(run_id)
+                review = state["reviews"]["graph"]
+                self.assertEqual(review["feedback_status"], "identified")
+                self.assertEqual(
+                    review["feedback_ids"],
+                    ["graph_revision"]
+                    + (["file:index.html"] if name == "required_id_omitted" else []))
+                self.assertEqual(
+                    [row["disposition"] for row in review["graph_recheck"]["dispositions"]],
+                    ["unresolved"])
+                self.assertIsNone(factory.store.pending_graph_recheck(state))
+                self.assertNotIn("src/other.py", json.dumps(state))
 
     def test_graph_recheck_rejects_initial_and_failed_session_reuse_until_fresh_retry(self):
         initial = {

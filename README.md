@@ -48,7 +48,7 @@ Three terms appear throughout. A **run** is one pass through these stages, pinne
 
 The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 has been tested only on Linux ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
@@ -171,7 +171,7 @@ Open the application repository and ask in plain language. Both clients run the 
 Start with `status`. `stop_gate.reason` says why the run stopped, and `next_action`, when present, says what to do. `status` only reads; it never resumes or approves a run.
 
 - **A question is waiting.** Factory asks up to six per run, one at a time, each with choices and a recommendation. It records minor uncertainties as assumptions and may miss some ambiguities. Answer, then resume with `start --run RUN_ID`, using the same `--through`, `--recipe` and other options but no `--issue` ([clarification](docs/clarification.md)).
-- **A review returned `BLOCK`.** Fix the cause, then rerun that stage with `stage` and a `--retry-reason`. The next reviewer must clear every earlier finding. A stage has three attempts per run ([retries](docs/runtime-controls.md#timeouts-attempts-and-progress)).
+- **A review returned `BLOCK`.** Fix the cause, then rerun that stage with `stage` and a `--retry-reason`. The next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews). A stage has three attempts per run ([retries](docs/runtime-controls.md#timeouts-attempts-and-progress)).
 - **The Issue was put on `hold`.** A person can release it with `issue-release`, then request a new decision; the release alone does not continue the run ([Issue intake](docs/issue-intake.md)).
 - **The application changed.** A run stays on its original commit. Start a new run to use a newer one.
 

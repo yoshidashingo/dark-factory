@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import hashlib
 import multiprocessing
+import signal
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from factory import issue_intake, risk, sources
+from factory import agents, cli, delivery, issue_intake, risk, sources
+from factory.agents import AgentResponseContractError
 from factory.issue_intake import (
     IssueInputRequiresOperatorChoice,
     IssueIntakeError,
@@ -57,7 +64,10 @@ class FixtureAgents:
             else f"fixture-session-{self.session_index}"
         )
         queue = self.decisions if role == "worker" else self.reviews
-        return queue.pop(0), {"session_id": session}
+        answer = queue.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer, {"session_id": session}
 
 
 class NoCallAgents:
@@ -332,6 +342,279 @@ class IssueIntakeTests(unittest.TestCase):
         result = triage_issue(self.issue(), agent)
         self.assertEqual(result["status"], "provisional")
         self.assertFalse(result["review_match"])
+
+    def test_a_block_of_the_wrong_form_is_saved_and_not_asked_again(self):
+        class Refused(FixtureAgents):
+            def respond(self, stage, role, *args):
+                answer = super().respond(stage, role, *args)
+                if role == "worker":
+                    return answer
+                error = AgentResponseContractError("fixed")
+                error.refused_block = {"session_id": "refused-session"}
+                raise error
+
+        store = IssueIntakeStore(self.base / "state")
+        issue, run_id = self.issue(), "3" * 32
+        triage_and_record(store, run_id, issue, Refused([decision("adopt")], [review("adopt")]))
+        again = triage_and_record(store, run_id, issue, NoCallAgents())
+        self.assertEqual((again["reused"], again["status"], again["review_verdict"], again["review_decision"]),
+                         (True, "provisional", "BLOCK", None))
+        self.assertEqual(again["reviewer_session_id"], "refused-session")
+        self.assertEqual(store.implementation_gate(run_id, canonical_sha256(issue))["reason"],
+                         "independent_issue_review_required")
+
+    def test_a_block_with_an_unusable_reason_is_saved_and_not_asked_again(self):
+        secret = "AKIA" + "ABCDEFGHIJKLMNOP"
+        for number, (name, rationale) in enumerate({
+            "secret": f"The issue exposes {secret}.", "blank": "  ", "control character": "a\x00b",
+            "lone surrogate": "x\ud800",
+        }.items()):
+            with self.subTest(name):
+                store = IssueIntakeStore(self.base / f"state-{number}")
+                issue, run_id = self.issue(), "4" * 32
+                blocked = {"verdict": "BLOCK", "decision": "hold", "rationale": rationale}
+                first = triage_and_record(store, run_id, issue, FixtureAgents([decision("adopt")], [blocked]))
+                again = triage_and_record(store, run_id, issue, NoCallAgents())
+                self.assertEqual((again["reused"], again["status"], again["review_verdict"]),
+                                 (True, "provisional", "BLOCK"))
+                self.assertEqual(again["decision_id"], first["decision_id"])
+                self.assertNotIn(secret, json.dumps(again))
+                self.assertFalse(store.implementation_gate(run_id, canonical_sha256(issue))["allowed"])
+
+    def test_an_interrupt_after_a_block_still_saves_the_block(self):
+        for number, interrupt in enumerate((KeyboardInterrupt(), SystemExit(143))):
+            with self.subTest(type(interrupt).__name__):
+                store = IssueIntakeStore(self.base / f"state-{number}")
+                issue, run_id = self.issue(), "4" * 32
+                interrupt.refused_block = {"session_id": "review-session"}
+                with self.assertRaises(type(interrupt)):
+                    triage_and_record(store, run_id, issue, FixtureAgents([decision("adopt")], [interrupt]))
+                again = triage_and_record(store, run_id, issue, NoCallAgents())
+                self.assertEqual((again["status"], again["review_verdict"]), ("provisional", "BLOCK"))
+
+    def test_a_signal_after_the_answer_still_saves_the_decision(self):
+        blocked = {**review("adopt"), "verdict": "BLOCK"}
+        unread = agents.AgentTimeoutError("fixed")
+        unread.unread_output = True
+        places = ((issue_intake, "_validate_review_response"), (issue_intake, "_session_id"),
+                  (issue_intake, "canonical_sha256"), (IssueIntakeStore, "append_decision"))
+        number = 0
+        for answer, verdict in ((blocked, "BLOCK"), (unread, None)):
+            for target, name in places:
+                if answer is unread and name == "_validate_review_response":
+                    continue
+                number += 1
+                with self.subTest(name=name, verdict=verdict):
+                    store, issue, run_id = IssueIntakeStore(self.base / f"signal-{number}"), self.issue(), "4" * 32
+                    fixture, answered, real = FixtureAgents([decision("adopt")], [answer]), [], getattr(target, name)
+                    respond = fixture.respond
+
+                    def ask(stage, role, *request):
+                        if role == "reviewer":
+                            answered.append(role)
+                        return respond(stage, role, *request)
+
+                    def stop(*arguments, **options):
+                        if answered:
+                            answered.clear()
+                            signal.raise_signal(signal.SIGINT)
+                        return real(*arguments, **options)
+
+                    fixture.respond = ask
+                    with patch.object(target, name, stop), self.assertRaises(KeyboardInterrupt) as caught:
+                        triage_and_record(store, run_id, issue, fixture)
+                    self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
+                    again = triage_and_record(store, run_id, issue, NoCallAgents())
+                    self.assertEqual((again["status"], again["review_verdict"]), ("provisional", verdict))
+
+    def test_a_decision_that_cannot_be_saved_is_reported(self):
+        store = IssueIntakeStore(self.base / "state")
+        with patch.object(store, "append_decision", side_effect=IssueIntakeError("disk full")), \
+                self.assertRaises(IssueIntakeError) as caught:
+            triage_and_record(
+                store, "4" * 32, self.issue(), FixtureAgents([decision("adopt")], [review("adopt", "BLOCK")]))
+        self.assertIs(getattr(caught.exception, "unsaved_result", None), True)
+
+    def test_a_reader_without_write_access_is_not_refused_during_a_change(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        self._unread_hold(store, run_id, issue)
+        with contextlib.closing(sqlite3.connect(store.path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE intake_decisions SET payload='{}'")
+            self.assertTrue(Path(f"{store.path}-journal").exists())
+            store.path.chmod(0o400)
+            self.addCleanup(store.path.chmod, 0o600)
+            self.assertTrue(store.has_unread_review(run_id, canonical_sha256(issue)))
+            writer.execute("ROLLBACK")
+
+    def test_a_change_that_a_killed_writer_left_is_undone_before_the_check(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        self._unread_hold(store, run_id, issue)
+        journal = Path(f"{store.path}-journal")
+
+        def kill_a_writer():
+            subprocess.run([sys.executable, "-c", (
+                "import os, sqlite3, sys\n"
+                "db = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                "db.execute('PRAGMA cache_size=1')\n"
+                "db.execute('BEGIN IMMEDIATE')\n"
+                "db.execute(\"UPDATE intake_decisions SET payload='{}'\")\n"
+                "db.execute('CREATE TABLE filler (value)')\n"
+                "for _ in range(50): db.execute('INSERT INTO filler VALUES (randomblob(4000))')\n"
+                "os._exit(0)\n"), str(store.path)], check=True)
+            self.assertTrue(journal.exists())
+
+        kill_a_writer()
+        self.assertTrue(store.has_unread_review(run_id, canonical_sha256(issue)))
+        self.assertFalse(journal.exists())
+
+        kill_a_writer()
+        store.path.chmod(0o400)
+        self.addCleanup(store.path.chmod, 0o600)
+        with self.assertRaisesRegex(IssueIntakeError, "unfinished change"):
+            store.has_unread_review(run_id, canonical_sha256(issue))
+        self.assertTrue(journal.exists())
+        state = {"run_id": run_id, "issue_sha256": canonical_sha256(issue), "issue": issue, "stages": {}}
+        with self.assertRaisesRegex(delivery.DeliveryError, "unfinished change"):
+            delivery._refuse_unread(SimpleNamespace(state_dir=store.state_dir), state)
+        stderr = io.StringIO()
+        with patch.object(cli, "Repository", return_value=SimpleNamespace(state_dir=store.state_dir)), \
+                patch.object(cli.Store, "load", return_value=state), contextlib.redirect_stderr(stderr):
+            code = cli.main(["issue-release", "--repo", str(self.base), "--run", run_id,
+                             "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"])
+        self.assertEqual(code, 1)
+        self.assertIn("unfinished change", json.loads(stderr.getvalue())["message"])
+
+    def test_a_signal_whose_decision_cannot_be_saved_says_so(self):
+        store = IssueIntakeStore(self.base / "state")
+
+        def fail(*_arguments, **_options):
+            signal.raise_signal(signal.SIGINT)
+            raise IssueIntakeError("disk full")
+
+        with patch.object(store, "append_decision", side_effect=fail), self.assertRaises(KeyboardInterrupt) as caught:
+            triage_and_record(store, "4" * 32, self.issue(), FixtureAgents([decision("adopt")], [review("adopt")]))
+        self.assertIs(caught.exception.unsaved_result, True)
+
+    def test_a_review_that_was_not_read_in_full_is_not_asked_again(self):
+        for number, error in enumerate((KeyboardInterrupt(), agents.AgentTimeoutError("fixed"))):
+            with self.subTest(type(error).__name__):
+                store, issue, run_id = IssueIntakeStore(self.base / f"state-{number}"), self.issue(), "4" * 32
+                error.unread_output = True
+                try:
+                    triage_and_record(store, run_id, issue, FixtureAgents([decision("adopt")], [error]))
+                except (KeyboardInterrupt, agents.AgentError):
+                    pass
+                again = triage_and_record(store, run_id, issue, NoCallAgents())
+                self.assertEqual((again["status"], again["review_verdict"]), ("provisional", None))
+                self.assertIn("unknown", again["review_rationale"])
+                self.assertIs(cli._safe_issue_triage(
+                    store.read_only_status(run_id, canonical_sha256(issue))).get("review_unread"), True)
+
+    def test_the_next_step_after_an_unread_review_offers_no_way_past_the_stop(self):
+        for number, outcome in enumerate(("adopt", "hold", "reject")):
+            with self.subTest(outcome):
+                store, issue, run_id = IssueIntakeStore(self.base / f"next-{number}"), self.issue(), "4" * 32
+                error = agents.AgentTimeoutError("fixed")
+                error.unread_output = True
+                triage_and_record(store, run_id, issue, FixtureAgents([decision(outcome)], [error]))
+                saved = triage_and_record(store, run_id, issue, NoCallAgents())
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    cli._pause_for_issue_triage(
+                        saved, SimpleNamespace(root=self.base), run_id, SimpleNamespace(status=lambda _run: {}), None)
+                step = json.loads(stdout.getvalue())["next_step"]
+                self.assertEqual(list(step), ["action"])
+                self.assertIn("This run stays stopped", step["action"])
+
+    def _unread_hold(self, store, run_id, issue):
+        error = agents.AgentTimeoutError("fixed")
+        error.unread_output = True
+        return triage_and_record(store, run_id, issue, FixtureAgents([decision("hold")], [error]))
+
+    def test_a_hold_whose_review_was_not_read_in_full_cannot_be_released(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        held = self._unread_hold(store, run_id, issue)
+        issue_sha = canonical_sha256(issue)
+        with self.assertRaisesRegex(IssueIntakeError, "This run stays stopped"):
+            store.release_hold(run_id, issue_sha, held["decision_id"], "operator-1", "checked")
+        self.assertEqual(store.decision_history(run_id, issue_sha)["releases"], [])
+        self.assertIs(store.read_only_status(run_id, issue_sha)["release_available"], False)
+
+    def test_an_earlier_release_of_an_unread_hold_starts_no_new_decision(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        held = self._unread_hold(store, run_id, issue)
+        issue_sha = canonical_sha256(issue)
+        with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 would release it
+            release = store.release_hold(run_id, issue_sha, held["decision_id"], "operator-1", "checked")
+        with self.assertRaisesRegex(IssueIntakeError, "This run stays stopped"):
+            triage_and_record(
+                store, run_id, issue, NoCallAgents(), redecision_after_release_id=release["release_id"])
+
+    def test_a_pass_that_an_older_version_added_after_an_unread_review_opens_no_gate(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        held = self._unread_hold(store, run_id, issue)
+        issue_sha = canonical_sha256(issue)
+        with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 goes on
+            release = store.release_hold(run_id, issue_sha, held["decision_id"], "operator-1", "checked")
+            passed = triage_and_record(
+                store, run_id, issue, FixtureAgents(
+                    [decision("adopt")], [review("adopt")], sessions=["worker-2", "reviewer-2"]),
+                redecision_after_release_id=release["release_id"])
+            self.assertTrue(store.implementation_gate(run_id, issue_sha)["allowed"])
+        self.assertEqual(passed["review_verdict"], "PASS")
+        gate = store.implementation_gate(run_id, issue_sha)
+        self.assertEqual((gate["allowed"], gate["reason"]), (False, "issue_review_unread"))
+        status = store.read_only_status(run_id, issue_sha)
+        self.assertEqual(status["gate"], {"allowed": False, "reason": "issue_review_unread"})
+        self.assertIs(status["review_unread"], True)
+
+    def _stop_after_a_block(self, store, save):
+        interrupt = SystemExit(143)
+        interrupt.refused_block = {"session_id": "review-session"}
+        with patch.object(store, "append_decision", side_effect=save), self.assertRaises(SystemExit) as caught:
+            triage_and_record(store, "4" * 32, self.issue(), FixtureAgents([decision("adopt")], [interrupt]))
+        self.assertEqual(caught.exception.code, 143)
+        return caught.exception
+
+    def test_a_second_signal_cannot_end_the_process_before_a_block_is_saved(self):
+        handlers = []
+        self._stop_after_a_block(IssueIntakeStore(self.base / "state"), lambda *_args, **_options: handlers.append(
+            signal.getsignal(signal.SIGTERM)))
+        self.assertEqual(len(handlers), 1)
+        self.assertNotEqual(handlers, [signal.SIG_DFL])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_a_block_that_cannot_be_saved_after_an_interrupt_is_reported(self):
+        error = self._stop_after_a_block(IssueIntakeStore(self.base / "state"), IssueIntakeError("disk full"))
+        stderr = io.StringIO()
+        with patch.object(cli, "_dispatch", side_effect=error), contextlib.redirect_stderr(stderr), \
+                self.assertRaises(SystemExit) as caught:
+            cli.main(["status", "--repo", str(self.base), "--run", "4" * 32])
+        self.assertEqual(caught.exception.code, 143)
+        self.assertIn("could not be saved", stderr.getvalue())
+        self.assertIn("A new run is not told either", stderr.getvalue())
+
+    def test_an_interrupt_without_a_block_saves_nothing(self):
+        store, issue = IssueIntakeStore(self.base / "state"), self.issue()
+        with self.assertRaises(KeyboardInterrupt):
+            triage_and_record(store, "4" * 32, issue, FixtureAgents([decision("adopt")], [KeyboardInterrupt()]))
+        self.assertIsNone(store.latest_decision("4" * 32, canonical_sha256(issue)))
+
+    def test_a_pass_with_an_unusable_reason_still_fails_the_triage(self):
+        passed = {"verdict": "PASS", "decision": "adopt", "rationale": "  "}
+        with self.assertRaises(IssueIntakeError):
+            triage_issue(self.issue(), FixtureAgents([decision("adopt")], [passed]))
+
+    def test_an_answer_without_a_readable_block_still_fails_the_triage(self):
+        class Broken(FixtureAgents):
+            def respond(self, stage, role, *args):
+                if role == "reviewer":
+                    raise AgentResponseContractError("fixed")
+                return super().respond(stage, role, *args)
+
+        with self.assertRaises(AgentResponseContractError):
+            triage_issue(self.issue(), Broken([decision("adopt")], []))
 
     def test_long_body_within_safe_limit_is_included_and_larger_body_requires_range(self):
         body = "x" * 4_500 + "\nAcceptance: preserve the selected tail."

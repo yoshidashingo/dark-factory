@@ -48,7 +48,7 @@ flowchart TB
 
 対象のアプリは、コミットが1つ以上あるGitリポジトリに置いてください。認証情報らしいファイルがコミットされていると、分析は止まります（[対処方法](docs/runtime-controls.md#files-that-stop-source-analysis)）。
 
-macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
+macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
 
 ## クイックスタート
 
@@ -171,7 +171,7 @@ codex plugin add factory@dark-factory
 まず `status` を確認します。`stop_gate.reason` に止まった理由が、`next_action` がある場合は次にすることが表示されます。`status` は状態を読むだけで、runの再開や承認はしません。
 
 - **質問への回答を待っている**: 質問は1回のrunで最大6問です。選択肢と推奨案を添えて、1問ずつ尋ねます。軽微な曖昧さは仮定として記録しますが、曖昧さをすべて検出できるとは限りません。回答したら、`start --run RUN_ID` で再開します。`--through` や `--recipe` などは元の指定に揃え、`--issue` は付けません（[要件の確認と再開](docs/clarification.md)）。
-- **レビューが `BLOCK` になった**: 原因を直し、`stage` に `--retry-reason` を付けてその工程を再実行します。次のレビュアーが以前の指摘をすべて解消済みと判定するまで、先へ進めません。1つの工程を試せるのは、1回のrunで3回までです（[再試行](docs/runtime-controls.md#timeouts-attempts-and-progress)）。
+- **レビューが `BLOCK` になった**: 原因を直し、`stage` に `--retry-reason` を付けてその工程を再実行します。次のレビュアーが、以前の `BLOCK` と、IDが記録された指摘をすべて解消済みと判定するまで、先へ進めません。[IDが記録されない指摘](docs/runtime-controls.md#retry-reviews)もあります。1つの工程を試せるのは、1回のrunで3回までです（[再試行](docs/runtime-controls.md#timeouts-attempts-and-progress)）。
 - **Issueが `hold`（保留）になった**: 人が `issue-release` で解除し、そのあと改めて判定を依頼します。解除だけでは先へ進みません（[Issue受付](docs/issue-intake.md)）。
 - **アプリのコミットが進んだ**: runの対象は開始時のコミットのままです。新しいコミットを対象にするには、新しいrunを始めてください。
 

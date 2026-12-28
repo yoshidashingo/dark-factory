@@ -2,6 +2,16 @@
 
 Runtime controls keep each model attempt bounded and make local preview use explicit.
 
+## Preview snapshot capacity
+
+With a recipe, `factory start` checks the pinned Git revision before any model call. `factory issue --through preview` (or a later stage) checks the saved run revision before binding the issue or starting workflow stages. Binding an issue without `--through`, or resuming only through an earlier stage, does not perform this preview preflight. A snapshot may contain at most 2,000 files and 16 MiB (16,777,216 bytes) in total. Git tree sizes are counted per path, including paths that share the same blob. Untracked and working-tree changes do not affect this check. When resuming with `--run`, Factory checks the run's saved revision even if HEAD has moved.
+
+If either limit is exceeded at start, the command reports `snapshot_capacity_exceeded` and `snapshot_capacity` with `total_bytes`, `limit_bytes`, `total_files`, and `limit_files`. The refusal is saved under `status.snapshot_preflight`.
+
+For an existing run, direct `factory stage preview` checks the saved base's file count before validating edits. The base may exceed the byte limit if the candidate reduces it. The resulting candidate must satisfy both limits before export or container startup. A candidate refusal is recorded in `status.stages.preview.history` with the same classification and totals.
+
+The 1 MiB edit-blob limit applies separately to each proposed edit. It does not replace the total snapshot limits. Factory does not raise the limits or omit files to make a snapshot fit. Doing so would change the reviewed snapshot or its resource bounds. Reduce the tracked content or proposed edits as appropriate, commit the intended base changes, and start a fresh run. Capacity checks do not waive path, file-type, or secret checks.
+
 ## Recipe authorization
 
 `verify` and `serve` require the operator-authored recipe again. The command normalizes it and compares it with the recipe bound to the approved specification and preview. Before starting Docker, Factory verifies a keyed MAC over the run, repository, base revision, candidate commit, preview attempt, artifact, recipe, snapshot, and image identities.
@@ -64,11 +74,17 @@ Sign in with `claude` first, or set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TO
 
 ## Timeouts, attempts, and progress
 
-Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 1800 seconds:
+Each agent call has a 1800 second timeout by default. Operators may set a timeout for a specific stage and role from 30 to 7200 seconds:
 
 ```text
 factory stage implement --repo . --run <RUN_ID> --agent-timeout implement:worker=300 --allow-model-data
 ```
+
+`queue run` takes the same option. It applies to every entry of that batch and is not saved with the entries, so give it again when you continue a held run by hand. `codekb draft` takes one number for all its model calls, for example `--agent-timeout 7200`. Issue triage always uses 1800 seconds.
+
+A longer limit also means a longer wait when a model CLI does not answer: with 7200 seconds, three attempts of one call can take six hours.
+
+The `v0.15.0` release and earlier accept at most 1800 seconds and refuse to read a run that contains a call with a longer limit. A later build can also report version `0.15.0`, so compare the source commit, not only the version. Finish such a run with a build that accepts 7200 seconds. The older build does not change the saved run.
 
 Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. This prevents an intervening completion or failure from turning an old timeout into retry authorization.
 
@@ -94,7 +110,7 @@ A default `SIGTERM` or `SIGHUP` to Factory during a preview, `serve` included, s
 
 ### Synthetic and real-time lease checks
 
-The normal tests are synthetic. They move a controlled clock through 1800 seconds, so a stage outlives its initial 180-second lease and renews it 60 times within a moment. This shows that the rules are right. It does not show how a computer behaves over that time, for example under load or during sleep.
+The normal tests are synthetic. They move a controlled clock through 7200 seconds, so a stage outlives its initial 180-second lease and renews it 240 times within a moment. This shows that the rules are right. It does not show how a computer behaves over that time, for example under load or during sleep.
 
 The real-time check is skipped unless you ask for it. It runs a local child process that only waits; it calls no model and starts no container. Choose from 181 through 1800 seconds:
 
@@ -105,7 +121,7 @@ FACTORY_TEST_SOAK_SECONDS=240 PYTHONPATH=plugins/factory python3 -m pytest -s \
 
 It prints one JSON line with the elapsed time, the number of renewals and failed renewals, and the smallest time that was left on the lease at a renewal. Report the two kinds of result separately: a skipped real-time check is not a pass, and a result covers only the duration and the computer it ran on.
 
-Measured on 2026-12-24 on one Linux x86_64 container with Python 3.13.18, at commit `433d12f`: a worker of 1800 seconds outlived its initial lease of 180 seconds with 59 renewals, no failed renewal, and at least 150 seconds left at each renewal. The worker was synthetic; no real model call of that length was run.
+Measured on 2026-12-24 on one Linux x86_64 container with Python 3.13.18, at commit `433d12f`: a worker of 1800 seconds outlived its initial lease of 180 seconds with 59 renewals, no failed renewal, and at least 150 seconds left at each renewal. The worker was synthetic; no real model call of that length was run. Real-time lease behavior beyond 1800 seconds has not been measured.
 
 Issue triage keeps its existing bounded decision audit, including the selected-input and decision digests and the worker/reviewer result. Its adapter calls may also carry bounded runtime metadata labeled `issue_triage`; that label is for call records only. It does not add a workflow stage, timeout-override key, or persistence path.
 
@@ -146,7 +162,64 @@ Downstream use remains blocked until the current exact artifact chain is approve
 
 ## Retry reviews
 
-When an independent reviewer BLOCKs a stage, the reviewer of every later attempt receives `prior_block_obligation`: the latest BLOCK reason code and the union of the feedback IDs from every earlier reviewer BLOCK of that stage (at most 20), read from the durable attempt history so it survives an intervening failed or interrupted attempt. The reviewer must return `prior_block_resolution`, including in a graph recheck: one `cleared`, `confirmed`, or `unresolved` disposition with evidence for each earlier feedback ID, in order. PASS is accepted only when the earlier BLOCK is `resolved` and every ID is `cleared`; otherwise the response is a contract failure. A bounded audit (dispositions and an evidence digest) is saved with the review. Deterministic check failures do not create this obligation because the host reruns the checks on every attempt. A legacy history row that predates recorded feedback IDs takes its IDs from the digest-matched review or from the prior-block record a later attempt preserved; if neither exists, the retry stops instead of reviewing with an empty obligation.
+When an independent reviewer BLOCKs a stage, the reviewer of every later attempt receives `prior_block_obligation`: the reason code of the latest BLOCK and the union of the feedback IDs recorded for every earlier reviewer BLOCK of that stage (at most 20), read from the durable attempt history so it survives an intervening failed or interrupted attempt. The reviewer must return `prior_block_resolution`, including in a graph recheck: one `cleared`, `confirmed`, or `unresolved` disposition with evidence for each earlier feedback ID, in order. PASS is accepted only when the earlier BLOCK is `resolved` and every ID is `cleared`; otherwise the response is a contract failure. A bounded audit (dispositions and an evidence digest) is saved with the review. A finding that was recorded without an ID, or in an attempt that recorded no BLOCK, is not in the list; the paragraphs below say when that happens. Deterministic check failures do not create this obligation because the host reruns the checks on every attempt. A legacy history row that predates recorded feedback IDs takes its IDs from the digest-matched review or from the prior-block record a later attempt preserved; if neither exists, the retry stops instead of reviewing with an empty obligation.
+
+A stage review that breaks its response contract is never a PASS. If the response is a JSON object whose top-level `verdict` is exactly `BLOCK`, Factory records the BLOCK and drops the rest. Examples are more than 10 feedback IDs, more than 12 evidence items or one over 500 characters, credential-like text, a missing or extra field, or an invalid `prior_block_resolution`. This also applies when the Codex or Claude Code response is refused before the stage sees it, and when Claude Code refused a BLOCK and the reviewer then answered PASS in the same session.
+
+- Factory keeps the reason code if it is a known one. Otherwise the BLOCK is recorded with the reason code that `prior_block_obligation` had for this review, so an earlier reason is not lost, or with `other` if there was no earlier BLOCK. The same applies to a BLOCK whose reason code is `none`. The saved attempt does not say that its reason code was taken over or set to `other`: `factory retrospective` still shows it with `reason_code_source: reviewer_statement`, although the reviewer did not give that code. A known reason code that does not belong to the stage is recorded as `stage_inapplicable`, and that code does replace the earlier reason, also when the BLOCK keeps the contract. Factory also keeps at most the first 10 cited IDs that are in `feedback_registry`. If only `prior_block_resolution` is invalid, the review is kept as any other BLOCK, without that field. What the reviewer wrote is not saved, shown, or sent to a later request.
+- If no registered ID remains, `feedback_status` is `unidentified` and the BLOCK adds no ID to `prior_block_obligation`. The next reviewer must still return `resolved` with evidence for the reason code, but no specific finding has to be cleared.
+- A graph recheck that returns BLOCK without usable answers clears nothing: every ID under recheck is recorded as `unresolved`.
+- A broken `analyze` request for more evidence retrieves nothing and keeps no IDs. If the follow-up review after such a request breaks its contract, the BLOCK that made the request stays.
+
+No BLOCK is recorded when the verdict cannot be read or trusted: an answer that was read in full but is not valid JSON and shows no verdict, a missing verdict, a timeout or a failure before the answer arrived, or a session that was not isolated (it offered or used a tool, or fell back to another model). That attempt is `failed`, not `blocked`. No BLOCK is recorded either when `SIGKILL` ends the attempt before the review is saved (it becomes `interrupted` once the stage runs again), an attempt that lost its ownership saves nothing ([details](#when-factory-stops-a-child-process)), and the result may fail to be saved, for example on a full disk (see below). In all these cases a later review can PASS without an obligation from that attempt. A BLOCK over the 2 MiB response limit is recorded, as long as it can be read within 8 MiB.
+
+If the BLOCK had arrived when Ctrl-C, `SIGTERM` or `SIGHUP` stopped the review, the attempt is `interrupted` and `status` shows `review_blocked: true` for it. The same applies when the interrupt or an error of Factory comes after the review, but before its result is saved; after an error, such as an approved Issue input that changed during the review, the attempt is `failed`. The reason and the feedback IDs are not kept. Every later reviewer of that stage must resolve this BLOCK in `prior_block_resolution`: under the reason code of the latest recorded BLOCK of that stage, if there is one, and otherwise under `other`.
+
+Factory may not get the whole answer of a review. Unless it read a BLOCK, the verdict is then unknown, and Factory does not guess it. This happens when:
+
+- the pipe is not at its end one second after the model call was stopped or failed, for example because a process outside the group of the CLI holds it, even if a complete PASS had arrived;
+- the CLI wrote more to standard output than Factory keeps (2 MiB for Codex, 8 MiB for Claude Code), or the response file of Codex is larger than 8 MiB;
+- the CLI wrote more events than Factory reads (8,192 lines for Codex, 65,536 for Claude Code), even if a BLOCK is among them;
+- one line of the events is broken (not JSON, cut off, not UTF-8, or no event), because it may have been the answer. Text from a CLI that never began a session, such as an error message, does not count;
+- the pipe or the response file could not be read, Codex ended normally without a response file, or it completed its turn and its answer is nowhere;
+- the review says BLOCK, but its session had answered before, or its events do not show exactly one valid session ID. Factory read the BLOCK, but such a session proves nothing. Issue triage records a BLOCK from the session of the author as a BLOCK instead. Without a BLOCK, such a session fails the attempt, and the review can run again;
+- Codex said BLOCK, then gave a PASS as its last answer, and that PASS contradicts itself (for example a reason code other than `none`, or IDs that a PASS may not have);
+- Codex said BLOCK in its events, its response file holds a PASS, and the last message in the events is not a usable PASS too (for example, that message is the BLOCK). Nothing then shows which one is the last answer.
+
+In these cases:
+
+- The attempt of a stage is saved as `failed` or `interrupted`, and `status` shows `review_unread: true` for it. If an `analyze` review said BLOCK to ask for more evidence, and the answer of its follow-up review could not be read, the attempt is `blocked` with the reason and the IDs of that BLOCK, and also shows `review_unread: true`. The guidance of `status` is then `review_unread` with no attempt left, whatever a later attempt or stage shows. It is in `stop_gate`, or at the top level of the status if another version completed the run and there is no `stop_gate`. This run cannot run the stage again: nothing can show what the review said, and a later PASS would hide it.
+- Issue triage saves the decision as `provisional` without a verdict, and `status` shows `review_unread: true` in `issue_intake`. The same run does not ask again, and `factory issue-release` refuses to release the decision, also when its author chose `hold`. Version 0.15.0 does not refuse this.
+- A CodeKB draft stops with `review_unread` when the same command runs again. `--restart` discards the saved answers and begins a new draft.
+
+The run or the draft stays stopped. A new run, or a new draft with `--restart`, is separate work: it takes over neither the unknown verdict nor any obligation. It does not settle that review, and it can bypass this stop, so do not treat it as a safe recovery. This version has no way to lift the stop with evidence.
+
+Version 0.15.0 does not know this stop. It can run the stage again, or release the decision and triage again, and record a PASS in the same run. This version still finds the unread review in the history, of a stage or of Issue triage: it starts no further stage up to `report`, the Issue gate stays closed with `issue_review_unread`, and `factory delivery` issues or accepts no receipt, plan or provider record for the run (`review_unread`), nor does it issue a self-host receipt. A stage that already passed is still returned and can be shown, for example with `factory serve`. This version cannot stop what 0.15.0 itself finishes.
+
+The first Ctrl-C, `SIGTERM` or `SIGHUP` during a stage or Issue triage ends it. Factory ignores the ones after it until the result is saved.
+
+If the result of a stage or of Issue triage cannot be saved, a message on stderr says so (`could not be saved`), after an error as well as after an interrupt. After a signal, the exit code stays that of the signal. A review may then have said BLOCK, or its verdict may be unknown, without any record of it. Neither the next review in this run nor a new run is told, so do not take a later PASS as an answer to it. The stage may still show as `running`. There is no such message in these cases, among others:
+
+- `SIGKILL` or a power failure ends the process.
+- `factory queue run` started the work, and it ended with an error. The queue holds the entry, but does not show the message.
+- `scripts/factory_issue_triage.py` ran the triage.
+- An interrupt comes at the very moment when Factory begins to handle a result that could not be saved, or when the model call of an Issue triage review returns. The window is very short, but the answer of that review can be lost.
+
+A review whose text contains a lone surrogate (half of a UTF-16 pair, such as `\ud800`) cannot be saved as UTF-8. If it says BLOCK, Factory records the BLOCK without that text, as for any other BLOCK that breaks its contract.
+
+Versions up to 0.15.0 saved every BLOCK that broke its contract as `failed` with `response_contract`. Treat such an attempt, and any other `failed` attempt with that class, as an unresolved BLOCK, and check the artifact yourself. A new run is separate work: it takes over neither that attempt nor any obligation, so it does not settle a possible BLOCK. The reviews of Issue triage, of requirements clarification questions, and of the CodeKB draft have no reason codes or feedback IDs. A BLOCK that cannot be used is kept as follows:
+
+- A CodeKB draft [keeps it](codekb.md#作成とレビュー) as a BLOCK without a reason.
+- Issue triage saves the decision as `provisional` with `review_verdict: BLOCK` and a fixed text as its rationale. The same run does not ask again. This includes a BLOCK that arrived before Ctrl-C, `SIGTERM` or `SIGHUP` stopped the review. After `SIGKILL` nothing is saved.
+- A clarification review that says BLOCK, in whatever form, ends the `requirements` attempt as `failed`. `status` shows `clarification_review_blocked: true` for that attempt; its `failure_class` stays `unknown`, so that 0.15.0 can still read the run. Its reason is not kept. Every later review of `requirements` in this run is told how many earlier ones said BLOCK, and to judge the whole candidate anew. This includes the ordinary review, which is the only one when the new candidate has no question and no typed rules. A later review can still answer PASS for the same candidate. A usable BLOCK that 0.15.0 or an earlier version saved is counted too. Those versions saved one that broke its contract as `response_contract`, which does not show whether it said BLOCK, so it is not counted. If this review runs in the same session as the author of the candidate, the attempt fails. A session that is not independent is not trusted either way, so after a BLOCK the verdict is unknown and the run stops as described above.
+
+An answer that cannot be used also counts as a BLOCK when it says so in another way: a verdict such as `block`, `BLOCK ` or `["BLOCK"]`, the key `Verdict`, a verdict inside another object, a list, or a value that is JSON text, or an answer that is only the word. Any verdict other than PASS (or `supported`) counts. The word in prose, under another key, or in JSON text with other text around it does not. A stage records such a BLOCK without a reason or IDs unless its top-level `verdict` is exactly `BLOCK`.
+
+If Claude Code refused a BLOCK and the reviewer then answered PASS in the same session, the BLOCK stands in every review. The same applies when the CLI gave a BLOCK and the call then failed or timed out, with either CLI. The two CLIs differ when a session completes normally: with Codex, Factory takes the last answer, so a usable PASS, both as the last message in the events and in the response file, counts even if an earlier message of that session said BLOCK, and `status` does not show that BLOCK. With Claude Code, the BLOCK stands. If the last answer of Codex is missing, broken or not usable, the earlier BLOCK counts: it is recorded, or the verdict is unknown and the run stops as described above. Whether a real Codex session gives a BLOCK and then a PASS is not verified.
+
+A review can name a finding only by an ID in `feedback_registry`. A valid ID has at most 64 characters, starts with an ASCII letter or digit, and then has only ASCII letters, digits, `.`, `_`, `:`, and `-`. An edited file is listed only if its path is a valid ID. A graph file is listed as `file:<path>` with the same characters but up to 80 of them; one of 65 to 80 characters is listed but cannot be named, because Factory treats it as no valid ID. A file in a subdirectory has no ID. A `BLOCK` that names a value that is no valid ID, such as a path with `/`, is recorded without that value; if no ID remains, its `feedback_status` is `unidentified`. An `analyze` review that asks for more evidence with such a value gets none, and all its IDs are dropped. A `PASS` with such a value still fails the attempt.
+
+A value that has the form of a valid ID but is not in the registry has a stronger effect. If a `BLOCK` that keeps the contract names one, or names an ID twice, all its IDs are dropped, including the registered ones, and `feedback_status` is `unidentified`. For a `requirements` review with `requirement_mismatch`, this applies to every ID that is not a requirement of the reviewed artifact, also when the BLOCK breaks the contract. The BLOCK still counts, but the next reviewer does not have to clear a specific finding from it. A BLOCK that breaks the contract in an `analyze` review with `insufficient_context` also loses all its IDs. In all other cases, a BLOCK that breaks the contract keeps its registered IDs, and so does a BLOCK from a graph recheck.
 
 ## Preview lifetime and residue
 

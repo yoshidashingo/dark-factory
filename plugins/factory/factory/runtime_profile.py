@@ -15,15 +15,18 @@ _STAGES = frozenset(
     {"analyze", "graph", "requirements", "spec", "implement", "preview", "verify", "report"}
 )
 # Issue triage and CodeKB drafts are adapter calls recorded in the same bounded
-# runtime profile, but they are not workflow stages and cannot receive a timeout
-# override.
-_CALL_RECORD_STAGES = _STAGES | {"issue_triage", "codekb"}
+# runtime profile, but they are not workflow stages. Issue triage cannot receive
+# a timeout override.
+_TIMEOUT_STAGES = _STAGES | {"codekb"}
+_CALL_RECORD_STAGES = _TIMEOUT_STAGES | {"issue_triage"}
 _ROLES = frozenset({"worker", "reviewer"})
 _MODEL = "gpt-6-luna"
 _EFFORT = "max"
 _CODEX_VERSION = "0.162.1"
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
-_MAX_TIMEOUT_SECONDS = 1_800
+DEFAULT_TIMEOUT_SECONDS = 1_800
+MIN_TIMEOUT_SECONDS = 30
+MAX_TIMEOUT_SECONDS = 7_200
 _MAX_ELAPSED_MS = 86_400_000
 _OUTCOMES = frozenset({"completed", "timed_out", "failed", "preflight_failed"})
 _OBSERVATION_STATUSES = frozenset({"observed", "unobserved"})
@@ -166,14 +169,14 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
         or not isinstance(requested.get("effort"), str)
         or requested.get("effort") != profile.effort
         or type(requested.get("timeout_seconds")) is not int
-        or not 1 <= requested["timeout_seconds"] <= _MAX_TIMEOUT_SECONDS
+        or not 1 <= requested["timeout_seconds"] <= MAX_TIMEOUT_SECONDS
     ):
         raise RuntimeProfileError("Runtime requested settings are invalid")
     if (
         not isinstance(effective, dict)
         or set(effective) != {"timeout_seconds"}
         or type(effective.get("timeout_seconds")) is not int
-        or not 1 <= effective["timeout_seconds"] <= _MAX_TIMEOUT_SECONDS
+        or not 1 <= effective["timeout_seconds"] <= MAX_TIMEOUT_SECONDS
     ):
         raise RuntimeProfileError("Runtime effective settings are invalid")
     if not isinstance(observed, dict) or set(observed) != {
@@ -281,17 +284,17 @@ def validate_timeout_overrides(value: Any) -> dict[tuple[str, str], int]:
 
     if value is None:
         return {}
-    if not isinstance(value, dict) or len(value) > len(_STAGES) * len(_ROLES):
+    if not isinstance(value, dict) or len(value) > len(_TIMEOUT_STAGES) * len(_ROLES):
         raise RuntimeProfileError("Runtime timeout overrides are invalid")
     result: dict[tuple[str, str], int] = {}
     for key, seconds in value.items():
         if (
             not isinstance(key, tuple)
             or len(key) != 2
-            or key[0] not in _STAGES
+            or key[0] not in _TIMEOUT_STAGES
             or key[1] not in _ROLES
             or type(seconds) is not int
-            or not 30 <= seconds <= _MAX_TIMEOUT_SECONDS
+            or not MIN_TIMEOUT_SECONDS <= seconds <= MAX_TIMEOUT_SECONDS
         ):
             raise RuntimeProfileError("Runtime timeout override is outside the allowed range")
         result[key] = seconds

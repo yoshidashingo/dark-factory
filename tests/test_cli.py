@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import test_workflow as run_tests
 from factory import cli, issue_intake
 from factory.agents import AgentRuntimeError
 from factory.sources import Repository
@@ -42,6 +45,12 @@ class FixtureFactory:
         self.calls.append(("new_run",))
         self.run_id = self.store.create("a" * 40)
         return self.run_id
+
+    def preflight_snapshot_capacity(self, run_id):
+        # This fake has no Git objects. Capacity behavior is covered by the
+        # real-repository CLI tests below.
+        if run_id != self.run_id:
+            raise ValueError("Unknown fixture run")
 
     def bind_issue(self, run_id, reference, fixture=None):
         self.calls.append(("bind_issue", run_id, reference, fixture))
@@ -2133,6 +2142,127 @@ class HumanGateTests(unittest.TestCase):
         release.assert_not_called()
         self.assertIn("HumanConfirmationError", stderr)
 
+    def test_only_a_typed_unread_stop_changes_the_message(self):
+        from factory.agents import UNREAD_NOT_SETTLED
+        from factory.state import ReviewUnreadError
+
+        def message(error):
+            with patch.object(cli.Store, "load", side_effect=error):
+                code, _stdout, stderr = self._run([
+                    "issue-release", "--repo", str(self.root), "--run", "a" * 32,
+                    "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"], lambda *_args: None)
+            self.assertEqual(code, 1)
+            return json.loads(stderr)["message"]
+
+        self.assertNotIn("PRIVATE", message(ValueError(f"PRIVATE {UNREAD_NOT_SETTLED}")))
+        self.assertIn("status", message(ValueError(f"PRIVATE {UNREAD_NOT_SETTLED}")))
+        self.assertNotIn("PRIVATE", message(ReviewUnreadError("PRIVATE")))
+        held = issue_intake.UnreadDecisionError()
+        wrapped = ValueError("PRIVATE")
+        wrapped.__cause__ = held
+        for error in (ReviewUnreadError("analyze"), ReviewUnreadError("Issue triage"), held, wrapped):
+            with self.subTest(repr(error)):
+                self.assertIn("This run stays stopped", message(error))
+                self.assertNotIn("PRIVATE", message(error))
+
+    def test_saved_unread_notice_takes_precedence_over_nested_capacity_or_scope(self):
+        from factory import branch, workflow
+        from factory.state import ReviewUnreadError
+
+        causes = (
+            branch.SnapshotCapacityError({
+                "total_bytes": 2, "limit_bytes": 1, "total_files": 1, "limit_files": 2,
+            }),
+            workflow.IssueScopeIncompleteError("context_limit", 2, 1, ["docs/file.md"]),
+        )
+        for cause in causes:
+            with self.subTest(cause=type(cause).__name__):
+                stopped = ReviewUnreadError("analyze")
+                stopped.__cause__ = cause
+                with patch.object(cli, "_load_inputs", side_effect=stopped):
+                    code, _stdout, stderr = self._run([
+                        "stage", "analyze", "--repo", str(self.root), "--run", "a" * 32,
+                        "--allow-model-data", "--agent-runtime", "codex",
+                    ], lambda *_args: None)
+                self.assertEqual(code, 1)
+                result = json.loads(stderr)
+                self.assertEqual(result["message"], stopped.notice)
+                self.assertNotIn("snapshot_capacity", result)
+                self.assertNotIn("scope_diagnostic", result)
+                self.assertNotIn("next_action", result)
+                stopped.unsaved_result = True
+                with patch.object(cli, "_load_inputs", side_effect=stopped):
+                    code, _stdout, stderr = self._run([
+                        "stage", "analyze", "--repo", str(self.root), "--run", "a" * 32,
+                        "--allow-model-data", "--agent-runtime", "codex",
+                    ], lambda *_args: None)
+                self.assertEqual(code, 1)
+                result = json.loads(stderr)
+                self.assertEqual(result["message"], cli._UNSAVED_RESULT)
+                self.assertNotIn("snapshot_capacity", result)
+                self.assertNotIn("scope_diagnostic", result)
+                self.assertNotIn("next_action", result)
+
+                wrapped = ValueError("fixed")
+                wrapped.unsaved_result = True
+                wrapped.__cause__ = cause
+                with patch.object(cli, "_load_inputs", side_effect=wrapped):
+                    code, _stdout, stderr = self._run([
+                        "stage", "analyze", "--repo", str(self.root), "--run", "a" * 32,
+                        "--allow-model-data", "--agent-runtime", "codex",
+                    ], lambda *_args: None)
+                self.assertEqual(code, 1)
+                result = json.loads(stderr)
+                self.assertEqual(result["message"], cli._UNSAVED_RESULT)
+                self.assertNotIn("snapshot_capacity", result)
+                self.assertNotIn("scope_diagnostic", result)
+                self.assertNotIn("next_action", result)
+
+    def test_a_refused_redecision_of_an_unread_hold_keeps_its_message(self):
+        runs = run_tests.WorkflowTests("run")
+        runs.setUp()
+        self.addCleanup(runs.doCleanups)
+        run_id = runs.factory.new_run()
+        runs.unread_triage(run_id)
+        with self.assertRaises(run_tests.WorkflowError) as caught:
+            runs.factory.triage_issue_intake(run_id, redecision_after_release_id="a" * 32)
+        wrapped = caught.exception
+        wrapped.args = (f"PRIVATE {wrapped}",)  # only the fixed text may be shown, not the text of the wrapper
+        with patch.object(cli.Store, "load", side_effect=wrapped):
+            code, _stdout, stderr = self._run([
+                "issue-release", "--repo", str(self.root), "--run", run_id,
+                "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"], lambda *_args: None)
+        self.assertEqual(code, 1)
+        self.assertIn("its HOLD cannot be released", json.loads(stderr)["message"])
+        self.assertNotIn("PRIVATE", stderr)
+
+    def test_release_of_an_unread_hold_is_refused_before_a_person_is_asked(self):
+        runs = run_tests.WorkflowTests("run")
+        runs.setUp()
+        self.addCleanup(runs.doCleanups)
+        run_id = runs.factory.new_run()
+        decision, _release = runs.unread_triage(run_id)
+        intake = issue_intake.IssueIntakeStore(runs.factory.repo.state_dir)
+        asked = []
+
+        def saved():
+            return (runs.factory.store.load(run_id),
+                    intake.decision_history(run_id, runs.factory.store.load(run_id)["issue_sha256"]))
+
+        before = saved()
+        code, stdout, stderr = self._run(
+            [
+                "issue-release", "--repo", str(runs.repo_root), "--run", run_id,
+                "--decision-id", decision["decision_id"], "--actor", "OPERATOR", "--basis", "checked",
+            ],
+            lambda *args: asked.append(args),
+        )
+        self.assertEqual((code, stdout, asked), (1, "", []))
+        self.assertEqual(saved(), before)
+        self.assertEqual((len(before[1]["decisions"]), before[1]["releases"]), (1, []))
+        self.assertIn("verdict is unknown", json.loads(stderr)["message"])
+        self.assertIn("This run stays stopped", json.loads(stderr)["message"])
+
     def test_queue_abandon_asks_a_person(self):
         from factory import queue_dispatch
 
@@ -2188,6 +2318,305 @@ class HumanGateTests(unittest.TestCase):
             confirmations,
             [(f"release issue HOLD {'d' * 32} for run {'a' * 32}", "actor: OPERATOR\nbasis: checked")],
         )
+
+
+class SnapshotCapacityCliTests(unittest.TestCase):
+    """Exercise the public start entry point with committed synthetic Git trees."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.project = Path(__file__).resolve().parents[1]
+        self.recipe = self.project / "examples" / "cli-preview-recipe.json"
+        # Git and the public launcher must never inherit a caller's index,
+        # worktree, configuration, templates, hooks, or credential environment.
+        template = self.root / "empty-git-template"
+        template.mkdir()
+        self.git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "TMPDIR": str(self.root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_ATTR_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_TEMPLATE_DIR": str(template),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.git_environment = patch.dict(os.environ, self.git_env, clear=True)
+        self.git_environment.start()
+        self.addCleanup(self.git_environment.stop)
+        self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
+        self.git("config", "user.name", "Capacity Fixture")
+        self.git("config", "user.email", "capacity@example.invalid")
+
+    def git(self, *args, data=None):
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args], input=data,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=self.git_env,
+        ).stdout
+
+    @unittest.skipUnless(os.name == "posix", "the isolated launcher requires POSIX")
+    def test_fixture_and_launcher_do_not_inherit_foreign_git_state(self):
+        self.commit_tree([1])
+        foreign_index = self.repo / ".git" / "index"
+        before = foreign_index.read_bytes()
+        foreign_head = self.git("rev-parse", "HEAD")
+        foreign_template = self.root / "foreign-template"
+        foreign_template.mkdir()
+        hooks = foreign_template / "hooks"
+        hooks.mkdir()
+        marker = self.root / "foreign-hook-called"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n", encoding="utf-8")
+        hook.chmod(0o755)
+        poison = {
+            "GIT_INDEX_FILE": str(foreign_index), "GIT_DIR": str(self.repo / ".git"),
+            "GIT_WORK_TREE": str(self.repo), "GIT_TEMPLATE_DIR": str(foreign_template),
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name",
+            "GIT_CONFIG_VALUE_0": "Foreign Identity", "HOME": str(self.repo),
+        }
+        # Construct a second fixture exactly as unittest does, with a foreign
+        # index and configuration present at entry. Restore the outer fixture
+        # environment before checking its synthetic index.
+        with patch.dict(os.environ, poison):
+            fixture = SnapshotCapacityCliTests("test_count_limit_and_exact_boundaries_reach_stage_only_when_allowed")
+            try:
+                fixture.setUp()
+                self.assertNotIn("GIT_INDEX_FILE", os.environ)
+                self.assertNotIn("GIT_DIR", os.environ)
+                self.assertNotIn("GIT_WORK_TREE", os.environ)
+                self.assertEqual(fixture.git("config", "--get", "user.name").strip(), b"Capacity Fixture")
+                fixture.commit_tree([2])
+                # Exercise the helper after setup as well. If it inherits
+                # GIT_INDEX_FILE, read-tree would empty the foreign index.
+                with patch.dict(os.environ, {"GIT_INDEX_FILE": str(foreign_index)}):
+                    fixture.git("read-tree", "--empty")
+                self.assertEqual(foreign_index.read_bytes(), before)
+                self.assertEqual(fixture.git("ls-files", "-z"), b"")
+                fixture.git("read-tree", "HEAD")
+                self.assertNotEqual(fixture.git("rev-parse", "HEAD"), foreign_head)
+                with patch.object(Store, "run_stage", return_value={}):
+                    code, output, error = fixture.start()
+                self.assertEqual((code, error), (0, None))
+                launcher = [sys.executable, "-I", "-S", "-B", str(fixture.project / "plugins/factory/bin/factory")]
+                status = subprocess.run([
+                    *launcher, "status", "--repo", str(fixture.repo), "--run", output["run_id"],
+                ], env=fixture.git_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(status.returncode, 0, status.stderr)
+                self.assertEqual(json.loads(status.stdout)["status"]["revision"],
+                                 fixture.git("rev-parse", "HEAD").decode().strip())
+            finally:
+                fixture.doCleanups()
+        self.assertEqual(foreign_index.read_bytes(), before)
+        self.assertEqual(self.git("rev-parse", "HEAD"), foreign_head)
+        self.assertFalse(marker.exists(), "foreign Git hook was invoked")
+
+    def commit_tree(self, sizes):
+        # Reuse blob IDs to check that capacity counts paths, even for identical content.
+        self.git("read-tree", "--empty")
+        blobs = {}
+        records = []
+        for index, size in enumerate(sizes):
+            if size not in blobs:
+                blobs[size] = self.git("hash-object", "-w", "--stdin", data=b"x" * size).strip()
+            records.append(b"100644 " + blobs[size] + f"\tfile-{index:04d}.txt\0".encode())
+        self.git("update-index", "-z", "--index-info", data=b"".join(records))
+        self.git("commit", "-m", "synthetic capacity tree")
+        return self.git("rev-parse", "HEAD").decode().strip()
+
+    def start(self, *extra):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main([
+                "start", "--repo", str(self.repo), "--recipe", str(self.recipe),
+                "--through", "analyze", "--allow-model-data", "--agent-runtime", "codex", *extra,
+            ])
+        return code, json.loads(stdout.getvalue()) if stdout.getvalue() else None, (
+            json.loads(stderr.getvalue()) if stderr.getvalue() else None
+        )
+
+    def assert_capacity(self, diagnostic, total_bytes, total_files):
+        self.assertEqual(diagnostic["failure_class"], "snapshot_capacity_exceeded")
+        self.assertEqual(diagnostic["snapshot_capacity"], {
+            "total_bytes": total_bytes, "limit_bytes": 16_777_216,
+            "total_files": total_files, "limit_files": 2_000,
+        })
+
+    @unittest.skipUnless(os.name == "posix", "the isolated launcher requires POSIX")
+    def test_real_launcher_refuses_bytes_before_model_and_counts_duplicate_blobs(self):
+        self.commit_tree([1_048_576] * 16 + [1])
+        sentinel = self.root / "model-invoked"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        codex = bin_dir / "codex"
+        codex.write_text(
+            f"#!/bin/sh\nprintf called > {shlex.quote(str(sentinel))}\nexit 1\n", encoding="utf-8"
+        )
+        codex.chmod(0o755)
+        git = shutil.which("git")
+        self.assertIsNotNone(git)
+        (bin_dir / "git").symlink_to(git)
+        (bin_dir / "python3.14").symlink_to(sys.executable)
+        env = dict(os.environ, PATH=str(bin_dir))
+        launcher = [sys.executable, "-I", "-S", "-B", str(self.project / "plugins/factory/bin/factory")]
+        result = subprocess.run([
+            *launcher, "start", "--repo", str(self.repo), "--recipe", str(self.recipe),
+            "--through", "analyze", "--allow-model-data", "--agent-runtime", "codex",
+        ], env=env, cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(sentinel.exists(), "model executable was invoked")
+        diagnostic = json.loads(result.stderr)
+        self.assert_capacity(diagnostic, 16_777_217, 17)
+        status = subprocess.run([
+            *launcher, "status", "--repo", str(self.repo), "--run", diagnostic["run_id"],
+        ], env=env, cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assert_capacity(json.loads(status.stdout)["status"]["snapshot_preflight"], 16_777_217, 17)
+        self.assertFalse(sentinel.exists(), "status invoked the model executable")
+
+    def test_count_limit_and_exact_boundaries_reach_stage_only_when_allowed(self):
+        # Stop at the first stage, before any model or source processing.
+        with patch.object(Store, "run_stage", return_value={}) as stage, patch(
+            "factory.agents.CodexAgents.respond", side_effect=AssertionError("model called")
+        ) as model:
+            self.commit_tree([1_048_576] * 16 + [0] * 1_984)
+            code, _output, error = self.start()
+            self.assertEqual((code, error), (0, None))
+            stage.assert_called_once()
+            stage.reset_mock()
+            self.commit_tree([1_048_576] * 16 + [0] * 1_985)
+            code, _output, error = self.start()
+            self.assertNotEqual(code, 0)
+            self.assert_capacity(error, 16_777_216, 2_001)
+            stage.assert_not_called()
+            model.assert_not_called()
+
+    def test_resume_checks_saved_revision_and_ignores_worktree_and_untracked_files(self):
+        base = self.commit_tree([1])
+        with patch.object(Store, "run_stage", return_value={}) as stage:
+            code, output, error = self.start()
+            self.assertEqual((code, error), (0, None))
+            run_id = output["run_id"]
+            stage.reset_mock()
+            self.commit_tree([1_048_576] * 16 + [1])
+            (self.repo / "untracked.txt").write_bytes(b"x" * 16_777_217)
+            (self.repo / "file-0000.txt").write_bytes(b"x" * 16_777_217)
+            code, _output, error = self.start("--run", run_id)
+            self.assertEqual((code, error), (0, None))
+            stage.assert_called_once()
+            self.assertEqual(Store(Repository(self.repo).state_dir).load(run_id)["revision"], base)
+
+    def test_resume_refuses_oversized_saved_revision_after_head_moves(self):
+        oversized = self.commit_tree([1_048_576] * 16 + [1])
+        # Simulate a previously saved run created before capacity preflight existed.
+        run_id = Store(Repository(self.repo).state_dir).create(oversized)
+        self.commit_tree([1])
+        with patch.object(Store, "run_stage", side_effect=AssertionError("stage called")) as stage:
+            code, _output, error = self.start("--run", run_id)
+            self.assertNotEqual(code, 0)
+            self.assert_capacity(error, 16_777_217, 17)
+            stage.assert_not_called()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(["status", "--repo", str(self.repo), "--run", run_id,
+                             "--recipe", str(self.recipe)])
+        self.assertEqual(code, 0, stderr.getvalue())
+        status = json.loads(stdout.getvalue())["status"]
+        self.assert_capacity(status["snapshot_preflight"], 16_777_217, 17)
+
+    def issue(self, run_id, *extra):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main([
+                "issue", "--repo", str(self.repo), "--run", run_id,
+                "--issue", "example/project#7", "--agent-runtime", "codex", *extra,
+            ])
+        return code, json.loads(stdout.getvalue()) if stdout.getvalue() else None, (
+            json.loads(stderr.getvalue()) if stderr.getvalue() else None
+        )
+
+    def test_issue_resume_refuses_oversized_saved_revision_before_binding_or_stages(self):
+        revision = self.commit_tree([1_048_576] * 16 + [1])
+        store = Store(Repository(self.repo).state_dir)
+        run_id = store.create(revision)
+        self.commit_tree([1])
+        with (
+            patch("factory.cli._preflight_issue"),
+            patch.object(Factory, "bind_issue", side_effect=AssertionError("issue bound")) as bind,
+            patch.object(Factory, "run_stage", side_effect=AssertionError("stage called")) as stage,
+            patch.object(Factory, "triage_issue_intake", side_effect=AssertionError("triage called")) as triage,
+        ):
+            code, output, error = self.issue(
+                run_id, "--through", "preview", "--recipe", str(self.recipe), "--allow-model-data"
+            )
+        self.assertEqual(code, 1)
+        self.assertIsNone(output)
+        self.assert_capacity(error, 16_777_217, 17)
+        self.assertNotIn("stage", error)
+        self.assert_capacity(store.load(run_id)["snapshot_preflight"], 16_777_217, 17)
+        bind.assert_not_called()
+        stage.assert_not_called()
+        triage.assert_not_called()
+
+    def test_issue_binding_or_earlier_stage_does_not_require_preview_capacity(self):
+        revision = self.commit_tree([1_048_576] * 16 + [1])
+        run_id = Store(Repository(self.repo).state_dir).create(revision)
+        with (
+            patch("factory.cli._preflight_issue"),
+            patch.object(Factory, "preflight_snapshot_capacity", side_effect=AssertionError("unexpected preflight")) as check,
+            patch.object(Factory, "bind_issue", return_value={}) as bind,
+            patch.object(Factory, "run_stage", return_value={}) as stage,
+        ):
+            code, output, error = self.issue(run_id)
+            self.assertEqual((code, output["state"], error), (0, "issue_bound", None))
+            stage.assert_not_called()
+            code, output, error = self.issue(
+                run_id, "--through", "graph", "--recipe", str(self.recipe), "--allow-model-data"
+            )
+            self.assertEqual((code, output["state"], error), (0, "completed_through", None))
+            self.assertEqual(bind.call_count, 2)
+            stage.assert_called_once()
+            check.assert_not_called()
+
+    def test_capacity_evidence_rejects_malformed_values_and_does_not_echo_them(self):
+        valid = {"total_bytes": 16_777_217, "limit_bytes": 16_777_216,
+                 "total_files": 17, "limit_files": 2_000}
+        self.assertEqual(cli.snapshot_capacity_record(valid), valid)
+        invalid = [
+            dict(valid, total_bytes=True), dict(valid, total_bytes=-1),
+            dict(valid, total_bytes=1.5), dict(valid, total_bytes="PRIVATE"),
+            dict(valid, total_bytes=2**127), dict(valid, limit_files=0),
+            dict(valid, total_bytes=16_777_216), dict(valid, unexpected="PRIVATE"),
+        ]
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertIsNone(cli.snapshot_capacity_record(value))
+                projected = cli._safe_status({"snapshot_preflight": {
+                    "failure_class": "snapshot_capacity_exceeded", "snapshot_capacity": value,
+                }})
+                self.assertNotIn("snapshot_preflight", projected)
+                self.assertNotIn("PRIVATE", json.dumps(projected))
+
+    def test_start_without_recipe_does_not_apply_preview_capacity_to_analysis(self):
+        self.commit_tree([1_048_576] * 16 + [1])
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(Store, "run_stage", return_value={}) as stage,
+            patch("factory.branch.check_snapshot_capacity", side_effect=AssertionError("unexpected preflight")) as check,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(["start", "--repo", str(self.repo), "--through", "analyze",
+                             "--allow-model-data", "--agent-runtime", "codex"])
+        self.assertEqual(code, 0, stderr.getvalue())
+        stage.assert_called_once()
+        check.assert_not_called()
 
 
 if __name__ == "__main__":  # pragma: no cover

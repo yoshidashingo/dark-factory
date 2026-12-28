@@ -19,8 +19,8 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
-from . import expectations, preview, risk, sources
-from .state import StateError, Store
+from . import expectations, issue_intake, preview, risk, sources
+from .state import ReviewUnreadError, StateError, Store
 
 
 RECEIPT_VERSION = 2
@@ -73,6 +73,10 @@ NEXT_ACTIONS = {
     "scenario_mismatch": (
         "Give --holdout-scenario the unchanged file that was approved for this run, or omit the option if the run "
         "used none. To use a different scenario, start a new run."
+    ),
+    "review_unread": (
+        "Do not deliver this run. No command of this version can settle that review; factory status shows where it "
+        "happened. A new run is separate work and does not settle it either."
     ),
     "new_run_required": (
         "Start a new run for this change. A new receipt or another verify of this run cannot fix this."
@@ -593,6 +597,17 @@ def _business_rule_receipt_data(
     }
 
 
+def _refuse_unread(repo: sources.Repository, state: dict[str, Any]) -> None:
+    try:
+        issue_intake.refuse_unread_reviews(repo.state_dir, state)
+    except ReviewUnreadError as exc:
+        raise DeliveryError(str(exc).rstrip("."), reason_code="review_unread") from exc
+    except issue_intake.UnfinishedChangeError as exc:
+        raise DeliveryError(str(exc).rstrip(".")) from exc
+    except issue_intake.IssueIntakeError as exc:
+        raise DeliveryError("Saved issue intake evidence is invalid") from exc
+
+
 def create_receipt(
     repo: sources.Repository,
     store: Store,
@@ -604,6 +619,7 @@ def create_receipt(
     state: dict[str, Any] = {}
     try:
         state = store.load(run_id)
+        _refuse_unread(repo, state)
         change_risk_approval = Store.require_current_change_risk_approval(state)
         spec = store.get_artifact(run_id, "spec")
         pinned = store.get_artifact(run_id, "preview")
@@ -1206,7 +1222,9 @@ class LocalProviderAdapter:
         clock = int(time.time()) if now is None else now
         if type(clock) is not int:
             raise DeliveryError("Local provider clock is invalid")
-        if Store.operator_approval_status(self.store.load(self.run_id), "verify") != "approved":
+        state = self.store.load(self.run_id)
+        _refuse_unread(self.repo, state)  # an approval would not help
+        if Store.operator_approval_status(state, "verify") != "approved":
             raise DeliveryError("Local provider input requires explicit current operator approval")
         receipt = create_receipt(self.repo, self.store, self.run_id, scenario_sha256=scenario_sha256)
         identity = receipt["identity"]

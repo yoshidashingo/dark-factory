@@ -16,6 +16,7 @@ from factory import branch, business_rules, delivery, knowledge, preview, source
 from factory.sources import Repository
 from factory.state import STAGES
 from factory.workflow import Factory, WorkflowError
+from test_branch import isolate_git_environment
 
 
 _ISSUE = {
@@ -236,9 +237,12 @@ class BusinessWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name) / "repo"
+        temporary_root = Path(self.temporary.name)
+        template = isolate_git_environment(self, temporary_root)
+        self.root = temporary_root / "repo"
         self.root.mkdir()
         self.git("init", "--initial-branch=main")
+        self.git("config", "--local", "core.hooksPath", str(template))
         self.git("config", "user.email", "business-workflow@example.invalid")
         self.git("config", "user.name", "Business Workflow Fixture")
         self.git("remote", "add", "origin", "https://github.com/example/rules.git")
@@ -410,6 +414,50 @@ class BusinessWorkflowTests(unittest.TestCase):
         )
         for schema in (requirements_schema, spec_schema):
             agent_adapter._check_provider_schema(schema)
+
+    def test_declared_scope_and_business_sources_reach_worker_and_reviewer_in_same_order(self) -> None:
+        issue = {
+            **_ISSUE,
+            "number": 13,
+            "url": "https://github.com/example/rules/issues/13",
+            "body": "Review `server*.py` for the refund boundary.",
+        }
+        business_rules.add(
+            self.repo,
+            issue=issue,
+            system="payments.refunds",
+            revision=self.revision,
+            rule_id=self.rule["id"],
+            dependency_paths=["business.py", "check.py"],
+            predicate={
+                "op": "le", "metric": "amount_minor", "event_model": "single_refund",
+                "limit_minor": 5, "min_minor": 0, "max_minor": 10, "currency": "USD",
+            },
+            recipe=self.recipe,
+            check_id="refund-observer",
+            reviewer="operator-reviewer",
+            approved=True,
+        )
+        fixture = Path(self.temporary.name) / "scoped-issue.json"
+        fixture.write_text(json.dumps(issue), encoding="utf-8")
+        run_id = self.factory.new_run()
+        self.factory.run_stage(run_id, "analyze")
+        self.factory.run_stage(run_id, "graph")
+        self.factory.bind_issue(run_id, "example/rules#13", fixture)
+        self.assertEqual(self.factory.triage_issue_intake(run_id)["decision"], "adopt")
+        self.factory.run_stage(run_id, "requirements")
+        calls = [
+            (data, role) for stage, data, _schema, _instructions, role in self.agent.calls
+            if stage == "requirements"
+        ]
+        worker = next(data for data, role in calls if role == "worker")
+        reviewer = next(data for data, role in calls if role == "reviewer" and "prerequisites" in data)
+        worker_files = worker["source_files"]
+        reviewer_files = reviewer["prerequisites"]["pinned_source_files"]
+        self.assertEqual(worker_files, reviewer_files)
+        self.assertEqual([item["path"] for item in worker_files],
+                         ["business.py", "check.py", "policy.md", "server.py"])
+        self.assertTrue(all(isinstance(item["content"], str) for item in worker_files))
 
     def test_missing_requirement_or_miswired_rule_criterion_fails_coverage(self) -> None:
         requirements, spec = self.make_requirements_and_spec()
