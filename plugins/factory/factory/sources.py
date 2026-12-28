@@ -1681,7 +1681,8 @@ def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) ->
                     return "python_syntax_error"
                 name = tokenize.tok_name[token.type]
                 length = 0
-                if name == "STRING" and "f" in token.string[:2].lower():
+                # Only the prefix before the opening quote makes an f-string.
+                if name == "STRING" and "f" in re.match("[^\"']*", token.string).group().lower():
                     length = len(token.string)
                 elif name in {"FSTRING_START", "TSTRING_START"}:
                     fstring_starts.append(offsets[token.start[0] - 1] + token.start[1])

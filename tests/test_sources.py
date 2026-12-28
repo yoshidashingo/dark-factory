@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import knowledge
+from factory import knowledge, sources
 from factory.sources import (
     CorruptGitHead,
     GRAPH_FULL_IMPORT_SCHEMA_VERSION,
@@ -771,6 +771,35 @@ and closes` then [[Other]]
         self.assertEqual(
             self.entry(analysis, "fstring.py")["python_imports"]["omission"], "python_import_size_limit"
         )
+
+    def test_only_the_literal_prefix_makes_a_long_string_an_f_string(self):
+        # A backslash-continued literal keeps every line within the line bound.
+        body = ("f" * 4_000 + "\\\n") * 20
+        analysis = self.large_python_analysis({
+            "plain.py": self.PADDING + f"import pkg.dep\nx = '{body}'\n",
+            "bytes.py": self.PADDING + f'import pkg.dep\nx = rb"{body}"\n',
+            "triple.py": self.PADDING + f'import pkg.dep\nx = """{body}"""\n',
+            "formatted.py": self.PADDING + f"import pkg.dep\nx = Rf'{body}'\n",
+        })
+        for path in ("plain.py", "bytes.py", "triple.py"):
+            with self.subTest(path=path):
+                self.assertEqual(len(self.entry(analysis, path)["python_imports"].get("facts", ())), 1)
+        self.assertEqual(
+            self.entry(analysis, "formatted.py")["python_imports"].get("omission"),
+            "python_import_size_limit",
+        )
+
+    def test_the_f_string_bound_follows_every_literal_prefix(self):
+        for prefix in ("", "r", "u", "b", "B", "rb", "Br", "f", "F", "fr", "rf", "Rf", "fR", "FR"):
+            for quote in ("'", '"', "'''", '"""'):
+                formatted = "f" in prefix.lower()
+                with self.subTest(prefix=prefix, quote=quote):
+                    self.assertEqual(
+                        sources._python_ast_preflight(
+                            f"x = {prefix}{quote}{'f' * 40}{quote}\n", max_fstring_chars=20
+                        ),
+                        "python_import_size_limit" if formatted else None,
+                    )
 
     def test_characters_the_parser_keeps_in_a_line_do_not_hide_a_long_f_string(self):
         # str.splitlines() breaks on these; the parser does not.
