@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 import ast
 import unicodedata
 from collections import deque
@@ -64,6 +65,12 @@ _OMISSION_REASONS = frozenset(
 _DOC_SUFFIXES = frozenset({".adoc", ".md", ".markdown", ".rst", ".txt"})
 _DOC_TEXT_NAMES = frozenset(
     {"readme.txt", "changelog.txt", "contributing.txt", "license.txt", "notice.txt"}
+)
+# Every name the dynamic-import check below looks for. A file over a parser
+# bound is not parsed, so any of these words in its text counts as a use.
+_DYNAMIC_LOADING_WORDS = re.compile(
+    r"\b(?:importlib|builtins|__builtins__|import_module|__import__|exec|eval"
+    r"|module_from_spec|exec_module|load_module)\b"
 )
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
 _STATIC_DATA_SUFFIXES = frozenset(
@@ -1379,11 +1386,24 @@ def _has_dynamic_imports(
     return False
 
 
+def _names_dynamic_loading(text: str) -> bool:
+    """Scan unparsed source, comments and strings included, in linear time."""
+    if not text.isascii():
+        # Python reads identifiers in NFKC form. One character at a time gives
+        # the same ASCII letters and avoids quadratic mark reordering.
+        text = re.sub(
+            r"[^\x00-\x7f]", lambda match: unicodedata.normalize("NFKC", match.group()), text
+        )
+    return _DYNAMIC_LOADING_WORDS.search(text) is not None
+
+
 def _has_dynamic_import(
     text: str, path: str, size_limited: set[str] | None = None
 ) -> bool:
     _tree, nodes, omission = sources.parse_python_ast(text, path)
     if omission == "python_import_size_limit" and size_limited is not None:
+        if _names_dynamic_loading(text):
+            return True
         # The caller adds this file and its importers to the affected set, so
         # it needs no whole-repository expansion, which could exceed the limits.
         size_limited.add(path)

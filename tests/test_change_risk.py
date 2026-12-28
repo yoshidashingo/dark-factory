@@ -781,6 +781,25 @@ class ChangeRiskTests(unittest.TestCase):
                     risk.required_regression_check_ids(full, report), ["mapped-regression"]
                 )
 
+    def test_file_over_a_parser_bound_that_may_load_modules_covers_every_file(self) -> None:
+        self.write("src/billing.py", "TOTAL = 1\n")
+        self.git("add", "--", "src/billing.py")
+        self.git("commit", "-m", "add an unrelated module")
+        for name, body, expands in (
+            ("import_module", "import importlib\nimportlib.import_module('src.plain')\n", True),
+            ("exec", "exec(open('src/plain.py').read())\n", True),
+            ("fullwidth identifier", "\uff45\uff58\uff45\uff43(open('src/plain.py').read())\n", True),
+            ("comment", "# never call eval here\n", True),
+            ("part of a longer word", "executor = evaluate = my_importlib_name = 1\n", False),
+            ("plain data", "# \u5546\u54c1\u306e\u8868\n", False),
+        ):
+            with self.subTest(name):
+                self._add_bystander(self._LONG_LINE, imports=body)
+                report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+                self.assertNotEqual(report["band"], "unknown")
+                self.assertEqual("src/billing.py" in report["affected_paths"], expands)
+                self.assertLessEqual(set(self._BYSTANDERS), set(report["affected_paths"]))
+
     def test_file_over_a_parser_bound_depends_on_every_changed_file(self) -> None:
         self._add_bystander(self._LONG_LINE, imports="from src.payments import refund\n")
         for edits in (
