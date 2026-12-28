@@ -61,11 +61,14 @@ def _read_json_bytes(path: Path) -> bytes:
 
 def _decode_json(raw: bytes) -> Any:
     try:
-        return json.loads(
+        value = json.loads(
             raw.decode("utf-8", "strict"),
             object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
         )
+        # A lone surrogate escape parses, but no report or hash can encode it.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
     except EvaluationError:
         raise
     except RecursionError as exc:

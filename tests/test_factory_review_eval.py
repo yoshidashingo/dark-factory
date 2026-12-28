@@ -261,6 +261,63 @@ class ReviewEvaluationTests(unittest.TestCase):
                         self.assertEqual((result.returncode, result.stdout, result.stderr),
                                          (2, "", f"{script}: {message}\n"))
 
+    def test_lone_surrogates_are_input_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / f"{name}.json" for name in ("cases", "plan", "observations")]
+            files = ["--cases", str(paths[0])]
+            scored = [*files, "--plan", str(paths[1]), "--observations", str(paths[2])]
+
+            def run(script, arguments, corpus, plan, observations):
+                raw_corpus = json.dumps(corpus).encode()
+                raw_plan = json.dumps(dict(plan, corpus_sha256=hashlib.sha256(raw_corpus).hexdigest())).encode()
+                for path, raw in zip(paths, (raw_corpus, raw_plan, json.dumps(
+                        dict(observations, plan_sha256=hashlib.sha256(raw_plan).hexdigest())).encode())):
+                    path.write_bytes(raw)
+                return subprocess.run([sys.executable, "-B", str(SCRIPT.with_name(f"{script}.py")), *arguments],
+                                      capture_output=True)
+
+            def documents():
+                return (json.loads(self.corpus), self.plan("a", "b"), {
+                    "schema_version": 2, "source_kind": "model_observation", "configurations": [
+                        self.results("a", lambda c, _: c["expected_verdict"]),
+                        {"id": "b", "status": "not_evaluated", "reason": "no access"}]})
+
+            places = [("corpus_id", lambda c, p, o: (c, "corpus_id")),
+                      *((name, lambda c, p, o, name=name: (c["cases"][0], name))
+                        for name in ("requirement", "path", "before", "after", "author_model")),
+                      *((f"planned {name}", lambda c, p, o, name=name: (p["configurations"][0], name))
+                        for name in ("id", "reviewer_model", "reviewer_effort")),
+                      *((name, lambda c, p, o, name=name: (o["configurations"][0]["results"][0], name))
+                        for name in ("reviewer_session_id", "observed_model", "observed_effort")),
+                      ("reason", lambda c, p, o: (o["configurations"][1], "reason"))]
+            error = b"factory_review_eval: Evaluation input is not valid UTF-8 JSON\n"
+            for name, place in places:
+                for surrogate in ("\ud800", "\udc00"):
+                    corpus, plan, observations = documents()
+                    target, key = place(corpus, plan, observations)
+                    target[key] = f"{target[key]}{surrogate}"
+                    with self.subTest(field=name, surrogate=ascii(surrogate)):
+                        done = run("factory_review_eval", ["score", *scored], corpus, plan, observations)
+                        self.assertEqual((done.returncode, done.stdout, done.stderr), (2, b"", error))
+            corpus, plan, observations = documents()
+            corpus["corpus_id"] = "\ud800"
+            with self.subTest("inputs"):
+                done = run("factory_review_eval", ["inputs", *files], corpus, plan, observations)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (2, b"", error))
+            # factory_eval shares the decoder; it must not leave an empty report file behind.
+            output = Path(directory) / "report.json"
+            with self.subTest("factory_eval --output"):
+                done = run("factory_eval", [*files, "--output", str(output)], {"corpus_id": "\ud800"}, plan,
+                           observations)
+                self.assertEqual((done.returncode, done.stdout, done.stderr, output.exists()),
+                                 (2, b"", error.replace(b"factory_review_eval", b"factory_eval"), False))
+            # json.dumps writes a character outside the BMP as a surrogate pair, which stays valid.
+            corpus, plan, observations = documents()
+            observations["configurations"][1]["reason"] = "\U0001F600"
+            done = run("factory_review_eval", ["score", *scored], corpus, plan, observations)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)["configurations"][1]["reason"], "\U0001F600")
+
 
 if __name__ == "__main__":
     unittest.main()
