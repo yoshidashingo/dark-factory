@@ -44,6 +44,11 @@ AIとの対話で作った試作（バイブコーディングの成果物）に
 今回の実行環境は Linux、Python 3.13.18、Claude Code 2.1.358、Docker 29.10.2 です。
 Codex CLI、macOS、WSL、Python 3.14 以降では、この手順を確かめていません。
 
+> **組織が Claude Code の hook を管理している環境では、Claude Code を使わないでください。**
+> 管理された hook は Factory の呼び出しにも適用され、送信内容が hook に渡るおそれがあります。
+> Factory は呼び出しの前に、その hook を検知することも防ぐこともできません。
+> このガイドの Claude Code の例を実行する前に確認してください（[モデルの実行環境](../runtime-controls.md#agent-runtime)）。
+
 作業用のフォルダーを作り、その中に dark-factory を clone します。以降のコマンドはこの `trial` で実行します。
 
 ```sh
@@ -183,8 +188,10 @@ python3 "$F" start --repo "$PWD/hrms" --through graph \
 `--allow-model-data` は、コードなどをモデルに送ることへの同意です。
 出力の `run_id` を控えます。今回は `paused_for_issue`（依頼待ち）で止まりました。
 アプリには `.dark-factory/graphs/graph.json` がステージされます。コミットするかは中身を見て決めてください。
-4,000文字を超える Python ファイルがあるとグラフは版5になり、v0.16.0 以前では扱えません
-（[互換性](../compatibility.md)）。
+解析対象に4,000文字を超える Python ファイルがある run は、版5のグラフを作ります。
+v0.16.0 など版5に対応していない版で扱うと、必ず停止するとは限りません。
+操作によって、拒否する、情報が欠けたまま成功する、版を確かめずに処理を続ける、のいずれかになります。
+版を戻す前に[互換性の説明](../compatibility.md#ソースグラフの版54000文字を超えるpythonファイルのimport)を確認してください。
 
 ```sh
 RUN=出力のrun_id
@@ -230,7 +237,7 @@ python3 "$F" graph query --repo "$PWD/hrms" --run "$RUN" progress
 | --- | --- | --- |
 | `static` | 壊れた構文がない | すべての Python ファイルを解析する |
 | `acceptance` | 依頼の条件を満たす | Issue の3つの例 |
-| `red_team` | 例以外でも破れない | 200件までの全組み合わせを整数計算と照合する |
+| `red_team` | 例以外の入力でも破れない | `total` が0〜200、`done` が0〜`total` の範囲で、目標値1・50・90・100の4種類を整数計算と照合する（目標値は全通りではない） |
 
 `acceptance` の `regression_paths` には、影響するファイルを漏れなく書きます。
 コマンドは `argv` の配列で書き、制御文字（改行を含む）は入れられません。

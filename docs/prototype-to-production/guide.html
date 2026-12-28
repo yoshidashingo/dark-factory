@@ -154,6 +154,14 @@ href="https://github.com/yoshidashingo/dark-factory/pull/142">#142</a>
 <p>今回の実行環境は Linux、Python 3.13.18、Claude Code 2.1.358、Docker
 29.10.2 です。 Codex CLI、macOS、WSL、Python 3.14
 以降では、この手順を確かめていません。</p>
+<blockquote>
+<p><strong>組織が Claude Code の hook を管理している環境では、Claude
+Code を使わないでください。</strong> 管理された hook は Factory
+の呼び出しにも適用され、送信内容が hook に渡るおそれがあります。 Factory
+は呼び出しの前に、その hook を検知することも防ぐこともできません。
+このガイドの Claude Code の例を実行する前に確認してください（<a
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-controls.md#agent-runtime">モデルの実行環境</a>）。</p>
+</blockquote>
 <p>作業用のフォルダーを作り、その中に dark-factory を clone
 します。以降のコマンドはこの <code>trial</code> で実行します。</p>
 <pre class="sh"><code>mkdir trial
@@ -275,8 +283,12 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-contr
 <code>paused_for_issue</code>（依頼待ち）で止まりました。 アプリには
 <code>.dark-factory/graphs/graph.json</code>
 がステージされます。コミットするかは中身を見て決めてください。
-4,000文字を超える Python ファイルがあるとグラフは版5になり、v0.16.0
-以前では扱えません （<a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/compatibility.md">互換性</a>）。</p>
+解析対象に4,000文字を超える Python ファイルがある run
+は、版5のグラフを作ります。 v0.16.0
+など版5に対応していない版で扱うと、必ず停止するとは限りません。
+操作によって、拒否する、情報が欠けたまま成功する、版を確かめずに処理を続ける、のいずれかになります。
+版を戻す前に<a
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/compatibility.md#ソースグラフの版54000文字を超えるpythonファイルのimport">互換性の説明</a>を確認してください。</p>
 <pre class="sh"><code>RUN=出力のrun_id
 python3 &quot;$F&quot; graph query --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; progress</code></pre>
 <h2 id="4-変更の依頼を1件書く">4. 変更の依頼を1件書く</h2>
@@ -327,8 +339,10 @@ python3 &quot;$F&quot; graph query --repo &quot;$PWD/hrms&quot; --run &quot;$RUN
 </tr>
 <tr class="odd">
 <td><code>red_team</code></td>
-<td>例以外でも破れない</td>
-<td>200件までの全組み合わせを整数計算と照合する</td>
+<td>例以外の入力でも破れない</td>
+<td><code>total</code> が0〜200、<code>done</code>
+が0〜<code>total</code>
+の範囲で、目標値1・50・90・100の4種類を整数計算と照合する（目標値は全通りではない）</td>
 </tr>
 </tbody>
 </table>
