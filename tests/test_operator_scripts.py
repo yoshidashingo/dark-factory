@@ -451,5 +451,188 @@ class RunMetricsScriptTests(unittest.TestCase):
         self.assertEqual(legacy_report["unknown_reason_records"][0]["record_type"], "legacy_attempt_history_unavailable")
 
 
+class RelatedTestPlanTests(unittest.TestCase):
+    script = SCRIPTS / "plan_related_tests.py"
+    planner = "scripts/plan_related_tests.py"
+    package = "plugins/factory/factory/"
+    risk = package + "risk.py"
+    evaluation = "scripts/factory_eval.py"
+    risk_tests = {"test_change_risk", "test_risk_approval", "test_recipe_approval", "test_receipt_recovery"}
+    eval_tests = {"test_factory_eval", "test_factory_review_eval", "test_mutation_check"}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "repo"
+        _repository(self.root)
+        self.assertTrue(self.script.is_file(), "the read-only planner is not implemented")
+        self.write(self.planner, self.script.read_text(encoding="utf-8"))
+        self.write(self.risk)
+        self.write(self.evaluation)
+        for test in ROOT.glob("tests/test_*.py"):
+            self.write("tests/" + test.name)
+
+    def write(self, name, text="# fixture\n"):
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit(self):
+        _git(self.root, "add", "--all")
+        _git(self.root, "commit", "-m", "fixture")
+        return _git(self.root, "rev-parse", "HEAD")
+
+    def plan(self, base, head, *options):
+        command = [sys.executable, "-I", str(self.script), "--base", base, "--head", head, *options]
+        result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual((plan["base"], plan["head"]), (base, head))
+        self.assertIs(plan["executed"], False)
+        self.assertEqual(plan["candidates"], sorted(set(plan["candidates"])))
+        self.assertTrue(all(plan["reasons"][name] for name in plan["candidates"]))
+        self.assertIs(plan["full_required"], bool(plan["unresolved"]))
+        return plan
+
+    def replay(self, paths, modules, *, added=()):
+        # Replay the first-parent path delta against a base that has the reviewed map.
+        changes = paths + ["tests/" + name + ".py" for name in modules]
+        for name in changes:
+            if name in added:
+                (self.root / name).unlink(missing_ok=True)
+            else:
+                self.write(name)
+        base = self.commit()
+        for name in changes:
+            self.write(name, "# changed\n")
+        plan = self.plan(base, self.commit())
+        self.assertEqual(plan["changed_paths"], sorted(changes))
+        self.assertTrue(set(modules) <= set(plan["candidates"]))
+        return plan
+
+    def test_pr_141_scope_and_policy(self):
+        plan = self.replay([
+            "docs/issue-intake.md", "docs/runtime-controls.md", "formal/self_host_policy_vectors.json",
+            *(self.package + name + ".py" for name in ("branch", "cli", "self_host", "state", "workflow")),
+        ], ["test_branch", "test_business_workflow", "test_cli", "test_failure_classification",
+            "test_issue_scope_workflow", "test_state", "test_workflow"],
+            added=["tests/test_issue_scope_workflow.py"])
+        self.assertTrue({"test_self_host_policy", "test_self_host_runner"} <= set(plan["candidates"]))
+        self.assertTrue(plan["full_required"])
+
+    def test_pr_142_compatibility(self):
+        plan = self.replay([
+            "docs/change-risk.md", "docs/compatibility.md", "docs/traceability.md",
+            "plugins/factory/skills/graph/SKILL.md",
+            *(self.package + name + ".py" for name in
+              ("cli", "knowledge", "knowledge_trace", "risk", "sources", "workflow")),
+        ], ["test_change_risk", "test_cli", "test_delivery", "test_knowledge_trace",
+            "test_risk_approval", "test_source_workflow", "test_sources", "test_workflow"])
+        self.assertTrue(self.risk_tests <= set(plan["candidates"]))
+        self.assertTrue(plan["full_required"])
+
+    def test_pr_151_evaluation(self):
+        plan = self.replay([self.evaluation, "scripts/factory_recipe_check.py", "scripts/factory_review_eval.py"],
+                           ["test_factory_review_eval", "test_operator_scripts"])
+        self.assertEqual(set(plan["candidates"]), self.eval_tests | {"test_operator_scripts"})
+        self.assertFalse(plan["full_required"])
+
+    def test_union_reproducible_despite_dirty_tree(self):
+        base = self.commit()
+        for name in (self.risk, self.evaluation):
+            self.write(name, "raise AssertionError()\n")
+        head = self.commit()
+        plan = self.plan(base, head)
+        self.assertEqual(set(plan["candidates"]), self.risk_tests | self.eval_tests)
+        self.assertFalse(plan["full_required"])
+        self.write(self.planner, "raise AssertionError()\n")
+        self.write("tests/test_new.py")
+        self.assertEqual(self.plan(base, head), plan)
+
+    def test_head_cannot_replace_selection_or_execute(self):
+        base = self.commit()
+        self.write(self.risk, "# changed\n")
+        self.write(self.planner, "TEST_MAP = {}\nopen('unexpected', 'w').close()\n")
+        plan = self.plan(base, self.commit())
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertTrue(self.risk_tests <= set(plan["candidates"]))
+        self.assertTrue(plan["full_required"])
+
+    def test_base_without_map_or_with_nonliteral_cannot_supply_authority(self):
+        for body in (None, "TEST_MAP = open('unexpected', 'w')\n"):
+            with self.subTest(body=body):
+                if body is None:
+                    (self.root / self.planner).unlink()
+                else:
+                    self.write(self.planner, body)
+                base = self.commit()
+                self.write(self.risk, f"# {base}\n")
+                plan = self.plan(base, self.commit())
+                self.assertTrue(plan["full_required"])
+                self.assertEqual(plan["candidates"], [])
+                self.assertFalse((self.root / "unexpected").exists())
+
+    def test_rename_deleted_test_unmapped_and_empty(self):
+        base = self.commit()
+        self.assertTrue(self.plan(base, base)["full_required"])
+        renamed = self.risk + ".moved"
+        (self.root / self.risk).rename(self.root / renamed)
+        deleted = "tests/test_risk_approval.py"
+        (self.root / deleted).unlink()
+        plan = self.plan(base, self.commit())
+        self.assertEqual(plan["changed_paths"], sorted([self.risk, renamed, deleted]))
+        self.assertTrue(plan["full_required"])
+        self.assertIn("test_self_host_policy", plan["candidates"])
+        self.assertIn("test_change_risk", plan["candidates"])
+        self.assertNotIn("test_risk_approval", plan["candidates"])
+
+    def test_unmapped_modification_requires_full_even_with_other_candidates(self):
+        self.write("other.py")
+        base = self.commit()
+        self.write("other.py", "# changed\n")
+        self.write(self.risk, "# changed\n")
+        plan = self.plan(base, self.commit())
+        self.assertTrue(plan["full_required"])
+        self.assertTrue(self.risk_tests <= set(plan["candidates"]))
+
+    def graph(self):
+        from factory.workflow import Factory
+        from test_workflow import FixtureAgents, recipe
+
+        factory = Factory(Repository(self.root), FixtureAgents(), recipe())
+        run = factory.new_run()
+        for stage in ("analyze", "graph"):
+            factory.run_stage(run, stage)
+            factory.store.get_artifact(run, stage)
+        return run
+
+    def test_reviewed_graph_adds_only_at_matching_revision(self):
+        self.write("tests/test_neighbor.py", "import plugins.factory.factory.risk\n")
+        base = self.commit()
+        run = self.graph()
+        self.write(self.risk, "# changed\n")
+        head = self.commit()
+        plan = self.plan(base, head, "--graph-run", run)
+        self.assertEqual(set(plan["candidates"]), self.risk_tests | {"test_neighbor"})
+        self.assertFalse(plan["full_required"], plan["unresolved"])
+        self.write(self.risk, "# changed twice\n")
+        stale = self.plan(head, self.commit(), "--graph-run", run)
+        self.assertTrue(stale["full_required"])
+        self.assertEqual(set(stale["candidates"]), self.risk_tests)
+
+    def test_graph_depth_cutoff_requires_full(self):
+        parent = "plugins.factory.factory.risk"
+        for index in range(20):
+            self.write(f"dep{index}.py", f"import {parent}\n")
+            parent = f"dep{index}"
+        self.write("tests/test_distant.py", f"import {parent}\n")
+        base = self.commit()
+        run = self.graph()
+        self.write(self.risk, "# changed\n")
+        plan = self.plan(base, self.commit(), "--graph-run", run)
+        self.assertTrue(plan["full_required"])
+        self.assertTrue(self.risk_tests <= set(plan["candidates"]))
+
+
 if __name__ == "__main__":
     unittest.main()
