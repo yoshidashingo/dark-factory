@@ -148,13 +148,19 @@
    ```
 3. 1の表示に合わせて、どれか1つを実行します。2文字目に`M`がある場合（ステージ後の手元の編集）や、ここにない表示の場合は、何も消さずに対応する版を使ってください。
 
+`M `の場合は、コミット済みのグラフの版を確かめます。
+```console
+git show HEAD:.dark-factory/graphs/graph.json | grep '"graph_schema_version"'
+```
+
 | 1の表示 | 状態 | 実行するコマンド |
 |---|---|---|
 | `A ` | ステージしただけで、コミットしたことがない | `git restore --staged -- .dark-factory/graphs/graph.json`のあと`rm .dark-factory/graphs/graph.json` |
-| `M ` | コミット済みの版4の上に、版5をステージした | `git restore --staged --worktree -- .dark-factory/graphs/graph.json` |
+| `M `（`HEAD`の版が4） | コミット済みの版4の上に、版5をステージした | `git restore --staged --worktree -- .dark-factory/graphs/graph.json` |
+| `M `（`HEAD`の版が5） | コミット済みの版5の上に、更新をステージした | `git restore --staged --worktree -- .dark-factory/graphs/graph.json`のあと、下の「版5をコミット済み」の2つのコマンド |
 | 表示なし | 版5をコミット済み | `git rm -- .dark-factory/graphs/graph.json`のあと`git commit -m "Remove schema 5 graph" -- .dark-factory/graphs/graph.json` |
 
-コマンドの末尾の`-- .dark-factory/graphs/graph.json`を省かないでください。省くと、ほかのステージ済みの変更もコミットされます。3つの状態とも、隔離したコピーで`.dark-factory`のほかのファイル（追跡、未追跡）、ステージ済みの変更、手元の編集が残り、v0.16.0と`e74d7cd`の`start`ができることを確かめました。`git rm`は`.dark-factory/graphs`が空になるとそのディレクトリも消します。
+コマンドの末尾の`-- .dark-factory/graphs/graph.json`を省かないでください。省くと、ほかのステージ済みの変更もコミットされます。4つの状態とも、隔離したコピーで`.dark-factory`のほかのファイル（追跡、未追跡）、ステージ済みの変更、手元の編集が残り、v0.16.0と`e74d7cd`の`start`ができることを確かめました。`git rm`は`.dark-factory/graphs`が空になるとそのディレクトリも消します。
 
 対応する版では、Issueで指定していない任意のファイルのうち、各工程へ送るものが変わる場合があります。`import`でつながるファイルが、語の一致より優先されるためです。このリポジトリでは、`9c7e03a`で本文を`Fix the bug in plugins/factory/factory/sources.py now`としたIssueで、全文5件と省略3件が、全文3件と省略5件になりました。ディレクトリやglobで宣言した範囲は影響を受けません。本文に名前を挙げただけのファイルは、バイト上限に当たると、省略されるものが変わることがあります。
 
