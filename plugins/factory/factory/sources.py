@@ -41,9 +41,15 @@ PYTHON_PARSER_VERSION = 2
 MAX_IMPORT_FACTS_PER_FILE = 256
 MAX_IMPORT_FACTS_TOTAL = 20_000
 MAX_IMPORT_FACT_BYTES = 2_097_152
+# Bounds on parsing truncated files for imports. Python 3.12's tokenize is
+# quadratic in the length of a line, and ast.parse on 3.11/3.12 is quadratic in
+# the length of an f-string.
+MAX_IMPORT_LINE_CHARS = 8_192
+MAX_IMPORT_FSTRING_CHARS = 65_536
+MAX_IMPORT_PARSE_CHARS = 8_388_608
 _IMPORT_OMISSIONS = frozenset({
     "python_syntax_error", "python_ast_depth_limit",
-    "python_ast_resource_limit", "python_import_limit",
+    "python_ast_resource_limit", "python_import_limit", "python_import_size_limit",
 })
 MAX_AST_NODES = 100_000
 MAX_AST_DEPTH = 256
@@ -813,19 +819,34 @@ def _attach_python_imports(files: list[dict[str, Any]], texts: dict[str, str]) -
 
     by_path = {entry["path"]: entry for entry in files}
     module_index = _module_index(by_path)
-    total_facts = total_bytes = 0
+    total_facts = total_bytes = total_chars = 0
     for path in sorted(texts):
         text = texts[path]
+        # Split as the parser does; str.splitlines() also splits on form feed.
         lines = re.split(r"\r\n|\r|\n", text)
         line_count = len(lines)
-        imports, omission = _extract_imports(text, path)
+        if (
+            max(map(len, lines)) > MAX_IMPORT_LINE_CHARS
+            or total_chars + len(text) > MAX_IMPORT_PARSE_CHARS
+        ):
+            imports, omission = None, "python_import_size_limit"
+        else:
+            total_chars += len(text)
+            imports, omission = _extract_imports(
+                text, path, max_fstring_chars=MAX_IMPORT_FSTRING_CHARS
+            )
         facts: list[dict[str, Any]] = []
         for fact in imports or []:
             targets = _import_targets(path, fact, module_index, by_path)
             if not targets:
                 continue
             names = fact["names"]
+            # Rebuilt from the syntax tree: the source line can carry a comment
+            # or another statement from past the excerpt.
+            statement = f"import {fact['module']}"
             if fact["kind"] == "from":
+                module = "." * fact["level"] + (fact["module"] or "")
+                statement = f"from {module} import {', '.join(names)}"
                 base = _relative_import_base(path, fact["module"], fact["level"], by_path)
                 names = [
                     name for name in names
@@ -835,7 +856,7 @@ def _attach_python_imports(files: list[dict[str, Any]], texts: dict[str, str]) -
             if not _import_item_valid(item, line_count):
                 omission = "python_import_limit"
                 break
-            item["text"] = lines[fact["line"] - 1].strip()[:500]
+            item["text"] = statement[:500]
             facts.append(item)
             if len(facts) > MAX_IMPORT_FACTS_PER_FILE:
                 omission = "python_import_limit"
@@ -1631,14 +1652,34 @@ def _bounded_ast_nodes(root: ast.AST):
         pending.extend((child, depth + 1) for child in reversed(children))
 
 
-def _python_ast_preflight(text: str) -> str | None:
-    """Reject syntax shapes known to exceed supported parser stack limits."""
+def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) -> str | None:
+    """Reject syntax shapes known to exceed supported parser stack limits.
+
+    ``max_fstring_chars`` also rejects a longer f-string literal. It is one
+    STRING token before Python 3.12 and a start/end token pair from 3.12.
+    """
 
     nesting = 0
     operator_run = 0
+    pieces = text.splitlines(keepends=True)
+    offsets = [0]
+    for piece in pieces:
+        offsets.append(offsets[-1] + len(piece))
+    fstring_starts: list[int] = []
     try:
-        tokens = tokenize.generate_tokens(iter(text.splitlines(keepends=True)).__next__)
+        tokens = tokenize.generate_tokens(iter(pieces).__next__)
         for token in tokens:
+            if max_fstring_chars is not None:
+                name = tokenize.tok_name[token.type]
+                length = 0
+                if name == "STRING" and "f" in token.string[:2].lower():
+                    length = len(token.string)
+                elif name in {"FSTRING_START", "TSTRING_START"}:
+                    fstring_starts.append(offsets[token.start[0] - 1] + token.start[1])
+                elif name in {"FSTRING_END", "TSTRING_END"} and fstring_starts:
+                    length = offsets[token.end[0] - 1] + token.end[1] - fstring_starts.pop()
+                if length > max_fstring_chars:
+                    return "python_import_size_limit"
             if token.type == tokenize.OP and token.string in "([{":
                 nesting += 1
                 if nesting > MAX_AST_TOKEN_DEPTH:
@@ -1752,13 +1793,13 @@ def _read_import_cache(cache_dir: Path, blob: str, source_digest: str, line_coun
 
 
 def parse_python_ast(
-    text: str, path: str
+    text: str, path: str, *, max_fstring_chars: int | None = None
 ) -> tuple[ast.Module | None, list[ast.AST] | None, str | None]:
     """Parse bounded Python source and return the checked iterative node list."""
 
     if not isinstance(text, str) or not isinstance(path, str):
         return None, None, "python_invalid_input"
-    preflight = _python_ast_preflight(text)
+    preflight = _python_ast_preflight(text, max_fstring_chars=max_fstring_chars)
     if preflight:
         return None, None, preflight
     try:
@@ -1773,8 +1814,10 @@ def parse_python_ast(
     return tree, nodes, None
 
 
-def _extract_imports(text: str, path: str) -> tuple[list[dict[str, Any]] | None, str | None]:
-    _tree, nodes, omission = parse_python_ast(text, path)
+def _extract_imports(
+    text: str, path: str, *, max_fstring_chars: int | None = None
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    _tree, nodes, omission = parse_python_ast(text, path, max_fstring_chars=max_fstring_chars)
     if omission is not None or nodes is None:
         return None, omission or "python_ast_resource_limit"
     imports: list[dict[str, Any]] = []

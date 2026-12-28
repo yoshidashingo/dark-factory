@@ -33,7 +33,7 @@ Graphs may include `evidence.provenance` with only these method/classification p
 
 ## Python files longer than the excerpt limit
 
-Excerpts keep the first 4,000 characters. For a longer `.py`/`.pyi` file, analyze also reads the imports in the whole file and records only those that resolve to an included file, so the graph has `imports`/`tests` edges with line numbers past the excerpt. Such a graph has `schema_version` 5; a run whose analysis has no such record stays at 4. A file that cannot be read this way (syntax error, parser bound, or import limit) gets no import edges and a reason in `python_omissions`. The Python symbol graph still omits truncated files.
+Excerpts keep the first 4,000 characters. For a longer `.py`/`.pyi` file, analyze also reads the imports in the whole file and records only those that resolve to an included file, so the graph has `imports`/`tests` edges with line numbers past the excerpt. The edge text is the import statement rebuilt from the syntax tree, without comments or other code on that line. Such a graph has `schema_version` 5; a run whose analysis has no such record stays at 4. A file that cannot be read this way (syntax error, parser bound, or import limit) gets no import edges and a reason in `python_omissions`. To bound analyze time, a file with a line over 8,192 characters or an f-string over 65,536 characters, and any file past 8,388,608 parsed characters in total (in path order), is not parsed (`python_import_size_limit`). The Python symbol graph still omits truncated files.
 
 ## Export reviewed graph metadata
 

@@ -646,7 +646,7 @@ and closes` then [[Other]]
         self.assertEqual(
             self.evidence(graph, "tests/test_dep.py"), [("tests", dep, 4, "from pkg.dep import VALUE")]
         )
-        self.assertIn(("imports", dep, 4, "from pkg import ("), self.evidence(graph, "multi.py"))
+        self.assertIn(("imports", dep, 4, "from pkg import dep"), self.evidence(graph, "multi.py"))
         self.assertEqual(graph["summary"]["python_omissions"]["total"], 0)
         app = self.entry(analysis, "app.py")
         self.assertEqual(app["excerpt"], (head + "import pkg.dep\n")[:4_000])
@@ -697,7 +697,7 @@ and closes` then [[Other]]
         names = ", ".join(f"dep as d{index}" for index in range(257))
         analysis = self.large_python_analysis({
             "broken.py": self.PADDING + "import pkg.dep\ndef (:\n",
-            "deep.py": self.PADDING + "import pkg.dep\nx = " + "a" + ".b" * 5_000 + "\n",
+            "deep.py": self.PADDING + "import pkg.dep\nx = " + "a" + ".b" * 3_000 + "\n",
             "nested.py": self.PADDING + "import pkg.dep\nx = " + "[" * 80 + "]" * 80 + "\n",
             "names.py": self.PADDING + f"import pkg.dep\nfrom pkg import {names}\n",
             "facts.py": self.PADDING + "import pkg.dep\n" * 257,
@@ -735,6 +735,74 @@ and closes` then [[Other]]
                     self.entry(analysis, "b.py")["python_imports"]["omission"], "python_import_limit"
                 )
                 self.assertEqual(self.evidence(build_graph(analysis), "b.py"), [])
+
+    def test_files_with_an_oversized_line_or_f_string_are_not_parsed(self):
+        head = self.PADDING + "import pkg.dep\n"
+        long_line = "x = [" + "1," * 4_100 + "1]\n"
+        files = {
+            "lf.py": head + long_line,
+            "cr.py": (head + long_line).replace("\n", "\r"),
+            # str.splitlines() would call these short lines; the parser does not.
+            "formfeed.py": head + "x = [" + "1,\x0c" * 2_800 + "1]\n",
+        }
+        self.write("pkg/__init__.py", "")
+        self.write("pkg/dep.py", "VALUE = 1\n")
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit_all()
+        unexpected = AssertionError("an oversized file was parsed")
+        with patch("factory.sources.tokenize.generate_tokens", side_effect=unexpected), \
+                patch("factory.sources.ast.parse", side_effect=unexpected):
+            analysis = analyze(self.repo, "HEAD")
+        for path in files:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    self.entry(analysis, path)["python_imports"]["omission"], "python_import_size_limit"
+                )
+        self.assertEqual(
+            build_graph(analysis)["summary"]["python_omissions"]["counts"], {"python_import_size_limit": 3}
+        )
+
+        # A long multi-line f-string is slow in ast.parse even with short lines.
+        analysis = self.large_python_analysis(
+            {"fstring.py": head + 'x = f"""\n' + "{pkg}\n" * 12_000 + '"""\n'}
+        )
+        self.assertEqual(
+            self.entry(analysis, "fstring.py")["python_imports"]["omission"], "python_import_size_limit"
+        )
+
+    def test_the_line_bound_and_the_total_parse_bound_keep_earlier_files(self):
+        longest = "#" * 8_192 + "\r\n"
+        files = {name: self.PADDING + longest + "import pkg.dep\n" for name in ("a.py", "b.py")}
+        self.large_python_analysis(files)
+        with patch("factory.sources.MAX_IMPORT_PARSE_CHARS", len(files["a.py"])):
+            analysis = analyze(self.repo, "HEAD")
+        self.assertEqual(len(self.entry(analysis, "a.py")["python_imports"]["facts"]), 1)
+        self.assertEqual(
+            self.entry(analysis, "b.py")["python_imports"]["omission"], "python_import_size_limit"
+        )
+
+    def test_import_evidence_holds_only_the_import_statement(self):
+        tail = "  # password: hunter2hunter2"
+        analysis = self.large_python_analysis({
+            "app.py": self.PADDING
+            + f"import pkg.dep{tail}\n"
+            + "api_key = unquotedvalue12345; from pkg import dep as d, absent\n"
+            + f"from .pkg.dep import (  {tail}\n    VALUE,\n)\n",
+        })
+        graph = build_graph(analysis)
+
+        self.assertEqual(
+            sorted({(line, text) for _, _, line, text in self.evidence(graph, "app.py")}),
+            [
+                (2, "import pkg.dep"),
+                (3, "from pkg import dep, absent"),
+                (4, "from .pkg.dep import VALUE"),
+            ],
+        )
+        persisted = json.dumps([analysis, graph])
+        for leaked in ("hunter2", "unquotedvalue"):
+            self.assertNotIn(leaked, persisted)
 
     def test_graph_rejects_malformed_full_import_evidence(self):
         analysis = self.large_python_analysis({"app.py": self.PADDING + "import pkg.dep\n"})
