@@ -499,7 +499,7 @@ class DeliveryTests(unittest.TestCase):
 
         implement = self.artifacts["implement"]
         verify = self.artifacts["verify"]
-        for version in (risk.REPORT_SCHEMA_VERSION, 1):
+        for version in (risk.REPORT_SCHEMA_VERSION, 2, 1):
             with self.subTest(version=version):
                 # Rebind every digest so that only the rule version differs.
                 implement["change_risk"]["schema_version"] = version
@@ -509,7 +509,7 @@ class DeliveryTests(unittest.TestCase):
                 verify["change_risk_digest"] = digest
                 verify["regression_evidence"]["change_risk_digest"] = digest
                 self.state["stages"]["implement"]["artifact_sha256"] = delivery.canonical_sha256(implement)
-                if version == 1:
+                if version != risk.REPORT_SCHEMA_VERSION:
                     with self.assertRaisesRegex(delivery.DeliveryError, "no valid reviewed verification chain") as caught:
                         delivery.create_receipt(self.repo, self.store, RUN_ID)
                     self.assertEqual(caught.exception.reason_code, "new_run_required")
@@ -537,6 +537,9 @@ class DeliveryTests(unittest.TestCase):
         for band, reasons in (("low", ["inert_document_only"]), ("medium", ["business_logic_change"])):
             with self.subTest(band=band), self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
                 verify(band=band, reasons=reasons, changed_paths=skill)
+        for band in ("medium", "high"):
+            with self.subTest(older=band), self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
+                verify(band=band, schema_version=2, approval="approved" if band == "high" else None)
         # An approved high receipt for the same file stays valid.
         verify(band="high", reasons=["agent_instruction_signal"], changed_paths=skill, approval="approved")
         for changed in (None, 7, "skills/x/SKILL.md", {}, [None], [[1]], [*skill, [1]], ["../SKILL.md"]):
@@ -547,6 +550,22 @@ class DeliveryTests(unittest.TestCase):
                 verify(rebind=False, band=band)
         with self.assertRaisesRegex(delivery.DeliveryError, "binding or approval"):
             verify(approval=["approved"])
+
+    def test_version_two_receipt_cannot_plan_a_draft_pr(self):
+        # A copy: the fixture store hands out its own report objects.
+        receipt = json.loads(json.dumps(delivery.create_receipt(self.repo, self.store, RUN_ID)))
+        evidence = receipt["verification"]["change_risk"]
+        evidence["report"]["schema_version"] = 2
+        evidence["report_sha256"] = delivery.canonical_sha256(evidence["report"])
+        evidence["regression_evidence"]["change_risk_digest"] = evidence["report_sha256"]
+        receipt.pop("receipt_sha256")
+        receipt["receipt_sha256"] = delivery.canonical_sha256(receipt)
+        with self.assertRaisesRegex(delivery.DeliveryError, "older change-risk rules"):
+            delivery.create_draft_pr_plan(
+                self.repo, self.store, RUN_ID, target_repository="example/repo",
+                target_ref="main", target_sha=self.base_sha, receipt=receipt,
+            )
+        self.assertFalse((self.run_dir / "draft-pr-plan.json").exists())
 
     def test_draft_pr_plan_is_idempotent_and_checks_target_identity(self):
         receipt = delivery.create_receipt(self.repo, self.store, RUN_ID)

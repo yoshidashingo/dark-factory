@@ -571,7 +571,7 @@ class ChangeRiskTests(unittest.TestCase):
                 )
                 self.assertEqual(report["band"], "medium", report["reasons"])
 
-    def test_medium_report_from_older_signal_rules_is_invalid(self) -> None:
+    def test_medium_or_high_report_from_older_rules_is_invalid(self) -> None:
         self._add_plain_module_with_test()
         edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
         report = self.assess(edits, repo=self.repo)
@@ -581,18 +581,27 @@ class ChangeRiskTests(unittest.TestCase):
             "edit_digest": _digest(edits),
             "recipe_digest": self.recipe_digest,
         }
-        self.assertEqual((report["schema_version"], report["band"]), (2, "medium"))
+        self.assertEqual((report["schema_version"], report["band"]), (3, "medium"))
         self.assertTrue(risk.validate_change_risk(report, **arguments))
-        older = dict(report, schema_version=1)
-        self.assertFalse(risk.validate_change_risk(older, **arguments))
-        self.assertIsNone(risk.change_risk_digest(older))
-        # A saved high report already carries every gate, so it stays readable.
-        high = dict(older, band="high", reasons=sorted([*older["reasons"], "database_signal"]))
+        high = dict(report, band="high", reasons=sorted([*report["reasons"], "database_signal"]))
         self.assertTrue(risk.validate_change_risk(high, **arguments))
-        for version in (0, 3, True, "2"):
+        for version in (1, 2):
+            for saved in (report, high):
+                older = dict(saved, schema_version=version)
+                with self.subTest(version=version, band=saved["band"]):
+                    self.assertFalse(risk.validate_change_risk(older, **arguments))
+                    self.assertIsNone(risk.change_risk_digest(older))
+                    self.assertTrue(risk.judged_by_older_rules(older))
+        for version in (0, 4, True, "3"):
             self.assertFalse(
                 risk.validate_change_risk(dict(report, schema_version=version), **arguments)
             )
+        documents = [{"path": "README.md", "content": "New notes.\n"}]
+        low = dict(self.assess(documents, repo=self.repo), schema_version=2)
+        self.assertEqual(low["band"], "low")
+        self.assertTrue(risk.validate_change_risk(
+            low, **{**arguments, "edit_digest": _digest(documents)}
+        ))
 
     def test_sensitive_change_uses_base_and_candidate_reverse_import_union(self) -> None:
         edits = [

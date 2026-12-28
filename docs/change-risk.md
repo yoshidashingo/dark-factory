@@ -25,25 +25,11 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 `role`、`cookie`、`price`、`transaction`のように通常の変更にも多い語と、暗号化、動的な評価は対象外です。
 
 risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。変更パスだけで該当reportを見分けられる規則は、版を上げずに該当reportだけを無効にします。
-現在は`2`です。`1`の`medium`は旧規則で判定されているため無効とし、previewへ進めません。新しいrunで判定し直してください。
-verifyまで完了したrunも対象です。版`1`の`medium`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
-
-判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
-
-テストやcheckの結果を左右するファイルの変更は`verification_control_signal`として`high`に分類します。
-対象は、テスト用ディレクトリ（`tests/`、`__tests__/`、`spec/`、`fixtures/`など）配下のファイル、`test_*.py`や`*.test.ts`などのテストファイル、`conftest.py`、`pytest.ini`、`tox.ini`、`pyproject.toml`、`setup.cfg`、`package.json`、`Makefile`、`CMakeLists.txt`、Gradleの設定などのテスト実行・ビルド設定、およびrecipeのcheckの`argv`が名指しするファイル（`./check`や`--config=PATH`、`-cPATH`のような短いオプションに続けて書いた値、拡張子のないスクリプト、空白を含むパスの形を含む）、および`python3 -m mod`（`-Im mod`、`-mmod`を含む）が実行するモジュールのファイル（`mod.py`、`mod/__main__.py`、各パッケージの`__init__.py`）です。checkは`/workspace`からargvを実行するため、`python3`のようなコマンド語も同名のリポジトリパスとして扱います（その名前のパスを変更した場合にだけ効きます）。
-この分類より前に保存された`low`・`medium`のrisk reportが該当ファイルを含む場合は無効として扱い、previewへ進めません。
-実装者がテストを無効化して`verify`を通す経路を、独立review 2件と運用者のrollback承認なしでは通れないようにするためです。
-正当なテスト追加・修正でも同じ承認が必要です。
-
-CI設定の変更は`ci_configuration_signal`、エージェント向け指示書の変更は`agent_instruction_signal`として、どちらも`high`に分類します。
-Factoryの外で動く検査や、後で動くエージェントの行動を変えるためです。
-CI設定の対象は次のとおりです。大文字と小文字は区別せず、どの階層にあっても対象です。
-
-- ディレクトリ配下のすべて: `.azure-pipelines/`、`.buildkite/`、`.circleci/`、`.forgejo/`、`.gitea/`、`.gitlab/`、`.semaphore/`、`.teamcity/`、`.tekton/`、`.woodpecker/`、`.github/workflows/`、`.github/actions/`
-- `.yml`と`.yaml`: `.gitlab-ci`、`.travis`、`.appveyor`、`appveyor`、`.drone`、`.woodpecker`、`.cirrus`、`buildkite`、`buildkite/pipeline`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`
-- そのほか: `Jenkinsfile`、`.cirrus.star`、`cloudbuild.json`、`buildkite.json`、`buildkite/pipeline.json`
-- `.gitlab-ci`、`azure-pipelines`、`bitbucket-pipelines`、`cloudbuild`、`buildspec`、`Jenkinsfile`は、`azure-pipelines-pr.yml`や`Jenkinsfile.release`のように`-`または`.`で続く名前も含みます。
+現在は`3`です。抜粋より後の`import`、構文解析の上限、大文字を含む拡張子の扱いで、影響範囲が広がる、`medium`が`high`になる、または未解決になる場合があるためです。
+`1`と`2`の`medium`と`high`は旧規則で判定されているため無効とし、previewへ進めません。`high`はrollback承認済みでも同じです。新しいrunで判定し直してください。
+`low`（文書だけの変更）はこれらの規則で変わらないため読めます。`unknown`はもともと停止します。
+verifyまで完了したrunも対象です。版`1`、`2`の`medium`か`high`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
+`status`の`change_risk.status`は`invalid`になります。
 
 指示書の対象は、`AGENT.md`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`CODEX.md`、`QWEN.md`、`WARP.md`（`AGENTS.override.md`のような`.local`、`.override`付きを含む）と、`SKILL.md`、`copilot-instructions.md`、`.cursorrules`、`.windsurfrules`、`.clinerules`、`.roorules`、`.goosehints`、および`.agents/`、`.amazonq/`、`.augment/`、`.claude/`、`.clinerules/`、`.codex/`、`.continue/`、`.cursor/`、`.gemini/`、`.junie/`、`.kiro/`、`.opencode/`、`.roo/`、`.trae/`、`.windsurf/`の配下です。
 どちらもここに挙げた名前だけを検出します。ほかのCIサービスやツール、既定以外の場所に置いた設定は検出しないため、`low`や`medium`は安全を意味しません。

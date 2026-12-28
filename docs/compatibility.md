@@ -122,6 +122,15 @@
 | `analyze`の後で止めたrunを再開する | `python_imports`を無視して版4のグラフを作る。対応する版は後でこのグラフを警告なしで受け付ける。Pythonの`import`の辺は欠けたまま |
 | コミット済みの版5の`.dark-factory/graphs/graph.json` | 保存と、保存済みの内容の表示（`assets show`、`graph materialize`）が止まる。新しく`start`したrunも`graph`工程が`GraphPublicationError`で止まる |
 
+変更リスクのreportは、版5に対応する版では`schema_version`が`3`です。対応前の版は`3`を読めないため、次のように動きます。対応する版へ戻せば、そのまま読めます。
+
+| 対象 | 対応前の版の動き |
+|---|---|
+| 版3のreportを持つrunの`preview`以降、承認、receiptの作成 | reportを`invalid`として止める。対応前の版で新しいrunを始めて判定し直す |
+| 版3のreportを含む発行済みreceiptの検証 | 失敗する。旧規則とは表示せず、不正なreceiptとして扱う |
+
+逆に、対応する版は版`2`の`medium`と`high`を無効にします（[変更リスク](change-risk.md)）。
+
 対応する版へ戻した後は、runのグラフをどちらの版が作ったかで変わります。
 
 | runの状態 | 対応する版での扱い |

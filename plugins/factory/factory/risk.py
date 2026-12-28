@@ -79,7 +79,7 @@ _STATIC_METADATA_NAMES = frozenset(
 )
 # Bump whenever a rule change can raise the band of an already saved report,
 # unless validation can recognize the affected reports by their changed paths.
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 _SENSITIVE_SIGNALS = {
     "payment_or_refund_signal": re.compile(
         r"(?i)(?<![a-z0-9])(?:payments?|refund(?:s|ed|ing|able)?|billing|billable|"
@@ -362,12 +362,24 @@ def control_file_signals(path: str) -> set[str]:
     return signals
 
 
+def _band_may_have_risen(report: dict[str, Any]) -> bool:
+    """Tell whether newer rules could raise the band of this saved report.
+
+    Version 2 added sensitive signals. Version 3 reads imports past the excerpt
+    limit, parser bounds and mixed-case suffixes, which can widen the affected
+    set, raise "medium" to "high", or leave either unresolved.
+    """
+    return report.get("schema_version") in (1, 2) and report.get("band") in ("medium", "high")
+
+
 def judged_by_older_rules(report: Any) -> bool:
     """Recognize a well-formed report whose band the current rules no longer accept."""
-    if not isinstance(report, dict) or report.get("band") not in ("low", "medium"):
+    if not isinstance(report, dict) or report.get("band") not in ("low", "medium", "high"):
         return False
-    if report.get("schema_version") == 1 and report["band"] == "medium":
+    if _band_may_have_risen(report):
         return True
+    if report["band"] == "high":
+        return False
     changed = report.get("changed_paths")
     return _ordered_paths(changed, MAX_CHANGED_PATHS) and any(control_file_signals(path) for path in changed)
 
@@ -483,7 +495,7 @@ def validate_change_risk(
         return False
     if (
         type(report.get("schema_version")) is not int
-        or report["schema_version"] not in {1, REPORT_SCHEMA_VERSION}
+        or report["schema_version"] not in {1, 2, REPORT_SCHEMA_VERSION}
         or not isinstance(report.get("band"), str)
         or report.get("band") not in _BANDS
         or report.get("base_revision") != base_revision
@@ -522,11 +534,10 @@ def validate_change_risk(
         return False
     if report["band"] == "low" and reasons != ["inert_document_only"]:
         return False
-    # Version 1 reports predate the current sensitive-signal rules, so their
-    # "medium" may hide a change that is now high.  The saved report cannot be
-    # reclassified without its sources; require a fresh assessment instead.
-    # Its other bands already carry equal or stricter gates under both versions.
-    if report["schema_version"] == 1 and report["band"] == "medium":
+    # A saved report cannot be reclassified without its sources, so require a
+    # fresh assessment where newer rules could raise it. "low" covers inert
+    # documents only, which no newer rule reads, and "unknown" already stops.
+    if _band_may_have_risen(report):
         return False
     # Reports saved before these edits were classified high by path (or
     # altered since) must not let such edits skip the high-risk approval path.
