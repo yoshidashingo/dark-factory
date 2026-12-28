@@ -916,6 +916,166 @@ print(json.dumps(results))
                     {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]},
                 ), expected)
 
+    def assert_qualified_exclusion_stops_before_requirements(self, body):
+        factory, agents, run_id = self.prepare(self.files(9), body)
+        before = len(agents.calls)
+        code, stdout, stderr = self.stage(factory, run_id, "requirements")
+        calls = agents.calls[before:]
+        observed = [
+            [item["path"] for item in call["data"].get("source_files", [])]
+            for call in calls if call["stage"] == "requirements" and call["role"] == "worker"
+        ]
+        self.assertEqual(code, 1, f"exit={code}; worker_count={len(observed)}; files={observed}")
+        failure = json.loads(stderr)
+        self.assertEqual(failure["reason_code"], "issue_scope_incomplete")
+        diagnostic = failure["scope_diagnostic"]
+        self.assertEqual((diagnostic["reason_code"], diagnostic["matched_count"], diagnostic["omitted_count"]),
+                         ("context_limit", 9, 1))
+        self.assertEqual(calls, [])
+        status_code, status, error = self.cli(factory, "status", "--run", run_id)
+        self.assertEqual(status_code, 0, error)
+        saved = json.loads(status)["status"]["stages"]["requirements"]
+        self.assertEqual(saved["scope_diagnostic"], diagnostic)
+        self.assertEqual(saved["history"][-1]["scope_diagnostic"], diagnostic)
+
+    def test_list_conditional_does_not_hide_ninth_file(self):
+        self.assert_qualified_exclusion_stops_before_requirements(
+            "- If archived, `docs/knowledge/` is excluded."
+        )
+
+    def test_soft_break_conditional_does_not_hide_ninth_file(self):
+        self.assert_qualified_exclusion_stops_before_requirements(
+            "If archived,\n`docs/knowledge/` is excluded."
+        )
+
+    def test_japanese_parenthetical_does_not_hide_ninth_file(self):
+        for body in (
+            "`docs/knowledge/`は対象外（ただし更新する）。",
+            "`docs/knowledge/` は対象外 (ただし更新する)。",
+        ):
+            with self.subTest(body=body):
+                self.assert_qualified_exclusion_stops_before_requirements(body)
+
+    def test_conditional_soft_break_boundaries_and_japanese_controls(self):
+        cases = (
+            ("If archived,\n`docs/knowledge/` is excluded. `docs/old/` is excluded.", ["docs/knowledge/"]),
+            ("If archived,\n\n`docs/knowledge/` is excluded.", []),
+            ("If archived,\n# Notes\n`docs/knowledge/` is excluded.", []),
+            ("If archived,\n- `docs/knowledge/` is excluded.", []),
+            ("- `docs/knowledge/` is excluded.", []),
+            ("- Do not modify `docs/knowledge/`.", []),
+            ("1. If archived, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("2) If archived, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("- If archived, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("+ If archived, `docs/knowledge/` is excluded.", ["docs/knowledge/"]),
+            ("- `docs/knowledge/file-*.md` and `docs/knowledge/file+*.md`", ["docs/knowledge/file-*.md", "docs/knowledge/file+*.md"]),
+            ("`docs/knowledge/`は対象外。", []),
+            ("`docs/old/` は対象外、ただし `docs/knowledge/` を更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外（ただし更新する）。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外 (ただし更新する)。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外（ただし更新する。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外 (ただし更新する）。", ["docs/knowledge/"]),
+            ("`docs/old/` は対象外（ただし `docs/knowledge/` を更新する）。", ["docs/knowledge/"]),
+            ("`docs/old/` は対象外 (ただし `docs/knowledge/` を更新する)。", ["docs/knowledge/"]),
+            ("`docs/knowledge/` は対象外（ただし `docs/knowledge/` を更新する）。", ["docs/knowledge/"]),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(workflow._scope_declarations(
+                    {"title": "Fixture", "body": body},
+                    {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]},
+                ), expected)
+        body = "If archived,\n`docs/knowledge/` is excluded."
+        split = body.index("`")
+        self.assertEqual(workflow._scope_declarations(
+            {"title": "Fixture", "body": body},
+            {"title": "Fixture", "body_included_ranges": [{"start": split, "end": len(body)}]},
+        ), [])
+
+    def test_declared_tree_and_metadata_budget_failures_are_scoped(self):
+        for failure, reason in (("tree", "unsafe_or_unavailable"), ("metadata", "context_limit")):
+            with self.subTest(failure=failure):
+                factory, agents, run_id = self.prepare(self.files(2), "Update `docs/knowledge/`.")
+                original_context = workflow._source_context
+                original_git = workflow.sources.git_run
+                faults = 0
+
+                def failing_git(root, *args, **kwargs):
+                    nonlocal faults
+                    if args[:2] == ("--literal-pathspecs", "ls-tree"):
+                        faults += 1
+                        raise workflow.sources.SourceError("PRIVATE_TREE_FAILURE")
+                    return original_git(root, *args, **kwargs)
+
+                def failing_context(*args, **kwargs):
+                    nonlocal faults
+                    if failure == "metadata":
+                        faults += 1
+                        return original_context(*args, **kwargs, max_bytes=1)
+                    with patch.object(workflow.sources, "git_run", side_effect=failing_git):
+                        return original_context(*args, **kwargs)
+
+                before = len(agents.calls)
+                with patch.object(workflow, "_source_context", side_effect=failing_context):
+                    code, stdout, stderr = self.stage(factory, run_id, "requirements")
+                self.assertEqual(faults, 1)
+                self.assertEqual(code, 1, (stdout, stderr))
+                failure_result = json.loads(stderr)
+                status_code, status, error = self.cli(factory, "status", "--run", run_id)
+                self.assertEqual(status_code, 0, error)
+                status = json.loads(status)["status"]
+                saved = status["stages"]["requirements"]
+                self.assertEqual(failure_result.get("reason_code"), "issue_scope_incomplete",
+                                 f"cli_reason={failure_result.get('reason_code')}; "
+                                 f"saved_failure_class={saved.get('failure_class')}; "
+                                 f"stop_guidance={status.get('stop_gate', {}).get('guidance_code')}")
+                diagnostic = failure_result["scope_diagnostic"]
+                self.assertEqual((diagnostic["reason_code"], diagnostic["matched_count"], diagnostic["omitted_count"]),
+                                 (reason, 2, 2))
+                self.assertEqual(saved["failure_class"], "issue_scope_incomplete")
+                self.assertEqual(saved["scope_diagnostic"], diagnostic)
+                self.assertEqual(saved["history"][-1]["scope_diagnostic"], diagnostic)
+                self.assertEqual(status["stop_gate"]["guidance_code"], "issue_scope_incomplete")
+                self.assertNotIn("PRIVATE_TREE_FAILURE", stderr + json.dumps(status))
+                self.assertEqual(len(agents.calls), before)
+
+    def test_optional_and_business_only_tree_and_budget_errors_keep_classification(self):
+        for mode in ("optional", "business"):
+            for failure in ("tree", "metadata"):
+                with self.subTest(mode=mode, failure=failure):
+                    path = "docs/knowledge/file_00.md"
+                    factory, agents, run_id = self.prepare(
+                        {path: f"Document {mode} {failure}\n"}, "Update documentation."
+                    )
+                    state = factory.store.load(run_id)
+                    original_git = workflow.sources.git_run
+                    original_context = workflow._source_context
+                    faults = 0
+
+                    def failing_git(root, *args, **kwargs):
+                        nonlocal faults
+                        if args[:2] == ("--literal-pathspecs", "ls-tree"):
+                            faults += 1
+                            raise workflow.sources.SourceError("PRIVATE_TREE_FAILURE")
+                        return original_git(root, *args, **kwargs)
+
+                    def failing_context(*args, **kwargs):
+                        nonlocal faults
+                        if failure == "metadata":
+                            faults += 1
+                            return original_context(*args, **kwargs, max_bytes=1)
+                        with patch.object(workflow.sources, "git_run", side_effect=failing_git):
+                            return original_context(*args, **kwargs)
+
+                    with patch.object(workflow, "_source_context", side_effect=failing_context), patch.object(
+                        factory, "_business_rule_source_paths", return_value=[path] if mode == "business" else []
+                    ):
+                        with self.assertRaises(workflow.WorkflowError) as raised:
+                            factory._issue_source_context(run_id, state, workflow._issue_context(state["issue"]))
+                    self.assertEqual(faults, 1)
+                    self.assertNotIsInstance(raised.exception, workflow.IssueScopeIncompleteError)
+                    self.assertNotIn("PRIVATE_TREE_FAILURE", str(raised.exception))
+
     def test_scope_english_unconditional_exclusion_controls(self):
         cases = (
             ("`docs/knowledge/` is excluded.", []),

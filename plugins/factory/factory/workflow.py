@@ -2473,6 +2473,7 @@ _SCOPE_ENGLISH_EXCLUDED_SUFFIX = re.compile(
     r"(?:out[ -]of[ -]scope|not in scope|excluded(?:\s+from\s+(?:(?:the|this)\s+)?scope)?)\s*$",
     re.I,
 )
+_SCOPE_LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _SCOPE_CONDITIONAL_PREFIX = re.compile(
     r"(?:^|,)\s*(?:only\s+(?:if|when)|if|unless|when|whenever|provided|in case)\b", re.I,
 )
@@ -2607,19 +2608,35 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
         # delimiters, qualifiers and excluded headings cannot cross a gap.
         for start, end, is_selected in segments:
             excluded = False
+            conditional_carry = False
             offset = start
             for line in original[start:end].splitlines(keepends=True):
                 line_end = offset + len(line)
                 complete_start = offset == 0 or original[offset - 1] in "\r\n"
                 complete_end = line_end == len(original) or line.endswith(("\r", "\n"))
                 stripped = line.strip()
-                if complete_start and complete_end and re.match(r"^#{1,6}\s", stripped):
+                heading = bool(re.match(r"^#{1,6}\s", stripped))
+                list_marker = _SCOPE_LIST_MARKER.match(line)
+                inherited_conditional = conditional_carry and bool(stripped) and not heading and not list_marker
+                conditional_carry = False
+                if complete_start and complete_end and heading:
                     excluded = bool(_SCOPE_EXCLUDED_HEADING.fullmatch(stripped))
                 if excluded:
                     offset = line_end
                     continue
                 masked = mask_references(line)
                 sentence_text = _SCOPE_SENTENCE_CODE.sub(lambda m: " " * len(m.group()), masked)
+                if list_marker:
+                    sentence_text = " " * list_marker.end() + sentence_text[list_marker.end():]
+                # A conditional lead-in can qualify the first sentence on the
+                # immediately following soft line. Never carry it across a span
+                # boundary, blank line, heading or new list item.
+                if complete_start and line.endswith(("\r", "\n")) and not heading:
+                    last_stop = 0
+                    for stop in _SCOPE_SENTENCE_END.finditer(sentence_text):
+                        last_stop = stop.end()
+                    lead = sentence_text[last_stop:].rstrip()
+                    conditional_carry = lead.endswith(",") and bool(_SCOPE_CONDITIONAL_PREFIX.search(lead))
                 for match in _scope_tokens(masked):
                     token = scope_token(match, masked)
                     if token is None:
@@ -2641,7 +2658,10 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
                     sentence_start = 0
                     for stop in _SCOPE_SENTENCE_END.finditer(sentence_text, 0, match[0]):
                         sentence_start = stop.end()
-                    conditional_prefix = _SCOPE_CONDITIONAL_PREFIX.search(sentence_text[sentence_start:match[0]])
+                    conditional_prefix = (
+                        _SCOPE_CONDITIONAL_PREFIX.search(sentence_text[sentence_start:match[0]])
+                        or (inherited_conditional and sentence_start == 0)
+                    )
                     prefix_complete = complete_start or sentence_start > 0
                     english_complete = bool(sentence_end) or complete_end
                     contrast = _SCOPE_CONTRAST.search(sentence_text, match[1], sentence_end.start() if sentence_end else len(masked))
@@ -2674,16 +2694,35 @@ def _scope_declarations(issue: dict[str, Any], context: dict[str, Any]) -> list[
                                 and distinct_japanese_update(continuation[contrast_at.start():], token)
                             )
                         else:
-                            clause = _SCOPE_JAPANESE_CLAUSE.match(continuation[suffix.end():])
-                            target = continuation[suffix.end() + clause.end():] if clause else ""
-                            first = next(_scope_tokens(target), None)
-                            same_path_update = bool(
-                                first and first[0] == 0 and scope_token(first, target) == token
-                                and _SCOPE_JAPANESE_UPDATE.fullmatch(target[first[1]:])
-                            )
-                            japanese_suffix = not (
-                                _SCOPE_JAPANESE_ACTION.fullmatch(target) or same_path_update
-                            )
+                            tail = continuation[suffix.end():]
+                            if tail.lstrip().startswith(("(", "（")):
+                                # Parentheses may qualify the exclusion. Only
+                                # an explicit update to a different path makes
+                                # the current path unambiguously excluded.
+                                enclosed = tail.strip()
+                                pairs = {"(": ")", "（": "）"}
+                                target = ""
+                                if len(enclosed) >= 2 and enclosed[-1] == pairs[enclosed[0]]:
+                                    inner = enclosed[1:-1].strip()
+                                    if inner.startswith("ただし"):
+                                        target = inner[len("ただし"):].lstrip("、, \t\r\n")
+                                first = next(_scope_tokens(target), None)
+                                other = scope_token(first, target) if first and first[0] == 0 else None
+                                japanese_suffix = bool(
+                                    other and other != token
+                                    and _SCOPE_JAPANESE_UPDATE.fullmatch(target[first[1]:])
+                                )
+                            else:
+                                clause = _SCOPE_JAPANESE_CLAUSE.match(tail)
+                                target = tail[clause.end():] if clause else ""
+                                first = next(_scope_tokens(target), None)
+                                same_path_update = bool(
+                                    first and first[0] == 0 and scope_token(first, target) == token
+                                    and _SCOPE_JAPANESE_UPDATE.fullmatch(target[first[1]:])
+                                )
+                                japanese_suffix = not (
+                                    _SCOPE_JAPANESE_ACTION.fullmatch(target) or same_path_update
+                                )
                     excluded_suffix = english_suffix or japanese_suffix
                     reference = prefix_complete and _SCOPE_REFERENCE_PREFIX.search(before)
                     if excluded_prefix or excluded_suffix or reference:
@@ -2971,6 +3010,8 @@ def _source_context(
             *approved,
         ).stdout
     except sources.SourceError as exc:
+        if declared_paths:
+            raise IssueScopeIncompleteError("unsafe_or_unavailable", len(declared_paths), len(declared_paths)) from exc
         raise WorkflowError("Selected source paths could not be read from the pinned tree") from exc
 
     tree_records: dict[str, dict[str, Any]] = {}
@@ -3064,6 +3105,8 @@ def _source_context(
                 for path in required_paths
             ]
             if serialized_size(context) > max_bytes:
+                if declared_paths:
+                    raise IssueScopeIncompleteError("context_limit", len(declared_paths), len(declared_paths))
                 raise WorkflowError("Required source metadata exceeds the serialized context byte limit")
             for index, path in enumerate(required_paths):
                 candidate = [*context]
