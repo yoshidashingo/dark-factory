@@ -739,6 +739,44 @@ class ChangeRiskTests(unittest.TestCase):
                     self.assertEqual(limited["band"], "unknown")
                     self.assertIn("affected_path_limit", limited["reasons"])
 
+    def test_python_beyond_the_parser_bounds_is_unknown_and_never_narrows_scope(self) -> None:
+        long_line = "DATA = [" + "1," * 5_000 + "]\n"
+        self.write("src/report.py", "# pad\n" * 800 + "from src.payments import refund\n" + long_line)
+        self.write("src/unrelated.py", "VALUE = 1\n")
+        self.git("add", "--", "src/report.py", "src/unrelated.py")
+        self.git("commit", "-m", "add a long line")
+        self.refresh()
+        unchanged = [{"path": "src/payments.py", "content": "def refund(amount_minor):\n    return 0\n"}]
+        long_edit = [{"path": "src/payments.py", "content": long_line}]
+        real_parse = sources.ast.parse
+
+        def bounded_parse(text, *args, **kwargs):
+            self.assertFalse(long_line in text, "a line over the bound reached ast.parse")
+            return real_parse(text, *args, **kwargs)
+
+        for name, edits, path in (
+            ("re-read file", unchanged, "src/report.py"),
+            ("candidate edit", long_edit, "src/payments.py"),
+        ):
+            with self.subTest(name):
+                with patch.object(sources, "MAX_IMPORT_LINE_CHARS", 1_000_000):
+                    unbounded = self.assess(edits, repo=self.repo)
+                with patch.object(sources.ast, "parse", bounded_parse):
+                    report = self.assess(edits, repo=self.repo)
+                self.assertEqual(report["band"], "unknown")
+                self.assertIn(
+                    path,
+                    next(
+                        item["paths"] for item in report["omissions"]
+                        if item["reason"] == "prospective_parse_incomplete"
+                    ),
+                )
+                self.assertLessEqual(set(unbounded["affected_paths"]), set(report["affected_paths"]))
+                self.assertIn("src/report.py", report["affected_paths"])
+                self.assertIsNone(
+                    risk.required_regression_check_ids(_acceptance_recipe("tests/test_payments.py"), report)
+                )
+
     def test_truncated_python_dependency_tail_triggers_sensitive_signal(self) -> None:
         self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")
         self.write(

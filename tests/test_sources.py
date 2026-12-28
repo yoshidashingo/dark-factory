@@ -789,6 +789,20 @@ and closes` then [[Other]]
             "python_import_size_limit",
         )
 
+    def test_every_python_parse_applies_the_line_and_f_string_bounds(self):
+        unexpected = AssertionError("an oversized source was parsed")
+        with patch("factory.sources.tokenize.generate_tokens", side_effect=unexpected), \
+                patch("factory.sources.ast.parse", side_effect=unexpected):
+            self.assertEqual(
+                sources.parse_python_ast("x = [" + "1," * 4_100 + "]\n", "a.py"),
+                (None, None, "python_import_size_limit"),
+            )
+        with patch("factory.sources.ast.parse", side_effect=unexpected):
+            self.assertEqual(
+                sources.parse_python_ast('x = f"""\n' + "{a}\n" * 17_000 + '"""\n', "a.py"),
+                (None, None, "python_import_size_limit"),
+            )
+
     def test_the_f_string_bound_follows_every_literal_prefix(self):
         for prefix in ("", "r", "u", "b", "B", "rb", "Br", "f", "F", "fr", "rf", "Rf", "fR", "FR"):
             for quote in ("'", '"', "'''", '"""'):

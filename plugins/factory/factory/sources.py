@@ -42,9 +42,10 @@ PYTHON_PARSER_VERSION = 2
 MAX_IMPORT_FACTS_PER_FILE = 256
 MAX_IMPORT_FACTS_TOTAL = 20_000
 MAX_IMPORT_FACT_BYTES = 2_097_152
-# Bounds on parsing truncated files for imports. Python 3.12's tokenize is
-# quadratic in the length of a line, and ast.parse on 3.11/3.12 is quadratic in
-# the length of an f-string.
+# The line and f-string bounds apply to every parse_python_ast call: Python
+# 3.12's tokenize is quadratic in the length of a line, and ast.parse on
+# 3.11/3.12 is quadratic in the length of an f-string. The total bound applies
+# only to analyze's parsing of truncated files.
 MAX_IMPORT_LINE_CHARS = 8_192
 MAX_IMPORT_FSTRING_CHARS = 65_536
 MAX_IMPORT_PARSE_CHARS = 8_388_608
@@ -826,16 +827,12 @@ def _attach_python_imports(files: list[dict[str, Any]], texts: dict[str, str]) -
         # Split as the parser does; str.splitlines() also splits on form feed.
         lines = re.split(r"\r\n|\r|\n", text)
         line_count = len(lines)
-        if (
-            max(map(len, lines)) > MAX_IMPORT_LINE_CHARS
-            or total_chars + len(text) > MAX_IMPORT_PARSE_CHARS
-        ):
+        # A file with a long line is never parsed, so it uses none of the total.
+        if _has_oversized_line(text) or total_chars + len(text) > MAX_IMPORT_PARSE_CHARS:
             imports, omission = None, "python_import_size_limit"
         else:
             total_chars += len(text)
-            imports, omission = _extract_imports(
-                text, path, max_fstring_chars=MAX_IMPORT_FSTRING_CHARS
-            )
+            imports, omission = _extract_imports(text, path)
         facts: list[dict[str, Any]] = []
         for fact in imports or []:
             targets = _import_targets(path, fact, module_index, by_path)
@@ -1653,6 +1650,10 @@ def _bounded_ast_nodes(root: ast.AST):
         pending.extend((child, depth + 1) for child in reversed(children))
 
 
+def _has_oversized_line(text: str) -> bool:
+    return max(map(len, re.split(r"\r\n|\r|\n", text))) > MAX_IMPORT_LINE_CHARS
+
+
 def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) -> str | None:
     """Reject syntax shapes known to exceed supported parser stack limits.
 
@@ -1804,13 +1805,15 @@ def _read_import_cache(cache_dir: Path, blob: str, source_digest: str, line_coun
 
 
 def parse_python_ast(
-    text: str, path: str, *, max_fstring_chars: int | None = None
+    text: str, path: str
 ) -> tuple[ast.Module | None, list[ast.AST] | None, str | None]:
     """Parse bounded Python source and return the checked iterative node list."""
 
     if not isinstance(text, str) or not isinstance(path, str):
         return None, None, "python_invalid_input"
-    preflight = _python_ast_preflight(text, max_fstring_chars=max_fstring_chars)
+    if _has_oversized_line(text):
+        return None, None, "python_import_size_limit"
+    preflight = _python_ast_preflight(text, max_fstring_chars=MAX_IMPORT_FSTRING_CHARS)
     if preflight:
         return None, None, preflight
     try:
@@ -1825,10 +1828,8 @@ def parse_python_ast(
     return tree, nodes, None
 
 
-def _extract_imports(
-    text: str, path: str, *, max_fstring_chars: int | None = None
-) -> tuple[list[dict[str, Any]] | None, str | None]:
-    _tree, nodes, omission = parse_python_ast(text, path, max_fstring_chars=max_fstring_chars)
+def _extract_imports(text: str, path: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    _tree, nodes, omission = parse_python_ast(text, path)
     if omission is not None or nodes is None:
         return None, omission or "python_ast_resource_limit"
     imports: list[dict[str, Any]] = []
