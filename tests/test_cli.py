@@ -2153,7 +2153,15 @@ class HumanGateTests(unittest.TestCase):
         runs.unread_triage(run_id)
         with self.assertRaises(run_tests.WorkflowError) as caught:
             runs.factory.triage_issue_intake(run_id, redecision_after_release_id="a" * 32)
-        self.assertIn("its HOLD cannot be released", cli._unread_notice(caught.exception))
+        wrapped = caught.exception
+        wrapped.args = (f"PRIVATE {wrapped}",)  # only the fixed text may be shown, not the text of the wrapper
+        with patch.object(cli.Store, "load", side_effect=wrapped):
+            code, _stdout, stderr = self._run([
+                "issue-release", "--repo", str(self.root), "--run", run_id,
+                "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"], lambda *_args: None)
+        self.assertEqual(code, 1)
+        self.assertIn("its HOLD cannot be released", json.loads(stderr)["message"])
+        self.assertNotIn("PRIVATE", stderr)
 
     def test_release_of_an_unread_hold_is_refused_before_a_person_is_asked(self):
         runs = run_tests.WorkflowTests("run")

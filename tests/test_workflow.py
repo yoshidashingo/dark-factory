@@ -803,6 +803,94 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(self.agent, "respond", stopped):
             self.factory.run_stage(self.interrupted_run, stage)
 
+    def test_a_result_that_cannot_be_saved_is_reported_for_every_error(self):
+        store = self.factory.store
+        for error in (StateError("disk full"), sqlite3.OperationalError("disk full"), KeyboardInterrupt()):
+            with self.subTest(repr(error)):
+                run_id = self.factory.new_run()
+                stderr = io.StringIO()
+                with patch.object(store, "_finalize_reviewed_attempt", side_effect=error), \
+                        patch.object(store, "_finalize_failed_attempt", side_effect=StateError("disk full")), \
+                        contextlib.redirect_stderr(stderr), contextlib.suppress(KeyboardInterrupt):
+                    cli.main(
+                        ["stage", "analyze", "--repo", str(self.repo_root), "--run", run_id, "--allow-model-data"],
+                        factory_factory=lambda *_args, **_kwargs: self.factory)
+                self.assertEqual(store.load(run_id)["stages"]["analyze"]["status"], "running")
+                self.assertIn("could not be saved. A review may have said BLOCK", json.loads(stderr.getvalue())["message"])
+
+    def test_a_saved_failure_is_not_reported_as_unsaved(self):
+        run_id = self.factory.new_run()
+        with patch.object(self.factory, "_produce", side_effect=WorkflowError("fixed")), \
+                self.assertRaises(StateError) as caught:
+            self.factory.run_stage(run_id, "analyze")
+        self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
+
+    def test_a_result_that_another_owner_discarded_is_reported(self):
+        store = self.factory.store
+
+        def lost(run_id, stage, *_arguments):
+            with closing(store._connect(run_id)) as db, db:
+                state = store._read_state(db, run_id)
+                store._mark_interrupted(state, stage, "orphaned_process")
+                store._write_state(db, state)
+            raise state_module.StageOwnershipLostError("fixed")
+
+        with patch.object(store, "_finalize_reviewed_attempt", side_effect=lost), \
+                self.assertRaises(StateError) as caught:
+            self.factory.run_stage(self.factory.new_run(), "analyze")
+        self.assertIs(getattr(caught.exception, "unsaved_result", None), True)
+
+    def test_a_signal_while_an_error_is_being_saved_keeps_the_block(self):
+        store, save = self.factory.store, self.factory.store._finalize_failed_attempt
+        for works in (True, False):
+            with self.subTest(works=works):
+                calls = []
+
+                def interrupted(*arguments, **options):
+                    calls.append(arguments)
+                    if len(calls) == 1:
+                        signal.raise_signal(signal.SIGINT)
+                    if not works:
+                        raise StateError("disk full")
+                    return save(*arguments, **options)
+
+                with patch.object(store, "_finalize_failed_attempt", side_effect=interrupted):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        self._blocked_review_then(
+                            "analyze", store, "_finalize_reviewed_attempt", StateError("disk full"))
+                self.agent.respond = type(self.agent).respond.__get__(self.agent)
+                self.assertIs(getattr(caught.exception, "unsaved_result", None), not works)
+                if works:
+                    entry = store.load(calls[0][0])["stages"]["analyze"]["history"][-1]
+                    self.assertEqual(entry["status"], "interrupted")
+                    self.assertTrue(state_module.ended_after_block(entry))
+
+    def test_an_error_while_saving_does_not_hide_that_the_last_answer_was_unusable(self):
+        self.factory._review_note.set("interim")
+        later = StateError("disk full")
+        later.__context__ = AgentResponseContractError("fixed")
+        self.assertEqual(self.factory._note_after(later), "unread")
+        self.assertIsNone(self.factory._note_after(StateError("disk full")))
+
+    def test_status_shows_the_stop_of_a_run_that_an_older_version_completed(self):
+        run_id = self.factory.new_run()
+        self.unread_triage(run_id, passed_by_older_version=True)
+        with patch.object(issue_intake, "review_unread", return_value=False):  # as 0.15.0 goes on
+            for stage in STAGES[2:]:
+                self.factory.run_stage(run_id, stage)
+        triage = self.factory.status(run_id)
+        self.assertIsNone(triage["stop_gate"])
+        stage = copy.deepcopy(triage)
+        del stage["issue_intake"]["review_unread"]
+        self.assertNotIn("guidance_code", cli._safe_status(stage))
+        stage["stages"]["analyze"]["history"][0]["review_unread"] = True
+        for name, value in (("triage", triage), ("stage", stage)):
+            with self.subTest(name):
+                status = cli._safe_status(value)
+                self.assertIsNone(status["stop_gate"])
+                self.assertEqual(status.get("guidance_code"), "review_unread")
+                self.assertIn("This run stays stopped", status["next_action"])
+
     def test_an_interrupt_after_the_attempt_was_saved_changes_nothing(self):
         saved = self.factory.store._finalize_reviewed_attempt
 

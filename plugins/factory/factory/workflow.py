@@ -8676,10 +8676,13 @@ class Factory:
         note = self._review_note.get()
         if isinstance(exc, ClarificationReviewBlockedError):
             return None  # its type is saved, and says so
-        if note == "interim":
-            # The answer that would replace the BLOCK is not usable.
-            return "unread" if isinstance(exc, AgentResponseContractError) else None
-        return note
+        if note != "interim":
+            return note
+        while exc is not None:
+            if isinstance(exc, AgentResponseContractError):
+                return "unread"  # the answer that would replace the BLOCK is not usable
+            exc = exc.__context__  # another error or an interrupt can come while that one is being saved
+        return None
 
     def _distrust_block(self) -> None:
         """Count a BLOCK from a session that answered before as unknown: it proves nothing, but a later PASS would hide it."""

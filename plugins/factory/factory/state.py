@@ -16,6 +16,7 @@ from contextlib import closing, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources
@@ -227,7 +228,7 @@ class ReviewUnreadError(StateError):
             f"The answer of an earlier {stage} review could not be read in full. Its verdict is unknown and may "
             f"have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}")
         # The CLI may show this text. It has no run data.
-        self.unread_notice = str(self) if stage in {*STAGES, "Issue triage"} else str(ReviewUnreadError("Issue triage"))
+        self.notice = str(self) if stage in {*STAGES, "Issue triage"} else str(ReviewUnreadError("Issue triage"))
 
 
 class RetryReasonRequiredError(StateError):
@@ -3248,7 +3249,7 @@ class Store:
         lock_path = self.run_dir(run_id) / "stage.lock"
         token = uuid.uuid4().hex
         token_digest = hashlib.sha256(token.encode("ascii")).hexdigest()
-        with _RunFileLock(lock_path), self._ends_attempt(run_id, stage, token, review_note):
+        with _RunFileLock(lock_path), self._ends_attempt(run_id, stage, token, review_note) as unsaved:
             with closing(self._connect(run_id)) as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
@@ -3331,6 +3332,7 @@ class Store:
                     )
                     self._write_state(db, state)
                     db.commit()
+                    unsaved.attempt = attempt
                 except Exception:
                     if db.in_transaction:
                         db.rollback()
@@ -3447,6 +3449,7 @@ class Store:
                             stable_digest=None,
                             regeneration=None,
                         )
+                        unsaved.attempt = None
                         state = self.load(run_id)
                         self._emit_event(
                             event_sink,
@@ -3458,6 +3461,7 @@ class Store:
                         if isinstance(pause_error, StateError):
                             raise pause_error
                         raise StateError("Clarification pause could not be persisted") from pause_error
+                    unsaved.attempt = None
                     self._emit_event(event_sink, run_id, stage, attempt, "waiting")
                     raise clarification.ClarificationPaused(question_id_value)
                 except BaseException as exc:
@@ -3480,8 +3484,8 @@ class Store:
                     except Exception:
                         if not interrupted:
                             raise
-                        exc.unsaved_result = True  # the CLI says so, and keeps the exit code
                         raise exc from None
+                    unsaved.attempt = None
                     state = self.load(run_id)
                     terminal = state["stages"][stage]["status"]
                     self._emit_event(
@@ -3529,6 +3533,7 @@ class Store:
                 regeneration,
                 review_note(None),
             )
+            unsaved.attempt = None
             self._emit_event(
                 event_sink,
                 run_id,
@@ -3543,23 +3548,44 @@ class Store:
     @contextlib.contextmanager
     def _ends_attempt(
         self, run_id: str, stage: str, token: str, review_note: Callable[[BaseException | None], str | None]
-    ) -> Iterator[None]:
-        """End the attempt if an error or interrupt left it running, so that what its review said is not lost."""
+    ) -> Iterator[SimpleNamespace]:
+        """End the attempt if an error or interrupt left it unsaved, so that what its review said is not lost.
+
+        If that fails too, the error that goes on has ``unsaved_result``, and the CLI says so.
+        """
+        unsaved = SimpleNamespace(attempt=None)
         try:
-            yield
+            yield unsaved
         except BaseException as exc:
-            interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit))
-            try:
-                lease = self.load(run_id)["stages"][stage].get("active_lease")
-                if isinstance(lease, dict) and lease.get("token") == token:
-                    self._finalize_failed_attempt(
-                        run_id, stage, token, exc, [], interrupted=interrupted, review_note=review_note(exc))
-                    if interrupted:
-                        exc.unsaved_result = False
-            except Exception:
-                if interrupted:
-                    exc.unsaved_result = True
-            raise
+            if unsaved.attempt is None:
+                raise
+            ending, saved = exc, False
+            for _ in (1, 2):  # an interrupt can still come while the first error is being saved
+                try:
+                    saved = self._end_attempt(run_id, stage, token, unsaved.attempt, ending, review_note(ending))
+                    break
+                except (KeyboardInterrupt, SystemExit) as interrupt:
+                    ending = interrupt
+                except Exception:
+                    break
+            ending.unsaved_result = not saved
+            if ending is exc:
+                raise
+            raise ending
+
+    def _end_attempt(
+        self, run_id: str, stage: str, token: str, attempt: int, exc: BaseException, review_note: str | None
+    ) -> bool:
+        """Save the end of an attempt, unless it is saved. Tell whether it is, and not discarded by another owner."""
+        record = self.load(run_id)["stages"][stage]
+        lease = record.get("active_lease")
+        if isinstance(lease, dict) and lease.get("token") == token:
+            self._finalize_failed_attempt(
+                run_id, stage, token, exc, [], interrupted=isinstance(exc, (KeyboardInterrupt, SystemExit)),
+                review_note=review_note)
+            return True
+        # A pause for a clarification takes the attempt back.
+        return all(entry.get("cause_code") != "orphaned_process" for entry in record["history"][attempt - 1:attempt])
 
     @staticmethod
     def _runtime_records(

@@ -6,7 +6,9 @@ import json
 import hashlib
 import multiprocessing
 import signal
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from factory import agents, cli, issue_intake, risk, sources
+from factory import agents, cli, delivery, issue_intake, risk, sources
 from factory.agents import AgentResponseContractError
 from factory.issue_intake import (
     IssueInputRequiresOperatorChoice,
@@ -424,6 +426,64 @@ class IssueIntakeTests(unittest.TestCase):
                     self.assertIsNot(getattr(caught.exception, "unsaved_result", None), True)
                     again = triage_and_record(store, run_id, issue, NoCallAgents())
                     self.assertEqual((again["status"], again["review_verdict"]), ("provisional", verdict))
+
+    def test_a_decision_that_cannot_be_saved_is_reported(self):
+        store = IssueIntakeStore(self.base / "state")
+        with patch.object(store, "append_decision", side_effect=IssueIntakeError("disk full")), \
+                self.assertRaises(IssueIntakeError) as caught:
+            triage_and_record(
+                store, "4" * 32, self.issue(), FixtureAgents([decision("adopt")], [review("adopt", "BLOCK")]))
+        self.assertIs(getattr(caught.exception, "unsaved_result", None), True)
+
+    def test_a_reader_without_write_access_is_not_refused_during_a_change(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        self._unread_hold(store, run_id, issue)
+        with contextlib.closing(sqlite3.connect(store.path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE intake_decisions SET payload='{}'")
+            self.assertTrue(Path(f"{store.path}-journal").exists())
+            store.path.chmod(0o400)
+            self.addCleanup(store.path.chmod, 0o600)
+            self.assertTrue(store.has_unread_review(run_id, canonical_sha256(issue)))
+            writer.execute("ROLLBACK")
+
+    def test_a_change_that_a_killed_writer_left_is_undone_before_the_check(self):
+        store, issue, run_id = IssueIntakeStore(self.base / "state"), self.issue(), "4" * 32
+        self._unread_hold(store, run_id, issue)
+        journal = Path(f"{store.path}-journal")
+
+        def kill_a_writer():
+            subprocess.run([sys.executable, "-c", (
+                "import os, sqlite3, sys\n"
+                "db = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                "db.execute('PRAGMA cache_size=1')\n"
+                "db.execute('BEGIN IMMEDIATE')\n"
+                "db.execute(\"UPDATE intake_decisions SET payload='{}'\")\n"
+                "db.execute('CREATE TABLE filler (value)')\n"
+                "for _ in range(50): db.execute('INSERT INTO filler VALUES (randomblob(4000))')\n"
+                "os._exit(0)\n"), str(store.path)], check=True)
+            self.assertTrue(journal.exists())
+
+        kill_a_writer()
+        self.assertTrue(store.has_unread_review(run_id, canonical_sha256(issue)))
+        self.assertFalse(journal.exists())
+
+        kill_a_writer()
+        store.path.chmod(0o400)
+        self.addCleanup(store.path.chmod, 0o600)
+        with self.assertRaisesRegex(IssueIntakeError, "unfinished change"):
+            store.has_unread_review(run_id, canonical_sha256(issue))
+        self.assertTrue(journal.exists())
+        state = {"run_id": run_id, "issue_sha256": canonical_sha256(issue), "issue": issue, "stages": {}}
+        with self.assertRaisesRegex(delivery.DeliveryError, "unfinished change"):
+            delivery._refuse_unread(SimpleNamespace(state_dir=store.state_dir), state)
+        stderr = io.StringIO()
+        with patch.object(cli, "Repository", return_value=SimpleNamespace(state_dir=store.state_dir)), \
+                patch.object(cli.Store, "load", return_value=state), contextlib.redirect_stderr(stderr):
+            code = cli.main(["issue-release", "--repo", str(self.base), "--run", run_id,
+                             "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"])
+        self.assertEqual(code, 1)
+        self.assertIn("unfinished change", json.loads(stderr.getvalue())["message"])
 
     def test_a_signal_whose_decision_cannot_be_saved_says_so(self):
         store = IssueIntakeStore(self.base / "state")

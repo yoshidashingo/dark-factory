@@ -602,6 +602,8 @@ def _refuse_unread(repo: sources.Repository, state: dict[str, Any]) -> None:
         issue_intake.refuse_unread_reviews(repo.state_dir, state)
     except ReviewUnreadError as exc:
         raise DeliveryError(str(exc).rstrip("."), reason_code="review_unread") from exc
+    except issue_intake.UnfinishedChangeError as exc:
+        raise DeliveryError(str(exc).rstrip(".")) from exc
     except issue_intake.IssueIntakeError as exc:
         raise DeliveryError("Saved issue intake evidence is invalid") from exc
 

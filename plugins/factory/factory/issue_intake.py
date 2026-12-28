@@ -65,6 +65,7 @@ _URI_TOKEN_RE = re.compile(
 _BRANCH_RE = re.compile(r"[^\x00-\x20\x7f~^:?*\[\\]+\Z")
 _DB_NAME = "issue-intake.sqlite3"
 _BUSY_TIMEOUT_MS = 30_000
+_SQLITE_READONLY_ROLLBACK = 776  # the sqlite3 module of Python 3.11 may not name it
 
 
 class IssueIntakeError(ValueError):
@@ -886,12 +887,23 @@ def review_unread(record: dict[str, Any]) -> bool:
 class UnreadDecisionError(IssueIntakeError):
     """Raised when no one knows whether a review of the decisions of a run said BLOCK."""
 
-    unread_notice = (
+    notice = (
         "The answer of the reviewer could not be read in full, so its verdict is unknown and may have been "
         f"BLOCK. This run stays stopped, and its HOLD cannot be released. A new run {UNREAD_NOT_SETTLED}")
 
     def __init__(self) -> None:
-        super().__init__(self.unread_notice)
+        super().__init__(self.notice)
+
+
+class UnfinishedChangeError(IssueIntakeError):
+    """Raised when a process ended during a change of the database, and this one may not undo that change."""
+
+    notice = (
+        "The intake database has an unfinished change, and Factory may not undo it. Make the database and its "
+        "directory writable, then run the command again.")
+
+    def __init__(self) -> None:
+        super().__init__(self.notice)
 
 
 def _refuse_unread(store: IssueIntakeStore, run_id: str, issue_sha256: str) -> None:
@@ -1727,18 +1739,28 @@ class IssueIntakeStore:
         if not self._saved():
             return False
         try:
-            with closing(sqlite3.connect(
-                    self.path.as_uri() + "?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1_000)) as db:
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_decisions'"
-                              ).fetchone() is None:
-                    return False
-                rows = db.execute(
-                    "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq",
-                    (run_id, issue_sha256),
-                ).fetchall()
+            try:
+                payloads = self._decision_payloads("ro", run_id, issue_sha256)
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != _SQLITE_READONLY_ROLLBACK:
+                    raise
+                # Only a writable connection undoes the change of a process that was killed.
+                if not (os.access(self.path, os.W_OK) and os.access(self.path.parent, os.W_OK)):
+                    raise UnfinishedChangeError from exc
+                payloads = self._decision_payloads("rw", run_id, issue_sha256)
         except (OSError, sqlite3.Error) as exc:
             raise IssueIntakeError("intake database is invalid") from exc
-        return any([review_unread(self._decode_payload(row[0])) for row in rows])
+        return any([review_unread(self._decode_payload(payload)) for payload in payloads])
+
+    def _decision_payloads(self, mode: str, run_id: str, issue_sha256: str) -> list[str]:
+        with closing(sqlite3.connect(
+                f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=_BUSY_TIMEOUT_MS / 1_000)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intake_decisions'"
+                          ).fetchone() is None:
+                return []
+            return [row[0] for row in db.execute(
+                "SELECT payload FROM intake_decisions WHERE run_id=? AND issue_sha256=? ORDER BY seq",
+                (run_id, issue_sha256))]
 
     def latest_release(self, run_id: str, issue_sha256: str) -> dict[str, Any] | None:
         history = self.decision_history(run_id, issue_sha256)
@@ -2240,9 +2262,8 @@ def triage_and_record(
                 raise
             try:
                 recorded = store.append_decision(run_id, issue_sha, record, release_id=release_id)
-            except Exception:
-                if interrupts.stopped is not None:
-                    interrupts.stopped.unsaved_result = True
+            except Exception as exc:
+                (interrupts.stopped or exc).unsaved_result = True
                 raise
     recorded["reused"] = False
     return recorded

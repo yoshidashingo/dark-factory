@@ -3272,21 +3272,23 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             f"{cause_action} {safe_gate['attempts_remaining']} attempts remain in this run."
                         )
                     safe_gate["next_action"] = cause_action
-        # No stage of this run starts again, whatever a later attempt or another stage shows.
-        intake = summary.get("issue_intake")
-        if isinstance(intake, dict) and intake.get("review_unread") is True or any(
-            entry.get("review_unread") is True
-            for saved in (summary.get("stages") or {}).values()
-            for entry in saved.get("history", [])
-        ):
-            safe_gate["guidance_code"] = "review_unread"
-            safe_gate["attempts_remaining"] = 0
-            safe_gate["next_action"] = (
-                "The answer of a review could not be read in full, so its verdict is unknown and may have "
-                f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
-            )
-            if stage == "verify" and isinstance(summary.get("verification_recovery"), dict):
-                summary["verification_recovery"]["action"] = safe_gate["next_action"]
+    # No stage of this run starts again, whatever a later attempt or another stage shows.
+    intake = summary.get("issue_intake")
+    if isinstance(intake, dict) and intake.get("review_unread") is True or any(
+        entry.get("review_unread") is True
+        for saved in (summary.get("stages") or {}).values()
+        for entry in saved.get("history", [])
+    ):
+        # A run that another version completed has no gate.
+        stop = safe_gate if isinstance(safe_gate, dict) else summary
+        stop["guidance_code"] = "review_unread"
+        stop["attempts_remaining"] = 0
+        stop["next_action"] = (
+            "The answer of a review could not be read in full, so its verdict is unknown and may have "
+            f"been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"
+        )
+        if stop.get("stage") == "verify" and isinstance(summary.get("verification_recovery"), dict):
+            summary["verification_recovery"]["action"] = stop["next_action"]
     return summary
 
 
@@ -3409,13 +3411,29 @@ def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
     return {}
 
 
-def _unread_notice(error: BaseException | None) -> str | None:
-    """Return the fixed text of the stop after an unread review, also when another error wraps that stop."""
+def _fixed_notice(error: BaseException | None) -> str | None:
+    """Return the fixed text of an error that has one, also when another error wraps it."""
     while error is not None:
-        if isinstance(error, (ReviewUnreadError, issue_intake.UnreadDecisionError)):
-            return error.unread_notice
+        if isinstance(error, (
+                ReviewUnreadError, issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)):
+            return error.notice
         error = error.__cause__
     return None
+
+
+_UNSAVED_RESULT = (
+    "The result of the work could not be saved. A review may have said BLOCK, and the "
+    "next one in this run will not be told, so do not take its PASS as an answer to that. "
+    "A new run is not told either."
+)
+
+
+def _result_unsaved(error: BaseException | None) -> bool:
+    while error is not None:
+        if getattr(error, "unsaved_result", False) is True:
+            return True
+        error = error.__cause__
+    return False
 
 
 def _preview_leftover(error: BaseException) -> dict[str, Any] | None:
@@ -4705,7 +4723,7 @@ def _dispatch(
             "error_type": type(exc).__name__,
             "message": "Inspect run status for the gate result and bounded failure_class.",
         }
-        notice = _unread_notice(exc)
+        notice = _fixed_notice(exc)
         if notice is not None:
             diagnostic["message"] = notice
         if isinstance(exc, AgentRuntimeError):
@@ -4768,6 +4786,8 @@ def _dispatch(
         leftover = _preview_leftover(exc)
         if leftover is not None:
             diagnostic["preview_leftover"] = leftover
+        if _result_unsaved(exc):
+            diagnostic["message"] = _UNSAVED_RESULT
         _emit(diagnostic, sys.stderr)
         return 1
 
@@ -4788,12 +4808,8 @@ def main(
     except (KeyboardInterrupt, SystemExit) as exc:
         leftover = _preview_leftover(exc)
         details: dict[str, Any] = {} if leftover is None else {"preview_leftover": leftover}
-        if getattr(exc, "unsaved_result", False) is True:
-            details["message"] = (
-                "The result of the interrupted work could not be saved. A review may have said BLOCK, and the "
-                "next one in this run will not be told, so do not take its PASS as an answer to that. "
-                "A new run is not told either."
-            )
+        if _result_unsaved(exc):
+            details["message"] = _UNSAVED_RESULT
         if details:
             try:
                 _emit({"error": "interrupted", **details}, sys.stderr)
