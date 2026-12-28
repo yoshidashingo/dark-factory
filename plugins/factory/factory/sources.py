@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import bisect
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -34,7 +35,24 @@ MAX_QUERY_HITS = 50
 MAX_OMISSION_DETAILS = 2_000
 GRAPH_FILE_SCHEMA_VERSION = 3
 GRAPH_SCHEMA_VERSION = 4
-PYTHON_PARSER_VERSION = 1
+# Emitted only when the analysis carries facts read past the excerpt limit.
+GRAPH_FULL_IMPORT_SCHEMA_VERSION = 5
+SYMBOL_GRAPH_VERSIONS = (GRAPH_SCHEMA_VERSION, GRAPH_FULL_IMPORT_SCHEMA_VERSION)
+PYTHON_PARSER_VERSION = 2
+MAX_IMPORT_FACTS_PER_FILE = 256
+MAX_IMPORT_FACTS_TOTAL = 20_000
+MAX_IMPORT_FACT_BYTES = 2_097_152
+# The line and f-string bounds apply to every parse_python_ast call: Python
+# 3.12's tokenize is quadratic in the length of a line, and ast.parse on
+# 3.11/3.12 is quadratic in the length of an f-string. The total bound applies
+# only to analyze's parsing of truncated files.
+MAX_IMPORT_LINE_CHARS = 8_192
+MAX_IMPORT_FSTRING_CHARS = 65_536
+MAX_IMPORT_PARSE_CHARS = 8_388_608
+_IMPORT_OMISSIONS = frozenset({
+    "python_syntax_error", "python_ast_depth_limit",
+    "python_ast_resource_limit", "python_import_limit", "python_import_size_limit",
+})
 MAX_AST_NODES = 100_000
 MAX_AST_DEPTH = 256
 MAX_AST_TOKEN_DEPTH = 64
@@ -476,6 +494,7 @@ def analyze(
     included_bytes = 0
     tracked_entries = 0
     truncated_excerpts = 0
+    truncated_python: dict[str, str] = {}
 
     def omit(reason: str, path: str | None, *, raw_path: bytes | None = None, size: int | None = None) -> None:
         _count(omissions, reason)
@@ -561,6 +580,8 @@ def analyze(
         excerpt_truncated = len(text) > MAX_EXCERPT_CHARS
         if excerpt_truncated:
             truncated_excerpts += 1
+            if path.endswith((".py", ".pyi")):
+                truncated_python[path] = text
         included_bytes += size
         files.append(
             {
@@ -573,6 +594,7 @@ def analyze(
             }
         )
 
+    _attach_python_imports(files, truncated_python)
     omitted_files = sum(omissions.values())
     return {
         "revision": resolved_revision,
@@ -762,6 +784,141 @@ def read_pinned_blob(
     }
 
 
+def _import_targets(
+    path: str,
+    fact: dict[str, Any],
+    module_index: dict[str, set[str]],
+    files: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Return the included files that one import fact resolves to."""
+
+    targets: list[str] = []
+    if fact["kind"] == "import":
+        target = _resolve_module(fact["module"], module_index)
+        if target:
+            targets.append(target)
+        return targets
+    base = _relative_import_base(path, fact["module"], fact["level"], files)
+    if base:
+        target = _resolve_module(base, module_index)
+        if target:
+            targets.append(target)
+        for imported_name in fact["names"]:
+            if imported_name == "*":
+                continue
+            child = _resolve_module(f"{base}.{imported_name}", module_index)
+            if child and child not in targets:
+                targets.append(child)
+    return targets
+
+
+def _import_facts_bytes(facts: list[dict[str, Any]]) -> int:
+    """Count one file's facts against MAX_IMPORT_FACT_BYTES, on write and on read."""
+    return len(json.dumps(
+        facts, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8", "strict"))
+
+
+def _attach_python_imports(files: list[dict[str, Any]], texts: dict[str, str]) -> None:
+    """Record resolvable imports of Python files whose excerpt is truncated.
+
+    The excerpt stays as it was. A file over any bound records a reason and no
+    facts, so a graph never holds a partial import list for a file.
+    """
+
+    by_path = {entry["path"]: entry for entry in files}
+    module_index = _module_index(by_path)
+    total_facts = total_bytes = total_chars = 0
+    for path in sorted(texts):
+        text = texts[path]
+        # Split as the parser does; str.splitlines() also splits on form feed.
+        lines = re.split(r"\r\n|\r|\n", text)
+        line_count = len(lines)
+        # A file with a long line is never parsed, so it uses none of the total.
+        if _has_oversized_line(text) or total_chars + len(text) > MAX_IMPORT_PARSE_CHARS:
+            imports, omission = None, "python_import_size_limit"
+        else:
+            total_chars += len(text)
+            imports, omission = _extract_imports(text, path)
+        facts: list[dict[str, Any]] = []
+        for fact in imports or []:
+            targets = _import_targets(path, fact, module_index, by_path)
+            if not targets:
+                continue
+            names = fact["names"]
+            # Rebuilt from the syntax tree: the source line can carry a comment
+            # or another statement from past the excerpt.
+            statement = f"import {fact['module']}"
+            if fact["kind"] == "from":
+                module = "." * fact["level"] + (fact["module"] or "")
+                statement = f"from {module} import {', '.join(names)}"
+                base = _relative_import_base(path, fact["module"], fact["level"], by_path)
+                names = [
+                    name for name in names
+                    if name != "*" and _resolve_module(f"{base}.{name}", module_index)
+                ]
+            item = {**fact, "names": names}
+            if not _import_item_valid(item, line_count):
+                omission = "python_import_limit"
+                break
+            item["text"] = statement[:500]
+            facts.append(item)
+            if len(facts) > MAX_IMPORT_FACTS_PER_FILE:
+                omission = "python_import_limit"
+                break
+        if omission is None:
+            size = _import_facts_bytes(facts)
+            if (
+                total_facts + len(facts) > MAX_IMPORT_FACTS_TOTAL
+                or total_bytes + size > MAX_IMPORT_FACT_BYTES
+            ):
+                omission = "python_import_limit"
+            else:
+                total_facts += len(facts)
+                total_bytes += size
+        by_path[path]["python_imports"] = (
+            {"line_count": line_count, "facts": facts}
+            if omission is None else {"line_count": line_count, "omission": omission}
+        )
+
+
+def _checked_python_imports(entry: dict[str, Any]) -> dict[str, Any]:
+    """Validate the full-file import record of one truncated Python entry."""
+
+    record = entry["python_imports"]
+    invalid = SourceError("analysis contains invalid Python import evidence")
+    if (
+        not entry["path"].endswith((".py", ".pyi"))
+        or entry.get("excerpt_truncated") is not True
+        or not isinstance(record, dict)
+        or set(record) not in ({"line_count", "facts"}, {"line_count", "omission"})
+    ):
+        raise invalid
+    line_count = record["line_count"]
+    excerpt_lines = entry["excerpt"].count("\n") + 1
+    if type(line_count) is not int or not excerpt_lines <= line_count <= entry["size"] + 1:
+        raise invalid
+    if "omission" in record:
+        if not isinstance(record["omission"], str) or record["omission"] not in _IMPORT_OMISSIONS:
+            raise invalid
+        return record
+    facts = record["facts"]
+    if not isinstance(facts, list) or len(facts) > MAX_IMPORT_FACTS_PER_FILE:
+        raise invalid
+    for item in facts:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"kind", "module", "level", "line", "names", "text"}
+            or not _import_item_valid(item, line_count)
+            or (item["kind"] == "import" and not isinstance(item["module"], str))
+            or not isinstance(item["text"], str)
+            or len(item["text"]) > 500
+            or "\x00" in item["text"]
+        ):
+            raise invalid
+    return record
+
+
 def build_file_graph(
     analysis: dict[str, Any], *, cache_dir: Path | str | None = None
 ) -> dict[str, Any]:
@@ -828,6 +985,22 @@ def build_file_graph(
             raise SourceError("analysis exceeds the total source size limit")
         files[path] = entry
 
+    full_imports: dict[str, dict[str, Any]] = {}
+    total_facts = total_fact_bytes = 0
+    for path, entry in files.items():
+        if "python_imports" not in entry:
+            continue
+        record = full_imports[path] = _checked_python_imports(entry)
+        if "facts" not in record:
+            continue
+        total_facts += len(record["facts"])
+        try:
+            total_fact_bytes += _import_facts_bytes(record["facts"])
+        except UnicodeEncodeError as exc:
+            raise SourceError("analysis contains invalid Python import evidence") from exc
+        if total_facts > MAX_IMPORT_FACTS_TOTAL or total_fact_bytes > MAX_IMPORT_FACT_BYTES:
+            raise SourceError("analysis exceeds the Python import fact limit")
+
     cache_root = None
     if cache_dir is not None:
         try:
@@ -861,6 +1034,7 @@ def build_file_graph(
     edges: list[dict[str, Any]] = []
     edge_keys: set[tuple[str, str, str, str, int]] = set()
     omitted_edges = 0
+    full_import_edges: list[tuple[str, str, str, int, str, str]] = []
 
     def add_edge(
         kind: str,
@@ -875,7 +1049,10 @@ def build_file_graph(
             source_path not in node_ids
             or target_path not in node_ids
             or line < 1
-            or line > files[source_path].get("excerpt_lines", 0)
+            or line > (
+                full_imports[source_path]["line_count"] if source_path in full_imports
+                else files[source_path].get("excerpt_lines", 0)
+            )
         ):
             return
         key = (kind, source_path, target_path, source_path, line)
@@ -914,7 +1091,17 @@ def build_file_graph(
     for path, entry in sorted(files.items()):
         text = entry["excerpt"]
         if path.endswith((".py", ".pyi")):
-            if entry.get("excerpt_truncated", False):
+            if path in full_imports:
+                record = full_imports[path]
+                if "omission" in record:
+                    omit_python(path, record["omission"])
+                for fact in record.get("facts", ()):
+                    for target in _import_targets(path, fact, module_index, files):
+                        full_import_edges.append((
+                            _python_edge_kind(path), path, target, fact["line"],
+                            fact["text"], "python-import",
+                        ))
+            elif entry.get("excerpt_truncated", False):
                 # A truncated excerpt cannot produce imports, but a visible
                 # unsafe nesting shape should retain its specific omission
                 # reason instead of disappearing behind the byte cap.
@@ -937,24 +1124,7 @@ def build_file_graph(
                         pending_cache[entry["blob"]] = (source_digest, imports)
                 if imports is not None:
                     for fact in imports:
-                        targets: list[str] = []
-                        if fact["kind"] == "import":
-                            target = _resolve_module(fact["module"], module_index)
-                            if target:
-                                targets.append(target)
-                        else:
-                            base = _relative_import_base(path, fact["module"], fact["level"], files)
-                            if base:
-                                target = _resolve_module(base, module_index)
-                                if target:
-                                    targets.append(target)
-                                for imported_name in fact["names"]:
-                                    if imported_name == "*":
-                                        continue
-                                    child = _resolve_module(f"{base}.{imported_name}", module_index)
-                                    if child and child not in targets:
-                                        targets.append(child)
-                        for target in targets:
+                        for target in _import_targets(path, fact, module_index, files):
                             line = fact["line"]
                             add_edge(
                                 _python_edge_kind(path), path, target, line,
@@ -994,6 +1164,9 @@ def build_file_graph(
                         method,
                     )
 
+    # Added last so that the edge limit never drops an edge found without them.
+    for edge_args in full_import_edges:
+        add_edge(*edge_args)
     edges.sort(key=lambda edge: (edge["kind"], edge["source"], edge["target"], edge["evidence"]["line"]))
     if cache_root is not None:
         for blob, (source_digest, imports) in pending_cache.items():
@@ -1029,7 +1202,11 @@ def build_graph(
     from . import knowledge
 
     symbol_graph = knowledge.build_symbol_graph(analysis, cache_dir=cache_dir)
-    graph["schema_version"] = GRAPH_SCHEMA_VERSION
+    graph["schema_version"] = (
+        GRAPH_FULL_IMPORT_SCHEMA_VERSION
+        if any("python_imports" in entry for entry in analysis["files"])
+        else GRAPH_SCHEMA_VERSION
+    )
     graph["symbol_graph"] = symbol_graph
     graph["summary"]["python_symbols"] = {
         "node_count": symbol_graph["summary"]["node_count"],
@@ -1090,7 +1267,7 @@ def query_graph(graph: dict[str, Any], term: str) -> dict[str, Any]:
         "omitted_hits": omitted_hits,
     }
     version = graph.get("schema_version")
-    if type(version) is int and version in {1, 2, GRAPH_FILE_SCHEMA_VERSION, GRAPH_SCHEMA_VERSION}:
+    if type(version) is int and version in {1, 2, GRAPH_FILE_SCHEMA_VERSION, *SYMBOL_GRAPH_VERSIONS}:
         result["graph_schema_version"] = version
     return result
 
@@ -1448,6 +1625,15 @@ def _file_node_id(path: str) -> str:
     return "file:" + path
 
 
+def is_python_path(path: str) -> bool:
+    """Tell whether a path is Python source, with its suffix in any letter case.
+
+    Checks that skip or clear a file use this. Graph construction stays with
+    lowercase suffixes, so that reviewed graphs rebuild unchanged.
+    """
+    return path.casefold().endswith((".py", ".pyi"))
+
+
 def _module_index(files: dict[str, dict[str, Any]]) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     for path in files:
@@ -1487,14 +1673,47 @@ def _bounded_ast_nodes(root: ast.AST):
         pending.extend((child, depth + 1) for child in reversed(children))
 
 
-def _python_ast_preflight(text: str) -> str | None:
-    """Reject syntax shapes known to exceed supported parser stack limits."""
+def _has_oversized_line(text: str) -> bool:
+    return max(map(len, re.split(r"\r\n|\r|\n", text))) > MAX_IMPORT_LINE_CHARS
+
+
+def _python_ast_preflight(text: str, *, max_fstring_chars: int | None = None) -> str | None:
+    """Reject syntax shapes known to exceed supported parser stack limits.
+
+    ``max_fstring_chars`` also rejects a longer f-string literal. It is one
+    STRING token before Python 3.12 and a start/end token pair from 3.12.
+    With it set, source that cannot be tokenized is rejected too, so that
+    ``ast.parse`` never sees an unchecked f-string.
+    """
 
     nesting = 0
     operator_run = 0
+    # Split lines as the parser does; str.splitlines() also splits on form
+    # feed, U+0085, U+2028 and others, which breaks tokenizing valid source.
+    pieces = io.StringIO(text, newline=None).readlines()
+    offsets = [0]
+    for piece in pieces:
+        offsets.append(offsets[-1] + len(piece))
+    fstring_starts: list[int] = []
     try:
-        tokens = tokenize.generate_tokens(iter(text.splitlines(keepends=True)).__next__)
+        tokens = tokenize.generate_tokens(iter(pieces).__next__)
         for token in tokens:
+            if max_fstring_chars is not None:
+                # Before 3.12 an unmatched quote does not raise, and the
+                # tokens after it can hide an f-string.
+                if token.type == tokenize.ERRORTOKEN and token.string in {'"', "'"}:
+                    return "python_syntax_error"
+                name = tokenize.tok_name[token.type]
+                length = 0
+                # Only the prefix before the opening quote makes an f-string.
+                if name == "STRING" and "f" in re.match("[^\"']*", token.string).group().lower():
+                    length = len(token.string)
+                elif name in {"FSTRING_START", "TSTRING_START"}:
+                    fstring_starts.append(offsets[token.start[0] - 1] + token.start[1])
+                elif name in {"FSTRING_END", "TSTRING_END"} and fstring_starts:
+                    length = offsets[token.end[0] - 1] + token.end[1] - fstring_starts.pop()
+                if length > max_fstring_chars:
+                    return "python_import_size_limit"
             if token.type == tokenize.OP and token.string in "([{":
                 nesting += 1
                 if nesting > MAX_AST_TOKEN_DEPTH:
@@ -1509,8 +1728,9 @@ def _python_ast_preflight(text: str) -> str | None:
                     return "python_ast_depth_limit"
             else:
                 operator_run = 0
-    except (tokenize.TokenError, IndentationError, SyntaxError, StopIteration):
-        return None
+    except (tokenize.TokenError, SyntaxError, StopIteration, SystemError, ValueError):
+        # CPython 3.13 can raise SystemError or ValueError on malformed source.
+        return None if max_fstring_chars is None else "python_syntax_error"
     return None
 
 
@@ -1522,6 +1742,20 @@ def _cache_canonical(value: dict[str, Any]) -> bytes:
     return json.dumps(
         value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8", "strict")
+
+
+def _import_item_valid(item: dict[str, Any], line_count: int) -> bool:
+    kind, module, level, line, names = (
+        item.get("kind"), item.get("module"), item.get("level"), item.get("line"), item.get("names")
+    )
+    return not (
+        not isinstance(kind, str) or kind not in {"import", "from"}
+        or (module is not None and (not isinstance(module, str) or len(module) > 500 or "\x00" in module))
+        or type(level) is not int or not 0 <= level <= 64
+        or type(line) is not int or not 1 <= line <= line_count
+        or not isinstance(names, list) or len(names) > 256
+        or any(not isinstance(name, str) or len(name) > 500 or "\x00" in name for name in names)
+    )
 
 
 def _cache_imports_valid(value: Any, blob: str, source_digest: str, line_count: int) -> list[dict[str, Any]] | None:
@@ -1542,19 +1776,9 @@ def _cache_imports_valid(value: Any, blob: str, source_digest: str, line_count: 
     for item in imports:
         if not isinstance(item, dict) or set(item) != {"kind", "module", "level", "line", "names"}:
             return None
-        kind, module, level, line, names = (
-            item.get("kind"), item.get("module"), item.get("level"), item.get("line"), item.get("names")
-        )
-        if (
-            kind not in {"import", "from"}
-            or (module is not None and (not isinstance(module, str) or len(module) > 500 or "\x00" in module))
-            or type(level) is not int or not 0 <= level <= 64
-            or type(line) is not int or not 1 <= line <= line_count
-            or not isinstance(names, list) or len(names) > 256
-            or any(not isinstance(name, str) or len(name) > 500 or "\x00" in name for name in names)
-        ):
+        if not _import_item_valid(item, line_count):
             return None
-        normalized.append({"kind": kind, "module": module, "level": level, "line": line, "names": list(names)})
+        normalized.append({**item, "names": list(item["names"])})
     expected = hashlib.sha256(_cache_canonical({
         key: value[key] for key in ("schema_version", "parser_version", "blob", "source_sha256", "imports")
     })).hexdigest()
@@ -1610,13 +1834,15 @@ def parse_python_ast(
 
     if not isinstance(text, str) or not isinstance(path, str):
         return None, None, "python_invalid_input"
-    preflight = _python_ast_preflight(text)
+    if _has_oversized_line(text):
+        return None, None, "python_import_size_limit"
+    preflight = _python_ast_preflight(text, max_fstring_chars=MAX_IMPORT_FSTRING_CHARS)
     if preflight:
         return None, None, preflight
     try:
         tree = ast.parse(text, filename=path)
         nodes = list(_bounded_ast_nodes(tree))
-    except (SyntaxError, ValueError, TypeError):
+    except (SyntaxError, SystemError, ValueError, TypeError):
         return None, None, "python_syntax_error"
     except (RecursionError, MemoryError):
         return None, None, "python_ast_resource_limit"

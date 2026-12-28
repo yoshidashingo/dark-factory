@@ -25,8 +25,11 @@ Pythonだけで静的importを使うプロジェクトでは、base側と候補�
 `role`、`cookie`、`price`、`transaction`のように通常の変更にも多い語と、暗号化、動的な評価は対象外です。
 
 risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。変更パスだけで該当reportを見分けられる規則は、版を上げずに該当reportだけを無効にします。
-現在は`2`です。`1`の`medium`は旧規則で判定されているため無効とし、previewへ進めません。新しいrunで判定し直してください。
-verifyまで完了したrunも対象です。版`1`の`medium`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
+現在は`3`です。抜粋より後の`import`、構文解析の上限、大文字を含む拡張子の扱いで、影響範囲が広がる、`medium`が`high`になる、または未解決になる場合があるためです。
+`1`と`2`の`medium`と`high`は旧規則で判定されているため無効とし、previewへ進めません。`high`はrollback承認済みでも同じです。新しいrunで判定し直してください。
+`low`（文書だけの変更）はこれらの規則で変わらないため読めます。`unknown`はもともと停止します。
+verifyまで完了したrunも対象です。版`1`、`2`の`medium`か`high`を持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
+`status`の`change_risk.status`は`invalid`になります。
 
 判定上限は変更12ファイル、影響512ファイル、追加調査64ファイル、合計16 MiBです。
 
@@ -52,9 +55,55 @@ CI設定の対象は次のとおりです。大文字と小文字は区別せず
 この分類より前に保存された`low`・`medium`のrisk reportとreceiptが該当ファイルを含む場合は無効です。
 別の理由で`high`と判定済みのrunも、指示書を含む場合はその指示書に対応付けたcheckが新たに必要です。ない場合は新しいrunで判定し直してください。
 CIから呼ばれるスクリプト、`Dockerfile`、`SKILL.md`から参照される別の文書、`prompts/`や`agents/`、`commands/`配下の文書は名前だけでは判別できないため、対象外です。
+4,000文字を超えるPythonファイルの`import`もgraphに載るため、base側からたどれる依存が増えることがあります。
+影響範囲が上限（512ファイル）以内なら、増えた依存は対象を広げるだけです。
+上限を超えた場合は`unknown`になります。
+省略されたPythonファイルが今回の変更・削除対象だけの場合は、graph側の省略がなくなることで、調査記録の理由`analysis_investigation_resolved`が出なくなることがあります。判定の区分は変わりません。
+
+1行が8,192文字を超えるか、65,536文字を超えるf文字列があるPythonの内容は、固定revisionの再読込でも変更後の内容でも構文解析しません。
+扱いは、そのファイルを今回変えるかどうかで分かれます。文書だけの変更には影響しません。
+
+| 上限を超えるファイル | 扱い |
+|---|---|
+| 今回変更しないファイル | `import`が分からないため、変更するすべてのファイルに依存するとみなします。そのファイルと、そのファイルを`import`するファイル（間接も含む）を影響範囲に加え、理由`conservative_runtime_scope`を記録します。中身は高リスクの兆候の判定にも使います。これだけでは`unknown`にも、全ファイルへの拡大にもなりません。ただし、下の語を含む場合は全ファイルに広げます |
+| 変更後の内容が上限を超える（追加、または変更後も超える） | `prospective_parse_incomplete`で`unknown`になります |
+| 変更前だけが上限を超える（直す、または削除する） | 変更前の依存が分からないため、固定済み解析に含まれる文書以外の全ファイルを影響範囲にします |
+
+変更しないファイルが上限を超える場合は、動的`import`があるかを構文解析で調べられません。
+代わりに全文をNFKC正規化して、次の語を単語として探します。コメントや文字列の中でも、あれば動的`import`と同じ扱いにして、固定済み解析に含まれる文書以外の全ファイルを影響範囲にします（意図して広めに判定します）。
+
+`importlib`、`builtins`、`__builtins__`、`import_module`、`__import__`、`exec`、`eval`、`module_from_spec`、`exec_module`、`load_module`
+
+#### 動的`import`の検出範囲
+
+構文解析できるファイルでは、ファイルごとに次を検出します。
+
+- `__import__`、`import_module`、`exec`、`eval`の呼び出し。`from importlib import import_module as x`や`from builtins import __import__ as x`の別名と、同じファイル内の単純な代入で移した`__import__`、`import_module`系の名前を含みます。
+- 属性としての`import_module`、`__import__`、`module_from_spec`、`exec_module`、`load_module`の呼び出し。
+- `builtins`、`__builtins__`の添字参照と、`importlib`や`builtins`に対する一部の`getattr`。
+
+次は検出しません。
+
+- 別のモジュールが読み込み関数を別名で公開し、それを呼ぶ場合（例: `a.py`が`from importlib import import_module as load`、別のファイルが`from a import load`して呼ぶ）。
+- `exec`や`eval`を別の名前に代入して呼ぶ場合、引数や辞書などに入れて渡してから呼ぶ場合。
+- 同じファイルでも、上に挙げた2つ以外の`import`の別名で呼ぶ場合（例: `from builtins import exec as e`のあと`e('x')`、`from importlib.util import module_from_spec as m`のあと`m(s)`）。上限を超える変更しないファイルは、`import`の行に語があるため検出します。
+- `runpy`、`pkgutil.resolve_name`など、上に挙げていない読み込み手段。
+
+上限を超える変更しないファイルは、上の語がテキストに現れるかだけを調べます。別モジュールの別名だけを使うファイルは検出しません。
+
+影響範囲に加わったファイルも、受け入れ確認の`regression_paths`に対応付ける必要があります。
+対応付けがないと`preview`工程が失敗します。CLIの表示は`operation_failed`と`WorkflowError`だけなので、`status`の`change_risk.affected_paths`とrecipeを見比べてください。
+影響範囲や全文の再読込が上限を超える場合は、これまでと同じく`unknown`です。
+構文エラーなど、上限以外の理由で解析できないファイルは、変更しないファイルでも`unknown`になります。ただし、長い行か長いf文字列の上限も超えるファイルは、中身を構文解析しないため、上の表の上限を超えるファイルとして扱います。
+
+拡張子の大文字と小文字は区別せず、`.PY`や`.Pyi`もPythonとして判定します。レビュー済みgraphは小文字の拡張子の`import`だけを持つため、大文字を含む拡張子のファイルがあるリポジトリでは、判定時に変更前と変更後の両方を読み直して依存を足します。同じモジュール名のファイルが複数あり、そのどれかの拡張子が大文字を含む場合は、そのすべてを依存先とみなします。
+`factory domain`の自動抽出と対応づけは小文字の`.py`、`.pyi`だけを扱い、ほかは解析していないものとして扱います。
+
 `unknown`は欠落を隠さずに停止する状態です。
 `status`の`change_risk.omissions`で理由と対象ファイルを確認し、解析範囲や変更内容を見直して新しいrunで判定し直してください。
 `stop_gate.next_action`にも次の手順を示します。
+止まるのは`preview`以降です。`implement`工程は`unknown`でも完了し、risk reportを記録します。
+`preview`は、承認の前も後も開始できません。CLIの表示は`operation_failed`と`StateError`だけです。`status`の`stop_gate.reason`は`change-risk coverage is unresolved; operator approval cannot waive it`になります。
 
 ## 受け入れ確認と影響範囲
 

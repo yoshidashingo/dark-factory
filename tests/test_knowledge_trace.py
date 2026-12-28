@@ -393,7 +393,8 @@ class KnowledgeTraceTests(TraceFixture):
         self.assertEqual((limited["status"], limited["targets"][0]["state"]), ("unknown", "not_analyzed"))
         self.assertEqual(limited["analysis"]["omitted_files"], {"file_count_limit": 1})
         for name, text, state in (("long.py", "# " + "x" * 5000 + "\n", "python_excerpt_truncated"),
-                                  ("page.js", "confirm()\n", "language_not_analyzed")):
+                                  ("page.js", "confirm()\n", "language_not_analyzed"),
+                                  ("tool.PY", "from orders import confirm\nconfirm(1)\n", "language_not_analyzed")):
             self.commit({name: text})
             result = self.trace(paths=[name])
             self.assertEqual((result["status"], result["targets"][0]["state"]), ("unknown", state))

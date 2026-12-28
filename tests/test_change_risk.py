@@ -571,7 +571,7 @@ class ChangeRiskTests(unittest.TestCase):
                 )
                 self.assertEqual(report["band"], "medium", report["reasons"])
 
-    def test_medium_report_from_older_signal_rules_is_invalid(self) -> None:
+    def test_medium_or_high_report_from_older_rules_is_invalid(self) -> None:
         self._add_plain_module_with_test()
         edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
         report = self.assess(edits, repo=self.repo)
@@ -581,18 +581,27 @@ class ChangeRiskTests(unittest.TestCase):
             "edit_digest": _digest(edits),
             "recipe_digest": self.recipe_digest,
         }
-        self.assertEqual((report["schema_version"], report["band"]), (2, "medium"))
+        self.assertEqual((report["schema_version"], report["band"]), (3, "medium"))
         self.assertTrue(risk.validate_change_risk(report, **arguments))
-        older = dict(report, schema_version=1)
-        self.assertFalse(risk.validate_change_risk(older, **arguments))
-        self.assertIsNone(risk.change_risk_digest(older))
-        # A saved high report already carries every gate, so it stays readable.
-        high = dict(older, band="high", reasons=sorted([*older["reasons"], "database_signal"]))
+        high = dict(report, band="high", reasons=sorted([*report["reasons"], "database_signal"]))
         self.assertTrue(risk.validate_change_risk(high, **arguments))
-        for version in (0, 3, True, "2"):
+        for version in (1, 2):
+            for saved in (report, high):
+                older = dict(saved, schema_version=version)
+                with self.subTest(version=version, band=saved["band"]):
+                    self.assertFalse(risk.validate_change_risk(older, **arguments))
+                    self.assertIsNone(risk.change_risk_digest(older))
+                    self.assertTrue(risk.judged_by_older_rules(older))
+        for version in (0, 4, True, "3"):
             self.assertFalse(
                 risk.validate_change_risk(dict(report, schema_version=version), **arguments)
             )
+        documents = [{"path": "README.md", "content": "New notes.\n"}]
+        low = dict(self.assess(documents, repo=self.repo), schema_version=2)
+        self.assertEqual(low["band"], "low")
+        self.assertTrue(risk.validate_change_risk(
+            low, **{**arguments, "edit_digest": _digest(documents)}
+        ))
 
     def test_sensitive_change_uses_base_and_candidate_reverse_import_union(self) -> None:
         edits = [
@@ -703,6 +712,298 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertIn("src/long_consumer.py", report["investigation"]["reread_paths"])
         self.assertEqual(report["investigation"]["final_reasons"], [])
         self.assertEqual(report["omissions"], [])
+
+    def test_imports_past_the_excerpt_limit_never_lower_change_risk(self) -> None:
+        self.write(
+            "src/long_consumer.py",
+            "# padding " + ("x" * 6_000) + "\nfrom src.payments import refund\n",
+        )
+        self.write("src/outer.py", "from src.long_consumer import refund\n")
+        self.git("add", "--", "src/long_consumer.py", "src/outer.py")
+        self.git("commit", "-m", "add late import consumer")
+        self.refresh()
+        full_graph = self.graph
+        old_graph = sources.build_graph({**self.analysis, "files": [
+            {key: value for key, value in item.items() if key != "python_imports"}
+            for item in self.analysis["files"]
+        ]})
+        old_graph["producer"] = full_graph["producer"]
+        self.assertGreater(len(full_graph["edges"]), len(old_graph["edges"]))
+        order = ["low", "medium", "high", "unknown"]
+        for edits in (
+            [{"path": "src/payments.py", "content": "def refund(amount_minor):\n    return 0\n"}],
+            [{"path": "src/long_consumer.py", "content": "VALUE = 1\n"}],
+            [{"path": "src/payments.py", "content": None}],
+        ):
+            with self.subTest(edits=edits):
+                self.graph = old_graph
+                old = self.assess(edits, repo=self.repo)
+                self.graph = full_graph
+                new = self.assess(edits, repo=self.repo)
+                self.assertGreaterEqual(order.index(new["band"]), order.index(old["band"]))
+                self.assertLessEqual(set(old["affected_paths"]), set(new["affected_paths"]))
+                with patch.object(risk, "MAX_AFFECTED_PATHS", 1):
+                    limited = self.assess(edits, repo=self.repo)
+                if len(new["affected_paths"]) > 1:
+                    self.assertEqual(limited["band"], "unknown")
+                    self.assertIn("affected_path_limit", limited["reasons"])
+
+    def _add_bystander(self, body: str, imports: str = "") -> None:
+        """Add an unchanged file over a parser bound, its importer, and plain files."""
+        self.write("src/table.py", "# pad\n" * 800 + imports + body)
+        self.write("src/reader.py", "from src.table import DATA\n")
+        self.write("src/outer.py", "# pad\n" * 800 + "from src.reader import DATA\n")
+        self.write("src/plain.py", "VALUE = 1\n")
+        self.git("add", "--", "src/table.py", "src/reader.py", "src/outer.py", "src/plain.py")
+        self.git("commit", "-m", "add a file over a parser bound")
+        self.refresh()
+
+    _LONG_LINE = "DATA = [" + "1," * 5_000 + "]\n"
+    _HUGE_FSTRING = 'DATA = f"""' + "x\n" * 40_000 + '"""\n'
+    _PLAIN_EDIT = [{"path": "src/plain.py", "content": "VALUE = 2\n"}]
+    _BYSTANDERS = ["src/outer.py", "src/reader.py", "src/table.py"]
+
+    def _omitted_paths(self, report: dict, reason: str) -> list[str]:
+        return next(item["paths"] for item in report["omissions"] if item["reason"] == reason)
+
+    def test_unrelated_change_proceeds_past_an_unchanged_file_over_a_parser_bound(self) -> None:
+        for name, body in (("long line", self._LONG_LINE), ("huge f-string", self._HUGE_FSTRING)):
+            with self.subTest(name):
+                self._add_bystander(body)
+                real_parse = sources.ast.parse
+
+                def bounded_parse(text, *args, **kwargs):
+                    self.assertFalse(body in text, "content over a bound reached ast.parse")
+                    return real_parse(text, *args, **kwargs)
+
+                with patch.object(sources.ast, "parse", bounded_parse):
+                    report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+                self.assertEqual(report["band"], "medium")
+                self.assertEqual(report["omissions"], [])
+                self.assertIn("conservative_runtime_scope", report["reasons"])
+                self.assertNotIn("analysis_investigation_resolved", report["reasons"])
+                self.assertEqual(report["affected_paths"], sorted([*self._BYSTANDERS, "src/plain.py"]))
+                partial = _acceptance_recipe("src/plain.py")
+                self.assertIsNone(risk.required_regression_check_ids(partial, report))
+                full = _acceptance_recipe("src/plain.py", *self._BYSTANDERS)
+                self.assertEqual(
+                    risk.required_regression_check_ids(full, report), ["mapped-regression"]
+                )
+
+    def test_file_over_a_parser_bound_that_may_load_modules_covers_every_file(self) -> None:
+        self.write("src/billing.py", "TOTAL = 1\n")
+        self.git("add", "--", "src/billing.py")
+        self.git("commit", "-m", "add an unrelated module")
+        for name, body, expands in (
+            ("import_module", "import importlib\nimportlib.import_module('src.plain')\n", True),
+            ("exec", "exec(open('src/plain.py').read())\n", True),
+            ("fullwidth identifier", "\uff45\uff58\uff45\uff43(open('src/plain.py').read())\n", True),
+            ("comment", "# never call eval here\n", True),
+            ("part of a longer word", "executor = evaluate = my_importlib_name = 1\n", False),
+            ("plain data", "# \u5546\u54c1\u306e\u8868\n", False),
+        ):
+            with self.subTest(name):
+                self._add_bystander(self._LONG_LINE, imports=body)
+                report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+                self.assertNotEqual(report["band"], "unknown")
+                self.assertEqual("src/billing.py" in report["affected_paths"], expands)
+                self.assertLessEqual(set(self._BYSTANDERS), set(report["affected_paths"]))
+
+    def test_file_over_a_parser_bound_depends_on_every_changed_file(self) -> None:
+        self._add_bystander(self._LONG_LINE, imports="from src.payments import refund\n")
+        for edits in (
+            [{"path": "src/payments.py", "content": "def refund(amount_minor):\n    return 0\n"}],
+            [{"path": "src/payments.py", "content": None}],
+            [{"path": "src/brand_new.py", "content": "VALUE = 1\n"}],
+        ):
+            with self.subTest(edits=edits):
+                report = self.assess(edits, repo=self.repo)
+                self.assertNotEqual(report["band"], "unknown")
+                self.assertLessEqual(set(self._BYSTANDERS), set(report["affected_paths"]))
+
+    def test_content_of_a_file_over_a_parser_bound_is_still_scanned(self) -> None:
+        self._add_bystander(self._LONG_LINE + "# refund customers\n")
+        report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+        self.assertEqual(report["band"], "high")
+        self.assertIn("payment_or_refund_signal", report["reasons"])
+
+    def test_changed_or_added_file_over_a_parser_bound_stays_unknown(self) -> None:
+        self._add_bystander(self._LONG_LINE)
+        for name, path, content in (
+            ("edit of the file", "src/table.py", self._LONG_LINE),
+            ("edit into a long line", "src/plain.py", self._LONG_LINE),
+            ("new long line", "src/new_table.py", self._LONG_LINE),
+            ("new huge f-string", "src/new_text.py", self._HUGE_FSTRING),
+        ):
+            with self.subTest(name):
+                report = self.assess([{"path": path, "content": content}], repo=self.repo)
+                self.assertEqual(report["band"], "unknown")
+                self.assertIn(path, self._omitted_paths(report, "prospective_parse_incomplete"))
+                self.assertIsNone(
+                    risk.required_regression_check_ids(_acceptance_recipe("src/plain.py"), report)
+                )
+
+    def test_fixing_or_deleting_a_file_over_a_parser_bound_covers_every_file(self) -> None:
+        self._add_bystander(self._LONG_LINE)
+        for content in ("DATA = []\n", None):
+            with self.subTest(content=content):
+                report = self.assess([{"path": "src/table.py", "content": content}], repo=self.repo)
+                self.assertNotEqual(report["band"], "unknown")
+                self.assertLessEqual(
+                    {"src/payments.py", "src/plain.py", *self._BYSTANDERS},
+                    set(report["affected_paths"]),
+                )
+
+    def _commit_sources(self, files: dict[str, str]) -> None:
+        for path, content in files.items():
+            self.write(path, content)
+        self.git("add", "--", "src")
+        self.git("commit", "-m", "add sources")
+        self.refresh()
+
+    def test_reverse_dependencies_with_mixed_case_suffixes_are_followed(self) -> None:
+        for suffix in (".PY", ".Py", ".PYI"):
+            with self.subTest(suffix=suffix):
+                base = f"src/base{suffix[1:]}"
+                reader = f"src/reader{suffix[1:]}{suffix}"
+                self._commit_sources({
+                    f"{base}.py": "VALUE = 1\n",
+                    f"src/table{suffix[1:]}.py": "# pad\n" * 800
+                    + f"from src.base{suffix[1:]} import VALUE\n" + self._LONG_LINE,
+                    reader: f"from src.table{suffix[1:]} import DATA\n",
+                    # Importers of a mixed-case module, one of them past the excerpt.
+                    f"src/outer{suffix[1:]}.py": "# pad\n" * 800 + f"import src.reader{suffix[1:]}\n",
+                })
+                expected = {reader, f"src/outer{suffix[1:]}.py", f"src/table{suffix[1:]}.py"}
+                for content in ("VALUE = 2\n", None):
+                    report = self.assess([{"path": f"{base}.py", "content": content}], repo=self.repo)
+                    self.assertLessEqual(expected, set(report["affected_paths"]), content)
+                    self.assertIsNone(risk.required_regression_check_ids(
+                        _acceptance_recipe(f"{base}.py"), report
+                    ))
+
+    def test_changed_mixed_case_file_keeps_its_old_and_new_importers(self) -> None:
+        for suffix in (".PY", ".Py", ".PYI"):
+            with self.subTest(suffix=suffix):
+                name = f"gen{suffix[1:]}"
+                user = f"src/use_{name}.py"
+                self._commit_sources({
+                    f"src/{name}{suffix}": "VALUE = 1\n",
+                    user: f"from src.{name} import VALUE\n",
+                })
+                for content in ("VALUE = 2\n", None):
+                    report = self.assess(
+                        [{"path": f"src/{name}{suffix}", "content": content}], repo=self.repo
+                    )
+                    self.assertIn(user, report["affected_paths"], content)
+                added = f"src/new_{name}{suffix}"
+                report = self.assess(
+                    [{"path": added, "content": "from src.payments import refund\n"}], repo=self.repo
+                )
+                self.assertNotEqual(report["band"], "unknown")
+                report = self.assess(
+                    [{"path": "src/payments.py", "content": None}, {"path": added, "content":
+                      "from src.payments import refund\n"}], repo=self.repo
+                )
+                self.assertIn(added, report["affected_paths"])
+
+    def test_changed_or_added_mixed_case_file_over_a_parser_bound_is_unknown(self) -> None:
+        for suffix in (".PY", ".Py", ".PYI"):
+            with self.subTest(suffix=suffix):
+                old = f"src/old{suffix[1:]}{suffix}"
+                self._commit_sources({old: "VALUE = 1\n"})
+                for path, content in (
+                    (old, self._LONG_LINE),
+                    (f"src/added{suffix[1:]}{suffix}", self._LONG_LINE),
+                    (f"src/text{suffix[1:]}{suffix}", self._HUGE_FSTRING),
+                    (f"src/bad{suffix[1:]}{suffix}", "def (:\n"),
+                ):
+                    report = self.assess([{"path": path, "content": content}], repo=self.repo)
+                    self.assertEqual(report["band"], "unknown", path)
+                    self.assertIn(path, self._omitted_paths(report, "prospective_parse_incomplete"))
+
+    def test_duplicate_module_names_never_drop_a_dependent(self) -> None:
+        self._commit_sources({
+            "src/dup.py": "VALUE = 1\n",
+            "src/dup.PY": "VALUE = 1\n",
+            "src/use.py": "from src.dup import VALUE\n",
+        })
+        for path in ("src/dup.py", "src/dup.PY"):
+            report = self.assess([{"path": path, "content": None}], repo=self.repo)
+            self.assertIn("src/use.py", report["affected_paths"], path)
+
+    def test_loader_re_exported_by_another_module_is_not_detected(self) -> None:
+        """Pin a stated limit: names are not followed across modules."""
+        self.write("src/plain.py", "VALUE = 1\n")
+        self.write("src/billing.py", "TOTAL = 1\n")
+        self.write("src/loading.py", "from importlib import import_module as load\n")
+        caller = "from src.loading import load\nload('src.plain')\n"
+        for name, tail in (("parsed", ""), ("over bound", "# pad\n" * 800 + self._LONG_LINE)):
+            with self.subTest(name):
+                self._commit_sources({"src/caller.py": caller + tail})
+                report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+                self.assertNotIn("src/billing.py", report["affected_paths"])
+
+    def test_document_change_ignores_a_file_over_a_parser_bound(self) -> None:
+        self._add_bystander(self._LONG_LINE)
+        report = self.assess([{"path": "README.md", "content": "New notes.\n"}], repo=self.repo)
+        self.assertEqual((report["band"], report["affected_paths"]), ("low", ["README.md"]))
+
+    def test_syntax_error_in_an_unchanged_file_is_still_unknown(self) -> None:
+        self._add_bystander(self._LONG_LINE)
+        self.write("src/broken.py", "# pad\n" * 800 + "def (:\n")
+        self.git("add", "--", "src/broken.py")
+        self.git("commit", "-m", "add a syntax error")
+        self.refresh()
+        report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+        self.assertEqual(report["band"], "unknown")
+        self.assertEqual(
+            self._omitted_paths(report, "prospective_parse_incomplete"), ["src/broken.py"]
+        )
+
+    def test_bystander_does_not_expand_to_many_truncated_runtime_files(self) -> None:
+        for index in range(risk.MAX_INVESTIGATION_READS + 1):
+            self.write(f"data/{index}.json", '{"a": "' + "x" * 5_000 + '"}\n')
+        self.git("add", "--", "data")
+        self.git("commit", "-m", "add large data files")
+        self._add_bystander(self._LONG_LINE)
+        report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+        self.assertEqual(report["band"], "medium")
+        self.assertEqual(report["affected_paths"], sorted([*self._BYSTANDERS, "src/plain.py"]))
+        # A dynamic import in a parsed file still expands, and hits the read limit.
+        self.write("src/loader.py", "import importlib\nimportlib.import_module('src.plain')\n")
+        self.git("add", "--", "src/loader.py")
+        self.git("commit", "-m", "add a dynamic import")
+        self.refresh()
+        report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+        self.assertEqual(report["band"], "unknown")
+        self.assertIn("analysis_coverage_incomplete", report["reasons"])
+
+    def test_bystanders_stay_within_the_affected_and_read_limits(self) -> None:
+        self._add_bystander(self._LONG_LINE)
+        for name, limit, reason in (
+            ("MAX_AFFECTED_PATHS", 3, "affected_path_limit"),
+            ("MAX_INVESTIGATION_READS", 1, "analysis_coverage_incomplete"),
+        ):
+            with self.subTest(name), patch.object(risk, name, limit):
+                report = self.assess(self._PLAIN_EDIT, repo=self.repo)
+                self.assertEqual(report["band"], "unknown")
+                self.assertIn(reason, report["reasons"])
+        report = self.assess(self._PLAIN_EDIT)
+        self.assertEqual(report["band"], "unknown")
+
+    def test_candidate_over_a_parser_bound_never_narrows_scope(self) -> None:
+        self.write("src/report.py", "# pad\n" * 800 + "from src.payments import refund\n")
+        self.git("add", "--", "src/report.py")
+        self.git("commit", "-m", "add a consumer")
+        self.refresh()
+        edits = [{"path": "src/payments.py", "content": self._LONG_LINE}]
+        with patch.object(sources, "MAX_IMPORT_LINE_CHARS", 1_000_000):
+            unbounded = self.assess(edits, repo=self.repo)
+        report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "unknown")
+        self.assertIn("src/payments.py", self._omitted_paths(report, "prospective_parse_incomplete"))
+        self.assertLessEqual(set(unbounded["affected_paths"]), set(report["affected_paths"]))
 
     def test_truncated_python_dependency_tail_triggers_sensitive_signal(self) -> None:
         self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")
