@@ -224,29 +224,56 @@ class RiskApprovalTests(unittest.TestCase):
         self.assertNotIn("rollback_plan", stored)
         self.assertEqual(self.store.get_artifact(run_id, "implement")["change_risk"]["band"], "high")
 
-    def test_resumed_run_with_a_version_two_report_needs_a_new_assessment(self):
-        for band, expected in (("medium", "invalid"), ("high", "invalid"), ("low", "not_required")):
-            with self.subTest(band=band), patch.object(risk, "REPORT_SCHEMA_VERSION", 2), patch.object(
-                risk, "_band_may_have_risen", lambda _report: False
-            ):
-                run_id, report = self._build_run(band=band)
-            with self.subTest(band=band):
-                self.assertEqual(report["schema_version"], 2)
-                state = self.store.load(run_id)
-                self.assertEqual(Store.change_risk_assessment(state)["status"],
-                                 "valid" if expected == "not_required" else expected)
-                self.assertEqual(Store.risk_approval_status(state), expected)
-                if expected == "invalid":
-                    # Preview, verify, serve and report all go through this chain.
-                    with self.assertRaisesRegex(workflow.WorkflowError, "does not match"):
-                        workflow._validated_change_risk_chain(state)
-                    with self.assertRaisesRegex(StateError, "not current \\(invalid\\)"):
-                        self._preview(run_id, [])
-                    with self.assertRaises(StateError):
-                        self.store.approve_stage(run_id, "implement", rollback_plan=ROLLBACK_PLAN)
-                    self.assertEqual(self.store.load(run_id)["stages"]["preview"]["attempts"], 0)
-                else:
-                    self._preview(run_id, [])
+        called = []
+        self._preview(run_id, called)
+        self.assertEqual(called, ["produce"])
+
+    def test_resumed_run_with_legacy_risk_reports(self):
+        for version in (1, 2):
+            for band, prior in (("low", "not_required"), ("medium", "not_required"),
+                                ("high", "pending"), ("high", "approved")):
+                with self.subTest(version=version, band=band, prior=prior):
+                    self._assert_legacy_resume(version, band, prior)
+
+    def _assert_legacy_resume(self, version, band, prior):
+        # Simulate the old validity rule only while writing the saved run.
+        with patch.object(risk, "REPORT_SCHEMA_VERSION", version), patch.object(
+            risk, "_band_may_have_risen", lambda _report: False
+        ):
+            run_id, report = self._build_run(band=band)
+            self.assertEqual(report["schema_version"], version)
+            if prior == "approved":
+                self.store.approve_stage(run_id, "implement", rollback_plan=ROLLBACK_PLAN)
+            saved = self.store.load(run_id)
+            self.assertEqual(Store.change_risk_assessment(saved)["status"], "valid")
+            self.assertEqual(Store.risk_approval_status(saved), prior)
+
+        # Loading the original record must not grant permission to resume it.
+        state = self.store.load(run_id)
+        self.assertEqual(state["stages"]["implement"]["artifact"]["change_risk"], report)
+        called = []
+        if band == "low":
+            self.assertEqual(Store.change_risk_assessment(state)["status"], "valid")
+            self.assertEqual(Store.risk_approval_status(state), "not_required")
+            self._preview(run_id, called)
+            self.assertEqual(called, ["produce"])
+            return
+
+        self.assertEqual(Store.change_risk_assessment(state)["status"], "invalid")
+        self.assertEqual(Store.risk_approval_status(state), "invalid")
+        with self.assertRaisesRegex(workflow.WorkflowError, "does not match"):
+            workflow._validated_change_risk_chain(state)
+        with self.assertRaisesRegex(StateError, r"not current \(invalid\)"):
+            self._preview(run_id, called)
+        self.assertEqual(called, [])
+        with self.assertRaisesRegex(StateError, r"not current \(invalid\)"):
+            self.store.approve_stage(run_id, "implement")
+        with self.assertRaisesRegex(StateError, "rollback plan is accepted only"):
+            self.store.approve_stage(run_id, "implement", rollback_plan=ROLLBACK_PLAN)
+        stopped = self.store.load(run_id)
+        self.assertEqual(stopped["stages"]["preview"]["attempts"], 0)
+        self.assertEqual(stopped["risk_approvals"], saved["risk_approvals"])
+        self.assertEqual(Store.risk_approval_status(stopped), "invalid")
 
     def test_unknown_can_be_approved_but_unresolved_coverage_still_blocks_preview(self):
         run_id, _report = self._build_run(band="unknown")
