@@ -597,6 +597,8 @@ def _base_observation(
     repo: Repository,
     run_id: str,
     state: dict[str, Any],
+    *,
+    previous_ranking: bool = False,
 ) -> _Observation | None:
     from . import workflow
 
@@ -661,7 +663,9 @@ def _base_observation(
             or state.get("issue_sha256") != _state_digest(issue)
         ):
             return None
-        initial_sources = workflow._source_context(repo, revision, artifact, issue)
+        initial_sources = workflow._source_context(
+            repo, revision, artifact, issue, previous_ranking=previous_ranking
+        )
         catalog = workflow._available_source_evidence(run_id, 1, artifact, initial_sources)
     except Exception:
         return None
@@ -715,6 +719,11 @@ def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) 
     ):
         return None
     issued = audit.get("issued_ids")
+    if issued != [item.get("id") for item in observation.catalog]:
+        # The run may have been recorded with the earlier source ranking.
+        observation = _base_observation(repo, run_id, state, previous_ranking=True)
+        if observation is None:
+            return None
     requested = audit.get("requested_ids")
     included = audit.get("included_ids")
     catalog_by_id = {

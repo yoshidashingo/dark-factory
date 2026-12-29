@@ -71,6 +71,75 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in after_untracked], paths)
         self.assertNotIn("UNTRACKED_CONTEXT_SENTINEL", json.dumps(after_untracked))
 
+    def _selected_paths(self, files, title, body, **options):
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("selection fixture")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": title, "body": body}
+        context = workflow._source_context(repo, repo.revision, analysis, issue, **options)
+        return [item["path"] for item in context]
+
+    def test_every_source_file_is_compared_by_content_for_the_code_slots(self):
+        files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
+        files.update({f"lib/u{i:02}.js": "export const a = 1\n" for i in range(70)})
+        files["src/worker.js"] = "// " + "x" * 5000 + "\n// 上映 コマ 公開 作画指示 表示\n"
+        paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
+        self.assertIn("src/worker.js", paths)
+
+    def test_large_source_of_the_previous_selection_is_not_displaced(self):
+        files = {f"docs/n{i}.md": "Fix screening reveal prompts per panel view should the\n" for i in range(5)}
+        files.update({f"docs/n{i}.md": "panel view\n" for i in range(5, 8)})
+        files.update({f"lib/z{i}.js": "// view\n" for i in range(6)})
+        files["src/big.js"] = "// Fix screening reveal prompts per panel\n" + ("//" + "y" * 98 + "\n") * 1400
+        title, body = "Fix screening reveal prompts", "The screening view should reveal prompts per panel."
+        previous = self._selected_paths(files, title, body, previous_ranking=True)
+        self.assertIn("src/big.js", previous)
+        repo = Repository(self.root)
+        current = [
+            item["path"] for item in workflow._source_context(
+                repo, repo.revision, sources.analyze(repo, repo.revision), {"title": title, "body": body}
+            )
+        ]
+        self.assertIn("src/big.js", current)
+
+    def test_path_followed_by_japanese_is_named_and_keeps_its_graph_neighbor(self):
+        files = {f"docs/n{i}.md": "上映 コマ 公開 作画指示 表示\n" for i in range(9)}
+        files.update({f"lib/u{i}.js": "// 上映 コマ 公開\n" for i in range(6)})
+        files["src/__init__.py"] = ""
+        files["src/focus.py"] = "from .neighbor import value\n"
+        files["src/neighbor.py"] = "value = 1\n"
+        paths = self._selected_paths(files, "上映でコマを公開する", "src/focus.pyを直して、作画指示を表示する。")
+        self.assertEqual(paths[:2], ["src/focus.py", "src/neighbor.py"])
+        self.assertGreaterEqual(sum(path.startswith(("src/", "lib/")) for path in paths), workflow.MIN_CODE_CONTEXT_FILES)
+
+    def test_japanese_issue_without_paths_still_receives_program_source(self):
+        for index in range(10):
+            self.write(f"docs/note{index}.md", "上映でコマを公開する。作画指示を表示する。src/worker.js\n")
+        self.write("src/worker.js", "// " + "x" * 5000 + "\nexport const prompts = []\n")
+        self.write("public/screening.js", "// 作画指示\n")
+        self.write("test/room.test.mjs", "// 上映 コマ 公開 作画指示 表示\n")
+        self.write(".claude/hooks/check.py", "# 上映 コマ 公開 作画指示 表示\n")
+        self.commit("japanese documents")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": "絵の下に自動で表示する。"}
+
+        paths = [item["path"] for item in workflow._source_context(repo, repo.revision, analysis, issue)]
+
+        self.assertEqual(len(paths), workflow.MAX_CONTEXT_FILES)
+        self.assertLessEqual({"src/worker.js", "public/screening.js", "test/room.test.mjs"}, set(paths))
+        named = {"title": "文書を直す", "body": " ".join(f"docs/note{index}.md を直す" for index in range(8))}
+        self.assertEqual(
+            [item["path"] for item in workflow._source_context(repo, repo.revision, analysis, named)],
+            [f"docs/note{index}.md" for index in range(8)],
+        )
+
+    def test_ranking_terms_split_japanese_and_keep_identifiers(self):
+        terms = workflow._ranking_terms("showDoneを上映中のコマで表示する panel_count café")
+        self.assertLessEqual({"showDone", "上映中", "コマ", "表示", "panel_count", "café"}, terms)
+
     def test_graph_omission_is_reconciled_and_legacy_v1_v2_are_readable(self):
         self.write("app.py", "from helper import value\n\nVALUE = value()\n")
         self.write("helper.py", "def value():\n    return 1\n")
@@ -651,7 +720,7 @@ class SourceWorkflowTests(unittest.TestCase):
         with self.assertRaises(workflow.WorkflowError):
             workflow._validate_graph_review_artifact(corrupted, analysis, repo.revision)
 
-    def test_implement_accepts_typed_range_and_emits_validated_full_edits(self):
+    def test_implement_accepts_original_text_edit_and_emits_validated_full_edits(self):
         original = "first line\r\nheading = 'old'\r\nlast line"
         self.write("app.py", original)
         self.write("README.md", "Pinned workflow evidence.\n")
@@ -662,9 +731,7 @@ class SourceWorkflowTests(unittest.TestCase):
         typed = {
             "path": "app.py",
             "blob": blob["blob"],
-            "start_line": 2,
-            "end_line": 2,
-            "expected_sha256": hashlib.sha256(selected.encode("utf-8")).hexdigest(),
+            "original": selected,
             "replacement": "heading = 'new'\n",
         }
         recipe = {

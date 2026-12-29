@@ -211,6 +211,21 @@ class EvidenceLearningTests(unittest.TestCase):
         self.assertEqual(len(policy["holdout_input_sha256"]), 2)
         return policy, report
 
+    def test_a_run_recorded_with_the_previous_ranking_still_replays(self):
+        run_id = self.positive_ids[-1]
+        state = Factory(self.repo, ScriptedAgent("replay")).store.load(run_id)
+        self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+        original = workflow._source_context
+
+        def changed_ranking(*args, **kwargs):
+            context = original(*args, **kwargs)
+            if kwargs.get("previous_ranking") or kwargs.get("preferred_paths") is not None:
+                return context
+            return context[1:]
+
+        with patch.object(workflow, "_source_context", side_effect=changed_ranking):
+            self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+
     def test_valid_store_runs_holdout_controls_approval_and_prefetch(self):
         policy, report = self._build_approved_policy()
         positives, _controls = evidence_learning._collect_observations(self.repo)

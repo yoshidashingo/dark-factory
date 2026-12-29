@@ -41,12 +41,31 @@ python3 -m factory.knowledge graph \
   --repo . --revision "$REV" --cache-dir /absolute/private/factory-cache
 ```
 
-The implement worker can return a typed line-range edit with `path`, `blob`,
-`start_line`, `end_line`, `expected_sha256`, and `replacement`. The range is
-inclusive and 1-based. Factory verifies the exact base blob and selected bytes,
-rejects stale or overlapping ranges, reconstructs the full candidate from the
+The implement worker can return a typed partial edit with `path`, `blob`,
+`original`, and `replacement`. `original` must occur exactly once in the pinned
+file, including whitespace and line endings, and edits to one file must not
+overlap. Factory rejects anything else, reconstructs the full candidate from the
 pinned file, and then applies the usual edit and branch checks. Full-file edits
-remain supported.
+remain supported. `apply_line_edits` also still accepts a line range with
+`start_line`, `end_line`, `expected_sha256`, and `replacement`; the worker is
+not offered that form because it has no tool to compute the hash.
+
+## Source files given to workers
+
+The workers receive up to eight files ranked by graph links and by terms of the
+Issue text. Japanese text is split into ASCII identifiers, katakana runs, and
+kanji runs. Files the Issue names and their graph neighbors come first. When
+fewer than four of the chosen files are program source, the most relevant source
+files are added and documents give way, as far as source files and room allow.
+Relevance is how many of the chosen documents name a file, then the Issue terms
+in its content, with tests last. Source files that the ranking of 0.17.1 chose
+are kept.
+This is a heuristic: name the files in the Issue to choose them exactly. No
+warning is given when no program source is chosen.
+
+Evidence learning replays a recorded run with the current ranking, and with the
+ranking of 0.17.1 when the recorded evidence IDs do not match. Ordinary control
+runs have no recorded IDs, so they are always read with the current ranking.
 
 ## Review impact and selected instructions
 
