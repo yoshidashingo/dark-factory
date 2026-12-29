@@ -94,7 +94,8 @@ def check_recipe(repo_path: str | Path, recipe_path: str | Path) -> tuple[dict[s
         recipe_lexical = Path(os.path.abspath(os.fspath(recipe_path)))
         from factory.sources import Repository
 
-        repo_root = Repository(repo_path).root
+        repo = Repository(repo_path)
+        repo_root = repo.root
         recipe_candidate = Path(recipe_path).expanduser()
         if recipe_candidate.is_symlink():
             raise ValueError
@@ -112,7 +113,7 @@ def check_recipe(repo_path: str | Path, recipe_path: str | Path) -> tuple[dict[s
         }
         return result, 1
 
-    from factory import preview
+    from factory import branch, preview
 
     try:
         with recipe.open("rb") as source:
@@ -145,14 +146,29 @@ def check_recipe(repo_path: str | Path, recipe_path: str | Path) -> tuple[dict[s
     if duplicate_ids:
         errors.append("duplicate_check_ids")
 
+    diagnostic: dict[str, Any] = {}
     if not errors:
-        sys.path.insert(0, str(PLUGIN_ROOT))
         try:
             preview.load_recipe(recipe, repo_root)
+        except preview.RecipeError as exc:
+            # Same field/position/limit-only diagnostic contract as the Factory CLI.
+            errors.append("invalid_recipe")
+            diagnostic["recipe_error"] = f"{exc}."
         except preview.PreviewError:
             errors.append("invalid_recipe")
 
+    if not errors:
+        diagnostic["revision"] = repo.revision
+        try:
+            diagnostic["snapshot_capacity"] = branch.check_snapshot_capacity(repo, repo.revision)
+        except branch.SnapshotCapacityError as exc:
+            errors.append("snapshot_capacity_exceeded")
+            diagnostic["snapshot_capacity"] = exc.snapshot_capacity
+        except branch.BranchError:
+            errors.append("snapshot_capacity_unavailable")
+
     result = {
+        **diagnostic,
         "accepted": not errors,
         "candidate_check_id": _CANDIDATE_CHECK_ID,
         "check_ids": check_ids,

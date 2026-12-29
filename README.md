@@ -105,6 +105,8 @@ If you already built a prototype, start with the [adoption guide](docs/prototype
 
 The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
+With a recipe, Factory checks the committed snapshot before calling a model. It can contain at most **2,000 files and 16 MiB in total**. Each tracked path counts, even when several paths share the same content. The [recipe check](docs/operator-tools.md) measures the current commit and ignores uncommitted changes. [Resuming a run](docs/runtime-controls.md#preview-snapshot-capacity) uses its saved commit.
+
 Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1 and 0.17.2 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
