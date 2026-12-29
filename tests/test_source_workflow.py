@@ -184,6 +184,28 @@ class SourceWorkflowTests(unittest.TestCase):
         content = {item["path"] for item in view if isinstance(item["content"], str)}
         self.assertLessEqual({"src/a.js", "zz/extra.txt"}, content)
 
+    def test_retry_view_keeps_the_document_the_issue_names(self):
+        padding = "y" * 99 + "\n"
+        files = {"docs/design.md": "screening reveal prompts design\n" + padding * 600}
+        files.update({f"src/s{i}.js": "// screening reveal prompts\n" + padding * 400 for i in range(4)})
+        files["zz/extra.txt"] = padding * 800
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("named document")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "Implement the screening reveal", "body": "Follow docs/design.md for the prompts."}
+        first = workflow._source_context(repo, repo.revision, analysis, issue)
+        factory = object.__new__(workflow.Factory)
+        factory.repo, factory._self_host_grant = repo, None
+
+        view, _displaced, _omitted = factory._analysis_retry_source_view(
+            analysis, {"revision": repo.revision, "issue": issue}, None, first, ["zz/extra.txt"]
+        )
+
+        content = {item["path"] for item in view if isinstance(item["content"], str)}
+        self.assertLessEqual({"docs/design.md", "zz/extra.txt"}, content)
+
     def test_source_sharing_one_word_does_not_take_every_place(self):
         files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
         files.update({f"app/a{i}.js": 'JSON.parse("{}")\n' for i in range(8)})

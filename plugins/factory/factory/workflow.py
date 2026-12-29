@@ -3056,6 +3056,46 @@ def _with_code_slots(
     return [item for item in ranked if item["path"] in chosen], list(dict.fromkeys(first))
 
 
+def _path_trailing(path: str) -> str:
+    """The characters that would extend ``path`` on its right.
+
+    Japanese may follow a path without a space, as in "src/a.jsを直す" or
+    "src/画面.jsを直す". Before a path it may belong to a longer file name.
+    """
+    return r"[A-Za-z0-9_./-]" if path[-1].isascii() else r"[\w./-]"
+
+
+def _named_paths(
+    graph: dict[str, Any], paths: Any, issue_text: str, trailing: Any
+) -> tuple[set[str], set[str]]:
+    """The paths the Issue text names, and their neighbors in the file graph."""
+    node_to_path = {
+        item.get("id"): item.get("path")
+        for item in graph.get("nodes", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and item.get("path") in paths
+    }
+    explicit = {
+        path
+        for path in paths
+        if re.search(
+            rf"(?<![\w./-]){re.escape(path)}(?!{trailing(path)})",
+            issue_text,
+            flags=re.UNICODE,
+        )
+    }
+    explicit_ids = {node_id for node_id, path in node_to_path.items() if path in explicit}
+    neighbors = {
+        node_to_path[target_id]
+        for edge in graph.get("edges", [])
+        if isinstance(edge, dict)
+        for source_id, target_id in ((edge.get("source"), edge.get("target")), (edge.get("target"), edge.get("source")))
+        if source_id in explicit_ids and target_id in node_to_path
+    }
+    return explicit, neighbors
+
+
 def _source_context(
     repo: Repository,
     revision: str,
@@ -3112,35 +3152,13 @@ def _source_context(
         raise WorkflowError("Pinned graph evidence for source ranking is invalid") from exc
     if ranked_graph.get("revision") != revision:
         raise WorkflowError("Pinned graph evidence does not match source context revision")
-    node_to_path = {
-        item.get("id"): item.get("path")
-        for item in ranked_graph.get("nodes", [])
-        if isinstance(item, dict)
-        and isinstance(item.get("id"), str)
-        and item.get("path") in file_by_path
-    }
-
     def rank(
         terms: Any, trailing: Any
     ) -> tuple[list[dict[str, Any]], set[str], set[str], set[str], set[str]]:
         """Rank every file; ``trailing`` gives the characters that extend a path on its right."""
-        explicit_paths = {
-            path
-            for path in file_by_path
-            if re.search(
-                rf"(?<![\w./-]){re.escape(path)}(?!{trailing(path)})",
-                issue_text,
-                flags=re.UNICODE,
-            )
-        }
-        explicit_ids = {node_id for node_id, path in node_to_path.items() if path in explicit_paths}
-        graph_neighbors = {
-            node_to_path[target_id]
-            for edge in ranked_graph.get("edges", [])
-            if isinstance(edge, dict)
-            for source_id, target_id in ((edge.get("source"), edge.get("target")), (edge.get("target"), edge.get("source")))
-            if source_id in explicit_ids and target_id in node_to_path
-        }
+        explicit_paths, graph_neighbors = _named_paths(
+            ranked_graph, file_by_path, issue_text, trailing
+        )
         title_terms = {term.casefold() for term in sorted(terms(title[:500]))[:200]}
         body_terms = {term.casefold() for term in sorted(terms(body[:MAX_ISSUE_CHARS]))[:400]}
         scored: list[tuple[int, str, dict[str, Any]]] = []
@@ -3165,11 +3183,9 @@ def _source_context(
     if previous_ranking:
         ranked = previous
     else:
-        # Japanese may follow a path without a space, as in "src/a.jsを直す" or
-        # "src/画面.jsを直す". Before a path it may belong to a longer file name.
         ranked, priority_paths, title_terms, body_terms, matched = rank(
             _ranking_terms,
-            lambda path: r"[A-Za-z0-9_./-]" if path[-1].isascii() else r"[\w./-]",
+            _path_trailing,
         )
     content_first: list[str] = []
     if preferred_paths is None:
@@ -9378,15 +9394,26 @@ class Factory:
             preferred_path_set = set(preferred_paths)
             carried = initial_sources
             if not previous_ranking:
-                # Program source the first review read comes first, then the
-                # other files it read. 0.17.1 kept record order, which its
-                # replay must reproduce.
-                carried = sorted(
-                    initial_sources,
-                    key=lambda item: 2
-                    if not isinstance(item, dict) or not isinstance(item.get("content"), str)
-                    else int(not _is_program_source(str(item.get("path")))),
-                )
+                # Of the files the first review read, those the Issue names
+                # come first, then program source, then the rest. 0.17.1 kept
+                # record order, which its replay must reproduce.
+                issue = state.get("issue") or {}
+                named = set().union(*_named_paths(
+                    sources.build_file_graph(analysis),
+                    metadata,
+                    f"{issue.get('title', '')[:500]}\n{issue.get('body', '')[:MAX_ISSUE_CHARS]}",
+                    _path_trailing,
+                ))
+
+                def carried_order(item: Any) -> int:
+                    if not isinstance(item, dict) or not isinstance(item.get("content"), str):
+                        return 3
+                    path = str(item.get("path"))
+                    if path in named:
+                        return 0
+                    return 1 if _is_program_source(path) else 2
+
+                carried = sorted(initial_sources, key=carried_order)
             for item in carried:
                 path = item.get("path") if isinstance(item, dict) else None
                 if isinstance(path, str) and path not in preferred_path_set:

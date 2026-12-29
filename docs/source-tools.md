@@ -65,7 +65,8 @@ four in its order stay chosen; later ones can give way. When
 the contents exceed the byte limit, the named files get room first, then that
 source, then the source files in the added places, then the rest. A follow-up
 review after a request for more files gives room to the requested files, then to
-the program source and the other files the first review read, in that order.
+the files the first review read: those the Issue names and their graph
+neighbors, then program source, then the others.
 This is a heuristic: name the files in the Issue to choose them exactly. No
 warning is given when no program source is chosen.
 
