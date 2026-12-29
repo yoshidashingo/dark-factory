@@ -2936,6 +2936,8 @@ def _with_code_slots(
     repo: Repository,
     ranked: list[dict[str, Any]],
     previous: list[dict[str, Any]],
+    previous_matched: set[str],
+    matched: set[str],
     priority_paths: set[str],
     title_terms: set[str],
     body_terms: set[str],
@@ -2947,8 +2949,9 @@ def _with_code_slots(
     short of its share, the most relevant source files are added and only
     documents give way. Relevance is how many of the selected documents name a
     file, then the terms found in its pinned content, tests last. Explicitly
-    named files, their graph neighbors, and source files that the previous or
-    the current ranking selected are kept.
+    named files and their graph neighbors are kept. Source files that the
+    previous or the current ranking selected are kept in the places left after
+    the relevant ones, and only when they matched the issue.
     """
 
     def is_source(item: dict[str, Any]) -> bool:
@@ -2970,14 +2973,7 @@ def _with_code_slots(
     if not candidates:
         return selected
 
-    previous_paths = {item["path"] for item in previous[:MAX_CONTEXT_FILES] if is_source(item)}
-    keep: list[dict[str, Any]] = []
-    for group in (
-        [item for item in ranked if item["path"] in priority_paths],
-        [item for item in ranked if item["path"] in previous_paths],
-        [item for item in selected if is_program(item)],
-    ):
-        keep += [item for item in group if item not in keep][:MAX_CONTEXT_FILES - len(keep)]
+    keep = [item for item in ranked if item["path"] in priority_paths][:MAX_CONTEXT_FILES]
 
     documents = [item for item in selected if not is_source(item)]
     contents = _pinned_contents(repo, documents + [item for _rank, item in candidates])
@@ -3005,6 +3001,16 @@ def _with_code_slots(
             keep.append(item)
             used += item.get("size", 0)
             reserved += 1
+
+    # A file that matched nothing was chosen by name order alone.
+    previous_paths = {
+        item["path"] for item in previous if is_source(item) and item["path"] in previous_matched
+    }
+    for group in (
+        [item for item in ranked if item["path"] in previous_paths],
+        [item for item in selected if is_program(item) and item["path"] in matched],
+    ):
+        keep += [item for item in group if item not in keep][:MAX_CONTEXT_FILES - len(keep)]
 
     kept_paths = {item["path"] for item in keep}
     keep += [item for item in ranked if item["path"] not in kept_paths][:MAX_CONTEXT_FILES - len(keep)]
@@ -3076,7 +3082,9 @@ def _source_context(
         and item.get("path") in file_by_path
     }
 
-    def rank(terms: Any, boundary: Any) -> tuple[list[dict[str, Any]], set[str], set[str], set[str]]:
+    def rank(
+        terms: Any, boundary: Any
+    ) -> tuple[list[dict[str, Any]], set[str], set[str], set[str], set[str]]:
         """Rank every file; ``boundary`` gives the characters that extend a path."""
         explicit_paths = {
             path
@@ -3108,24 +3116,26 @@ def _source_context(
             )
             scored.append((score, path, item))
         scored.sort(key=lambda entry: (-entry[0], entry[1]))
-        return [item for _score, _path, item in scored], explicit_paths | graph_neighbors, title_terms, body_terms
+        matched = {path for score, path, _item in scored if score > 0}
+        return [item for _score, _path, item in scored], explicit_paths | graph_neighbors, title_terms, body_terms, matched
 
     # The ranking used through 0.17.1, kept to replay the evidence of older runs.
-    previous = rank(
+    previous, _priority, _title, _body, previous_matched = rank(
         lambda text: set(re.findall(r"[\w.-]{3,}", text, flags=re.UNICODE)),
         lambda _path: r"[\w./-]",
-    )[0]
+    )
     if previous_ranking:
         ranked = previous
     else:
         # Japanese may follow a path without a space, as in "src/a.jsを直す".
-        ranked, priority_paths, title_terms, body_terms = rank(
+        ranked, priority_paths, title_terms, body_terms, matched = rank(
             _ranking_terms,
             lambda path: r"[A-Za-z0-9_./-]" if path.isascii() else r"[\w./-]",
         )
     if preferred_paths is None:
         selected = ranked[:MAX_CONTEXT_FILES] if previous_ranking else _with_code_slots(
-            repo, ranked, previous, priority_paths, title_terms, body_terms
+            repo, ranked, previous[:MAX_CONTEXT_FILES], previous_matched, matched,
+            priority_paths, title_terms, body_terms,
         )
     else:
         if (

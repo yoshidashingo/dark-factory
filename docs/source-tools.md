@@ -58,8 +58,8 @@ kanji runs. Files the Issue names and their graph neighbors come first. When
 fewer than four of the chosen files are program source, the most relevant source
 files are added and documents give way, as far as source files and room allow.
 Relevance is how many of the chosen documents name a file, then the Issue terms
-in its content, with tests last. Source files that the ranking of 0.17.1 chose
-are kept.
+in its content, with tests last. Source files that matched the Issue and were
+chosen by the ranking of 0.17.1 are kept when places remain after those.
 This is a heuristic: name the files in the Issue to choose them exactly. No
 warning is given when no program source is chosen.
 

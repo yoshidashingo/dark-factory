@@ -88,6 +88,14 @@ class SourceWorkflowTests(unittest.TestCase):
         paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
         self.assertIn("src/worker.js", paths)
 
+    def test_unmatched_source_sorting_before_documents_does_not_take_the_code_slots(self):
+        files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
+        files.update({f"app/a{i:02}.js": "export const a = 1\n" for i in range(8)})
+        files.update({f".claude/h{i}.py": "a = 1\n" for i in range(8)})
+        files["src/worker.js"] = "// 上映 コマ 公開 作画指示 表示\n"
+        paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
+        self.assertIn("src/worker.js", paths)
+
     def test_large_source_of_the_previous_selection_is_not_displaced(self):
         files = {f"docs/n{i}.md": "Fix screening reveal prompts per panel view should the\n" for i in range(5)}
         files.update({f"docs/n{i}.md": "panel view\n" for i in range(5, 8)})
