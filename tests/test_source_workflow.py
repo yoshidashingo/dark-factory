@@ -121,6 +121,44 @@ class SourceWorkflowTests(unittest.TestCase):
             len(workflow._json_text(context).encode("utf-8")), workflow.MAX_SOURCE_CONTEXT_JSON_BYTES
         )
 
+    def test_source_the_previous_ranking_supplied_keeps_its_content(self):
+        head = "// Fix screening reveal prompts per panel view should the\n"
+        files = {"src/core.js": head + ("//" + "y" * 98 + "\n") * 1800}
+        mentions = "Fix screening reveal prompts panel lib/h0.js lib/h1.js lib/h2.js lib/h3.js\n"
+        files.update({f"docs/n{i}.md": mentions for i in range(8)})
+        files.update({f"lib/h{i}.js": "// view\n" + ("//" + "y" * 98 + "\n") * 300 for i in range(4)})
+        title, body = "Fix screening reveal prompts", "The screening view should reveal prompts per panel."
+
+        paths = self._selected_paths(files, title, body)
+
+        self.assertIn("src/core.js", self._with_content)
+        self.assertTrue({"lib/h0.js", "lib/h1.js"} <= self._with_content)
+        self.assertIn("lib/h3.js", paths)
+
+    def test_retry_view_keeps_the_source_the_first_review_read(self):
+        document = "上映でコマを公開する。作画指示を表示する。\n" + "x" * 60_000
+        files = {f"docs/n{i}.md": document for i in range(8)}
+        files.update({f"src/part{i}.js": "// 上映\n" + "y" * 20_000 + "\n" for i in range(4)})
+        files["zz/extra.txt"] = "extra\n"
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("retry view")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": ""}
+        first = workflow._source_context(repo, repo.revision, analysis, issue)
+        read = {item["path"] for item in first if isinstance(item["content"], str)}
+        factory = object.__new__(workflow.Factory)
+        factory.repo, factory._self_host_grant = repo, None
+
+        view, _displaced, _omitted = factory._analysis_retry_source_view(
+            analysis, {"revision": repo.revision, "issue": issue}, None, first, ["zz/extra.txt"]
+        )
+
+        content = {item["path"] for item in view if isinstance(item["content"], str)}
+        self.assertLessEqual({f"src/part{i}.js" for i in range(4)} | {"zz/extra.txt"}, content)
+        self.assertLessEqual(read & {f"src/part{i}.js" for i in range(4)}, content)
+
     def test_large_source_of_the_previous_selection_is_not_displaced(self):
         files = {f"docs/n{i}.md": "Fix screening reveal prompts per panel view should the\n" for i in range(5)}
         files.update({f"docs/n{i}.md": "panel view\n" for i in range(5, 8)})

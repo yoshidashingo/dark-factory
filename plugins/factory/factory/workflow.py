@@ -2932,6 +2932,35 @@ def _pinned_contents(repo: Repository, items: list[dict[str, Any]]) -> dict[str,
     return contents
 
 
+def _supplied_paths(repo: Repository, items: list[dict[str, Any]], max_bytes: int) -> list[str]:
+    """The paths whose content fits when space is allocated in the order given."""
+    records = [{key: item.get(key) for key in ("path", "blob", "size")} for item in items]
+    context = [
+        {**record, "content": None, "omission_reason": "serialized_source_context_byte_limit"}
+        for record in records
+    ]
+    contents = _pinned_contents(repo, records)
+    supplied: list[str] = []
+    for index, record in enumerate(records):
+        if record["path"] not in contents:
+            continue
+        candidate = [*context]
+        candidate[index] = {**record, "content": contents[record["path"]]}
+        if len(_json_text(candidate).encode("utf-8", "strict")) <= max_bytes:
+            context = candidate
+            supplied.append(record["path"])
+    return supplied
+
+
+def _is_program_source(path: str) -> bool:
+    return (
+        path.casefold().endswith(_CODE_SUFFIXES)
+        and not any(part.startswith(".") for part in path.split("/"))
+        and not sources._is_sensitive_path(path)
+        and not any(sources._windows_component_violations(part) for part in path.split("/"))
+    )
+
+
 def _with_code_slots(
     repo: Repository,
     ranked: list[dict[str, Any]],
@@ -2941,11 +2970,14 @@ def _with_code_slots(
     priority_paths: set[str],
     title_terms: set[str],
     body_terms: set[str],
+    anchors: list[str],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Take the top ranked files, keeping room for program source.
 
-    Also returns the paths that receive content space first: named files and
-    their graph neighbors, then the source files holding the code slots.
+    ``anchors`` are the program sources whose content the ranking of 0.17.1
+    would have supplied; they stay selected. Also returns the paths that receive
+    content space first: named files and their graph neighbors, the anchors,
+    then the source files holding the code slots.
 
     Documents written in the language of the issue can outrank every source
     file, and an excerpt often ends before the related code. When source is
@@ -2961,19 +2993,13 @@ def _with_code_slots(
         return item["path"].casefold().endswith(_CODE_SUFFIXES)
 
     def is_program(item: dict[str, Any]) -> bool:
-        path = item["path"]
-        return (
-            is_source(item)
-            and not any(part.startswith(".") for part in path.split("/"))
-            and not sources._is_sensitive_path(path)
-            and not any(sources._windows_component_violations(part) for part in path.split("/"))
-        )
+        return _is_program_source(item["path"])
 
     selected = ranked[:MAX_CONTEXT_FILES]
     named = [item["path"] for item in selected if item["path"] in priority_paths]
     programs = [item["path"] for item in selected if is_program(item)]
-    if len(programs) >= MIN_CODE_CONTEXT_FILES:
-        return selected, list(dict.fromkeys(named + programs[:MIN_CODE_CONTEXT_FILES]))
+    if len(programs) >= MIN_CODE_CONTEXT_FILES and set(anchors) <= {item["path"] for item in selected}:
+        return selected, list(dict.fromkeys(named + anchors + programs[:MIN_CODE_CONTEXT_FILES]))
     candidates = [(rank, item) for rank, item in enumerate(ranked) if is_program(item)]
     if not candidates:
         return selected, []
@@ -2995,7 +3021,12 @@ def _with_code_slots(
         )
         return bool(_TEST_PATH_RE.search(path)), -mentions, -score, rank
 
+    # Anchors are not additions, so they do not count against the added bytes.
     used = sum(item.get("size", 0) for item in keep)
+    kept = {item["path"] for item in keep}
+    keep += [item for item in ranked if item["path"] in anchors and item["path"] not in kept][
+        :MAX_CONTEXT_FILES - len(keep)
+    ]
     reserved: list[str] = []
     for _rank, item in sorted(candidates, key=relevance):
         if len(reserved) >= MIN_CODE_CONTEXT_FILES or len(keep) >= MAX_CONTEXT_FILES:
@@ -3021,7 +3052,8 @@ def _with_code_slots(
     keep += [item for item in ranked if item["path"] not in kept_paths][:MAX_CONTEXT_FILES - len(keep)]
     chosen = {item["path"] for item in keep}
     named = [item["path"] for item in keep if item["path"] in priority_paths]
-    return [item for item in ranked if item["path"] in chosen], list(dict.fromkeys(named + reserved))
+    first = named + [path for path in anchors if path in chosen] + reserved
+    return [item for item in ranked if item["path"] in chosen], list(dict.fromkeys(first))
 
 
 def _source_context(
@@ -3144,9 +3176,17 @@ def _source_context(
         if previous_ranking:
             selected = ranked[:MAX_CONTEXT_FILES]
         else:
+            anchors: list[str] = []
+            if required_paths is None:
+                # Whatever program source 0.17.1 supplied must not be lost.
+                supplied = _supplied_paths(repo, previous[:MAX_CONTEXT_FILES], max_bytes)
+                anchors = [
+                    path for path in supplied
+                    if path in previous_matched and _is_program_source(path)
+                ]
             selected, content_first = _with_code_slots(
                 repo, ranked, previous[:MAX_CONTEXT_FILES], previous_matched, matched,
-                priority_paths, title_terms, body_terms,
+                priority_paths, title_terms, body_terms, anchors,
             )
     else:
         if (
@@ -9267,6 +9307,8 @@ class Factory:
         run_id: str | None,
         initial_sources: list[dict[str, Any]],
         requested_paths: list[str],
+        *,
+        previous_ranking: bool = False,
     ) -> tuple[
         list[dict[str, Any]] | None,
         list[dict[str, Any]],
@@ -9333,7 +9375,17 @@ class Factory:
                     )
             preferred_paths = list(selected_requests)
             preferred_path_set = set(preferred_paths)
-            for item in initial_sources:
+            carried = initial_sources
+            if not previous_ranking:
+                # Files the first review read come before those it did not.
+                # 0.17.1 kept record order, which its replay must reproduce.
+                carried = sorted(
+                    initial_sources,
+                    key=lambda item: not (
+                        isinstance(item, dict) and isinstance(item.get("content"), str)
+                    ),
+                )
+            for item in carried:
                 path = item.get("path") if isinstance(item, dict) else None
                 if isinstance(path, str) and path not in preferred_path_set:
                     preferred_paths.append(path)

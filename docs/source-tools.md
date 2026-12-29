@@ -60,9 +60,11 @@ files are added and documents give way, as far as source files and room allow.
 Relevance is how many of the chosen documents name a file, then the Issue terms
 in its content, with tests last. Source files that matched the Issue and were
 chosen by the ranking of 0.17.1 are kept when places remain after those.
-When the contents exceed the
-byte limit, the named files and the source files in those places get room before
-the other documents do.
+Program source whose content that ranking would have supplied stays chosen. When
+the contents exceed the byte limit, the named files get room first, then that
+source, then the source files in the added places, then the rest. A follow-up
+review after a request for more files gives room to the requested files, then to
+the files the first review read.
 This is a heuristic: name the files in the Issue to choose them exactly. No
 warning is given when no program source is chosen.
 

@@ -232,8 +232,8 @@ class EvidenceLearningTests(unittest.TestCase):
         original = Factory._analysis_retry_source_view
         calls = []
 
-        def first_view_differs(*args):
-            sources_view, displaced, omitted = original(*args)
+        def first_view_differs(*args, **kwargs):
+            sources_view, displaced, omitted = original(*args, **kwargs)
             calls.append(None)
             if len(calls) == 1:
                 sources_view = [{**item, "content": None} for item in sources_view or []]

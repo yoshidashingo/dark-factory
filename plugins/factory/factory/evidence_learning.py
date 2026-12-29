@@ -716,14 +716,14 @@ def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) 
         )
     ):
         return None
-    replayed = _replay_positive(repo, run_id, state, audit, observation)
+    replayed = _replay_positive(repo, run_id, state, audit, observation, previous_ranking=False)
     if replayed is not None:
         return replayed
     # The run may have been recorded with the earlier source ranking.
     observation = _base_observation(repo, run_id, state, previous_ranking=True)
     if observation is None:
         return None
-    return _replay_positive(repo, run_id, state, audit, observation)
+    return _replay_positive(repo, run_id, state, audit, observation, previous_ranking=True)
 
 
 def _replay_positive(
@@ -732,6 +732,8 @@ def _replay_positive(
     state: dict[str, Any],
     audit: dict[str, Any],
     observation: _Observation,
+    *,
+    previous_ranking: bool,
 ) -> _Observation | None:
     """Check one reconstruction of the run against its recorded evidence audit."""
     from . import workflow
@@ -770,6 +772,7 @@ def _replay_positive(
             run_id,
             observation.initial_sources,
             requested_paths,
+            previous_ranking=previous_ranking,
         )
     except Exception:
         return None
