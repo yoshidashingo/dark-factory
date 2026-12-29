@@ -10,8 +10,11 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 </p>
 
 <p align="center">
+<a href="#how-it-works">How it works</a> •
 <a href="#ways-to-start-a-request">Ways to start</a> •
 <a href="#quick-start">Quick start</a> •
+<a href="#code-graph">Code graph</a> •
+<a href="#codekb">CodeKB</a> •
 <a href="#from-an-issue-to-a-report">Issue to report</a> •
 <a href="#when-a-run-stops">When a run stops</a> •
 <a href="#safety-and-approvals">Safety</a> •
@@ -46,6 +49,37 @@ flowchart TB
 - **You still decide.** Reviews and checks can miss problems. Have a person confirm the behavior against real-world examples.
 
 Three terms appear throughout. A **run** is one pass through these stages, pinned to one commit. A **gate** is a condition that must pass before the next stage. A **recipe** is a JSON file you write that says how to preview and test your application in Docker.
+
+## How it works
+
+Factory is a Python command that runs on your computer. The Claude Code and Codex skills call the same command.
+
+```mermaid
+flowchart LR
+  P[You] --> C[factory command]
+  S[Claude Code / Codex<br>skills] --> C
+  C --> W[Stages and gates]
+  W -->|reads a pinned commit| G[(Application Git repository)]
+  W -->|writes and reviews| M[Model CLI<br>Codex or Claude Code]
+  W -->|preview and checks| D[Local Docker]
+  W --> K[(codekb/ in the application)]
+  H[GitHub Issue] -->|read with gh| C
+```
+
+The stages run in this order. All eight need a pass from a reviewer (a model) other than the author, and need `--allow-model-data`.
+
+| Stage | Author | Main input | Result | Extra condition |
+| --- | --- | --- | --- | --- |
+| `analyze` | Program | The pinned commit | File excerpts and path checks | No file that looks like a credential |
+| `graph` | Program | `analyze` result | Source graph | |
+| `requirements` | Model | Issue, analysis, graph | Requirements (`REQ-001` and so on), or a question | A bound Issue with an `adopt` decision |
+| `spec` | Model | Requirements, the recipe's checks | Specification and acceptance criteria | |
+| `implement` | Model | Requirements, spec, source | Proposed edits and a change-risk assessment | The same recipe as for `spec` |
+| `preview` | Program | Edits, recipe | Review branch and a start-up check in Docker | A recipe; a person's rollback approval for high risk |
+| `verify` | Program | Preview, recipe | Check results | Every configured check passes |
+| `report` | Program | The saved run | `report.md` | |
+
+`factory workflow` prints the stage definitions.
 
 ## Ways to start a request
 
@@ -99,6 +133,208 @@ This builds a graph of definitions, references and dependencies, then stops. It 
 python3 plugins/factory/bin/factory graph query \
   --repo /path/to/application --run RUN_ID checkout
 ```
+
+## Code graph
+
+A program builds the source graph by reading the files of a pinned commit statically. Building it uses no model (`start --through graph` uses one to review the result). It never runs the application's code.
+
+```mermaid
+flowchart LR
+  T[Files in<br>the commit] --> A[Filter and excerpt<br>analyze] --> F[File nodes and<br>dependency edges] --> J[(graph.json)]
+  A --> Y[Python definitions<br>and references] --> J
+```
+
+| Element | Meaning |
+| --- | --- |
+| Node | A file. Python files also carry definitions and references |
+| Edge `imports` | A Python `import` |
+| Edge `tests` | An `import` from a test |
+| Edge `documents` | A Markdown link or wiki link |
+| Edge `python_reference` | A Python reference matched to a definition (static inference) |
+
+Each edge records the commit, file and line.
+
+**Limits**
+
+- Code in other languages appears as file nodes only, with no dependency edges ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)).
+- Python definitions and references come only from files of 4,000 characters or fewer. `import` lines are read from larger files too.
+- The limits are 2,000 files, 1 MiB per file, 16 MiB in total and 20,000 edges. Binary files and files that look like secrets are left out.
+- Dynamic calls are not resolved.
+
+`graph query` returns the files whose path or excerpt (first 4,000 characters) contains your term, with their edges. An approved graph is staged as `codekb/graphs/graph.json`. CodeKB is separate: `codekb draft` does not read `graph.json`. See [source graph and tools](docs/source-tools.md).
+
+## CodeKB
+
+CodeKB is a set of nine Markdown documents that explain one repository. Each statement cites a file and line as evidence. They are saved under `codekb/docs/`. A normal run never creates them.
+
+### The documents
+
+"Typical use" is a suggestion, not something the tool enforces.
+
+| Document | What it covers | Typical use |
+| --- | --- | --- |
+| `business-overview.md` | Business domain, purpose, key functionality | Orienting a newcomer |
+| `architecture.md` | System overview, component relationships, data flow, main business flows (with diagrams) | Design discussion, estimating impact |
+| `code-structure.md` | Modules, file classification, code patterns | Finding where to change |
+| `api-documentation.md` | External and internal APIs, endpoints, contracts | Checking integrations and compatibility |
+| `component-inventory.md` | Components and what they depend on | Checking the effect of a change |
+| `technology-stack.md` | Languages, frameworks and libraries with versions | Setting up, planning upgrades |
+| `dependencies.md` | External dependencies and dependencies between packages | Updating and auditing dependencies |
+| `code-quality-assessment.md` | Tests, linting, CI/CD, documentation, technical debt | Planning improvements |
+| `reverse-engineering-timestamp.md` | Commit, coverage and evidence record (written by Factory) | Checking freshness and unread parts |
+
+### From draft to saved documents
+
+```mermaid
+flowchart LR
+  D[codekb draft<br>a model writes 8 documents] --> R[Another session<br>reviews and fixes]
+  R -->|pass| H[codekb show<br>you read it] --> S[codekb save<br>approve in a terminal, staged] --> T[codekb status<br>check freshness]
+  R -->|BLOCK| N[Continue the draft]
+  N --> R
+  T -->|stale| D
+```
+
+```sh
+python3 plugins/factory/bin/factory codekb draft \
+  --repo /path/to/application --language en --allow-model-data
+python3 plugins/factory/bin/factory codekb show --repo /path/to/application --draft DRAFT_ID
+python3 plugins/factory/bin/factory codekb save \
+  --repo /path/to/application --draft DRAFT_ID --approve DIGEST
+```
+
+- A person runs `save` in their own terminal and types a confirmation code at least nine times. Committing is up to you.
+- A run reads CodeKB only in `requirements` and `spec`, up to 48,000 bytes, and only documents that are `current` and have an approval record in your clone.
+- There is a limit on how much source is read, so parts of a large repository stay unread. A passing review does not mean the documents are free of errors.
+
+**How long it takes:** one private TypeScript repository with 79 files, using Claude Code and `--parallel 3`, took about 34 model calls and about 3 hours 13 minutes. This is a single measurement, and other repositories may differ. `--max-minutes` limits the whole command, and the same command resumes an interrupted draft.
+
+See [CodeKB](docs/codekb.md) (in Japanese).
+
+### Detect when CodeKB drifts from the code
+
+`codekb status` compares the source CodeKB was written from with the source at `HEAD`.
+
+| `status` | Meaning |
+| --- | --- |
+| `current` | The source has not changed |
+| `stale` | Committed source has changed |
+| `missing` | Not created yet |
+| `unknown` | Cannot be checked (see `reason`) |
+
+- **The exit code is 0 in every state.** Automation has to read `status` from the JSON output.
+- Any commit makes it `stale`, including a documentation-only change, except commits of files Factory generates, such as CodeKB itself.
+- A run does not receive `stale` documents, so outdated text does not reach a stage.
+- **It cannot be regenerated automatically.** Regenerating needs model-data consent and time, saving needs a person at a terminal, and there is no incremental update.
+
+The examples below therefore **only warn**; they do not block commits or merges. Regenerate at milestones such as releases. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed.
+
+<details>
+<summary>1. Shared script (used by the other three)</summary>
+
+Save it as `scripts/codekb-status.sh` in your application.
+
+```sh
+#!/bin/sh
+# scripts/codekb-status.sh: prints one line only when the CodeKB needs attention. Never fails.
+factory="${DARK_FACTORY:-$HOME/dark-factory}/plugins/factory/bin/factory"
+[ -f "$factory" ] || exit 0
+python3 "$factory" codekb status --repo "${1:-.}" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    state = json.load(sys.stdin)["status"]
+except Exception:
+    state = "check_failed"
+if state in ("stale", "unknown", "check_failed"):
+    print("CodeKB: " + state)
+'
+exit 0
+```
+
+</details>
+
+<details>
+<summary>2. Git post-commit hook (commits by you, Claude Code or Codex)</summary>
+
+Save it as `post-commit` in the folder that `git rev-parse --git-path hooks` prints, and run `chmod +x` on it. If a `post-commit` already exists, do not overwrite it; add the last two lines to it, before any `exit`. Each clone sets up its own hooks.
+
+```sh
+#!/bin/sh
+root="$(git rev-parse --show-toplevel)"
+sh "$root/scripts/codekb-status.sh" "$root" >&2
+```
+
+</details>
+
+<details>
+<summary>3. Claude Code PostToolUse hook</summary>
+
+After Claude Code runs `git commit`, this tells Claude the result. It acts only when the command contains the text `git commit` (not `git -C ... commit` or an alias), and it checks the project folder. First save this as `scripts/codekb-claude-hook.py`.
+
+```python
+#!/usr/bin/env python3
+# scripts/codekb-claude-hook.py
+import json, os, subprocess, sys
+
+event = json.load(sys.stdin)
+if "git commit" not in event.get("tool_input", {}).get("command", ""):
+    sys.exit()
+root = os.environ.get("CLAUDE_PROJECT_DIR", ".")
+result = subprocess.run(["sh", os.path.join(root, "scripts/codekb-status.sh"), root],
+                        capture_output=True, text=True, timeout=50)
+message = result.stdout.strip()
+if message:
+    print(json.dumps({"systemMessage": message, "hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "additionalContext": message}}))
+```
+
+Then add this to `.claude/settings.json`. If the file or a `PostToolUse` list already exists, add the entry instead of replacing it.
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>4. GitHub Actions (warn on pull requests)</summary>
+
+It calls no model and uses no credentials. Expect a warning on almost every pull request that changes source. The Dark Factory version is pinned by tag.
+
+```yaml
+# .github/workflows/codekb-status.yml
+name: CodeKB status
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  codekb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Warn when the CodeKB needs attention
+        run: |
+          git clone --depth 1 --branch v0.17.1 \
+            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory"
+          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)"
+          if [ -n "$message" ]; then echo "::warning::$message"; fi
+```
+
+</details>
 
 ## From an Issue to a report
 
@@ -292,6 +528,45 @@ It shows which tests cover each requirement.
 
 </details>
 
+### Error and stop codes
+
+<details>
+<summary>Codes you may see and what to do</summary>
+
+A command error appears in `reason_code` or `error`; a stopped run shows `stop_gate.reason` in `status`. When the output has a `next_action`, follow it.
+
+| Code | Meaning and action |
+| --- | --- |
+| `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
+| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
+| `sensitive_path` | A committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)) |
+| `unborn_branch` | The current branch has no commit. Switch to one that does |
+| `unsupported_platform` | Not macOS, Linux or WSL |
+| `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/dark-factory/issues/155)) |
+| `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it |
+| `issue_scope_incomplete` | The files declared by the Issue could not all be supplied. Fix the declaration or split the Issue |
+| `review_blocked` / `spec_review_blocked` | A review failed. Fix the cause, then [rerun the stage](#rerun-a-stage-after-a-block) |
+| `clarification_required` | Answer the question |
+| `operator_approval_required` / `change_risk_approval_required` | A person's approval is needed |
+| `change_risk_coverage_unresolved` | The impact could not be analyzed. Approval cannot waive it; fix the cause and start a new run |
+| `stage_running` / `stage_lease_expired` | A stage is running, or its process stopped. Confirm it has ended, then rerun |
+| `human_confirmation_required` | A person must run the command in an interactive terminal |
+
+`reason_code` from `codekb` commands:
+
+| Code | Meaning and action |
+| --- | --- |
+| `model_timeout` | One call timed out. Raise `--agent-timeout` and run the same command |
+| `time_limit_reached` | `--max-minutes` was reached. Follow the `stopped` line |
+| `source_changed` / `store_changed` | The source or saved documents changed after the draft. Draft again |
+| `draft_already_running` | The same draft is running elsewhere |
+| `review_unread` | A review verdict could not be read. [Do not work around the stop](docs/codekb.md#作成とレビュー) |
+| `save_interrupted` | A save stopped partway ([recovery](docs/codekb.md#保存の仕組み)) |
+| `uncommitted_deletion` | Deletion of the nine documents is staged. Commit or restore it |
+| `private_storage_unsafe` | A private folder has wrong permissions or is a link. Fix the permissions |
+
+</details>
+
 ## Safety and approvals
 
 - **Independent review.** A separate reviewer evaluates every stage, and the required checks run before the next stage.
@@ -300,6 +575,36 @@ It shows which tests cover each requirement.
 - **Model tools.** With Codex, Factory confirms that prohibited tools are disabled before it sends data. With Claude Code, it requests a session without tools and rejects the response if one was used.
 - **Credentials.** The credential check knows only common forms. It is not a complete secret scan.
 - **Docker.** Previews run without network access, as a non-root user, on a read-only copy. Factory never pulls images or connects to a remote Docker.
+
+## Commands
+
+<details>
+<summary>Subcommands of <code>factory</code></summary>
+
+`python3 plugins/factory/bin/factory <command> --help` shows the options.
+
+| Command | What it does |
+| --- | --- |
+| `workflow` | Show the stage and gate definitions |
+| `start` | Create or resume a run and go to the stage you name |
+| `stage` | Run one stage |
+| `issue` / `issue-release` | Bind an Issue to a run / release an Issue hold |
+| `status` | Show a run's state |
+| `clarify` | Show and answer a requirements question |
+| `approval` / `expectations` | Operator approval / fix expected results before implementation |
+| `requirement-evidence` | Read the candidate requirements of a blocked attempt |
+| `serve` | Open a verified preview |
+| `graph` | Query, export and publish the source graph |
+| `codekb` | Draft, show, save, check freshness and check candidates |
+| `domain` | Manage domain knowledge and propose Issue splits |
+| `queue` | Process several Issues in order |
+| `assets` | Read and publish committed metadata |
+| `storage` | Migrate from the old storage layout |
+| `interventions` / `retrospective` / `improvement` | Record human operations, look back, track improvements |
+| `delivery` | Delivery receipts |
+| `self-host` | Inspect the self-host runner |
+
+</details>
 
 ## What Factory writes
 
@@ -322,7 +627,7 @@ If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and
 ## More features
 
 - [Domain knowledge](docs/domain-workflow.md): save evidence-backed terms and rules, and refine a request into dependent Issue proposals. It creates nothing on GitHub.
-- [CodeKB](docs/codekb.md): generate, review and save documents that explain a repository, and check whether they are current.
+- [CodeKB](#codekb): generate, review and save documents that explain a repository.
 - [Local queue](docs/issue-intake.md#automatic-dispatch): process several Issues in dependency order. A stopped run is held for inspection while independent entries continue. Model-data consent and human approvals still apply.
 
 ## Where the code is
