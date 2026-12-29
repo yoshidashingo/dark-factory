@@ -583,12 +583,13 @@ def build_symbol_index(
         facts = json.loads(json.dumps(facts))
         if cache_root is not None and not cache_hit:
             _cache_write(cache_root, blob, source_digest, facts)
-        facts["definitions"] = [
+        # One statement can bind a name twice, and cached facts may already repeat it.
+        facts["definitions"] = list({item["id"]: item for item in (
             dict(item, id=_sid(
                 path, blob, item["scope"], item["name"], item["kind"], item["line"], item["column"]
             ))
             for item in facts["definitions"]
-        ]
+        )}.values())
         facts["references"] = [
             dict(item, id=_rid(path, blob, item["name"], item["line"], index))
             for index, item in enumerate(facts["references"])
