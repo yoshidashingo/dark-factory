@@ -525,7 +525,7 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         grant_path.write_text(json.dumps({
             "schema_version": 1,
             "repo_root": str(repo.root),
-            "git_common_dir": str(repo.state_dir.parent),
+            "git_common_dir": str(repo.common_dir),
             "base_revision": repo.revision,
             "issue": "example/project#7",
             "issue_sha256": self_host.issue_digest(issue, repo.revision),
@@ -576,7 +576,7 @@ class IssueScopeWorkflowTests(unittest.TestCase):
                 grant_path = self.root / "grant.json"
                 grant_path.write_text(json.dumps({
                     "schema_version": 1, "repo_root": str(repo.root),
-                    "git_common_dir": str(repo.state_dir.parent), "base_revision": repo.revision,
+                    "git_common_dir": str(repo.common_dir), "base_revision": repo.revision,
                     "issue": "example/project#7", "issue_sha256": self_host.issue_digest(issue, repo.revision),
                     "paths": paths[:count], "runner_sha256": self_host.runner_sha256(),
                     "recipe_sha256": self_host.recipe_digest(scoped_recipe),

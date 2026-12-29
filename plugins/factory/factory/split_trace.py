@@ -274,7 +274,7 @@ def _asset_evidence(repo: sources.Repository, repository: str, number: int) -> t
     from .workflow import _validate_issue_asset
 
     try:
-        raw = knowledge.read_committed_asset(repo, f".dark-factory/issues/issue-{number}.json")
+        raw = knowledge.read_committed_asset(repo, f"codekb/issues/issue-{number}.json")
         if raw is None:
             return None, "missing"
         asset = json.loads(raw)

@@ -71,8 +71,8 @@ python3 -m factory.knowledge instructions \
 
 Facts cite an exact pinned source range. Rules are stored separately and must
 derive from an approved fact in the same system scope. Both commands require
-explicit `--approve` and a reviewer label. Records are local under Git's
-`.git/dark-factory/knowledge` directory, separated by the `--system` value.
+explicit `--approve` and a reviewer label. Records are local under the
+`codekb/state/.git/knowledge` directory of the main worktree, separated by the `--system` value.
 
 ```sh
 python3 -m factory.knowledge facts add \
@@ -128,7 +128,7 @@ schemas 1, 2, and 3 as well as the current schema.
 Factory keeps authoritative state and approval records locally. The app
 repository receives only reviewed metadata. Approved knowledge changes and
 invalidations update the system catalog under
-`.dark-factory/knowledge/system-<sha256>.json`. This catalog contains structured
+`codekb/knowledge/system-<sha256>.json`. This catalog contains structured
 facts, rules, machine predicates and invalidation metadata. It is informational
 and cannot grant approval. To regenerate it from the local store:
 
@@ -137,7 +137,7 @@ PYTHONPATH="<plugin-root>" python3 -m factory.knowledge materialize --repo <app-
 ```
 
 A real GitHub issue matching the target repository origin is projected into
-`.dark-factory/issues/issue-<number>.json` after each approved stage from requirements onward. The
+`codekb/issues/issue-<number>.json` after each approved stage from requirements onward. The
 projection records approved requirement IDs and evidence paths, criteria and
 check IDs, implementation paths and risk, and verification outcomes with commit, snapshot_digest and recipe_digest when available. Raw issue
 text, URLs, reviewer and model details, and logs stay out of Git metadata.

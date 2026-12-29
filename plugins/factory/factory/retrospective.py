@@ -16,7 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
-from . import interventions
+from . import interventions, storage
 from .state import STAGES, StateError, Store, spec_acceptance_mapping_projection, spec_repair_context
 
 
@@ -40,6 +40,7 @@ class RetrospectiveError(ValueError):
 def open_private_db(path: Path, schema: tuple[str, ...], *, create: bool) -> sqlite3.Connection | None:
     """Open an owner-only local database. Return None when it does not exist yet."""
     if create:
+        storage.ensure_private(path.parent)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         os.close(os.open(path, flags, 0o600))

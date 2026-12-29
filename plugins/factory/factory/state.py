@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
-from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources
+from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources, storage
 from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
 
 
@@ -2340,6 +2340,7 @@ class Store:
                 raise StateError(str(exc)) from exc
             if scope["base_revision"] != revision:
                 raise StateError("Self-host scope base does not match the run revision")
+        storage.ensure_private(self.state_dir)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(8):
             run_id = uuid.uuid4().hex

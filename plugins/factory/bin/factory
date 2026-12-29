@@ -46,6 +46,7 @@ _RUNTIME_MODULE_NAMES = (
     "self_host",
     "sources",
     "state",
+    "storage",
     "workflow",
 )
 _MAX_FILE_BYTES = 2 * 1024 * 1024

@@ -281,7 +281,7 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-contr
 は、コードなどをモデルに送ることへの同意です。 出力の
 <code>run_id</code> を控えます。今回は
 <code>paused_for_issue</code>（依頼待ち）で止まりました。 アプリには
-<code>.dark-factory/graphs/graph.json</code>
+<code>codekb/graphs/graph.json</code>
 がステージされます。コミットするかは中身を見て決めてください。
 解析対象に4,000文字を超える Python ファイルがある run
 は、版5のグラフを作ります。 v0.16.0
@@ -574,12 +574,12 @@ HRMS の <code>app.py</code> は実行されず、漫画のレシピはどのパ
 画面まで確かめたい場合は、手順5の時点でレシピの起動コマンドをアプリに合わせて書いてください。
 仕様の承認後にレシピを変えると、新しい run が必要です。</p>
 <p>取り込む前に、アプリのリポジトリにステージされた
-<code>.dark-factory/</code> を片付けます。
+<code>codekb/</code> を片付けます。
 ステージしたまま別のコミットが増えると、マージが止まることがあります。</p>
 <pre class="sh"><code>git -C hrms status
 git -C hrms diff --cached</code></pre>
 <p>残すなら中身を確認してコミットします。残さないなら
-<code>git -C hrms restore --staged .dark-factory</code> で
+<code>git -C hrms restore --staged codekb</code> で
 ステージから外します。そのあと、通常の Git 手順でマージします。</p>
 <pre class="sh"><code>git -C hrms merge &quot;factory/$RUN&quot;</code></pre>
 <p>Factory は push、Pull Request

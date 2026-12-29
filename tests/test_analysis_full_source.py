@@ -117,7 +117,7 @@ def _scoped_factory(root: Path, repo: Repository, paths: tuple[str, ...]):
     grant_payload = {
         "schema_version": 1,
         "repo_root": str(repo.root),
-        "git_common_dir": str(repo.state_dir.parent),
+        "git_common_dir": str(repo.common_dir),
         "base_revision": repo.revision,
         "issue": "example/project#7",
         "issue_sha256": self_host.issue_digest(issue, repo.revision),

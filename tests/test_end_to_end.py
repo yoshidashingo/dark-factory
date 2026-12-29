@@ -362,7 +362,7 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
 
         self.assertEqual(self.git_text("rev-parse", "HEAD"), self.base_revision)
         self.assertEqual(self.git_text("symbolic-ref", "--short", "HEAD"), self.initial_branch)
-        graph_path = ".dark-factory/graphs/graph.json"
+        graph_path = "codekb/graphs/graph.json"
         self.assertEqual(
             self.git("ls-files", "--stage", "--", ".", f":(exclude){graph_path}").stdout,
             self.initial_index,

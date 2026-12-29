@@ -29,3 +29,5 @@ cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --r
 ```
 
 The answer command reads stdin, requires the user's terminal confirmation, makes no model call, and grants no permissions. For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on both commands. Resume the original target automatically with `python3 <plugin-root>/bin/factory start --repo <target-repository> --run <run-id> --through <original-target> --allow-model-data`, retaining the same recipe and grant flags when applicable and omitting `--issue` because the issue is already bound. If the run uses `--agent-runtime claude-code`, repeat that option on every command that has `--allow-model-data`. After requirements passes independent review, the CLI continues through that authorized target. Minor uncertainties are recorded as assumptions.
+
+If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.

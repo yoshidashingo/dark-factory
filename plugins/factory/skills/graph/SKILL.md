@@ -19,6 +19,8 @@ python3 <plugin-root>/bin/factory graph query --repo <target-repository> --run <
 
 Summarize the matching paths, pinned revision, and supporting evidence edges. If the graph has no relevant evidence, report that limitation instead of inferring a relationship.
 
+If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.
+
 ## Provenance and graph versions
 
 Graphs may include `evidence.provenance` with only these method/classification pairs:
@@ -45,7 +47,7 @@ Export prints JSON schema version 1 and the underlying `graph_schema_version` (i
 
 ## Materialize reviewed graph metadata
 
-A successful approved graph stage writes the app's stable Git snapshot to `.dark-factory/graphs/graph.json` and stages only that file. Graph approval is required when the operator gate is enabled. The snapshot is deterministic, pretty-printed metadata without a run ID. Its source revision changes only when graph content actually changes. Edge IDs remain stable. The graph snapshot is excluded from source graph input. Identical content produces no diff.
+A successful approved graph stage writes the app's stable Git snapshot to `codekb/graphs/graph.json` and stages only that file. Graph approval is required when the operator gate is enabled. The snapshot is deterministic, pretty-printed metadata without a run ID. Its source revision changes only when graph content actually changes. Edge IDs remain stable. The graph snapshot is excluded from source graph input. Identical content produces no diff.
 
 SQLite remains the private authoritative store. Query and export remain read-only and retain their existing behavior. Existing ignored run-ID snapshots and the existing ignore marker are left in place. Do not add an ignore rule for the stable snapshot. Never automatically commit or push. Preserve user changes and existing staged content, and stop on conflicting paths or unsafe repository state.
 

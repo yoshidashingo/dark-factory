@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
 
-from . import codekb_draft, sources
+from . import codekb_draft, sources, storage
 from .agents import UNREAD_NOT_SETTLED, AgentError, interim_block, mentions_block
 from .state import ReviewUnreadError, refuse_unread_stages
 
@@ -1164,6 +1164,7 @@ class IssueIntakeStore:
         self.path = state_dir / _DB_NAME
 
     def _prepare_directory(self) -> None:
+        storage.ensure_private(self.state_dir)
         try:
             self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
             info = self.state_dir.lstat()

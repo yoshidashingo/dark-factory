@@ -1,6 +1,7 @@
 import contextlib
 import collections
 import copy
+import hashlib
 import io
 import itertools
 import json
@@ -148,7 +149,7 @@ class DraftCase(unittest.TestCase):
                                  changes.get("approval", result["digest"]), confirm=confirm)
 
     def record_path(self, result):
-        return self.repo.state_dir / "codekb" / "drafts" / f"{result['draft']}.json"
+        return self.root / "codekb" / "drafts" / "_main" / f"{result['draft']}.json"
 
     def rewrite(self, result, change, *, digest=False):
         path = self.record_path(result)
@@ -158,6 +159,9 @@ class DraftCase(unittest.TestCase):
             record.pop("digest")
             record["digest"] = codekb_draft._digest(record)
         path.write_bytes(codekb_draft._json(record))
+        # As if Factory had stored it, so that the checks of the record itself are reached.
+        (self.repo.state_dir / "codekb" / "draft-digests" / path.name).write_bytes(codekb_draft._json(
+            {"schema_version": 1, "sha256": hashlib.sha256(codekb_draft._json(record)).hexdigest()}))
         return record["digest"]
 
     def assert_nothing_saved(self):
@@ -708,7 +712,7 @@ class DraftTests(DraftCase):
                 error = self.refused("review_incomplete", lambda: codekb_draft.draft(
                     self.repo, fake, language="ja", allow_model_data=True, restart=True))
                 self.assertEqual(error.where, where)
-                self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
+                self.assertFalse((self.root / "codekb" / "drafts").exists())
 
     def test_the_reviewer_is_another_session_without_the_workers_judgement(self):
         self.refused("session_reused", self.draft,
@@ -2133,7 +2137,7 @@ class RepairTests(DraftCase):
             with self.subTest(name=name), patch.object(codekb_draft, name, value):
                 self.refused("review_state_invalid", run)
                 self.assertIn("error in Factory", lines[-1])
-                self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
+                self.assertFalse((self.root / "codekb" / "drafts").exists())
 
     def test_an_omission_is_judged_again_only_after_something_was_added(self):
         result, fake = self.run_edits(self.omit(self.TOPIC), rounds=5)
@@ -2213,7 +2217,7 @@ class RepairTests(DraftCase):
         fake = FakeAgents(self.candidate(), review=self.refuse([self.TOPIC]))
         with patch.object(codekb_draft._Review, "plan", forgetful):
             self.refused("review_incomplete", self.draft, fake)
-        self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
+        self.assertFalse((self.root / "codekb" / "drafts").exists())
 
     def test_equal_statements_are_one(self):
         candidate = self.candidate()
@@ -3132,12 +3136,12 @@ class ParallelTests(DraftCase):
 
         def interrupted(repo, kind, *args):
             write(repo, kind, *args)
-            if kind == "drafts":
+            if kind.startswith("drafts/"):
                 os.kill(os.getpid(), signal.SIGINT)
 
         with patch.object(codekb_draft, "_write_record", interrupted), self.assertRaises(KeyboardInterrupt):
             self.run_draft(FakeAgents(self.candidate()))
-        draft = next((self.repo.state_dir / "codekb" / "drafts").iterdir()).stem
+        draft = next((self.root / "codekb" / "drafts" / "_main").iterdir()).stem
         self.assertEqual(self.lines[-2:], [
             f"draft {draft} is stored",
             f"stopped; draft {draft} is finished. "

@@ -93,7 +93,7 @@ python3 plugins/factory/bin/factory start \
   --repo /path/to/application --through graph --allow-model-data
 ```
 
-定義、参照、依存関係をまとめたソースグラフを作って止まります。このとき、アプリのリポジトリに `.dark-factory/graphs/graph.json` をステージします。出力された `run_id` を使って、グラフを検索できます。
+定義、参照、依存関係をまとめたソースグラフを作って止まります。このとき、アプリのリポジトリに `codekb/graphs/graph.json` をステージします。出力された `run_id` を使って、グラフを検索できます。
 
 ```sh
 python3 plugins/factory/bin/factory graph query \
@@ -305,16 +305,19 @@ python3 plugins/factory/bin/factory stage STAGE \
 
 | 既定の場所 | 内容 |
 | --- | --- |
-| アプリの `.dark-factory/` | 承認済みのグラフ、Issue、知識のメタデータ。ステージまで行い、コミットやpushはしない |
-| アプリのGitディレクトリにある `dark-factory/` | runの履歴とレポート（`runs/<RUN_ID>/`） |
+| アプリの `codekb/`（`docs/`、`graphs/`、`issues/`、`knowledge/`、`domain/`） | CodeKBの文書と、承認済みのグラフ、Issue、知識のメタデータ。ステージまで行い、コミットやpushはしない |
+| アプリの本体worktreeの `codekb/state/.git/` | runの履歴とレポート（`runs/<RUN_ID>/`）、承認などの非公開の記録。Gitの管理外 |
+| アプリの本体worktreeの `codekb/drafts/` | CodeKBの下書き。Gitの管理外 |
 | `~/.local/state/dark-factory/snapshots`（Linux）、`~/Library/Application Support/dark-factory/snapshots`（macOS） | プレビュー用のコードのコピー |
 | `~/.config/dark-factory/runtime-auth.key` | プレビューの記録を保護する鍵 |
 
-`.dark-factory/` をコミットすると、リポジトリを読める人は誰でも内容を見られます。コミットする前に確認してください。コミットしたメタデータは参照用で、runの承認には使えません。次のコマンドで検索できます。
+`codekb/` のコミット対象をコミットすると、リポジトリを読める人は誰でも内容を見られます。コミットする前に確認してください。コミットしたメタデータは参照用で、runの承認には使えません。次のコマンドで検索できます。
 
 ```sh
 python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
 ```
+
+0.17.0以前の保存先（`.dark-factory/` と Gitディレクトリの `dark-factory/`）があるリポジトリでは、最初に一度 `factory storage migrate --repo /path/to/application` を実行してください。`git clean -fdx` は非公開の記録を削除します。詳しくは[互換性](docs/compatibility.md#保存先の統合0171)を参照してください。
 
 ## その他の機能
 

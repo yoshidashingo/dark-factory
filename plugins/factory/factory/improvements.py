@@ -15,7 +15,7 @@ import time
 from contextlib import closing
 from typing import Any, Callable, Iterator
 
-from . import domain_knowledge, interventions, issue_intake, retrospective, sources
+from . import domain_knowledge, interventions, issue_intake, retrospective, sources, storage
 from .state import STAGES, StateError, requirement_repair_context
 
 
@@ -179,15 +179,17 @@ def _other_approvals(repo: sources.Repository, knowledge_id: str) -> list[str]:
     This covers all refs, reflogs and indexes of this repository. It cannot see another clone.
     """
     current = {event["approval_digest"] for event in _committed_knowledge(repo)["history"]}
+    # History made before the storage layout changed holds the file at its old path.
+    places = (domain_knowledge.PATH, storage.legacy_path(domain_knowledge.PATH))
     try:
         listed = sources.git_run(repo.root, "rev-list", "--objects", "--full-history", "--all", "--reflog",
-                                 "--indexed-objects", "HEAD", "--", domain_knowledge.PATH).stdout
+                                 "--indexed-objects", "HEAD", "--", *places).stdout
     except sources.SourceError as exc:
         raise ImprovementError("knowledge_history_unreadable") from exc
     found = set()
     for row in listed.decode("utf-8", "surrogateescape").splitlines():
         blob, _, path = row.partition(" ")
-        if path != domain_knowledge.PATH:
+        if path not in places:
             continue
         try:
             for event in json.loads(sources.git_run(repo.root, "cat-file", "blob", blob).stdout)["history"]:
