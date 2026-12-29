@@ -524,6 +524,25 @@ class SourceKnowledgeTests(unittest.TestCase):
         self.assertEqual(reference("global_x", 48)[0]["target_symbol"], definition("global_x", 43)["id"])
         self.assertEqual(reference("value", 56)[0]["target_symbol"], definition("value", 51)["id"])
 
+    def test_repeated_imports_on_one_line_define_each_name_once(self):
+        self.write("pkg/plain.py", "import urllib.request, urllib.error\n")
+        self.write("pkg/aliases.py", "from m import a, a\n")
+        self.commit("repeated imports")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        cache = Path(self.temporary.name).resolve() / "private-cache"
+        cache.mkdir(mode=0o700)
+        graph = knowledge.build_symbol_graph(analysis, cache_dir=cache)
+        self.assertEqual(
+            sorted((node["path"], node["name"]) for node in graph["nodes"]
+                   if node["kind"] == "python_definition" and node.get("symbol_kind") == "import"),
+            [("pkg/aliases.py", "a"), ("pkg/plain.py", "urllib")],
+        )
+        # The cached facts keep the repeated alias, so a cache hit has to merge it too.
+        with patch.object(sources, "parse_python_ast", wraps=sources.parse_python_ast) as parse:
+            self.assertEqual(knowledge.build_symbol_graph(analysis, cache_dir=cache), graph)
+        self.assertNotIn("pkg/aliases.py", [call.args[1] for call in parse.call_args_list])
+
     def test_parser_cache_is_opt_in_path_independent_and_corruption_rebuilds(self):
         self.write("pkg/helper.py", "def run():\n    return 1\n")
         self.write("pkg/app.py", "from pkg.helper import run as alias\nvalue = alias()\n")

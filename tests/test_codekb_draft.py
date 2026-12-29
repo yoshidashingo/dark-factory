@@ -242,6 +242,14 @@ class DraftTests(DraftCase):
         self.assertIn(("refers_to", "app/use.py", "app/orders.py", "create_order"), facts)
         self.assertTrue(any(kind == "imports" and target == "app/orders.py" for kind, _, target, _ in facts), facts)
 
+    def test_repeated_imports_on_one_line_do_not_stop_the_draft(self):
+        self.write("app/probe.py", "import urllib.request, urllib.error\n")
+        self.commit("probe")
+        self.repo = Repository(self.root)
+        fake = FakeAgents(self.candidate())
+        self.assertEqual(self.draft(fake)["status"], "ready_for_approval")
+        self.assertTrue(fake.calls)
+
     def test_files_over_the_budget_are_recorded_as_not_read(self):
         self.write("zz/big.txt", "x" * 90 + "\n" + ("y" * 99 + "\n") * 60)
         self.write("zz/split.txt", "z\n" * 900)
