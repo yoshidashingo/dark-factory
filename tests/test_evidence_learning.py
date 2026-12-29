@@ -226,6 +226,23 @@ class EvidenceLearningTests(unittest.TestCase):
         with patch.object(workflow, "_source_context", side_effect=changed_ranking):
             self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
 
+    def test_previous_ranking_is_replayed_when_the_current_one_fails_a_later_check(self):
+        run_id = self.positive_ids[-1]
+        state = Factory(self.repo, ScriptedAgent("replay")).store.load(run_id)
+        original = Factory._analysis_retry_source_view
+        calls = []
+
+        def first_view_differs(*args):
+            sources_view, displaced, omitted = original(*args)
+            calls.append(None)
+            if len(calls) == 1:
+                sources_view = [{**item, "content": None} for item in sources_view or []]
+            return sources_view, displaced, omitted
+
+        with patch.object(Factory, "_analysis_retry_source_view", new=first_view_differs):
+            self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+        self.assertEqual(len(calls), 2)
+
     def test_valid_store_runs_holdout_controls_approval_and_prefetch(self):
         policy, report = self._build_approved_policy()
         positives, _controls = evidence_learning._collect_observations(self.repo)

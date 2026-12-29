@@ -79,6 +79,7 @@ class SourceWorkflowTests(unittest.TestCase):
         analysis = sources.analyze(repo, repo.revision)
         issue = {"title": title, "body": body}
         context = workflow._source_context(repo, repo.revision, analysis, issue, **options)
+        self._with_content = {item["path"] for item in context if isinstance(item["content"], str)}
         return [item["path"] for item in context]
 
     def test_every_source_file_is_compared_by_content_for_the_code_slots(self):
@@ -87,6 +88,7 @@ class SourceWorkflowTests(unittest.TestCase):
         files["src/worker.js"] = "// " + "x" * 5000 + "\n// 上映 コマ 公開 作画指示 表示\n"
         paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
         self.assertIn("src/worker.js", paths)
+        self.assertIn("src/worker.js", self._with_content)
 
     def test_unmatched_source_sorting_before_documents_does_not_take_the_code_slots(self):
         files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
@@ -95,6 +97,29 @@ class SourceWorkflowTests(unittest.TestCase):
         files["src/worker.js"] = "// 上映 コマ 公開 作画指示 表示\n"
         paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
         self.assertIn("src/worker.js", paths)
+        self.assertIn("src/worker.js", self._with_content)
+
+    def test_code_slots_get_content_before_large_higher_ranked_documents(self):
+        document = "上映でコマを公開する。作画指示を表示する。\n"
+        document += "x" * (60_000 - len(document.encode("utf-8")))
+        files = {f"docs/n{i}.md": document for i in range(8)}
+        sources_text = "// 上映\n" + "y" * 20_000 + "\n"
+        files.update({f"src/part{i}.js": sources_text for i in range(4)})
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("large documents")
+        repo = Repository(self.root)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": ""}
+
+        context = workflow._source_context(repo, repo.revision, sources.analyze(repo, repo.revision), issue)
+
+        content = {item["path"] for item in context if isinstance(item["content"], str)}
+        self.assertLessEqual({f"src/part{i}.js" for i in range(4)}, content)
+        self.assertTrue(any(path.startswith("docs/") for path in content))
+        self.assertEqual(len(context), workflow.MAX_CONTEXT_FILES)
+        self.assertLessEqual(
+            len(workflow._json_text(context).encode("utf-8")), workflow.MAX_SOURCE_CONTEXT_JSON_BYTES
+        )
 
     def test_large_source_of_the_previous_selection_is_not_displaced(self):
         files = {f"docs/n{i}.md": "Fix screening reveal prompts per panel view should the\n" for i in range(5)}
@@ -105,12 +130,12 @@ class SourceWorkflowTests(unittest.TestCase):
         previous = self._selected_paths(files, title, body, previous_ranking=True)
         self.assertIn("src/big.js", previous)
         repo = Repository(self.root)
-        current = [
-            item["path"] for item in workflow._source_context(
+        current = {
+            item["path"]: item["content"] for item in workflow._source_context(
                 repo, repo.revision, sources.analyze(repo, repo.revision), {"title": title, "body": body}
             )
-        ]
-        self.assertIn("src/big.js", current)
+        }
+        self.assertIsInstance(current.get("src/big.js"), str)
 
     def test_path_followed_by_japanese_is_named_and_keeps_its_graph_neighbor(self):
         files = {f"docs/n{i}.md": "上映 コマ 公開 作画指示 表示\n" for i in range(9)}
@@ -121,6 +146,27 @@ class SourceWorkflowTests(unittest.TestCase):
         paths = self._selected_paths(files, "上映でコマを公開する", "src/focus.pyを直して、作画指示を表示する。")
         self.assertEqual(paths[:2], ["src/focus.py", "src/neighbor.py"])
         self.assertGreaterEqual(sum(path.startswith(("src/", "lib/")) for path in paths), workflow.MIN_CODE_CONTEXT_FILES)
+
+    def test_japanese_text_around_a_path_does_not_rename_it(self):
+        files = {f"docs/n{i}.md": "panel\n" for i in range(9)}
+        files.update({"worker.js": "a = 1\n", "src/画面.js": "a = 1\n"})
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("japanese paths")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+
+        def first(body):
+            issue = {"title": "panel", "body": body}
+            return workflow._source_context(repo, repo.revision, analysis, issue)
+
+        def named(body, path):
+            return first(body)[0]["path"] == path
+
+        self.assertTrue(named("worker.jsを直す", "worker.js"))
+        self.assertFalse(named("画面worker.js を直す", "worker.js"))
+        self.assertTrue(named("src/画面.jsを直す", "src/画面.js"))
+        self.assertFalse(named("src/画面.jsx を直す", "src/画面.js"))
 
     def test_japanese_issue_without_paths_still_receives_program_source(self):
         for index in range(10):
@@ -134,10 +180,12 @@ class SourceWorkflowTests(unittest.TestCase):
         analysis = sources.analyze(repo, repo.revision)
         issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": "絵の下に自動で表示する。"}
 
-        paths = [item["path"] for item in workflow._source_context(repo, repo.revision, analysis, issue)]
+        context = workflow._source_context(repo, repo.revision, analysis, issue)
+        paths = [item["path"] for item in context]
 
         self.assertEqual(len(paths), workflow.MAX_CONTEXT_FILES)
-        self.assertLessEqual({"src/worker.js", "public/screening.js", "test/room.test.mjs"}, set(paths))
+        content = {item["path"] for item in context if isinstance(item["content"], str)}
+        self.assertLessEqual({"src/worker.js", "public/screening.js", "test/room.test.mjs"}, content)
         named = {"title": "文書を直す", "body": " ".join(f"docs/note{index}.md を直す" for index in range(8))}
         self.assertEqual(
             [item["path"] for item in workflow._source_context(repo, repo.revision, analysis, named)],

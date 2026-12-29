@@ -60,11 +60,15 @@ files are added and documents give way, as far as source files and room allow.
 Relevance is how many of the chosen documents name a file, then the Issue terms
 in its content, with tests last. Source files that matched the Issue and were
 chosen by the ranking of 0.17.1 are kept when places remain after those.
+When the contents exceed the
+byte limit, the named files and the source files in those places get room before
+the other documents do.
 This is a heuristic: name the files in the Issue to choose them exactly. No
 warning is given when no program source is chosen.
 
 Evidence learning replays a recorded run with the current ranking, and with the
-ranking of 0.17.1 when the recorded evidence IDs do not match. Ordinary control
+ranking of 0.17.1 when the recorded evidence IDs or the reconstructed files do not
+match. Ordinary control
 runs have no recorded IDs, so they are always read with the current ranking.
 
 ## Review impact and selected instructions

@@ -692,8 +692,6 @@ def _base_observation(
 
 
 def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) -> _Observation | None:
-    from . import workflow
-
     observation = _base_observation(repo, run_id, state)
     issue = state.get("issue")
     if observation is None or not isinstance(issue, dict):
@@ -718,12 +716,27 @@ def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) 
         )
     ):
         return None
+    replayed = _replay_positive(repo, run_id, state, audit, observation)
+    if replayed is not None:
+        return replayed
+    # The run may have been recorded with the earlier source ranking.
+    observation = _base_observation(repo, run_id, state, previous_ranking=True)
+    if observation is None:
+        return None
+    return _replay_positive(repo, run_id, state, audit, observation)
+
+
+def _replay_positive(
+    repo: Repository,
+    run_id: str,
+    state: dict[str, Any],
+    audit: dict[str, Any],
+    observation: _Observation,
+) -> _Observation | None:
+    """Check one reconstruction of the run against its recorded evidence audit."""
+    from . import workflow
+
     issued = audit.get("issued_ids")
-    if issued != [item.get("id") for item in observation.catalog]:
-        # The run may have been recorded with the earlier source ranking.
-        observation = _base_observation(repo, run_id, state, previous_ranking=True)
-        if observation is None:
-            return None
     requested = audit.get("requested_ids")
     included = audit.get("included_ids")
     catalog_by_id = {

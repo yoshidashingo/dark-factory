@@ -2941,8 +2941,11 @@ def _with_code_slots(
     priority_paths: set[str],
     title_terms: set[str],
     body_terms: set[str],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Take the top ranked files, keeping room for program source.
+
+    Also returns the paths that receive content space first: named files and
+    their graph neighbors, then the source files holding the code slots.
 
     Documents written in the language of the issue can outrank every source
     file, and an excerpt often ends before the related code. When source is
@@ -2967,11 +2970,13 @@ def _with_code_slots(
         )
 
     selected = ranked[:MAX_CONTEXT_FILES]
-    if sum(map(is_program, selected)) >= MIN_CODE_CONTEXT_FILES:
-        return selected
+    named = [item["path"] for item in selected if item["path"] in priority_paths]
+    programs = [item["path"] for item in selected if is_program(item)]
+    if len(programs) >= MIN_CODE_CONTEXT_FILES:
+        return selected, list(dict.fromkeys(named + programs[:MIN_CODE_CONTEXT_FILES]))
     candidates = [(rank, item) for rank, item in enumerate(ranked) if is_program(item)]
     if not candidates:
-        return selected
+        return selected, []
 
     keep = [item for item in ranked if item["path"] in priority_paths][:MAX_CONTEXT_FILES]
 
@@ -2991,16 +2996,16 @@ def _with_code_slots(
         return bool(_TEST_PATH_RE.search(path)), -mentions, -score, rank
 
     used = sum(item.get("size", 0) for item in keep)
-    reserved = 0
+    reserved: list[str] = []
     for _rank, item in sorted(candidates, key=relevance):
-        if reserved >= MIN_CODE_CONTEXT_FILES or len(keep) >= MAX_CONTEXT_FILES:
+        if len(reserved) >= MIN_CODE_CONTEXT_FILES or len(keep) >= MAX_CONTEXT_FILES:
             break
         if item in keep:
-            reserved += 1
+            reserved.append(item["path"])
         elif used + item.get("size", 0) <= MAX_ADDED_CODE_SELECTION_BYTES:
             keep.append(item)
             used += item.get("size", 0)
-            reserved += 1
+            reserved.append(item["path"])
 
     # A file that matched nothing was chosen by name order alone.
     previous_paths = {
@@ -3015,7 +3020,8 @@ def _with_code_slots(
     kept_paths = {item["path"] for item in keep}
     keep += [item for item in ranked if item["path"] not in kept_paths][:MAX_CONTEXT_FILES - len(keep)]
     chosen = {item["path"] for item in keep}
-    return [item for item in ranked if item["path"] in chosen]
+    named = [item["path"] for item in keep if item["path"] in priority_paths]
+    return [item for item in ranked if item["path"] in chosen], list(dict.fromkeys(named + reserved))
 
 
 def _source_context(
@@ -3083,14 +3089,14 @@ def _source_context(
     }
 
     def rank(
-        terms: Any, boundary: Any
+        terms: Any, trailing: Any
     ) -> tuple[list[dict[str, Any]], set[str], set[str], set[str], set[str]]:
-        """Rank every file; ``boundary`` gives the characters that extend a path."""
+        """Rank every file; ``trailing`` gives the characters that extend a path on its right."""
         explicit_paths = {
             path
             for path in file_by_path
             if re.search(
-                rf"(?<!{boundary(path)}){re.escape(path)}(?!{boundary(path)})",
+                rf"(?<![\w./-]){re.escape(path)}(?!{trailing(path)})",
                 issue_text,
                 flags=re.UNICODE,
             )
@@ -3127,16 +3133,21 @@ def _source_context(
     if previous_ranking:
         ranked = previous
     else:
-        # Japanese may follow a path without a space, as in "src/a.jsを直す".
+        # Japanese may follow a path without a space, as in "src/a.jsを直す" or
+        # "src/画面.jsを直す". Before a path it may belong to a longer file name.
         ranked, priority_paths, title_terms, body_terms, matched = rank(
             _ranking_terms,
-            lambda path: r"[A-Za-z0-9_./-]" if path.isascii() else r"[\w./-]",
+            lambda path: r"[A-Za-z0-9_./-]" if path[-1].isascii() else r"[\w./-]",
         )
+    content_first: list[str] = []
     if preferred_paths is None:
-        selected = ranked[:MAX_CONTEXT_FILES] if previous_ranking else _with_code_slots(
-            repo, ranked, previous[:MAX_CONTEXT_FILES], previous_matched, matched,
-            priority_paths, title_terms, body_terms,
-        )
+        if previous_ranking:
+            selected = ranked[:MAX_CONTEXT_FILES]
+        else:
+            selected, content_first = _with_code_slots(
+                repo, ranked, previous[:MAX_CONTEXT_FILES], previous_matched, matched,
+                priority_paths, title_terms, body_terms,
+            )
     else:
         if (
             not isinstance(preferred_paths, list)
@@ -3309,7 +3320,11 @@ def _source_context(
     context = [omitted_record(path) for path in approved]
     if serialized_size(context) > max_bytes:
         raise WorkflowError("Selected source metadata exceeds the serialized context byte limit")
-    for index, path in enumerate(approved):
+    # Content space goes to the code slots before higher ranked documents can
+    # use it up. The records themselves stay in ranking order.
+    positions = {path: index for index, path in enumerate(approved)}
+    for path in dict.fromkeys([*content_first, *approved]):
+        index = positions[path]
         previous = context[index]
         context[index] = complete_record(path)
         if serialized_size(context) > max_bytes:
