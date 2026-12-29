@@ -494,7 +494,7 @@ class CodexAgentsTests(unittest.TestCase):
             metadata,
             {
                 "session_id": "session-123",
-                "requested_model": "gpt-6-luna",
+                "requested_model": "codex-default",
                 "requested_effort": "max",
                 "provider_model_status": "unobserved",
                 "provider_model": None,
@@ -506,7 +506,7 @@ class CodexAgentsTests(unittest.TestCase):
                     "stage": "analyze",
                     "role": "reviewer",
                     "requested": {
-                        "model": "gpt-6-luna",
+                        "model": "codex-default",
                         "effort": "max",
                         "timeout_seconds": 1800,
                     },
@@ -543,7 +543,8 @@ class CodexAgentsTests(unittest.TestCase):
         self.assertIn("request_permissions_tool", argv)
         self.assertIn("multi_agent", argv)
         self.assertIn("read-only", argv)
-        self.assertIn("gpt-6-luna", argv)
+        self.assertNotIn("-m", argv)
+        self.assertNotIn("--model", argv)
         self.assertIn('model_reasoning_effort="max"', argv)
         self.assertIn('approval_policy="never"', argv)
         self.assertIn("agents.enabled=false", argv)
@@ -974,10 +975,15 @@ class CodexAgentsTests(unittest.TestCase):
                 {"type": "turn.completed"},
             ),
             event_stream(
-                {"type": "thread.started", "thread_id": "session-1"},
+                {"type": "thread.started", "thread_id": "session-1", "model": "first-model"},
                 {"type": "turn.completed", "model": "other-model"},
             ),
         )
+        single = event_stream(
+            {"type": "thread.started", "thread_id": "session-1", "model": "some-model"},
+            {"type": "turn.completed", "model": "some-model"},
+        )
+        self.assertEqual(agents._read_events(single)["provider_model"], "some-model")
         for event_bytes in failures:
             factory, _instances = self.fake_process(stdout=event_bytes)
             with patch.object(agents.subprocess, "Popen", side_effect=factory):

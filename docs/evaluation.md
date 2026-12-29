@@ -69,7 +69,7 @@ report は fixture score と model observation score を別々の項目に保持
 
 付属のcorpusは人が用意した合成コードなので、レビュアー単体の検出力しか測れません（`author_effect: not_measured`）。仮説を確かめるには、各モデルが書いた候補を人が判定し、`author_model` に作成モデルを記したcorpusを `--cases` で渡します。結果は `quality_by_author` に、同じモデルと別のモデルに分けて示します。8組は少なく、小さな差は判別できません。区間を見て、必要なら試行とケースを増やしてください。
 
-Factoryの実行で使うモデルは固定されており、この手順では変わりません。
+Factoryの実行で指定するモデル（[対応表](runtime-controls.md#agent-runtime)）は、この手順では変わりません。
 
 ### 2026-12-24の比較計画
 

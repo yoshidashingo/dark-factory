@@ -166,7 +166,7 @@ class FixtureAgents:
         )
         metadata = {
             "session_id": session,
-            "requested_model": "gpt-6-luna",
+            "requested_model": "codex-default",
             "requested_effort": "max",
         }
         if stage == "issue_triage":

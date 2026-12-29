@@ -28,7 +28,7 @@ class RuntimeProfileTests(unittest.TestCase):
     def test_requested_effective_and_observed_values_stay_distinct(self):
         record = self.record(requested_timeout_seconds=240, effective_timeout_seconds=240)
         self.assertEqual(record["requested"], {
-            "model": "gpt-6-luna",
+            "model": "codex-default",
             "effort": "max",
             "timeout_seconds": 240,
         })
@@ -50,7 +50,7 @@ class RuntimeProfileTests(unittest.TestCase):
 
     def test_unavailable_provider_observations_are_not_filled_from_requested_values(self):
         record = self.record()
-        self.assertEqual(record["requested"]["model"], "gpt-6-luna")
+        self.assertEqual(record["requested"]["model"], "codex-default")
         self.assertEqual(record["requested"]["effort"], "max")
         self.assertEqual(record["observed"]["provider_model"], {
             "status": "unobserved", "value": None, "source": None
@@ -98,7 +98,7 @@ class RuntimeProfileTests(unittest.TestCase):
         malformed_stage["stage"] = []
         cases.append(malformed_stage)
         malformed_provider = copy.deepcopy(base)
-        malformed_provider["observed"]["provider_model"]["value"] = "gpt-6-luna"
+        malformed_provider["observed"]["provider_model"]["value"] = "codex-default"
         cases.append(malformed_provider)
         malformed_version = copy.deepcopy(base)
         malformed_version["observed"]["executor"]["version"] = "0.162.2"
@@ -110,6 +110,13 @@ class RuntimeProfileTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(RuntimeProfileError):
                 validate_call_record(value)
 
+    def test_records_of_earlier_codex_releases_stay_readable(self):
+        earlier = self.record(requested_model="gpt-6-luna")
+        self.assertEqual(validate_call_record(earlier, stage="analyze"), earlier)
+        self.assertEqual(project_call_records([earlier], stage="analyze"), [earlier])
+        with self.assertRaises(RuntimeProfileError):
+            self.record(requested_model="gpt-6-sol")
+
     def test_executor_records_cannot_mix_values_of_two_runtimes(self):
         claude = {
             "executor_kind": "claude-code",
@@ -120,6 +127,7 @@ class RuntimeProfileTests(unittest.TestCase):
         self.assertEqual(record["requested"]["model"], "claude-opus-5-5")
         self.assertEqual(validate_call_record(record), record)
         for change in (
+            {"requested_model": "codex-default"},
             {"requested_model": "gpt-6-luna"},
             {"executor_version": "0.162.1"},
             {"executor_version": "2.1.350"},
@@ -129,7 +137,7 @@ class RuntimeProfileTests(unittest.TestCase):
             {"executor_kind": "other"},
             {"provider_model_status": "observed", "provider_model": "claude-opus-5-5",
              "provider_model_source": "codex JSONL events"},
-            {"provider_model_status": "observed", "provider_model": "gpt-6-luna",
+            {"provider_model_status": "observed", "provider_model": "codex-default",
              "provider_model_source": "claude stream-json events"},
         ):
             with self.subTest(change=change), self.assertRaises(RuntimeProfileError):

@@ -43,7 +43,8 @@ from .runtime_profile import (
 )
 
 
-MODEL = "gpt-6-luna"
+# Recorded as the requested model: no -m is passed, so the pinned Codex CLI picks its default.
+MODEL = "codex-default"
 EFFORT = "max"
 DEFAULT_TIMEOUT = float(DEFAULT_TIMEOUT_SECONDS)
 MIN_TIMEOUT = MIN_TIMEOUT_SECONDS
@@ -720,10 +721,12 @@ def _forbidden_event(event: dict[str, Any]) -> bool:
             return True
     elif item is not None:
         return True
-    for key in ("model", "resolved_model", "fallback_model"):
+    if "fallback_model" in event:
+        return True
+    for key in ("model", "resolved_model"):
         if key in event:
             reported_model = event[key]
-            if not isinstance(reported_model, str) or reported_model != MODEL:
+            if not isinstance(reported_model, str) or not 1 <= len(reported_model) <= 128:
                 return True
     return False
 
@@ -820,6 +823,8 @@ def _read_events(raw: bytes, *, failed: bool = False) -> dict[str, Any]:
         event_type = event["type"]
         for model_key in ("model", "resolved_model"):
             if model_key in event:
+                if provider_model not in (None, event[model_key]):
+                    raise AgentError("Codex attempted a forbidden tool or model fallback")
                 provider_model = event[model_key]
         for effort_key in ("reasoning_effort", "effort"):
             if effort_key in event:
@@ -1302,8 +1307,6 @@ class CodexAgents:
                     "read-only",
                     "-C",
                     str(directory),
-                    "-m",
-                    MODEL,
                     "-c",
                     'model_reasoning_effort="max"',
                     "-c",
