@@ -2974,8 +2974,8 @@ def _with_code_slots(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Take the top ranked files, keeping room for program source.
 
-    ``anchors`` are the program sources whose content the ranking of 0.17.1
-    would have supplied; they stay selected. Also returns the paths that receive
+    ``anchors`` are the first few program sources, in the order of the ranking of
+    0.17.1, whose content it would have supplied; they stay selected. Also returns the paths that receive
     content space first: named files and their graph neighbors, the anchors,
     then the source files holding the code slots.
 
@@ -3178,12 +3178,13 @@ def _source_context(
         else:
             anchors: list[str] = []
             if required_paths is None:
-                # Whatever program source 0.17.1 supplied must not be lost.
+                # Keep the program source 0.17.1 supplied, but never so much of it
+                # that a shared word can take every place from the relevant files.
                 supplied = _supplied_paths(repo, previous[:MAX_CONTEXT_FILES], max_bytes)
                 anchors = [
                     path for path in supplied
                     if path in previous_matched and _is_program_source(path)
-                ]
+                ][:MIN_CODE_CONTEXT_FILES]
             selected, content_first = _with_code_slots(
                 repo, ranked, previous[:MAX_CONTEXT_FILES], previous_matched, matched,
                 priority_paths, title_terms, body_terms, anchors,
@@ -9377,13 +9378,14 @@ class Factory:
             preferred_path_set = set(preferred_paths)
             carried = initial_sources
             if not previous_ranking:
-                # Files the first review read come before those it did not.
-                # 0.17.1 kept record order, which its replay must reproduce.
+                # Program source the first review read comes first, then the
+                # other files it read. 0.17.1 kept record order, which its
+                # replay must reproduce.
                 carried = sorted(
                     initial_sources,
-                    key=lambda item: not (
-                        isinstance(item, dict) and isinstance(item.get("content"), str)
-                    ),
+                    key=lambda item: 2
+                    if not isinstance(item, dict) or not isinstance(item.get("content"), str)
+                    else int(not _is_program_source(str(item.get("path")))),
                 )
             for item in carried:
                 path = item.get("path") if isinstance(item, dict) else None

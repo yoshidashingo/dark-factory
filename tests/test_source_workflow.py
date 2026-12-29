@@ -159,6 +159,41 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertLessEqual({f"src/part{i}.js" for i in range(4)} | {"zz/extra.txt"}, content)
         self.assertLessEqual(read & {f"src/part{i}.js" for i in range(4)}, content)
 
+    def test_retry_view_prefers_program_source_over_other_files_already_read(self):
+        padding = ("y" * 99 + "\n")
+        files = {
+            f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" + padding * 500 for i in range(8)
+        }
+        files["src/a.js"] = "// JSON 上映 コマ\n" + padding * 300
+        files["zz/extra.txt"] = padding * 1400
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("large request")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": "設定は JSON で保存する。"}
+        first = workflow._source_context(repo, repo.revision, analysis, issue)
+        self.assertIsInstance({item["path"]: item["content"] for item in first}["src/a.js"], str)
+        factory = object.__new__(workflow.Factory)
+        factory.repo, factory._self_host_grant = repo, None
+
+        view, _displaced, _omitted = factory._analysis_retry_source_view(
+            analysis, {"revision": repo.revision, "issue": issue}, None, first, ["zz/extra.txt"]
+        )
+
+        content = {item["path"] for item in view if isinstance(item["content"], str)}
+        self.assertLessEqual({"src/a.js", "zz/extra.txt"}, content)
+
+    def test_source_sharing_one_word_does_not_take_every_place(self):
+        files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
+        files.update({f"app/a{i}.js": 'JSON.parse("{}")\n' for i in range(8)})
+        files["src/worker.js"] = "// 上映 コマ 公開 作画指示 表示 JSON\n"
+
+        paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "設定は JSON で保存する。")
+
+        self.assertIn("src/worker.js", paths)
+        self.assertIn("src/worker.js", self._with_content)
+
     def test_large_source_of_the_previous_selection_is_not_displaced(self):
         files = {f"docs/n{i}.md": "Fix screening reveal prompts per panel view should the\n" for i in range(5)}
         files.update({f"docs/n{i}.md": "panel view\n" for i in range(5, 8)})
