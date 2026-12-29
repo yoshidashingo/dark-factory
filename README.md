@@ -115,6 +115,8 @@ Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was 
 
 Clone the repository, show the stages and check your tools. These commands send nothing to a model.
 
+Run `scripts/factory_doctor.py` and `scripts/factory_recipe_check.py` from the root of your `dark-factory` source checkout. Neither script is included in the plugin ZIPs for Codex or Claude Code.
+
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory

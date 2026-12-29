@@ -115,6 +115,8 @@ macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.1
 
 リポジトリをcloneし、工程の一覧と必要なツールの状態を確認します。ここではモデルにデータを送りません。
 
+`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` は、`dark-factory` のソースをチェックアウトしたディレクトリの直下で実行してください。どちらもCodex用・Claude Code用のプラグインZIPには含まれません。
+
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory

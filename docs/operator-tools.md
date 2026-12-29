@@ -4,6 +4,8 @@
 
 ## 事前診断とrecipe検証
 
+`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` は、`dark-factory` のソースをチェックアウトしたディレクトリの直下で実行してください。どちらもCodex用・Claude Code用のプラグインZIPには含まれません。
+
 ```sh
 python3 scripts/factory_doctor.py --json
 python3 scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to/recipe.json
