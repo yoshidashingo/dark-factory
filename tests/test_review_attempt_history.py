@@ -73,7 +73,7 @@ class ReviewAgents:
             response,
             {
                 "session_id": f"review-{self.calls}",
-                "requested_model": "gpt-6-luna",
+                "requested_model": "gpt-6.3-astra",
                 "requested_effort": "max",
             },
         )
@@ -2260,7 +2260,7 @@ class PriorBlockAgents:
                 response["prior_block_resolution"] = resolution(data["prior_block_obligation"])
         return response, {
             "session_id": f"prior-block-review-{self.calls}",
-            "requested_model": "gpt-6-luna",
+            "requested_model": "gpt-6.3-astra",
             "requested_effort": "max",
         }
 

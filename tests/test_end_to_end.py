@@ -605,7 +605,7 @@ class IssueTriageAdapterCliTests(unittest.TestCase):
         def bounded_adapter(argv, *, cwd, environment, request, timeout_seconds=None):
             if argv[-1] == "--version":
                 process_calls.append(("probe", "version", timeout_seconds, None))
-                return 0, b"codex-cli 0.162.1\n", b""
+                return 0, b"codex-cli 0.179.0\n", b""
             if argv[-2:] == ["features", "list"]:
                 process_calls.append(("probe", "features", timeout_seconds, None))
                 return (

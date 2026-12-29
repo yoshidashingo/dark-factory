@@ -65,7 +65,7 @@ If you already built a prototype, start with the [adoption guide](docs/prototype
 | To do this | You need |
 | --- | --- |
 | Look around | Git and Python 3.11 or later |
-| Analyze an application | One signed-in model CLI: Codex CLI 0.162.1 (default), or Claude Code 2.1.351 or later 2.x |
+| Analyze an application | One signed-in model CLI: Codex CLI 0.179.0 (default), or Claude Code 2.1.351 or later 2.x |
 | Read a GitHub Issue | `gh`, signed in, and an application whose `origin` is the Issue's `github.com` repository |
 | Preview, verify and serve | A local Docker Engine, a recipe, and the image it names already on your computer |
 

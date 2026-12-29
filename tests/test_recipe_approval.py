@@ -88,7 +88,7 @@ class _Agents:
         )
         metadata = {
             "session_id": f"recipe-approval-session-{self.sequence}",
-            "requested_model": "gpt-6-luna",
+            "requested_model": "gpt-6.3-astra",
             "requested_effort": "max",
         }
         if role == "reviewer":

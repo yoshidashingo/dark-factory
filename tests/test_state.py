@@ -980,7 +980,7 @@ class StoreTests(unittest.TestCase):
             run_id = self.store.create("a" * 40)
             record = runtime_profile.make_call_record(
                 stage="analyze", role="worker", requested_timeout_seconds=seconds, effective_timeout_seconds=seconds,
-                elapsed_ms=1, outcome="completed", executor_version="0.162.1",
+                elapsed_ms=1, outcome="completed", executor_version="0.179.0",
                 executor_version_source="codex --version",
             )
             self.store.run_stage(

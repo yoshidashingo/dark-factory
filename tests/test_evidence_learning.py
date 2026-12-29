@@ -113,7 +113,7 @@ class ScriptedAgent:
     def _session(self, call_number: int):
         return {
             "session_id": f"synthetic-{self.run_label}-{call_number}",
-            "requested_model": "gpt-6-luna",
+            "requested_model": "gpt-6.3-astra",
             "requested_effort": "max",
         }
 

@@ -448,7 +448,7 @@ class CodexAgentsTests(unittest.TestCase):
         self.runtime_patch = patch.object(
             agents,
             "_probe_codex_runtime",
-            return_value={"version": "0.162.1", "version_source": "codex --version"},
+            return_value={"version": "0.179.0", "version_source": "codex --version"},
         )
         self.runtime_patch.start()
         self.addCleanup(self.runtime_patch.stop)
@@ -494,7 +494,7 @@ class CodexAgentsTests(unittest.TestCase):
             metadata,
             {
                 "session_id": "session-123",
-                "requested_model": "gpt-6-luna",
+                "requested_model": "gpt-6.3-astra",
                 "requested_effort": "max",
                 "provider_model_status": "unobserved",
                 "provider_model": None,
@@ -506,7 +506,7 @@ class CodexAgentsTests(unittest.TestCase):
                     "stage": "analyze",
                     "role": "reviewer",
                     "requested": {
-                        "model": "gpt-6-luna",
+                        "model": "gpt-6.3-astra",
                         "effort": "max",
                         "timeout_seconds": 1800,
                     },
@@ -516,7 +516,7 @@ class CodexAgentsTests(unittest.TestCase):
                         "outcome": "completed",
                         "executor": {
                             "kind": "codex-cli",
-                            "version": "0.162.1",
+                            "version": "0.179.0",
                             "status": "observed",
                             "source": "codex --version",
                         },
@@ -543,7 +543,7 @@ class CodexAgentsTests(unittest.TestCase):
         self.assertIn("request_permissions_tool", argv)
         self.assertIn("multi_agent", argv)
         self.assertIn("read-only", argv)
-        self.assertIn("gpt-6-luna", argv)
+        self.assertIn("gpt-6.3-astra", argv)
         self.assertIn('model_reasoning_effort="max"', argv)
         self.assertIn('approval_policy="never"', argv)
         self.assertIn("agents.enabled=false", argv)
@@ -1025,7 +1025,7 @@ class CodexAgentsTests(unittest.TestCase):
     def test_codex_runtime_probe_requires_exact_version_features_and_exec_flags(self):
         calls = []
         outputs = [
-            b"codex-cli 0.162.1\n",
+            b"codex-cli 0.179.0\n",
             b"apps stable false\nmemories stable false\nplugins stable false\n"
             b"request_permissions_tool under development false\nshell_tool stable false\n"
             b"multi_agent stable false\n",
@@ -1043,7 +1043,7 @@ class CodexAgentsTests(unittest.TestCase):
         ):
             result = agents._probe_codex_runtime("/tmp/codex", {"PATH": "/bin"}, Path(temporary))
         self.runtime_patch.start()
-        self.assertEqual(result, {"version": "0.162.1", "version_source": "codex --version"})
+        self.assertEqual(result, {"version": "0.179.0", "version_source": "codex --version"})
         self.assertEqual(calls[0], ["/tmp/codex", "--version"])
         self.assertIn("--disable", calls[1])
         self.assertIn("agents.enabled=false", calls[1])
@@ -1058,7 +1058,7 @@ class CodexAgentsTests(unittest.TestCase):
 
         self.runtime_patch.stop()
         try:
-            with patch.object(agents, "_run_bounded", side_effect=[(0, b"codex-cli 0.162.2", b"")]):
+            with patch.object(agents, "_run_bounded", side_effect=[(0, b"codex-cli 0.179.1", b"")]):
                 with tempfile.TemporaryDirectory() as temporary, self.assertRaisesRegex(
                     AgentError, "Codex runtime verification failed"
                 ):
