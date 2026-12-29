@@ -43,9 +43,20 @@ factory start --repo /path/to/target --issue-fixture /tmp/issue.json \
   --events 2>factory-progress.jsonl
 ```
 
+## Codex CLI 0.179.0の実行時確認
+
+実行器が要求する版は、`gpt-6.3-astra` への変更で `0.179.0` になりました。2026-12-30に macOS arm64 で、次を確認しました。
+
+- `factory_doctor.py` の `checks.codex` は `0.179.0` で `available` / `verified`、`0.162.1` で `unsupported` でした。
+- `CodexAgents.respond` の実呼び出し1回が `gpt-6.3-astra`、`max` で完了しました。providerが解決したmodel名とeffortはJSONL応答に含まれず、`unobserved` です。
+- 確認した環境は通信にプロキシ変数が必要だったため、確認用のプロセス内だけで子プロセスへ追加しました。Factory自体はプロキシ変数を渡しません。
+- `0.162.1` は同じmodelを `model_not_found`（HTTP 400）で拒否しました。
+
+下の `0.162.1` の記録で行った `app-server` の設定確認は、`0.179.0` では行っていません。
+
 ## Codex CLI 0.162.1の実行時確認
 
-2026-12-12に、Codex CLI `0.162.1` を空の一時 `HOME` / `CODEX_HOME` と一時作業ディレクトリから、modelを呼ばずに確認しました。probe環境は `PATH`、一時 `HOME`、一時 `CODEX_HOME`、一時 `TMPDIR`、`LANG=C.UTF-8` のみに限定しました。実行器は `codex --version` の出力が `codex-cli 0.162.1` と完全一致しない場合、modelデータを渡す前に停止します。現在の機能一覧で必要な6項目を要求し、いずれかが見えない、重複する、または `true` の場合も停止します。
+2026-12-12に、Codex CLI `0.162.1` を空の一時 `HOME` / `CODEX_HOME` と一時作業ディレクトリから、modelを呼ばずに確認しました。probe環境は `PATH`、一時 `HOME`、一時 `CODEX_HOME`、一時 `TMPDIR`、`LANG=C.UTF-8` のみに限定しました。当時の実行器は `codex --version` の出力が `codex-cli 0.162.1` と完全一致しない場合、modelデータを渡す前に停止していました（現在の要求版は上の節を参照）。現在も、機能一覧で必要な6項目を要求し、いずれかが見えない、重複する、または `true` の場合も停止します。
 
 確認したコマンドと結果:
 
