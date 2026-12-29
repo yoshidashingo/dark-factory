@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import cli, delivery, issue_intake, preview, risk, workflow
+from factory import cli, delivery, issue_intake, preview, risk, storage, workflow
 from factory.sources import Repository
 from factory.state import REVIEW_UNREAD
 
@@ -364,7 +364,7 @@ class DeliveryTests(unittest.TestCase):
         store = issue_intake.IssueIntakeStore(self.repo.state_dir)
         self.assertIsNone(refusal())
         self.assertFalse(store.path.exists())
-        self.repo.state_dir.mkdir(exist_ok=True)
+        storage.ensure_private(self.repo.state_dir)
 
         def add(*payloads):
             with closing(sqlite3.connect(store.path)) as db, db:

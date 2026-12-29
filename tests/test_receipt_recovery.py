@@ -186,7 +186,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
 
     def store(self):
         # The tests read what is on disk, never an object the commands used.
-        return Store(self.repo_root / ".git" / "dark-factory")
+        return Store(self.repo_root / "codekb" / "state" / ".git")
 
     def state(self, run_id):
         return self.store().load(run_id)
@@ -195,7 +195,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
         """Every saved run byte for byte, every Git ref, and the number of model calls."""
         runs = {
             path.parent.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (self.repo_root / ".git").rglob("state.sqlite3")
+            for path in (self.repo_root / "codekb").rglob("state.sqlite3")
         }
         self.assertTrue(runs)
         return runs, self.git("for-each-ref"), len(self.agents.calls)

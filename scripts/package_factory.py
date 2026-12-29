@@ -21,7 +21,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.17.0"
+VERSION = "0.17.2"
 TARGETS = ("codex", "claude-code")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve", "issue-refine", "knowledge-update")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
@@ -326,6 +326,7 @@ def _package_paths(
         "plugins/factory/factory/queue_dispatch.py",
         "plugins/factory/factory/codekb.py",
         "plugins/factory/factory/codekb_draft.py",
+        "plugins/factory/factory/storage.py",
         "plugins/factory/factory/conditions.py",
         "plugins/factory/factory/expectations.py",
         "plugins/factory/factory/improvements.py",

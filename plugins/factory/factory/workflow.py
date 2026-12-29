@@ -5812,7 +5812,7 @@ class Factory:
         if "report" in artifacts:
             asset["report_status"] = "passed"
         _validate_issue_asset(asset)
-        relative = f".dark-factory/issues/issue-{number}.json"
+        relative = f"codekb/issues/issue-{number}.json"
         def validate_existing(value: dict[str, Any]) -> str:
             revision = _validate_issue_asset(value)
             if value["repository"] != repository or value["issue_number"] != number:
@@ -7592,8 +7592,8 @@ class Factory:
                 raise WorkflowError("Run snapshot directory could not be created safely")
             return parent.absolute()
         resolved = parent.resolve(strict=True)
-        common_dir = self.repo.state_dir.parent.resolve(strict=True)
-        for protected in (self.repo.root.resolve(strict=True), common_dir):
+        main_root = [self.repo.main_root] if self.repo.main_root else []
+        for protected in (self.repo.root.resolve(strict=True), self.repo.common_dir, *main_root):
             try:
                 resolved.relative_to(protected)
             except ValueError:
@@ -7628,13 +7628,14 @@ class Factory:
             key = runtime_auth.load_key(
                 repo_root=self.repo.root,
                 state_dir=self.repo.state_dir,
+                protected=(self.repo.common_dir, self.repo.main_root),
                 create=create_key,
             )
             if key is None:
                 raise WorkflowError("Preview authorization key is missing; create a new reviewed preview")
             try:
                 repo_id = runtime_auth.repository_identity(
-                    self.repo.root, self.repo.state_dir.parent
+                    self.repo.root, self.repo.common_dir
                 )
             except (OSError, ValueError, runtime_auth.RuntimeAuthError) as exc:
                 raise WorkflowError("Repository identity for preview authorization is unavailable") from exc
@@ -7685,12 +7686,13 @@ class Factory:
             key = runtime_auth.load_key(
                 repo_root=self.repo.root,
                 state_dir=self.repo.state_dir,
+                protected=(self.repo.common_dir, self.repo.main_root),
                 create=False,
             )
             if key is None:
                 return recipe_status, "missing"
             repo_id = runtime_auth.repository_identity(
-                self.repo.root, self.repo.state_dir.parent
+                self.repo.root, self.repo.common_dir
             )
             history = state["stages"]["preview"].get("history", [])
             latest = history[-1] if history and isinstance(history[-1], dict) else {}

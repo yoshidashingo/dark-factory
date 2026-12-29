@@ -227,4 +227,4 @@ A value that has the form of a valid ID but is not in the registry has a stronge
 
 `serve` starts a loopback-only preview owned by the run ID and stops it after the requested TTL, at most 24 hours. Container labels identify the exact owner and expiry. Cleanup status is returned by the command. `status` reports bounded branch, snapshot, and run-owned container residue; it never cleans up containers belonging to another run.
 
-Approved snapshots live in the private run directory under Git metadata so changing or cleaning the system temporary directory does not remove them. A missing approved snapshot is reported in status; rebuild preview in a fresh run rather than treating the missing bytes as approved.
+Approved snapshots live in the private run directory under `codekb/state/.git/` of the main worktree so changing or cleaning the system temporary directory does not remove them. A missing approved snapshot is reported in status; rebuild preview in a fresh run rather than treating the missing bytes as approved.

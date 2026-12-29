@@ -177,7 +177,8 @@ def load_holdout_scenario(path: Path | str, repo_root: Path | str) -> dict[str, 
     if not root.is_dir():
         raise DeliveryError("Target repository path must be a directory")
     try:
-        common_dir = sources.Repository(root).state_dir.parent.resolve(strict=True)
+        repository = sources.Repository(root)
+        common_dir, main_root = repository.common_dir, repository.main_root
     except (OSError, RuntimeError, ValueError) as exc:
         raise DeliveryError("Git metadata path could not be checked safely") from exc
     try:
@@ -192,6 +193,8 @@ def load_holdout_scenario(path: Path | str, repo_root: Path | str) -> dict[str, 
         pass
     else:
         raise DeliveryError("Operator scenario must be outside Git metadata")
+    if main_root is not None and scenario_path.is_relative_to(main_root):
+        raise DeliveryError("Operator scenario must be outside the target repository")
     raw = _checked_json(scenario_path, MAX_SCENARIO_BYTES, "Operator scenario")
     if not isinstance(raw, dict) or set(raw) != {"schema_version", "files", "checks"}:
         raise DeliveryError("Operator scenario has an unsupported shape")

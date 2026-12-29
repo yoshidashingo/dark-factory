@@ -319,6 +319,7 @@ def inspect_package(
         "plugins/factory/factory/clarification.py",
         "plugins/factory/factory/codekb.py",
         "plugins/factory/factory/codekb_draft.py",
+        "plugins/factory/factory/storage.py",
         "plugins/factory/factory/conditions.py",
         "plugins/factory/factory/expectations.py",
         "plugins/factory/factory/improvements.py",

@@ -15,7 +15,7 @@ from pathlib import Path
 import time
 import uuid
 
-from . import interventions, issue_intake as intake
+from . import interventions, issue_intake as intake, storage
 from .state import STAGES, StateError, Store
 
 
@@ -30,7 +30,8 @@ def _file_binding(path, repo_root):
     if p.is_symlink():
         raise intake.IssueIntakeError("queue input must not be a symlink")
     p = p.resolve(strict=True)
-    if not p.is_file() or p.is_relative_to(repo_root) or p.stat().st_size > 4 * 1024 * 1024:
+    main_root = storage.other_main_worktree(repo_root)
+    if not p.is_file() or p.is_relative_to(repo_root) or (main_root and p.is_relative_to(main_root)) or p.stat().st_size > 4 * 1024 * 1024:
         raise intake.IssueIntakeError("queue input must be a bounded file outside the repository")
     with p.open("rb") as source:
         raw = source.read(4 * 1024 * 1024 + 1)

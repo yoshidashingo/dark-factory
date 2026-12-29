@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import sources
+from . import sources, storage
 
 
 _OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -93,6 +93,7 @@ _EXECUTION_MODULE_NAMES = (
     "runtime_profile",
     "sources",
     "state",
+    "storage",
     "workflow",
 )
 _EXECUTION_MODULE_PATHS = {
@@ -133,6 +134,7 @@ _RUNTIME_SOURCE_FILES = frozenset(
         "factory/self_host.py",
         "factory/sources.py",
         "factory/state.py",
+        "factory/storage.py",
         "factory/workflow.py",
     }
 )
@@ -199,6 +201,7 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_cli.py",
         "tests/test_codekb.py",
         "tests/test_codekb_draft.py",
+        "tests/test_storage.py",
         "tests/test_conditions.py",
         "tests/test_expectations.py",
         "tests/test_improvements.py",
@@ -495,7 +498,7 @@ def _hard_deny_reason(path: str) -> str | None:
     components = [_control_component_key(part) for part in path.split("/")]
     if any(_SHORT_NAME_ALIAS_RE.fullmatch(part) for part in components):
         return "windows_short_name_alias"
-    if len(components) >= 2 and components[0] == ".dark-factory" and (components[1] in {"graphs", "issues", "knowledge"} or components[1:] == ["domain", "knowledge.json"]):
+    if components[0] in {"codekb", ".dark-factory"}:
         return "generated_graph_metadata"
     if any(part == "__pycache__" for part in components) or components[-1].endswith((".pyc", ".pyo")):
         return "python_bytecode"
@@ -654,6 +657,11 @@ def _outside(path: Path, protected: tuple[Path, ...], label: str) -> None:
         except ValueError:
             continue
         raise SelfHostError(f"{label} must be outside the target repository and Git metadata")
+
+
+def _protected(root: Path, common: Path) -> tuple[Path, ...]:
+    main_root = storage.other_main_worktree(root)
+    return (root, common, *([main_root] if main_root else []))
 
 
 def _repository_identity(repo: Any) -> tuple[Path, Path, str]:
@@ -1035,7 +1043,7 @@ class Grant:
         if live_revision != self.base_revision:
             raise SelfHostError("Live repository HEAD has moved from the granted base")
         runtime_root = _runtime_root()
-        _outside(runtime_root, (root, common), "Active factory package")
+        _outside(runtime_root, _protected(root, common), "Active factory package")
         if runner_sha256() != self.runner_sha256:
             raise SelfHostError("Active factory runner fingerprint differs from the grant")
 
@@ -1050,7 +1058,8 @@ def _read_grant(path: Path, repo_root: Path, common_dir: Path) -> bytes:
         canonical = path.parent.resolve(strict=True) / path.name
         if path != Path(os.path.abspath(path)) or path != canonical:
             raise SelfHostError("Grant path must be canonical")
-        _outside(canonical, (repo_root, common_dir), "Grant file")
+        main_root = storage.other_main_worktree(repo_root)
+        _outside(canonical, (repo_root, common_dir, *([main_root] if main_root else [])), "Grant file")
         before_path = canonical.lstat()
         if stat.S_ISLNK(before_path.st_mode) or not stat.S_ISREG(before_path.st_mode):
             raise SelfHostError("Grant must be a regular non-symlink file")
@@ -1142,7 +1151,7 @@ def load_grant(path: str | os.PathLike[str], repo: Any) -> Grant:
     if normalized["base_revision"] != repo.revision:
         raise SelfHostError("Grant base revision does not match this repository snapshot")
     runtime_root = _runtime_root()
-    _outside(runtime_root, (root, common), "Active factory package")
+    _outside(runtime_root, _protected(root, common), "Active factory package")
     actual_runner = runner_sha256()
     if normalized["runner_sha256"] != actual_runner:
         raise SelfHostError("Grant runner fingerprint does not match the active package")

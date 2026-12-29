@@ -83,6 +83,7 @@ def _checked_path(
     *,
     repo_root: Path,
     state_dir: Path,
+    protected: tuple[Path | None, ...] = (),
 ) -> Path:
     path = default_key_path() if key_path is None else Path(key_path)
     if not path.is_absolute():
@@ -93,7 +94,10 @@ def _checked_path(
     resolved = parent / path.name
     _outside(resolved, repo_root, "the target repository")
     _outside(resolved, state_dir, "the run state directory")
-    _outside(resolved, state_dir.parent, "Git metadata")
+    _outside(resolved, state_dir.parent, "the run state directory")
+    for path_ in protected:
+        if path_ is not None:
+            _outside(resolved, path_, "the target repository and Git metadata")
     if path.exists() and path.is_symlink():
         raise RuntimeAuthError("Runtime authorization key must not be a symlink")
     return resolved
@@ -105,6 +109,7 @@ def load_key(
     state_dir: Path,
     key_path: Path | str | None = None,
     create: bool = False,
+    protected: tuple[Path | None, ...] = (),
 ) -> bytes | None:
     """Load the per-user key, optionally creating it atomically for preview.
 
@@ -114,7 +119,7 @@ def load_key(
     """
     if not supported():
         raise RuntimeAuthError("Runtime authorization key access cannot be checked on this platform")
-    path = _checked_path(key_path, repo_root=repo_root, state_dir=state_dir)
+    path = _checked_path(key_path, repo_root=repo_root, state_dir=state_dir, protected=protected)
     parent = path.parent
     if not parent.exists():
         if not create:
@@ -151,6 +156,7 @@ def load_key(
                 state_dir=state_dir,
                 key_path=path,
                 create=False,
+                protected=protected,
             )
         except OSError as exc:
             raise RuntimeAuthError("Runtime authorization key could not be created") from exc

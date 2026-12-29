@@ -102,6 +102,7 @@ def write_test_zip(
         "plugins/factory/factory/risk.py": (b"VALUE = 'risk'\n", "100644"),
         "plugins/factory/factory/codekb.py": (b"VALUE = 'codekb'\n", "100644"),
         "plugins/factory/factory/codekb_draft.py": (b"VALUE = 'codekb_draft'\n", "100644"),
+        "plugins/factory/factory/storage.py": (b"VALUE = 'storage'\n", "100644"),
         "plugins/factory/factory/conditions.py": (b"VALUE = 'conditions'\n", "100644"),
         "plugins/factory/factory/expectations.py": (b"VALUE = 'expectations'\n", "100644"),
         "plugins/factory/factory/improvements.py": (b"VALUE = 'improvements'\n", "100644"),

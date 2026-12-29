@@ -1,6 +1,7 @@
 import contextlib
 import collections
 import copy
+import hashlib
 import io
 import itertools
 import json
@@ -148,7 +149,7 @@ class DraftCase(unittest.TestCase):
                                  changes.get("approval", result["digest"]), confirm=confirm)
 
     def record_path(self, result):
-        return self.repo.state_dir / "codekb" / "drafts" / f"{result['draft']}.json"
+        return self.root / "codekb" / "drafts" / "_main" / f"{result['draft']}.json"
 
     def rewrite(self, result, change, *, digest=False):
         path = self.record_path(result)
@@ -158,6 +159,9 @@ class DraftCase(unittest.TestCase):
             record.pop("digest")
             record["digest"] = codekb_draft._digest(record)
         path.write_bytes(codekb_draft._json(record))
+        # As if Factory had stored it, so that the checks of the record itself are reached.
+        (self.repo.state_dir / "codekb" / "draft-digests" / path.name).write_bytes(codekb_draft._json(
+            {"schema_version": 1, "sha256": hashlib.sha256(codekb_draft._json(record)).hexdigest()}))
         return record["digest"]
 
     def assert_nothing_saved(self):
@@ -237,6 +241,14 @@ class DraftTests(DraftCase):
         self.assertIn(("defines", "app/orders.py", "app/orders.py", "create_order"), facts)
         self.assertIn(("refers_to", "app/use.py", "app/orders.py", "create_order"), facts)
         self.assertTrue(any(kind == "imports" and target == "app/orders.py" for kind, _, target, _ in facts), facts)
+
+    def test_repeated_imports_on_one_line_do_not_stop_the_draft(self):
+        self.write("app/probe.py", "import urllib.request, urllib.error\n")
+        self.commit("probe")
+        self.repo = Repository(self.root)
+        fake = FakeAgents(self.candidate())
+        self.assertEqual(self.draft(fake)["status"], "ready_for_approval")
+        self.assertTrue(fake.calls)
 
     def test_files_over_the_budget_are_recorded_as_not_read(self):
         self.write("zz/big.txt", "x" * 90 + "\n" + ("y" * 99 + "\n") * 60)
@@ -708,7 +720,7 @@ class DraftTests(DraftCase):
                 error = self.refused("review_incomplete", lambda: codekb_draft.draft(
                     self.repo, fake, language="ja", allow_model_data=True, restart=True))
                 self.assertEqual(error.where, where)
-                self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
+                self.assertFalse((self.root / "codekb" / "drafts").exists())
 
     def test_the_reviewer_is_another_session_without_the_workers_judgement(self):
         self.refused("session_reused", self.draft,
@@ -1036,10 +1048,14 @@ class DraftTests(DraftCase):
         folder.chmod(0o755)
         self.refused("private_storage_unsafe", codekb_draft.show, self.repo, result["draft"])
         folder.chmod(0o700)
-        folder.rename(folder.with_name("elsewhere"))
-        folder.symlink_to(folder.with_name("elsewhere"))
-        self.refused("private_storage_unsafe", codekb_draft.show, self.repo, result["draft"])
-        self.refused("private_storage_unsafe", self.draft)
+        with tempfile.TemporaryDirectory() as outside:
+            elsewhere = Path(outside) / "elsewhere"
+            folder.rename(elsewhere)
+            folder.symlink_to(elsewhere)
+            self.refused("draft_not_found", codekb_draft.show, self.repo, result["draft"])  # a link is not followed
+            self.refused("private_storage_unsafe", self.draft)
+            folder.unlink()
+            elsewhere.rename(folder)
 
     # --- command line
 
@@ -2133,7 +2149,7 @@ class RepairTests(DraftCase):
             with self.subTest(name=name), patch.object(codekb_draft, name, value):
                 self.refused("review_state_invalid", run)
                 self.assertIn("error in Factory", lines[-1])
-                self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
+                self.assertFalse((self.root / "codekb" / "drafts").exists())
 
     def test_an_omission_is_judged_again_only_after_something_was_added(self):
         result, fake = self.run_edits(self.omit(self.TOPIC), rounds=5)
@@ -2213,7 +2229,7 @@ class RepairTests(DraftCase):
         fake = FakeAgents(self.candidate(), review=self.refuse([self.TOPIC]))
         with patch.object(codekb_draft._Review, "plan", forgetful):
             self.refused("review_incomplete", self.draft, fake)
-        self.assertFalse((self.repo.state_dir / "codekb" / "drafts").exists())
+        self.assertFalse((self.root / "codekb" / "drafts").exists())
 
     def test_equal_statements_are_one(self):
         candidate = self.candidate()
@@ -3132,12 +3148,12 @@ class ParallelTests(DraftCase):
 
         def interrupted(repo, kind, *args):
             write(repo, kind, *args)
-            if kind == "drafts":
+            if kind.startswith("drafts/"):
                 os.kill(os.getpid(), signal.SIGINT)
 
         with patch.object(codekb_draft, "_write_record", interrupted), self.assertRaises(KeyboardInterrupt):
             self.run_draft(FakeAgents(self.candidate()))
-        draft = next((self.repo.state_dir / "codekb" / "drafts").iterdir()).stem
+        draft = next((self.root / "codekb" / "drafts" / "_main").iterdir()).stem
         self.assertEqual(self.lines[-2:], [
             f"draft {draft} is stored",
             f"stopped; draft {draft} is finished. "

@@ -139,7 +139,7 @@ The standalone manual queue remains available for existing entries. Automatic en
 
 ## Local evidence and verification
 
-Decision history, release events, bounded intake snapshots, revision links, and queue rows live in `issue-intake.sqlite3` under the repository's Git common-directory `dark-factory` state directory. The eight built-in stage records are unchanged. `factory status` projects the current decision gate without model calls or creating this database when none exists.
+Decision history, release events, bounded intake snapshots, revision links, and queue rows live in `issue-intake.sqlite3` in the main worktree's private `codekb/state/.git/` directory. The eight built-in stage records are unchanged. `factory status` projects the current decision gate without model calls or creating this database when none exists.
 
 Run the focused local tests with:
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import clarification, codekb, sources
+from . import clarification, codekb, sources, storage
 from .agents import (
     DEFAULT_TIMEOUT, STOP_REQUESTED, AgentError, AgentRuntimeError, AgentStoppedError, _matches_schema, interim_block,
     mentions_block,
@@ -163,12 +163,28 @@ def _private(info: os.stat_result) -> bool:
 
 
 def _open_private(repo: sources.Repository, name: str, *, create: bool = False) -> int | None:
-    """Open ``<state_dir>/codekb/<name>`` without following a link, or return None."""
+    """Open a private record folder without following a link, or return None.
+
+    ``drafts/<worktree>`` is ``codekb/drafts/<worktree>`` of the main worktree,
+    everything else ``codekb/state/.git/codekb/<name>`` of it.
+    """
     if os.name != "posix":
         raise sources.UnsupportedPlatformError("CodeKB drafts require macOS or Linux")
-    current = os.open(repo.state_dir.parent, os.O_RDONLY | os.O_DIRECTORY)
+    state_dir = repo.state_dir  # checks the layout
+    kind, _, rest = name.partition("/")
+    drafts = kind == "drafts"
+    parts = ((storage.ROOT_NAME, "drafts", rest) if drafts
+             else (storage.ROOT_NAME, "state", state_dir.name, "codekb", *name.split("/")))
+    if create:
+        try:
+            storage.ensure_drafts(repo.main_root, rest) if drafts else storage.ensure_private(state_dir)
+        except storage.StorageError as exc:
+            if exc.reason_code != "private_storage_unsafe":
+                raise
+            raise CodeKBError(exc.reason_code) from None
+    current = os.open(repo.main_root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for depth, part in enumerate((repo.state_dir.name, "codekb", *name.split("/"))):
+        for depth, part in enumerate(parts):
             if create:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, 0o700, dir_fd=current)
@@ -180,7 +196,7 @@ def _open_private(repo: sources.Repository, name: str, *, create: bool = False) 
                 raise CodeKBError("private_storage_unsafe") from None
             os.close(current)
             current = child
-            # Other features share the first directory, so only ours are checked.
+            # The first folder is committed, so only the private ones are checked.
             if depth and not _private(os.fstat(current)):
                 raise CodeKBError("private_storage_unsafe")
         result, current = current, -1
@@ -240,6 +256,39 @@ def _read_record(repo: sources.Repository, kind: str, name: str) -> dict[str, An
     except (ValueError, TypeError, RecursionError):
         raise CodeKBError("record_changed") from None
     return value
+
+
+# --- drafts of every worktree ------------------------------------------------
+
+
+def _write_draft(repo: sources.Repository, record: dict[str, Any]) -> None:
+    """Store a draft in the folder of this worktree, and its digest with the private records."""
+    data = _json(record)
+    if len(data) > MAX_RECORD_BYTES:
+        raise CodeKBError("record_too_large")
+    _write_record(repo, "draft-digests", record["id"],
+                  {"schema_version": 1, "sha256": hashlib.sha256(data).hexdigest()})
+    _write_record(repo, f"drafts/{storage.worktree_name(repo)}", record["id"], record)
+
+
+def _read_draft(repo: sources.Repository, draft_id: str) -> dict[str, Any] | None:
+    """Find a draft of any worktree. It must be the one whose digest was stored privately."""
+    drafts = repo.state_dir.parents[1] / "drafts"
+    try:
+        # Only real folders are worktrees. Files such as .DS_Store are not records, and links are not followed.
+        names = sorted(path.name for path in drafts.iterdir() if path.is_dir() and not path.is_symlink())
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise CodeKBError("private_storage_unsafe") from None
+    found = [value for name in names if (value := _read_record(repo, f"drafts/{name}", draft_id)) is not None]
+    if not found:
+        return None
+    known = _read_record(repo, "draft-digests", draft_id)
+    if len(found) != 1 or known != {"schema_version": 1,
+                                    "sha256": hashlib.sha256(_json(found[0])).hexdigest()}:
+        raise CodeKBError("draft_changed")
+    return found[0]
 
 
 # --- answers of an interrupted draft ----------------------------------------
@@ -1840,7 +1889,7 @@ def _draft(
     # Held back, so that whoever interrupts this still learns the name of the draft.
     with calls.interrupts.hold():
         try:
-            _write_record(repo, "drafts", record["id"], record)
+            _write_draft(repo, record)
         except CodeKBError as exc:
             if exc.reason_code == "record_too_large":
                 answers.discard()  # a repeat would build the same record again
@@ -1958,7 +2007,7 @@ def _load(repo: sources.Repository, draft_id: str) -> tuple[dict[str, Any], dict
     """Read a draft and rebuild its documents. Any difference refuses it."""
     if not isinstance(draft_id, str) or not _ID_RE.fullmatch(draft_id):
         raise CodeKBError("draft_id_invalid")
-    record = _read_record(repo, "drafts", draft_id)
+    record = _read_draft(repo, draft_id)
     if record is None:
         raise CodeKBError("draft_not_found")
     try:
@@ -2194,7 +2243,7 @@ def approved_review(repo: sources.Repository) -> dict[str, str] | None:
     try:
         documents = _saved(repo)
         approval = None if documents is None else _read_record(repo, "approvals", codekb._store_digest(documents))
-        record = None if approval is None else _read_record(repo, "drafts", approval["draft"])
+        record = None if approval is None else _read_draft(repo, approval["draft"])
         if record is None or not _consistent(record) or record["digest"] != approval["draft_digest"]:
             return None
         if _digest({key: item for key, item in record.items() if key != "digest"}) != record["digest"]:

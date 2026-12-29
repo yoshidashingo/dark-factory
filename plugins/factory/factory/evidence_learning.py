@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import sources
+from . import sources, storage
 from .sources import Repository
 from .state import StateError, Store, _digest as _state_digest
 
@@ -138,7 +138,8 @@ def _private_directory(
     resolved = value.resolve(strict=False)
     if repo_root is not None:
         candidate = repo_root.resolve(strict=True)
-        if resolved == candidate or candidate in resolved.parents:
+        main_root = storage.other_main_worktree(candidate)
+        if resolved == candidate or candidate in resolved.parents or (main_root and resolved.is_relative_to(main_root)):
             raise ValueError("policy storage must be outside the candidate repository")
     if create:
         resolved.mkdir(mode=0o700, parents=True, exist_ok=True)

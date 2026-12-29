@@ -23,6 +23,8 @@ Pass `--run <32-character-run-id>` only to resume a known run. Pass `--issue <ex
 
 Report the CLI's run ID, completed stage, paused gate, and any diagnostic. If it pauses for an issue, explain that the run is waiting for an exact issue reference; leave it paused until the user supplies one.
 
+If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.
+
 ## Requirements clarification
 
 The requirements worker may pause the run for one material behavior, acceptance, product-permission, or conflicting-evidence question. When the result is `waiting_for_clarification`, stop the stage sequence and run:

@@ -11,7 +11,7 @@ from typing import Any
 
 from . import knowledge, sources
 
-PATH = ".dark-factory/domain/knowledge.json"
+PATH = "codekb/domain/knowledge.json"
 KINDS = {"term", "decision", "reason", "alternative", "rule", "fact", "constraint"}
 EDGE_KINDS = {"supports", "contradicts", "depends_on", "supersedes", "alternative_to"}
 ID = re.compile(r"[a-z][a-z0-9._-]{0,95}\Z")

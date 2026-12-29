@@ -300,7 +300,7 @@ class CodeKBTests(unittest.TestCase):
         self.git("commit", "-m", "save the documents")
         self.assertEqual(self.status(), ("current", "source_unchanged"))
         analysis = sources.analyze(self.repo, self.git("rev-parse", "HEAD"))
-        self.assertFalse([f["path"] for f in analysis["files"] if f["path"].startswith(".dark-factory/")])
+        self.assertFalse([f["path"] for f in analysis["files"] if f["path"].startswith("codekb/")])
         self.write("app/orders.py", ORDERS + "\nEXTRA = 1\n")
         self.commit("change the source")
         self.assertEqual(self.status(), ("stale", "source_changed"))
@@ -379,7 +379,7 @@ class CodeKBTests(unittest.TestCase):
             self.assertEqual(blob, data)
         self.assertEqual(self.git("diff", "--name-only"), "README.md")
         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "作業中\n")
-        self.assertEqual(sorted(os.listdir(self.directory.parent)), ["codekb"])
+        self.assertEqual(sorted(os.listdir(self.directory.parent)), ["docs"])
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
 
     def second(self):
@@ -399,7 +399,7 @@ class CodeKBTests(unittest.TestCase):
         self.repo = sources.Repository(self.root)
         self.save()
         self.assertEqual(self.status()[0], "current")
-        self.assertEqual(sorted(os.listdir(self.directory.parent)), ["codekb"])
+        self.assertEqual(sorted(os.listdir(self.directory.parent)), ["docs"])
 
     def test_a_failure_at_any_step_keeps_the_previous_version(self):
         for existing in (False, True):
@@ -449,7 +449,7 @@ class CodeKBTests(unittest.TestCase):
                     self.assertFalse((self.root / ".git/index.lock").exists())
                     parent = self.directory.parent
                     self.assertEqual(sorted(os.listdir(parent)) if parent.exists() else [],
-                                     ["codekb"] if existing else [])
+                                     ["docs"] if existing else [])
                     self.assertEqual(self.status()[0], "current" if existing else "missing")
 
     def kill_during(self, step):
@@ -491,9 +491,9 @@ class CodeKBTests(unittest.TestCase):
                 self.assertTrue((self.root / ".git/index.lock").exists())
                 codekb.snapshot(self.repo)
                 self.assertEqual(self.status()[0], "current")
-                self.assertEqual(sorted(os.listdir(self.directory.parent)), ["codekb"])
+                self.assertEqual(sorted(os.listdir(self.directory.parent)), ["docs"])
                 self.assertEqual([name for name in os.listdir(self.root / ".git")
-                                  if "codekb" in name or name.endswith(".lock")], [])
+                                  if "docs" in name or "codekb" in name or name.endswith(".lock")], [])
                 if recovered is None:
                     self.assertIn("二回目の説明", self.files()["business-overview.md"].decode())
                 else:
@@ -557,7 +557,7 @@ class CodeKBTests(unittest.TestCase):
                     codekb.snapshot(self.repo)
                     self.assertEqual(self.files(), first)
                     self.assertEqual(self.status()[0], "current")
-                    self.assertEqual(os.listdir(self.directory.parent), ["codekb"])
+                    self.assertEqual(os.listdir(self.directory.parent), ["docs"])
 
     def test_a_killed_first_save_is_undone_after_a_killed_recovery(self):
         self.kill_during(3)
@@ -632,7 +632,7 @@ class CodeKBTests(unittest.TestCase):
         self.refused("index_conflict", codekb.save, self.repo, self.candidate(), before)
         self.assertTrue(base.is_dir())  # it was there before
         self.git("reset", "-q")
-        other = base / "CodeKB"
+        other = base / "Docs"
         other.mkdir()
         (other / ".DS_Store").write_text("finder")
         self.refused("path_name_conflict", codekb.save, self.repo, self.candidate(), before)
@@ -640,15 +640,15 @@ class CodeKBTests(unittest.TestCase):
         self.assertEqual(self.status(), ("unknown", "path_name_conflict"))
         self.assertEqual((other / ".DS_Store").read_text(), "finder")
         shutil.rmtree(base)
-        (self.root / ".Dark-Factory").mkdir()
+        (self.root / "CodeKB").mkdir()
         with patch.object(codekb.os, "mkdir") as mkdir:  # Linux would create a second folder
             self.refused("path_name_conflict", codekb.save, self.repo, self.candidate(), before)
         mkdir.assert_not_called()
         self.refused("path_name_conflict", codekb.snapshot, self.repo)
         self.assertEqual(self.status(), ("unknown", "path_name_conflict"))
-        names = [name for name in os.listdir(self.root) if name.casefold() == ".dark-factory"]
-        self.assertEqual(names, [".Dark-Factory"])  # nothing was created next to it
-        self.assertEqual(os.listdir(self.root / ".Dark-Factory"), [])
+        names = [name for name in os.listdir(self.root) if name.casefold() == "codekb"]
+        self.assertEqual(names, ["CodeKB"])  # nothing was created next to it
+        self.assertEqual(os.listdir(self.root / "CodeKB"), [])
 
     def test_a_staged_deletion_is_not_undone(self):
         self.save()
@@ -728,7 +728,7 @@ class CodeKBTests(unittest.TestCase):
         attempt("git_operation_active", merge.unlink)
         exclude = self.root / ".git/info/exclude"
         exclude.parent.mkdir(exist_ok=True)
-        exclude.write_text(".dark-factory/\n")
+        exclude.write_text("codekb/\n")
         attempt("path_ignored", exclude.unlink)
         outside = self.root.parent / (self.root.name + "-outside")
         outside.mkdir()
@@ -848,7 +848,7 @@ class CodeKBTests(unittest.TestCase):
                 self.kill_during(step)
                 if step == 4:
                     # The new version is staged. The edit is in the old copy.
-                    edited = self.directory.parent / ".codekb-previous" / target.name
+                    edited = self.directory.parent / ".docs-previous" / target.name
                 else:
                     edited = target
                 original = edited.read_bytes()
@@ -868,13 +868,13 @@ class CodeKBTests(unittest.TestCase):
         target.write_bytes(target.read_bytes() + b"PERSON\n")
         self.git("add", codekb.DIRECTORY)
         self.refused("save_interrupted", codekb.snapshot, self.repo)
-        previous = self.directory.parent / ".codekb-previous"
+        previous = self.directory.parent / ".docs-previous"
         self.assertEqual({path.name for path in previous.iterdir()}, set(codekb.DOCUMENTS))
         self.assertTrue(target.read_bytes().endswith(b"PERSON\n"))
 
     def test_an_edit_just_before_the_old_copy_is_deleted_is_kept(self):
         self.save()
-        previous = self.directory.parent / ".codekb-previous"
+        previous = self.directory.parent / ".docs-previous"
         discard = codekb._discard_previous
 
         def edit_first(*args):
@@ -916,13 +916,13 @@ class CodeKBTests(unittest.TestCase):
                     self.assertGreaterEqual(len(calls), 4)
                     self.assertEqual(self.status()[0], "current")
                     codekb.snapshot(self.repo)
-                    self.assertEqual(os.listdir(self.directory.parent), ["codekb"])
+                    self.assertEqual(os.listdir(self.directory.parent), ["docs"])
                     self.save()
 
     def test_an_edit_during_the_final_cleanup_is_kept(self):
         self.save()
         before = codekb.snapshot(self.repo)
-        previous = self.directory.parent / ".codekb-previous/architecture.md"
+        previous = self.directory.parent / ".docs-previous/architecture.md"
         real = os.replace
 
         def replace(source, target, **kwargs):
@@ -937,14 +937,14 @@ class CodeKBTests(unittest.TestCase):
 
     def test_the_recovery_steps_of_the_guide_work_in_every_state(self):
         self.save()
-        for step, name in ((2, ".codekb-previous"), (3, "codekb"), (3, ".codekb-previous"),
-                           (4, "codekb"), (4, ".codekb-previous")):
+        for step, name in ((2, ".docs-previous"), (3, "docs"), (3, ".docs-previous"),
+                           (4, "docs"), (4, ".docs-previous")):
             with self.subTest(step=step, edited=name):
                 self.kill_during(step)
                 target = self.directory.parent / name / "architecture.md"
                 target.write_bytes(target.read_bytes() + b"PERSON\n")
                 self.refused("save_interrupted", codekb.snapshot, self.repo)
-                for folder in ("codekb", ".codekb-previous"):
+                for folder in ("docs", ".docs-previous"):
                     shutil.rmtree(self.directory.parent / folder, ignore_errors=True)
                 self.git("restore", codekb.DIRECTORY)
                 self.assertEqual(self.status()[0], "current")
@@ -1029,7 +1029,7 @@ class CodeKBTests(unittest.TestCase):
         self.git("update-index", "--chmod=+x", target)
         attempt("index_conflict")
         self.git("reset", "-q")
-        self.git("update-index", "--add", "--cacheinfo", "100644", blob, ".Dark-Factory/x.md")
+        self.git("update-index", "--add", "--cacheinfo", "100644", blob, "CodeKB/x.md")
         attempt("path_name_conflict")
         self.git("reset", "-q")
         candidate, before = self.second(), codekb.snapshot(self.repo)
@@ -1051,7 +1051,7 @@ class CodeKBTests(unittest.TestCase):
         (self.directory / ".DS_Store").write_bytes(b"x")
         self.assertEqual(self.status()[0], "current")
         self.save(self.second())
-        self.assertEqual(sorted(os.listdir(self.directory.parent)), ["codekb"])
+        self.assertEqual(sorted(os.listdir(self.directory.parent)), ["docs"])
         self.git("commit", "-m", "again")
         for path in self.directory.iterdir():
             path.unlink()

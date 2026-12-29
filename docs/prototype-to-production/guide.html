@@ -51,14 +51,15 @@ AI Dark Factory 導入ガイド</h1>
 Factory を入れて、 次の変更をレビューできる形で受け取るまでの手順です。
 2つの小さなアプリで実際に試した結果を載せています。</p>
 <blockquote>
-<p><strong>版について。</strong> このガイドは 0.17.0 向けです。実行結果は、0.17.0
+<p><strong>版について。</strong> このガイドは 0.17.2 向けです。実行結果は、0.17.0
 の公開前に <code>main</code> の
-<code>e74d7cd</code>（版番号 0.16.0）で確かめたもので、0.17.0
-では再確認していません。 その後 <a
+<code>e74d7cd</code>（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2
+では再確認していません。ファイルの保存先の記述は 0.17.1
+に合わせて書き換えたもので、実行して確かめてはいません。 その後 <a
 href="https://github.com/yoshidashingo/dark-factory/pull/142">#142</a>
 がマージされた <code>main</code>（<code>382a96a</code>）では、
 モデルを使う工程を再実行していません。 公開後は
-<code>git clone --branch v0.17.0</code> で版を固定してください。</p>
+<code>git clone --branch v0.17.2</code> で版を固定してください。</p>
 </blockquote>
 <h2 id="結論どこまで進んだか">結論：どこまで進んだか</h2>
 <table>
@@ -281,7 +282,7 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-contr
 は、コードなどをモデルに送ることへの同意です。 出力の
 <code>run_id</code> を控えます。今回は
 <code>paused_for_issue</code>（依頼待ち）で止まりました。 アプリには
-<code>.dark-factory/graphs/graph.json</code>
+<code>codekb/graphs/graph.json</code>
 がステージされます。コミットするかは中身を見て決めてください。
 解析対象に4,000文字を超える Python ファイルがある run
 は、版5のグラフを作ります。 v0.16.0
@@ -574,12 +575,12 @@ HRMS の <code>app.py</code> は実行されず、漫画のレシピはどのパ
 画面まで確かめたい場合は、手順5の時点でレシピの起動コマンドをアプリに合わせて書いてください。
 仕様の承認後にレシピを変えると、新しい run が必要です。</p>
 <p>取り込む前に、アプリのリポジトリにステージされた
-<code>.dark-factory/</code> を片付けます。
+<code>codekb/</code> を片付けます。
 ステージしたまま別のコミットが増えると、マージが止まることがあります。</p>
 <pre class="sh"><code>git -C hrms status
 git -C hrms diff --cached</code></pre>
 <p>残すなら中身を確認してコミットします。残さないなら
-<code>git -C hrms restore --staged .dark-factory</code> で
+<code>git -C hrms restore --staged codekb</code> で
 ステージから外します。そのあと、通常の Git 手順でマージします。</p>
 <pre class="sh"><code>git -C hrms merge &quot;factory/$RUN&quot;</code></pre>
 <p>Factory は push、Pull Request

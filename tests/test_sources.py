@@ -1003,7 +1003,7 @@ and closes` then [[Other]]
         producer = {"kind": "deterministic_source", "operation": "build_graph"}
         old = {**build_graph(self.without_full_imports(analysis)), "producer": producer}
         new = {**build_graph(analysis), "producer": producer}
-        committed = self.root / ".dark-factory/graphs/graph.json"
+        committed = self.root / "codekb/graphs/graph.json"
         for graph, version in ((old, GRAPH_SCHEMA_VERSION), (new, GRAPH_FULL_IMPORT_SCHEMA_VERSION)):
             exported = knowledge._safe_graph_export(graph, run_id)
             self.assertEqual(exported["graph_schema_version"], version)
@@ -1075,8 +1075,9 @@ and closes` then [[Other]]
             build_graph(bad_line)
 
     def test_state_dir_uses_common_git_metadata_and_path_validation_reports_names(self):
-        self.assertEqual(self.repo.state_dir.name, "dark-factory")
-        self.assertEqual(self.repo.state_dir.parent, (self.root / ".git").resolve())
+        self.assertEqual(self.repo.state_dir.name, ".git")
+        self.assertEqual(self.repo.common_dir, (self.root / ".git").resolve())
+        self.assertEqual(self.repo.state_dir, self.root.resolve() / "codekb/state/.git")
         self.add_raw_tree(
             [
                 ("Name.txt", "one"),

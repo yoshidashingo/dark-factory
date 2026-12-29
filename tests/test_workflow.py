@@ -499,7 +499,7 @@ class WorkflowTests(unittest.TestCase):
         grant_payload = {
             "schema_version": 1,
             "repo_root": str(self.repo.root),
-            "git_common_dir": str(self.repo.state_dir.parent),
+            "git_common_dir": str(self.repo.common_dir),
             "base_revision": self.repo.revision,
             "issue": "example/project#7",
             "issue_sha256": self_host.issue_digest(issue, self.repo.revision),
@@ -2896,7 +2896,7 @@ class WorkflowTests(unittest.TestCase):
             self.factory.materialize_issue(run_id)
         self.factory.approve_stage(run_id, "requirements")
         relative = self.factory.materialize_issue(run_id)
-        self.assertEqual(relative, ".dark-factory/issues/issue-7.json")
+        self.assertEqual(relative, "codekb/issues/issue-7.json")
         asset = json.loads((self.repo_root / relative).read_text())
         self.assertEqual(asset["through"], "requirements")
         self.assertEqual(asset["requirements"][0]["id"], "REQ-001")
@@ -2942,7 +2942,7 @@ class WorkflowTests(unittest.TestCase):
     def test_new_revision_preserves_completed_issue_until_replacement_is_ready(self):
         self.git("remote", "add", "origin", "https://github.com/example/project.git")
         issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
-        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        asset = self.repo_root / "codekb/issues/issue-7.json"
 
         def start_run():
             run = self.factory.new_run()
@@ -2978,13 +2978,13 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(knowledge.GraphPublicationError):
             old_factory.materialize_issue(first, "requirements")
         self.assertEqual(asset.read_bytes(), published)
-        self.assertIn(".dark-factory/issues/issue-7.json",
+        self.assertIn("codekb/issues/issue-7.json",
                       self.git_text("diff", "--cached", "--name-only").splitlines())
 
     def test_fresh_run_at_the_same_revision_can_advance_the_issue_checkpoint(self):
         self.git("remote", "add", "origin", "https://github.com/example/project.git")
         issue = workflow.sources.read_issue(self.repo, "example/project#7", self.fixture)
-        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        asset = self.repo_root / "codekb/issues/issue-7.json"
 
         def start_run():
             run = self.factory.new_run()
@@ -3048,7 +3048,7 @@ class WorkflowTests(unittest.TestCase):
         self.triage_bound_issue(self.factory, run_id)
         for stage in ("requirements", "spec"):
             self.factory.run_stage(run_id, stage)
-        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        asset = self.repo_root / "codekb/issues/issue-7.json"
         with patch.object(self.factory.store, "risk_approval_status", return_value="pending"):
             self.factory.run_stage(run_id, "implement")
             self.assertEqual(json.loads(asset.read_text())["through"], "spec")
@@ -3066,7 +3066,7 @@ class WorkflowTests(unittest.TestCase):
         with patch("factory.workflow.sources.read_issue", return_value=issue):
             self.factory.bind_issue(run_id, "example/project#7")
         self.triage_bound_issue(self.factory, run_id)
-        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        asset = self.repo_root / "codekb/issues/issue-7.json"
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
             for stage in STAGES[2:]:
                 self.factory.run_stage(run_id, stage)
@@ -3099,11 +3099,11 @@ class WorkflowTests(unittest.TestCase):
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
             for stage in STAGES[2:]:
                 self.factory.run_stage(run_id, stage)
-        asset = self.repo_root / ".dark-factory/issues/issue-7.json"
+        asset = self.repo_root / "codekb/issues/issue-7.json"
         self.assertEqual(json.loads(asset.read_text())["through"], "verify")
         self.factory.approve_stage(run_id, "report")
         self.assertEqual(json.loads(asset.read_text())["through"], "report")
-        self.assertIn(".dark-factory/issues/issue-7.json", self.git_text("diff", "--cached", "--name-only").splitlines())
+        self.assertIn("codekb/issues/issue-7.json", self.git_text("diff", "--cached", "--name-only").splitlines())
 
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
