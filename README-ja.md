@@ -75,9 +75,9 @@ flowchart LR
 | `requirements` | モデル | Issue、分析、グラフ | 要件（`REQ-001` など）。不明点があれば質問 | Issueが結び付き、`adopt` 判定があること |
 | `spec` | モデル | 要件、レシピの検査の一覧 | 仕様と受け入れ条件 | |
 | `implement` | モデル | 要件、仕様、ソース | 変更案と変更リスクの評価 | 仕様のときと同じレシピ |
-| `preview` | プログラム | 変更案、レシピ | レビュー用ブランチとDockerでの起動確認 | レシピ。高リスクは人のロールバック承認 |
+| `preview` | プログラム | 変更案、レシピ | レビュー用ブランチとDockerでの起動確認 | レシピ。高リスクは人のロールバック承認。`unknown` は承認があってもここで停止 |
 | `verify` | プログラム | プレビュー、レシピ | 検査の実行結果 | 設定した検査がすべて成功 |
-| `report` | プログラム | ここまでの記録 | `report.md` | |
+| `report` | プログラム | ここまでの記録、レシピ | `report.md` | プレビューと同じレシピ。高リスクはロールバック承認 |
 
 工程の定義は `factory workflow` で表示できます。
 
@@ -165,7 +165,7 @@ flowchart LR
 
 ## CodeKB
 
-CodeKBは、1つのリポジトリを説明する9つのMarkdown文書です。各説明には、根拠のファイルと行が付きます。`codekb/docs/` に保存します。通常のrunが自動で作ることはありません。
+CodeKBは、1つのリポジトリを説明する9つのMarkdown文書です。各説明には、根拠のファイルと行が付きます（「該当なし」の項目は、代わりに確認した範囲を記録します）。`codekb/docs/` に保存します。通常のrunが自動で作ることはありません。
 
 ### 文書の種類
 
@@ -187,10 +187,10 @@ CodeKBは、1つのリポジトリを説明する9つのMarkdown文書です。�
 
 ```mermaid
 flowchart LR
-  D[codekb draft<br>モデルが8文書を作成] --> R[別のセッションが<br>レビューと修正]
+  D[codekb draft<br>作成側が8文書を作成] --> R[別のセッションが<br>レビュー]
+  R -->|指摘| F[作成側が修正] --> R
   R -->|合格| H[codekb show<br>人が読む] --> S[codekb save<br>端末で承認してステージ] --> T[codekb status<br>鮮度を確認]
-  R -->|BLOCK| N[続きから直す]
-  N --> R
+  R -->|BLOCK| N[--continue-draft] --> F
   T -->|stale| D
 ```
 
@@ -222,11 +222,11 @@ python3 plugins/factory/bin/factory codekb save \
 | `unknown` | 確認できない（`reason` に理由） |
 
 - **終了コードはどの状態でも0です。** 自動化では、出力のJSONの `status` を読んでください。
-- CodeKBなどFactoryが作るファイルを除き、何をコミットしても `stale` になります。文書だけの変更でも同じです。
+- CodeKBなどFactoryが作るファイルを除き、コミット済みのファイルが1つでも変わると `stale` になります。文書だけの変更でも同じです。
 - `stale` の文書はrunに渡らないので、古い内容が工程に混ざることはありません。
 - **自動で作り直すことはできません。** 作り直しにはモデルへの送信の同意と時間、保存には人の端末操作が必要で、差分だけの更新もありません。
 
-このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。作り直すのは、リリースなどの区切りにしてください。Dark Factoryにhookは同梱していないので、対象のアプリにコピーして使います。dark-factoryのcloneの場所は `DARK_FACTORY` で指定します（指定しなければ `$HOME/dark-factory`）。cloneが見つからない場合は何も表示しません。
+このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。作り直すのは、リリースなどの区切りにしてください。Dark Factoryにhookは同梱していないので、対象のアプリにコピーして使います。dark-factoryのcloneの場所は `DARK_FACTORY` で指定します（指定しなければ `$HOME/dark-factory`）。cloneが見つからない場合は何も表示しません。`python3` は3.11以降が必要で、状態を確認できないと `CodeKB: check_failed` と表示します。
 
 <details>
 <summary>1. 共通のスクリプト（下の3つが使います）</summary>
@@ -255,7 +255,7 @@ exit 0
 <details>
 <summary>2. Gitの post-commit hook（人、Claude Code、Codexのコミット）</summary>
 
-`git rev-parse --git-path hooks` で表示されるフォルダーの `post-commit` に保存し、`chmod +x` します。すでに `post-commit` がある場合は上書きせず、最後の2行をそのファイルに足してください（`exit` より前）。hookは各自のクローンごとの設定です。
+`git rev-parse --git-path hooks` で表示されるフォルダーの `post-commit` に保存し、`chmod +x` します。すでに `post-commit` がある場合は上書きしないでください。それがシェルスクリプトなら、最後の2行をそのファイルに足します（`exit` より前）。ほかの言語の場合は、そこからこの2行を実行する処理を呼び出してください。hookは各自のクローンごとの設定です。
 
 ```sh
 #!/bin/sh
@@ -298,7 +298,7 @@ if message:
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\" ] || python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
             "timeout": 60
           }
         ]
@@ -313,7 +313,7 @@ if message:
 <details>
 <summary>4. GitHub Actions（プルリクエストに警告）</summary>
 
-モデルは呼ばず、認証情報も使いません。ソースを変えるプルリクエストには、ほぼ毎回警告が出ます。Dark Factoryの版はタグで固定しています。
+モデルは呼ばず、認証情報も使いません。確認に失敗しても、チェックは失敗にしません。ソースを変えるプルリクエストには、ほぼ毎回警告が出ます。Dark Factoryの版はタグで固定しています。
 
 ```yaml
 # .github/workflows/codekb-status.yml
@@ -326,11 +326,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        continue-on-error: true
       - name: Warn when the CodeKB needs attention
+        continue-on-error: true
         run: |
           git clone --depth 1 --branch v0.17.1 \
-            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory"
-          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)"
+            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory" ||
+            { echo "::warning::CodeKB: check_failed"; exit 0; }
+          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)" ||
+            message="CodeKB: check_failed"
           if [ -n "$message" ]; then echo "::warning::$message"; fi
 ```
 
@@ -533,7 +537,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 <details>
 <summary>表示されるコードと対処</summary>
 
-コマンドのエラーは `reason_code` か `error`、runの停止は `status` の `stop_gate.reason` に出ます。出力に `next_action` があれば、それに従ってください。
+主なコードを載せています。コマンドのエラーは `reason_code` か `error`、runの停止は `status` の `stop_gate.reason` に出ます。出力に `next_action` があれば、それに従ってください。
 
 | コード | 意味と対処 |
 | --- | --- |
@@ -543,14 +547,14 @@ python3 plugins/factory/bin/factory stage STAGE \
 | `unborn_branch` | 現在のブランチにコミットがない。コミットのあるブランチに切り替える |
 | `unsupported_platform` | macOS、Linux、WSL以外で実行した |
 | `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/dark-factory/issues/155)） |
-| `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す |
+| `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す。新しい `start` では `reason_code` が `run_not_created`、`next_action` が `correct_recipe_then_retry_start` になる |
 | `issue_scope_incomplete` | Issueで宣言した範囲のファイルを渡しきれない。宣言を直すか、Issueを分ける |
 | `review_blocked` / `spec_review_blocked` | レビューが不合格。原因を直してから[工程を再実行](#block-のあとに再実行する)する |
 | `clarification_required` | 質問に回答する |
 | `operator_approval_required` / `change_risk_approval_required` | 人の承認が必要 |
 | `change_risk_coverage_unresolved` | 影響範囲を解析しきれない。承認では越えられないので、原因を直して新しいrunを始める |
 | `stage_running` / `stage_lease_expired` | 実行中、または実行していたプロセスが止まった。終了を確認してから再実行する |
-| `human_confirmation_required` | 本人が対話できる端末で実行する |
+| `human_confirmation_required` | `codekb save`、`domain apply`、`interventions`、`improvement` は本人が対話できる端末で実行する。`approval`、`expectations`、`clarify answer`、`issue-release`、`queue abandon` では、`error` が `operation_failed`、`error_type` が `HumanConfirmationError` になる |
 
 `codekb` のコマンドの `reason_code`:
 

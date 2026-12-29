@@ -75,9 +75,9 @@ The stages run in this order. All eight need a pass from a reviewer (a model) ot
 | `requirements` | Model | Issue, analysis, graph | Requirements (`REQ-001` and so on), or a question | A bound Issue with an `adopt` decision |
 | `spec` | Model | Requirements, the recipe's checks | Specification and acceptance criteria | |
 | `implement` | Model | Requirements, spec, source | Proposed edits and a change-risk assessment | The same recipe as for `spec` |
-| `preview` | Program | Edits, recipe | Review branch and a start-up check in Docker | A recipe; a person's rollback approval for high risk |
+| `preview` | Program | Edits, recipe | Review branch and a start-up check in Docker | A recipe; a person's rollback approval for high risk. `unknown` risk stops here even with approval |
 | `verify` | Program | Preview, recipe | Check results | Every configured check passes |
-| `report` | Program | The saved run | `report.md` | |
+| `report` | Program | The saved run, recipe | `report.md` | The same recipe as for preview; rollback approval for high risk |
 
 `factory workflow` prints the stage definitions.
 
@@ -165,7 +165,7 @@ Each edge records the commit, file and line.
 
 ## CodeKB
 
-CodeKB is a set of nine Markdown documents that explain one repository. Each statement cites a file and line as evidence. They are saved under `codekb/docs/`. A normal run never creates them.
+CodeKB is a set of nine Markdown documents that explain one repository. Each statement cites a file and line as evidence (a "Nothing found" item records the searched range instead). They are saved under `codekb/docs/`. A normal run never creates them.
 
 ### The documents
 
@@ -187,10 +187,10 @@ CodeKB is a set of nine Markdown documents that explain one repository. Each sta
 
 ```mermaid
 flowchart LR
-  D[codekb draft<br>a model writes 8 documents] --> R[Another session<br>reviews and fixes]
+  D[codekb draft<br>the author writes 8 documents] --> R[Another session<br>reviews]
+  R -->|findings| F[The author fixes] --> R
   R -->|pass| H[codekb show<br>you read it] --> S[codekb save<br>approve in a terminal, staged] --> T[codekb status<br>check freshness]
-  R -->|BLOCK| N[Continue the draft]
-  N --> R
+  R -->|BLOCK| N[--continue-draft] --> F
   T -->|stale| D
 ```
 
@@ -222,11 +222,11 @@ See [CodeKB](docs/codekb.md) (in Japanese).
 | `unknown` | Cannot be checked (see `reason`) |
 
 - **The exit code is 0 in every state.** Automation has to read `status` from the JSON output.
-- Any commit makes it `stale`, including a documentation-only change, except commits of files Factory generates, such as CodeKB itself.
+- Any committed file change makes it `stale`, including a documentation-only change, except changes to files Factory generates, such as CodeKB itself.
 - A run does not receive `stale` documents, so outdated text does not reach a stage.
 - **It cannot be regenerated automatically.** Regenerating needs model-data consent and time, saving needs a person at a terminal, and there is no incremental update.
 
-The examples below therefore **only warn**; they do not block commits or merges. Regenerate at milestones such as releases. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed.
+The examples below therefore **only warn**; they do not block commits or merges. Regenerate at milestones such as releases. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed. `python3` must be 3.11 or later; when the state cannot be checked, the script prints `CodeKB: check_failed`.
 
 <details>
 <summary>1. Shared script (used by the other three)</summary>
@@ -255,7 +255,7 @@ exit 0
 <details>
 <summary>2. Git post-commit hook (commits by you, Claude Code or Codex)</summary>
 
-Save it as `post-commit` in the folder that `git rev-parse --git-path hooks` prints, and run `chmod +x` on it. If a `post-commit` already exists, do not overwrite it; add the last two lines to it, before any `exit`. Each clone sets up its own hooks.
+Save it as `post-commit` in the folder that `git rev-parse --git-path hooks` prints, and run `chmod +x` on it. If a `post-commit` already exists, do not overwrite it. If it is a shell script, add the last two lines to it, before any `exit`; if it is written in another language, call those two lines from it. Each clone sets up its own hooks.
 
 ```sh
 #!/bin/sh
@@ -298,7 +298,7 @@ Then add this to `.claude/settings.json`. If the file or a `PostToolUse` list al
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\" ] || python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
             "timeout": 60
           }
         ]
@@ -313,7 +313,7 @@ Then add this to `.claude/settings.json`. If the file or a `PostToolUse` list al
 <details>
 <summary>4. GitHub Actions (warn on pull requests)</summary>
 
-It calls no model and uses no credentials. Expect a warning on almost every pull request that changes source. The Dark Factory version is pinned by tag.
+It calls no model and uses no credentials. A failed check never fails the pull request check. Expect a warning on almost every pull request that changes source. The Dark Factory version is pinned by tag.
 
 ```yaml
 # .github/workflows/codekb-status.yml
@@ -326,11 +326,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        continue-on-error: true
       - name: Warn when the CodeKB needs attention
+        continue-on-error: true
         run: |
           git clone --depth 1 --branch v0.17.1 \
-            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory"
-          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)"
+            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory" ||
+            { echo "::warning::CodeKB: check_failed"; exit 0; }
+          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)" ||
+            message="CodeKB: check_failed"
           if [ -n "$message" ]; then echo "::warning::$message"; fi
 ```
 
@@ -533,7 +537,7 @@ It shows which tests cover each requirement.
 <details>
 <summary>Codes you may see and what to do</summary>
 
-A command error appears in `reason_code` or `error`; a stopped run shows `stop_gate.reason` in `status`. When the output has a `next_action`, follow it.
+These are the main codes. A command error appears in `reason_code` or `error`; a stopped run shows `stop_gate.reason` in `status`. When the output has a `next_action`, follow it.
 
 | Code | Meaning and action |
 | --- | --- |
@@ -543,14 +547,14 @@ A command error appears in `reason_code` or `error`; a stopped run shows `stop_g
 | `unborn_branch` | The current branch has no commit. Switch to one that does |
 | `unsupported_platform` | Not macOS, Linux or WSL |
 | `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/dark-factory/issues/155)) |
-| `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it |
+| `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it. A new `start` reports `reason_code` `run_not_created` with `next_action` `correct_recipe_then_retry_start` |
 | `issue_scope_incomplete` | The files declared by the Issue could not all be supplied. Fix the declaration or split the Issue |
 | `review_blocked` / `spec_review_blocked` | A review failed. Fix the cause, then [rerun the stage](#rerun-a-stage-after-a-block) |
 | `clarification_required` | Answer the question |
 | `operator_approval_required` / `change_risk_approval_required` | A person's approval is needed |
 | `change_risk_coverage_unresolved` | The impact could not be analyzed. Approval cannot waive it; fix the cause and start a new run |
 | `stage_running` / `stage_lease_expired` | A stage is running, or its process stopped. Confirm it has ended, then rerun |
-| `human_confirmation_required` | A person must run the command in an interactive terminal |
+| `human_confirmation_required` | A person must run `codekb save`, `domain apply`, `interventions` or `improvement` in an interactive terminal. `approval`, `expectations`, `clarify answer`, `issue-release` and `queue abandon` report `error` `operation_failed` with `error_type` `HumanConfirmationError` |
 
 `reason_code` from `codekb` commands:
 
