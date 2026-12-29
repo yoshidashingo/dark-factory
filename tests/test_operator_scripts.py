@@ -226,6 +226,37 @@ class DoctorScriptTests(unittest.TestCase):
         self.assertEqual(report["checks"]["claude_code"]["status"], "missing")
         self.assertEqual(report["checks"]["docker"]["status"], "missing")
 
+    def test_git_version_accepts_one_build_label_and_reports_only_the_version(self):
+        git = self.root / "git"
+        git.touch(mode=0o700)
+        for line, code, version in (
+            ("git version 2.54.0 (Apple Git-157)", 0, "2.54.0"),
+            ("git version 2.54.0", 0, "2.54.0"),
+            ("git version 2.50.1.windows.1", 0, "2.50.1.windows.1"),
+            ("git version 2.54.0 ()", 0, None),
+            ("git version 2.54.0 ( )", 0, None),
+            ("git version 2.54.0 (Apple (Git-157))", 0, None),
+            ("git version 2.54.0 (Apple) (Git-157)", 0, None),
+            ("git version 2.54.0 (Apple Git-157", 0, None),
+            ("git version 2.54.0 (Apple Git-157) unexpected", 0, None),
+            ("git version 2.54.0 (Apple Git-157); echo private", 0, None),
+            ("git version " + "1" * 65, 0, None),
+            ("git version 2.54.0 (" + "a" * 110 + ")", 0, None),
+            ("git version 2.54.0 (Apple Git-157)", 1, None),
+        ):
+            with self.subTest(line=line, code=code):
+                def runner(argv, **_kwargs):
+                    self.assertEqual(argv, [str(git), "--version"])
+                    return code, (line + "\n").encode()
+
+                report = self.module.diagnose(
+                    path=str(self.root), env={"HOME": str(self.root)}, cwd=self.root, runner=runner,
+                )
+                expected = {"status": "unsupported"} if version is None else {
+                    "status": "available", "version": version,
+                }
+                self.assertEqual(report["checks"]["git"], expected)
+
     def test_one_available_model_runtime_is_enough(self):
         for codex, claude, expected in (
             ("available", "missing", 0), ("missing", "available", 0), ("missing", "unsupported", 1),
