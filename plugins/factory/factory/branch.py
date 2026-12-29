@@ -534,7 +534,7 @@ def _branch_ref(repo: Repository, branch: str) -> str:
     # On a case-insensitive filesystem Git may report a differently cased
     # loose ref using the requested spelling. Inspect directory entries too,
     # which preserve the on-disk spelling on supported filesystems.
-    ref_dir = repo.state_dir.parent / "refs" / "heads"
+    ref_dir = repo.common_dir / "refs" / "heads"
     try:
         expected_parts = branch.split("/")
         current = ref_dir
@@ -1077,7 +1077,7 @@ def _export_commit_snapshot(repo: Repository, commit: str, destination: Path) ->
     common_dir = Path(common_dir_text)
     if not common_dir.is_absolute():
         common_dir = repo.root / common_dir
-    repository_paths = (repo.root, common_dir.resolve())
+    repository_paths = (repo.root, common_dir.resolve(), *([repo.main_root] if repo.main_root else []))
     for protected in repository_paths:
         try:
             target.relative_to(protected)

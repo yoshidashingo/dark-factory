@@ -1090,6 +1090,9 @@ def instruction_artifact(
 
 
 def _private_knowledge_dir(repo: Repository) -> Path:
+    from . import storage
+
+    storage.ensure_private(repo.state_dir)
     path = repo.state_dir / "knowledge"
     return sources._prepare_cache_dir(path)
 
@@ -1408,7 +1411,7 @@ def invalidate_knowledge(
 def _catalog_path(system: str) -> str:
     if not isinstance(system, str) or not _SYSTEM_RE.fullmatch(system):
         raise KnowledgeError("system scope is invalid")
-    return ".dark-factory/knowledge/system-" + hashlib.sha256(system.encode("ascii")).hexdigest() + ".json"
+    return "codekb/knowledge/system-" + hashlib.sha256(system.encode("ascii")).hexdigest() + ".json"
 
 
 def _catalog_source(value: Any) -> bool:
@@ -2034,7 +2037,7 @@ def _release_publication_turn(turn: tuple[tuple[int, int], object]) -> None:
         _publication_condition.notify_all()
 
 
-_GRAPH_PATH = ".dark-factory/graphs/graph.json"
+_GRAPH_PATH = "codekb/graphs/graph.json"
 _MAX_GRAPH_BYTES = 128 * 1024 * 1024
 
 
@@ -2104,11 +2107,22 @@ def _read_history(data: bytes) -> dict[str, Any]:
 
 
 def read_committed_asset(repo: Repository, path: str) -> bytes | None:
-    """Return one published asset from the pinned commit, or None when it holds none."""
+    """Return one published asset from the pinned commit, or None when it holds none.
+
+    A commit made before the storage layout changed holds it at its old path.
+    """
+    from . import storage
+
     if not sources.is_generated_asset_path(path):
         raise KnowledgeError("Unsupported asset path")
-    tree = sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z",
-                           repo.revision, "--", path).stdout
+
+    def listed(name: str) -> bytes:
+        return sources.git_run(repo.root, "--literal-pathspecs", "ls-tree", "-z", repo.revision, "--", name).stdout
+
+    tree = listed(path)
+    old = storage.legacy_path(path)
+    if not tree and old is not None:
+        path, tree = old, listed(old)
     if not tree:
         return None
     records = tree.split(b"\0")
@@ -2156,8 +2170,14 @@ def publish_asset(
     import fcntl
     import shutil
 
-    if not sources.is_generated_asset_path(relative):
+    from . import storage
+
+    if not relative.startswith("codekb/") or not sources.is_generated_asset_path(relative):
         raise GraphPublicationError("Unsupported publication path")
+    try:
+        storage.require_current_at(root)
+    except storage.StorageError as exc:
+        raise GraphPublicationError(str(exc)) from exc
     payload = _history_bytes(candidate)
     if len(payload) > _MAX_GRAPH_BYTES:
         raise GraphPublicationError("Publication exceeds the size limit")
@@ -2291,11 +2311,16 @@ def publish_asset(
             index_blob = git("cat-file", "blob", fields[1]).stdout
 
         head_blob = None
-        tree = git("--literal-pathspecs", "ls-tree", "-z", head, "--", relative).stdout
+        head_name = relative
+        tree = git("--literal-pathspecs", "ls-tree", "-z", head, "--", head_name).stdout
+        if not tree:
+            # Until a migration is committed, HEAD holds the publication at its old path.
+            head_name = storage.legacy_path(relative)
+            tree = git("--literal-pathspecs", "ls-tree", "-z", head, "--", head_name).stdout
         if tree:
             meta, sep, path = tree.rstrip(b"\0").partition(b"\t")
             fields = meta.decode("ascii").split()
-            if not sep or path.decode() != relative or len(fields) != 3 or fields[:2] != ["100644", "blob"]:
+            if not sep or path.decode() != head_name or len(fields) != 3 or fields[:2] != ["100644", "blob"]:
                 raise GraphPublicationError("Publication HEAD entry is unsafe")
             head_blob = git("cat-file", "blob", fields[2]).stdout
 

@@ -418,6 +418,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("status", initial)
         self.assertNotIn(str(empty), stderr)
         self.assertFalse((empty / ".git" / "dark-factory").exists())
+        self.assertFalse((empty / "codekb").exists())
 
         (empty / "README.md").write_text("synthetic first commit\n", encoding="utf-8")
         subprocess.run(
@@ -1810,7 +1811,7 @@ class CommittedAssetTests(unittest.TestCase):
         return target
 
     def commit_assets(self):
-        self.git("add", ".dark-factory")
+        self.git("add", "codekb")
         self.git("commit", "-qm", "assets")
 
     def show(self, root, *args):
@@ -1854,7 +1855,7 @@ class CommittedAssetTests(unittest.TestCase):
                  "requirements": [{"id": "REQ-001", "evidence_paths": ["app.py"]}]}
         catalog = {"schema_version": 1, "system_sha256": hashlib.sha256(b"sample").hexdigest(),
                    "revision": revision, "facts": [], "rules": [], "machine_rules": []}
-        self.write_asset(".dark-factory/issues/issue-2.json", knowledge._history_bytes(issue))
+        self.write_asset("codekb/issues/issue-2.json", knowledge._history_bytes(issue))
         self.write_asset(knowledge._catalog_path("sample"), knowledge._history_bytes(catalog))
         self.commit_assets()
         for args, kind in ((["--issue-number", "2"], "issue"), (["--system", "sample"], "knowledge")):
@@ -1867,7 +1868,7 @@ class CommittedAssetTests(unittest.TestCase):
 
     def test_reject_noncanonical_symlink_and_oversize(self):
         from factory import knowledge
-        path = ".dark-factory/issues/issue-1.json"
+        path = "codekb/issues/issue-1.json"
         target = self.write_asset(path, b'{"bad": true}\n')
         self.commit_assets()
         self.assertNotEqual(self.show(self.root, "--issue-number", "1")[0], 0)

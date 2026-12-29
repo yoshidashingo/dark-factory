@@ -71,7 +71,7 @@ If you already built a prototype, start with the [adoption guide](docs/prototype
 
 The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0 and 0.17.0 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0 and 0.17.1 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
@@ -93,7 +93,7 @@ python3 plugins/factory/bin/factory start \
   --repo /path/to/application --through graph --allow-model-data
 ```
 
-This builds a graph of definitions, references and dependencies, then stops. It also stages `.dark-factory/graphs/graph.json` in the application repository. Search the graph with the `run_id` from the output.
+This builds a graph of definitions, references and dependencies, then stops. It also stages `codekb/graphs/graph.json` in the application repository. Search the graph with the `run_id` from the output.
 
 ```sh
 python3 plugins/factory/bin/factory graph query \
@@ -305,16 +305,19 @@ It shows which tests cover each requirement.
 
 | Default location | Contents |
 | --- | --- |
-| `.dark-factory/` in the application | Approved graph, Issue and knowledge metadata, staged but never committed or pushed |
-| `dark-factory/` in the application's Git directory | Run history and reports, under `runs/<RUN_ID>/` |
+| `codekb/` in the application (`docs/`, `graphs/`, `issues/`, `knowledge/`, `domain/`) | CodeKB documents and approved graph, Issue and knowledge metadata, staged but never committed or pushed |
+| `codekb/state/.git/` in the main worktree | Run history and reports (`runs/<RUN_ID>/`), approvals and other private records, outside Git |
+| `codekb/drafts/` in the main worktree | CodeKB drafts, outside Git |
 | `~/.local/state/dark-factory/snapshots` (Linux), `~/Library/Application Support/dark-factory/snapshots` (macOS) | Preview copies of the code |
 | `~/.config/dark-factory/runtime-auth.key` | Key that protects preview records |
 
-Review `.dark-factory/` before you commit it, because anyone who can read the repository can then read it. Committed metadata is for reference and never authorizes a run. To search it:
+Review the committed part of `codekb/` before you commit it, because anyone who can read the repository can then read it. Committed metadata is for reference and never authorizes a run. To search it:
 
 ```sh
 python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
 ```
+
+If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and `dark-factory/` in the Git directory), run `factory storage migrate --repo /path/to/application` once. `git clean -fdx` deletes the private records. See [compatibility](docs/compatibility.md#保存先の統合0171).
 
 ## More features
 

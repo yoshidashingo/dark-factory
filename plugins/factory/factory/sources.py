@@ -364,11 +364,11 @@ def _is_empty_unborn_repository(root: Path) -> bool:
 class Repository:
     """A repository snapshot handle whose revision is captured at creation.
 
-    ``state_dir`` is a non-created directory under Git's common metadata
-    directory, so linked worktrees share the same future state location.
+    ``state_dir`` is a non-created directory in the main worktree, so linked
+    worktrees share the same future state location.
     """
 
-    __slots__ = ("root", "state_dir", "_revision", "_sealed")
+    __slots__ = ("root", "common_dir", "git_dir", "main_root", "_main_error", "_current", "_revision", "_sealed")
 
     def __setattr__(self, name: str, value: Any) -> None:
         if getattr(self, "_sealed", False):
@@ -397,12 +397,14 @@ class Repository:
             raise SourceError("Git repository root is not a directory")
 
         common_result = git_run(root, "rev-parse", "--git-common-dir")
+        git_result = git_run(root, "rev-parse", "--absolute-git-dir")
         try:
             common_raw = common_result.stdout.decode("utf-8", "strict").strip()
             common_path = Path(common_raw)
             if not common_path.is_absolute():
                 common_path = root / common_path
             common_dir = common_path.resolve(strict=True)
+            git_dir = Path(git_result.stdout.decode("utf-8", "strict").strip()).resolve(strict=True)
         except (UnicodeDecodeError, OSError, RuntimeError) as exc:
             raise SourceError("Git returned an invalid common metadata directory") from exc
 
@@ -425,10 +427,33 @@ class Repository:
         if not _GIT_OBJECT_RE.fullmatch(revision):
             raise SourceError("Git returned an invalid revision")
 
+        from . import storage
+
         self.root = root
-        self.state_dir = common_dir / "dark-factory"
+        self.common_dir = common_dir
+        self.git_dir = git_dir
+        try:
+            self.main_root, self._main_error = storage.main_worktree(git_dir, common_dir, root), None
+        except storage.StorageError as exc:
+            self.main_root, self._main_error = None, exc
+        self._current = False
         self._revision = revision
         self._sealed = True
+
+    @property
+    def state_dir(self) -> Path:
+        """The private folder. An old, unsafe or unexpected layout is refused."""
+        from . import storage
+
+        if self.main_root is None:
+            raise storage.StorageError(self._main_error.reason_code, str(self._main_error))
+        path = storage.private_dir(self.main_root)
+        if not self._current:
+            storage.require_current(self)
+            object.__setattr__(self, "_current", True)
+        else:
+            storage.check_private(path)
+        return path
 
     @property
     def revision(self) -> str:
@@ -437,18 +462,18 @@ class Repository:
         return self._revision
 
 
-CODEKB_DIRECTORY = ".dark-factory/codekb"
+CODEKB_DIRECTORY = "codekb/docs"
 
 
 def is_generated_asset_path(path: str) -> bool:
-    """Recognize factory publication paths excluded from source evidence."""
+    """Recognize factory publication paths excluded from source evidence, old places included."""
     return bool(
-        path in {".dark-factory/graphs/graph.json", ".dark-factory/domain/knowledge.json"}
-        or re.fullmatch(r"\.dark-factory/issues/issue-[1-9][0-9]*\.json", path)
-        or re.fullmatch(r"\.dark-factory/knowledge/system-[0-9a-f]{64}\.json", path)
+        re.fullmatch(
+            r"(?:codekb|\.dark-factory)/(?:graphs/graph\.json|domain/knowledge\.json|"
+            r"issues/issue-[1-9][0-9]*\.json|knowledge/system-[0-9a-f]{64}\.json)", path)
         or re.fullmatch(
-            re.escape(CODEKB_DIRECTORY) + r"/(?:business-overview|architecture|code-structure|api-documentation|"
-            r"component-inventory|technology-stack|dependencies|code-quality-assessment|"
+            r"(?:codekb/docs|\.dark-factory/codekb)/(?:business-overview|architecture|code-structure|"
+            r"api-documentation|component-inventory|technology-stack|dependencies|code-quality-assessment|"
             r"reverse-engineering-timestamp)\.md", path)
     )
 

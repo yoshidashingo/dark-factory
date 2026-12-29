@@ -517,7 +517,7 @@ class SplitTraceTests(unittest.TestCase):
         genuine = self.query(commit, [{"children": ["notice"], "receipt": receipt}])
         self.assertEqual(genuine["verifications"][0]["status"], "read")
 
-        asset = self.root / ".dark-factory/issues/issue-14.json"
+        asset = self.root / "codekb/issues/issue-14.json"
         original = json.loads(asset.read_bytes())
         for change, state in (({"issue_number": 15}, "other_issue"), ({"repository": "example/other"}, "other_issue"),
                               ({"criteria": [{"id": "AC-001", "requirement_id": "REQ-009",

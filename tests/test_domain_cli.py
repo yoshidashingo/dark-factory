@@ -163,7 +163,7 @@ class DomainCliTests(unittest.TestCase):
         self.assertTrue(any("用語集" in ref or ref.startswith("term-")
                             for ref in split["issues"][0]["source_refs"]))
         self.assertEqual(self.git("remote"), "")
-        self.assertEqual(self.git("diff", "--cached", "--name-only").strip(), ".dark-factory/domain/knowledge.json")
+        self.assertEqual(self.git("diff", "--cached", "--name-only").strip(), "codekb/domain/knowledge.json")
 
     def test_changed_evidence_cannot_be_approved(self):
         proposal = {"entries": [{"id": "order", "label": "注文", "context": "受注",
@@ -175,7 +175,7 @@ class DomainCliTests(unittest.TestCase):
         self.assertFalse(self.shown.exists(), "a stale digest must be refused before asking anyone")
 
     def knowledge_state(self):
-        path = self.repo / ".dark-factory/domain/knowledge.json"
+        path = self.repo / "codekb/domain/knowledge.json"
         return (path.read_bytes() if path.exists() else None, self.git("status", "--porcelain"),
                 self.git("ls-files", "--stage"))
 

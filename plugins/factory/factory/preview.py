@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from . import codekb_draft, conditions, expectations, sources
+from . import codekb_draft, conditions, expectations, sources, storage
 from .agents import STOP_REQUESTED
 
 
@@ -724,6 +724,9 @@ def _load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
     except ValueError:
         pass
     else:
+        raise PreviewError("operator recipe must be outside the target repository")
+    main_root = storage.other_main_worktree(root)
+    if main_root is not None and recipe_path.is_relative_to(main_root):
         raise PreviewError("operator recipe must be outside the target repository")
     try:
         with recipe_path.open("rb") as source:

@@ -86,6 +86,7 @@ def create_fixture_repository(
         "plugins/factory/factory/clarification.py": "VALUE = 'clarification'\n",
         "plugins/factory/factory/codekb.py": "VALUE = 'codekb'\n",
         "plugins/factory/factory/codekb_draft.py": "VALUE = 'codekb_draft'\n",
+        "plugins/factory/factory/storage.py": "VALUE = 'storage'\n",
         "plugins/factory/factory/conditions.py": "VALUE = 'conditions'\n",
         "plugins/factory/factory/expectations.py": "VALUE = 'expectations'\n",
         "plugins/factory/factory/improvements.py": "VALUE = 'improvements'\n",

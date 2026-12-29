@@ -1687,7 +1687,7 @@ class RequirementRepairEvidenceTests(unittest.TestCase):
         grant_value = {
             "schema_version": 1,
             "repo_root": str(repo.root),
-            "git_common_dir": str(repo.state_dir.parent),
+            "git_common_dir": str(repo.common_dir),
             "base_revision": repo.revision,
             "issue": "example/repo#58",
             "issue_sha256": self_host.issue_digest(issue, repo.revision),

@@ -373,7 +373,7 @@ def _escape(text: str) -> str:
 
 def _link(entry: dict[str, Any]) -> str:
     lines = f"L{entry['start']}" + (f"-L{entry['end']}" if entry["end"] != entry["start"] else "")
-    # Two levels up from .dark-factory/codekb is the repository root.
+    # Two levels up from codekb/docs is the repository root.
     return f"[{_escape(entry['path'])}:{lines}](../../{quote(entry['path'], safe='/')}#{lines})"
 
 

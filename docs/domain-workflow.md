@@ -174,7 +174,7 @@ PY
 用語集を変更してコミットすると、古い根拠は `show` の `stale` に現れます。以前の定義と根拠を確認し、同じ ID の提案に古い根拠 ID を明示して差し替えます。以下は用語集だけを登録した合成例です。
 
 ```sh
-git -C "$APP" add .dark-factory/domain/knowledge.json
+git -C "$APP" add codekb/domain/knowledge.json
 git -C "$APP" commit -qm "承認した知識を保存"
 printf '# 用語集\n- 注文: 顧客による商品の購入依頼\n' > "$APP/用語集.md"
 git -C "$APP" add 用語集.md

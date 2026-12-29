@@ -24,6 +24,7 @@ from .agents import (
     UNREAD_NOT_SETTLED,
 )
 from . import (
+    storage,
     branch,
     clarification,
     codekb,
@@ -767,6 +768,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("workflow", help="show the read-only built-in stage and gate definition")
+
+    storage_parser = commands.add_parser("storage", help="manage where Factory keeps its files")
+    storage_actions = storage_parser.add_subparsers(dest="storage_action", required=True)
+    _add_repo(storage_actions.add_parser(
+        "migrate", help="move the old storage layout to codekb/ and stage the committed files"))
 
     queue = commands.add_parser("queue", help="manage bounded local Factory dispatch")
     queue_actions = queue.add_subparsers(dest="queue_action", required=True)
@@ -3966,7 +3972,7 @@ def _show_committed_asset(args: argparse.Namespace) -> dict[str, Any]:
     if args.issue_number is not None:
         if not 1 <= args.issue_number <= 2147483647:
             raise ValueError("Invalid issue number")
-        kind, path = "issue", f".dark-factory/issues/issue-{args.issue_number}.json"
+        kind, path = "issue", f"codekb/issues/issue-{args.issue_number}.json"
     elif args.system is not None:
         kind, path = "knowledge", knowledge._catalog_path(args.system)
     else:
@@ -4024,6 +4030,21 @@ def _domain_payload(limit: int = _MAX_DOMAIN_INPUT_BYTES) -> dict[str, Any]:
     return value
 
 
+def _require_current_storage(args: argparse.Namespace) -> None:
+    """Refuse an old or unexpected storage layout before a command reads or writes anything.
+
+    Anything else that is wrong with the path is left to the command itself.
+    """
+    if getattr(args, "repo", None) is None:
+        return
+    try:
+        repo = Repository(args.repo)
+    except (sources.SourceError, OSError, ValueError):
+        return
+    if isinstance(repo, sources.Repository):
+        storage.require_current(repo)
+
+
 def _dispatch(
     args: argparse.Namespace,
     factory_factory: Callable[..., Any] | None,
@@ -4034,6 +4055,10 @@ def _dispatch(
     current_stage: str | None = args.phase if args.command == "stage" else None
     run_initialized = False
     try:
+        if args.command == "storage":
+            _emit(storage.migrate(Repository(args.repo)))
+            return 0
+        _require_current_storage(args)
         if args.command == "domain":
             # Receipts and saved split drafts are larger than a proposal.
             limit = _MAX_CODEKB_INPUT_BYTES if args.domain_action == "integration" else _MAX_DOMAIN_INPUT_BYTES
@@ -4697,6 +4722,17 @@ def _dispatch(
         )
         return 1
     except Exception as exc:
+        refused = storage.find(exc)
+        if refused is not None:
+            command = ["factory", "storage", "migrate", "--repo", str(getattr(args, "repo", "<path>"))]
+            _emit({
+                "error": refused.reason_code,
+                "message": f"{refused}.",
+                "error_type": type(refused).__name__,
+                **({"next_action": shlex.join(command)} if refused.reason_code == "storage_migration_required" else {}),
+                **({"run_id": run_id} if run_id is not None else {}),
+            }, sys.stderr)
+            return 1
         if isinstance(exc, sources.UnsupportedPlatformError):
             _emit({
                 "error": "unsupported_platform",

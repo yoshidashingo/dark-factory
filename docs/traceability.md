@@ -34,7 +34,7 @@
 
 ### 子の証跡
 
-`run_id` で指定した run を読みます。run の Issue が対応表と違えば使いません。run が手元になければ、HEAD にコミット済みの `.dark-factory/issues/issue-<番号>.json` を使います。どちらを読めたかは `evidence` に出ます。新しい clone に非公開の run はないため、確認できる範囲は Issue 資産とレシートに限られます。
+`run_id` で指定した run を読みます。run の Issue が対応表と違えば使いません。run が手元になければ、HEAD にコミット済みの `codekb/issues/issue-<番号>.json` を使います。どちらを読めたかは `evidence` に出ます。新しい clone に非公開の run はないため、確認できる範囲は Issue 資産とレシートに限られます。
 
 検証済みコミットが統合コミットの祖先なら、統合済みとします。祖先でない場合は次のように扱います。
 
