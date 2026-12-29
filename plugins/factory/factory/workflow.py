@@ -3076,15 +3076,30 @@ def _named_paths(
         and isinstance(item.get("id"), str)
         and item.get("path") in paths
     }
-    explicit = {
-        path
+    starts = {
+        path: {
+            match.start()
+            for match in re.finditer(
+                rf"(?<![\w./-]){re.escape(path)}(?!{trailing(path)})",
+                issue_text,
+                flags=re.UNICODE,
+            )
+        }
         for path in paths
-        if re.search(
-            rf"(?<![\w./-]){re.escape(path)}(?!{trailing(path)})",
-            issue_text,
-            flags=re.UNICODE,
-        )
     }
+    starts = {path: found for path, found in starts.items() if found}
+    if trailing is _path_trailing:
+        # "README日本語.md" does not also name "README". The ranking of 0.17.1
+        # keeps every match.
+        starts = {
+            path: found
+            for path, found in starts.items()
+            if found.difference(*(
+                other_found for other, other_found in starts.items()
+                if other != path and other.startswith(path)
+            ))
+        }
+    explicit = set(starts)
     explicit_ids = {node_id for node_id, path in node_to_path.items() if path in explicit}
     neighbors = {
         node_to_path[target_id]

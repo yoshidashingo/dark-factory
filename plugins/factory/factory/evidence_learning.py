@@ -693,6 +693,9 @@ def _base_observation(
 
 def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) -> _Observation | None:
     observation = _base_observation(repo, run_id, state)
+    previous_only = observation is None
+    if previous_only:
+        observation = _base_observation(repo, run_id, state, previous_ranking=True)
     issue = state.get("issue")
     if observation is None or not isinstance(issue, dict):
         return None
@@ -716,13 +719,14 @@ def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) 
         )
     ):
         return None
-    replayed = _replay_positive(repo, run_id, state, audit, observation, previous_ranking=False)
-    if replayed is not None:
-        return replayed
-    # The run may have been recorded with the earlier source ranking.
-    observation = _base_observation(repo, run_id, state, previous_ranking=True)
-    if observation is None:
-        return None
+    if not previous_only:
+        replayed = _replay_positive(repo, run_id, state, audit, observation, previous_ranking=False)
+        if replayed is not None:
+            return replayed
+        # The run may have been recorded with the earlier source ranking.
+        observation = _base_observation(repo, run_id, state, previous_ranking=True)
+        if observation is None:
+            return None
     return _replay_positive(repo, run_id, state, audit, observation, previous_ranking=True)
 
 

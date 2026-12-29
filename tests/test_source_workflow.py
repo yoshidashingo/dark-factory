@@ -259,6 +259,11 @@ class SourceWorkflowTests(unittest.TestCase):
             return first(body)[0]["path"] == path
 
         self.assertTrue(named("worker.jsを直す", "worker.js"))
+        paths = {"README", "README日本語.md"}
+        explicit = lambda text: workflow._named_paths({}, paths, text, workflow._path_trailing)[0]
+        self.assertEqual(explicit("`README日本語.md` を直す"), {"README日本語.md"})
+        self.assertEqual(explicit("READMEを直す"), {"README"})
+        self.assertEqual(explicit("README と README日本語.md"), paths)
         self.assertFalse(named("画面worker.js を直す", "worker.js"))
         self.assertTrue(named("src/画面.jsを直す", "src/画面.js"))
         self.assertFalse(named("src/画面.jsx を直す", "src/画面.js"))
