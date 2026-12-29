@@ -10,8 +10,11 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 </p>
 
 <p align="center">
+<a href="#全体の仕組み">仕組み</a> •
 <a href="#依頼の始め方">依頼の始め方</a> •
 <a href="#クイックスタート">クイックスタート</a> •
+<a href="#コードグラフ">コードグラフ</a> •
+<a href="#codekb">CodeKB</a> •
 <a href="#issueからレポートまで">使い方</a> •
 <a href="#runが止まったら">止まったら</a> •
 <a href="#安全と承認">安全と承認</a> •
@@ -46,6 +49,37 @@ flowchart TB
 - **最後に判断するのは人です**: レビューや検査にも見落としはあります。期待どおりに動くかどうかは、現場の具体例を使って人が確認してください。
 
 この文書でよく使う用語は3つです。**run**は、特定のコミットを対象に上の工程を進める1回分の実行です。**ゲート**は、次の工程へ進むために満たす必要がある条件です。**レシピ**は、アプリをDockerでプレビューし、テストする方法を利用者が書いたJSONファイルです。
+
+## 全体の仕組み
+
+Factoryは、手元で動くPythonのコマンドです。Claude CodeやCodexのスキルも、同じコマンドを呼びます。
+
+```mermaid
+flowchart LR
+  P[人] --> C[factoryコマンド]
+  S[Claude Code / Codex<br>のスキル] --> C
+  C --> W[工程とゲート]
+  W -->|固定したコミットを読む| G[(対象リポジトリのGit)]
+  W -->|作成とレビュー| M[モデルのCLI<br>Codex または Claude Code]
+  W -->|プレビューと検査| D[ローカルのDocker]
+  W --> K[(対象リポジトリの codekb/)]
+  H[GitHub Issue] -->|ghで読むだけ| C
+```
+
+工程は次の順に進みます。8工程のすべてで、作成者とは別のレビュアー（モデル）の合格と、`--allow-model-data` が必要です。
+
+| 工程 | 作る人 | 主な入力 | できるもの | 追加の条件 |
+| --- | --- | --- | --- | --- |
+| `analyze` | プログラム | 固定したコミット | ファイルの抜粋とパスの検査結果 | 認証情報らしいファイルがないこと |
+| `graph` | プログラム | `analyze` の結果 | ソースグラフ | |
+| `requirements` | モデル | Issue、分析、グラフ | 要件（`REQ-001` など）。不明点があれば質問 | Issueが結び付き、`adopt` 判定があること |
+| `spec` | モデル | 要件、レシピの検査の一覧 | 仕様と受け入れ条件 | |
+| `implement` | モデル | 要件、仕様、ソース | 変更案と変更リスクの評価 | 仕様のときと同じレシピ |
+| `preview` | プログラム | 変更案、レシピ | レビュー用ブランチとDockerでの起動確認 | レシピ。高リスクは人のロールバック承認。`unknown` は承認があってもここで停止 |
+| `verify` | プログラム | プレビュー、レシピ | 検査の実行結果 | 設定した検査がすべて成功 |
+| `report` | プログラム | ここまでの記録、レシピ | `report.md` | プレビューと同じレシピ。高リスクはロールバック承認 |
+
+工程の定義は `factory workflow` で表示できます。
 
 ## 依頼の始め方
 
@@ -99,6 +133,212 @@ python3 plugins/factory/bin/factory start \
 python3 plugins/factory/bin/factory graph query \
   --repo /path/to/application --run RUN_ID checkout
 ```
+
+## コードグラフ
+
+ソースグラフは、固定したコミットのファイルを静的に読んで、プログラムが作ります。作成そのものにモデルは使いません（`start --through graph` は、レビューにモデルを使います）。対象リポジトリのコードは実行しません。
+
+```mermaid
+flowchart LR
+  T[コミットの<br>ファイル一覧] --> A[除外と抜粋<br>analyze] --> F[ファイルの点と<br>依存の線] --> J[(graph.json)]
+  A --> Y[Pythonの<br>定義と参照] --> J
+```
+
+| 要素 | 内容 |
+| --- | --- |
+| 点 | ファイル。Pythonは定義と参照も持つ |
+| 線 `imports` | Pythonの `import` |
+| 線 `tests` | テストからの `import` |
+| 線 `documents` | Markdownのリンクとwikiリンク |
+| 線 `python_reference` | Pythonの参照と定義の対応（静的な推定） |
+
+各線には、コミット、ファイル、行が付きます。
+
+**限界**
+
+- Python以外のコードは、ファイルが点になるだけで、依存の線はありません（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。
+- Pythonの定義と参照は、4,000文字以下のファイルからだけ取ります。`import` はそれより大きいファイルからも読みます。
+- 上限は2,000ファイル、1ファイル1 MiB、合計16 MiB、線20,000本です。バイナリ、秘密情報らしいファイルなども除きます。
+- 動的な呼び出しは解決できません。
+
+`graph query` は、指定した語がパスか抜粋（先頭4,000文字まで）に含まれるファイルと、そのファイルにつながる線を返します。承認されたグラフは `codekb/graphs/graph.json` にステージします。CodeKBは別の仕組みで、`codekb draft` は `graph.json` を読みません。詳しくは[ソースグラフとツール](docs/source-tools.md)を参照してください。
+
+## CodeKB
+
+CodeKBは、1つのリポジトリを説明する9つのMarkdown文書です。各説明には、根拠のファイルと行が付きます（「該当なし」の項目は、代わりに確認した範囲を記録します）。`codekb/docs/` に保存します。通常のrunが自動で作ることはありません。
+
+### 文書の種類
+
+「主な使いどころ」は使い方の目安で、機能として決まっているものではありません。
+
+| 文書 | 書かれること | 主な使いどころ |
+| --- | --- | --- |
+| `business-overview.md` | 業務領域、目的、主な機能 | 初めて関わる人の全体把握 |
+| `architecture.md` | 構成、コンポーネントの関係、データの流れ、業務処理の流れ（図つき） | 設計の相談、影響範囲の見当 |
+| `code-structure.md` | モジュール、ファイルの分類、実装パターン | 直す場所を探す |
+| `api-documentation.md` | 外部API、内部API、エンドポイント、契約 | 連携と互換性の確認 |
+| `component-inventory.md` | コンポーネントと依存先の一覧 | 変更の影響の確認 |
+| `technology-stack.md` | 言語、フレームワーク、ライブラリと版 | 環境構築、更新の計画 |
+| `dependencies.md` | 外部依存、パッケージ間の依存 | 依存の更新と監査 |
+| `code-quality-assessment.md` | テスト、lint、CI/CD、文書、技術的負債 | 改善の計画 |
+| `reverse-engineering-timestamp.md` | 対象コミット、解析範囲、根拠の記録（Factoryが作成） | 鮮度と読み漏れの確認 |
+
+### 作成から保存まで
+
+```mermaid
+flowchart LR
+  D[codekb draft<br>作成側が8文書を作成] --> R[別のセッションが<br>レビュー]
+  R -->|指摘| F[作成側が修正] --> R
+  R -->|合格| H[codekb show<br>人が読む] --> S[codekb save<br>端末で承認してステージ] --> T[codekb status<br>鮮度を確認]
+  R -->|BLOCK| N[--continue-draft] --> F
+  T -->|stale| D
+```
+
+```sh
+python3 plugins/factory/bin/factory codekb draft \
+  --repo /path/to/application --language ja --allow-model-data
+python3 plugins/factory/bin/factory codekb show --repo /path/to/application --draft DRAFT_ID
+python3 plugins/factory/bin/factory codekb save \
+  --repo /path/to/application --draft DRAFT_ID --approve DIGEST
+```
+
+- `save` は本人が端末で実行し、確認コードを9回以上入力します。そのあとのコミットは自分で行います。
+- runがCodeKBを読むのは `requirements` と `spec` だけで、合計48,000バイトまでです。`current` で、手元のクローンに承認の記録がある文書だけを使います。
+- 読める量に上限があり、大きいリポジトリでは一部が未読になります。合格しても、誤りがないとは限りません。
+
+**時間の目安**: 79ファイルの非公開TypeScriptリポジトリ1つを、Claude Code、`--parallel 3` で測ったときは、約34回のモデル呼び出しで約3時間13分でした。1回ずつの実測なので、ほかのリポジトリで同じになるとは限りません。`--max-minutes` で全体の時間を制限でき、中断しても同じコマンドで続けられます。
+
+詳しくは[CodeKB](docs/codekb.md)を参照してください。
+
+### CodeKBと実装の乖離を検知する
+
+`codekb status` は、CodeKBを作ったコミットと `HEAD` のソースを比べます。
+
+| `status` | 意味 |
+| --- | --- |
+| `current` | ソースが変わっていない |
+| `stale` | コミット済みのソースが変わった |
+| `missing` | まだ作っていない |
+| `unknown` | 確認できない（`reason` に理由） |
+
+- **終了コードはどの状態でも0です。** 自動化では、出力のJSONの `status` を読んでください。
+- CodeKBなどFactoryが作るファイルを除き、コミット済みのファイルが1つでも変わると `stale` になります。文書だけの変更でも同じです。
+- `stale` の文書はrunに渡らないので、古い内容が工程に混ざることはありません。
+- **自動で作り直すことはできません。** 作り直しにはモデルへの送信の同意と時間、保存には人の端末操作が必要で、差分だけの更新もありません。
+
+このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。作り直すのは、リリースなどの区切りにしてください。Dark Factoryにhookは同梱していないので、対象のアプリにコピーして使います。dark-factoryのcloneの場所は `DARK_FACTORY` で指定します（指定しなければ `$HOME/dark-factory`）。cloneが見つからない場合は何も表示しません。`python3` は3.11以降が必要で、状態を確認できないと `CodeKB: check_failed` と表示します。
+
+<details>
+<summary>1. 共通のスクリプト（下の3つが使います）</summary>
+
+アプリの `scripts/codekb-status.sh` に保存します。
+
+```sh
+#!/bin/sh
+# scripts/codekb-status.sh: CodeKBの確認が必要なときだけ1行表示する。失敗させない。
+factory="${DARK_FACTORY:-$HOME/dark-factory}/plugins/factory/bin/factory"
+[ -f "$factory" ] || exit 0
+python3 "$factory" codekb status --repo "${1:-.}" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    state = json.load(sys.stdin)["status"]
+except Exception:
+    state = "check_failed"
+if state in ("stale", "unknown", "check_failed"):
+    print("CodeKB: " + state)
+'
+exit 0
+```
+
+</details>
+
+<details>
+<summary>2. Gitの post-commit hook（人、Claude Code、Codexのコミット）</summary>
+
+`git rev-parse --git-path hooks` で表示されるフォルダーの `post-commit` に保存し、`chmod +x` します。すでに `post-commit` がある場合は上書きしないでください。それがシェルスクリプトなら、最後の2行をそのファイルに足します（`exit` より前）。ほかの言語の場合は、そこからこの2行を実行する処理を呼び出してください。hookは各自のクローンごとの設定です。
+
+```sh
+#!/bin/sh
+root="$(git rev-parse --show-toplevel)"
+sh "$root/scripts/codekb-status.sh" "$root" >&2
+```
+
+</details>
+
+<details>
+<summary>3. Claude Codeの PostToolUse hook</summary>
+
+Claude Codeが実行した `git commit` のあとに、結果をClaudeにも伝えます。コマンドに `git commit` という文字列がある場合だけ動きます（`git -C ... commit` や別名は対象外です）。確認するのは、プロジェクトのフォルダーです。まず次を `scripts/codekb-claude-hook.py` に保存します。
+
+```python
+#!/usr/bin/env python3
+# scripts/codekb-claude-hook.py
+import json, os, subprocess, sys
+
+event = json.load(sys.stdin)
+if "git commit" not in event.get("tool_input", {}).get("command", ""):
+    sys.exit()
+root = os.environ.get("CLAUDE_PROJECT_DIR", ".")
+result = subprocess.run(["sh", os.path.join(root, "scripts/codekb-status.sh"), root],
+                        capture_output=True, text=True, timeout=50)
+message = result.stdout.strip()
+if message:
+    print(json.dumps({"systemMessage": message, "hookSpecificOutput": {
+        "hookEventName": "PostToolUse", "additionalContext": message}}))
+```
+
+次を `.claude/settings.json` に追加します。ファイルや `PostToolUse` がすでにある場合は、置き換えずに項目を足してください。
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\" ] || python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>4. GitHub Actions（プルリクエストに警告）</summary>
+
+モデルは呼ばず、認証情報も使いません。確認に失敗しても、チェックは失敗にしません。ソースを変えるプルリクエストには、ほぼ毎回警告が出ます。Dark Factoryの版はタグで固定しています。
+
+```yaml
+# .github/workflows/codekb-status.yml
+name: CodeKB status
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  codekb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+      - name: Warn when the CodeKB needs attention
+        continue-on-error: true
+        run: |
+          git clone --depth 1 --branch v0.17.1 \
+            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory" ||
+            { echo "::warning::CodeKB: check_failed"; exit 0; }
+          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)" ||
+            message="CodeKB: check_failed"
+          if [ -n "$message" ]; then echo "::warning::$message"; fi
+```
+
+</details>
 
 ## Issueからレポートまで
 
@@ -292,6 +532,45 @@ python3 plugins/factory/bin/factory stage STAGE \
 
 </details>
 
+### エラーと停止理由の一覧
+
+<details>
+<summary>表示されるコードと対処</summary>
+
+主なコードを載せています。コマンドのエラーは `reason_code` か `error`、runの停止は `status` の `stop_gate.reason` に出ます。出力に `next_action` があれば、それに従ってください。
+
+| コード | 意味と対処 |
+| --- | --- |
+| `storage_migration_required` | 0.17.0以前の保存先がある。`factory storage migrate --repo <アプリ>` を実行する |
+| `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
+| `sensitive_path` | 認証情報らしいファイルがコミットされている（[対処方法](docs/runtime-controls.md#files-that-stop-source-analysis)） |
+| `unborn_branch` | 現在のブランチにコミットがない。コミットのあるブランチに切り替える |
+| `unsupported_platform` | macOS、Linux、WSL以外で実行した |
+| `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/dark-factory/issues/155)） |
+| `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す。新しい `start` では `reason_code` が `run_not_created`、`next_action` が `correct_recipe_then_retry_start` になる |
+| `issue_scope_incomplete` | Issueで宣言した範囲のファイルを渡しきれない。宣言を直すか、Issueを分ける |
+| `review_blocked` / `spec_review_blocked` | レビューが不合格。原因を直してから[工程を再実行](#block-のあとに再実行する)する |
+| `clarification_required` | 質問に回答する |
+| `operator_approval_required` / `change_risk_approval_required` | 人の承認が必要 |
+| `change_risk_coverage_unresolved` | 影響範囲を解析しきれない。承認では越えられないので、原因を直して新しいrunを始める |
+| `stage_running` / `stage_lease_expired` | 実行中、または実行していたプロセスが止まった。終了を確認してから再実行する |
+| `human_confirmation_required` | `codekb save`、`domain apply`、`interventions`、`improvement` は本人が対話できる端末で実行する。`approval`、`expectations`、`clarify answer`、`issue-release`、`queue abandon` では、`error` が `operation_failed`、`error_type` が `HumanConfirmationError` になる |
+
+`codekb` のコマンドの `reason_code`:
+
+| コード | 意味と対処 |
+| --- | --- |
+| `model_timeout` | 1回の呼び出しが時間切れ。`--agent-timeout` を延ばして同じコマンドを実行する |
+| `time_limit_reached` | `--max-minutes` に達した。`stopped` の行の指示に従う |
+| `source_changed` / `store_changed` | 下書きのあとでソースか保存済み文書が変わった。下書きを作り直す |
+| `draft_already_running` | 同じ下書きがほかで実行中 |
+| `review_unread` | レビューの判定を確認できない。[停止を回避しない](docs/codekb.md#作成とレビュー) |
+| `save_interrupted` | 保存が途中で止まった（[復旧手順](docs/codekb.md#保存の仕組み)） |
+| `uncommitted_deletion` | 9文書の削除がステージされたまま。コミットするか戻す |
+| `private_storage_unsafe` | 非公開フォルダーの権限やリンクが不正。権限を直す |
+
+</details>
+
 ## 安全と承認
 
 - **独立レビュー**: すべての工程の結果を、作成者とは別のレビュアーが評価します。次の工程へ進む前に、必要な検査も実行します。
@@ -300,6 +579,36 @@ python3 plugins/factory/bin/factory stage STAGE \
 - **モデルのツール**: Codexでは、禁止したツールが無効になっていることを確かめてからデータを送ります。Claude Codeでは、ツールなしの実行を指定し、ツールが使われていれば応答を拒否します。
 - **認証情報**: 検出できるのは一般的な形式だけです。秘密情報を漏れなく探す検査ではありません。
 - **Docker**: プレビューは、ネットワークを使わず、root以外のユーザーで、読み取り専用のコピーを使って実行します。Factoryがイメージを取得したり、リモートのDockerに接続したりすることはありません。
+
+## コマンド一覧
+
+<details>
+<summary><code>factory</code> のサブコマンド</summary>
+
+`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。
+
+| コマンド | すること |
+| --- | --- |
+| `workflow` | 工程とゲートの定義を表示する |
+| `start` | runを作成または再開して、指定の工程まで進める |
+| `stage` | 1つの工程だけを実行する |
+| `issue` / `issue-release` | runにIssueを結び付ける / Issueの保留を解除する |
+| `status` | runの状態を表示する |
+| `clarify` | 要件の質問を表示し、回答する |
+| `approval` / `expectations` | 人の承認 / 実装前の期待値の固定 |
+| `requirement-evidence` | `BLOCK` になった試行の要件案を読む |
+| `serve` | 検証済みのプレビューを開く |
+| `graph` | ソースグラフの検索、書き出し、公開 |
+| `codekb` | CodeKBの下書き、表示、保存、鮮度の確認、検査 |
+| `domain` | ドメイン知識の管理とIssueの分割案 |
+| `queue` | 複数のIssueを順に処理する |
+| `assets` | コミットしたメタデータの参照と公開 |
+| `storage` | 以前の保存先からの移行 |
+| `interventions` / `retrospective` / `improvement` | 人の操作の記録、振り返り、改善候補 |
+| `delivery` | 受け渡しの受領記録 |
+| `self-host` | 自己ホスト用runnerの確認 |
+
+</details>
 
 ## Factoryが書き込む場所
 
@@ -322,7 +631,7 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 ## その他の機能
 
 - [ドメイン知識](docs/domain-workflow.md): 根拠のある用語や規則を保存し、依頼を依存関係のあるIssueの案に分けます。GitHubには何も作りません。
-- [CodeKB](docs/codekb.md): リポジトリを説明する文書を作り、レビューして保存します。文書が最新かどうかも確認できます。
+- [CodeKB](#codekb): リポジトリを説明する文書を作り、レビューして保存します。
 - [ローカルのキュー](docs/issue-intake.md#automatic-dispatch): 複数のIssueを依存関係の順に処理します。止まったrunは確認のために保留し、関係のないIssueの処理は続けます。モデルへの送信の同意と人の承認は、通常どおり必要です。
 
 ## コードの場所
