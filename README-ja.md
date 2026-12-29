@@ -105,9 +105,11 @@ flowchart LR
 
 対象のアプリは、コミットが1つ以上あるGitリポジトリに置いてください。認証情報らしいファイルがコミットされていると、分析は止まります（[対処方法](docs/runtime-controls.md#files-that-stop-source-analysis)）。
 
-レシピを指定して開始するとき、対象コミットの上限は **2,000ファイル、合計16 MiB** です。内容が同じでもパスごとに数えます。[レシピの事前検査](docs/operator-tools.md)は現在のコミットを調べ、未コミットの変更は含めません。[runの再開時](docs/runtime-controls.md#preview-snapshot-capacity)はそのrunに保存されたコミットを使います。
+レシピを指定した場合、`factory start` はモデルを呼び出す前に対象コミットの容量を検査します。`factory issue` はレシピを指定し、かつ `--through` で `preview` 以降の工程を指定した場合にだけ検査します。`factory issue --through spec` では検査しません。
 
-macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0、0.17.0、0.17.1、0.17.2、0.17.3、0.17.4の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
+対象コミットの上限は **2,000ファイル、合計16 MiB** です。内容が同じでもパスごとに数えます。[レシピの事前検査](docs/operator-tools.md)は現在のコミットを調べ、未コミットの変更は含めません。[runの再開時](docs/runtime-controls.md#preview-snapshot-capacity)はそのrunに保存されたコミットを使います。
+
+macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0、0.17.0、0.17.1、0.17.2、0.17.4の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
 
 ## クイックスタート
 

@@ -15,7 +15,9 @@ python3 scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to
 
 `invalid_recipe` の場合、読み込み時の診断 `recipe_error` に、値を含めず項目の位置と理由を示します。例は `checks[0].timeout_seconds must be between 1 and 120.0.` です。
 
-レシピが有効なら、検査開始時の HEAD を `revision` に、追跡ファイルの件数と合計バイト数、各上限を `snapshot_capacity` に返します。同じ内容でもパスごとに数え、未コミットの変更は含めません。[上限](runtime-controls.md#preview-snapshot-capacity)の2,000件か16 MiBを超えると `snapshot_capacity_exceeded`、Gitの読み取りエラーや通常ファイル以外の項目で集計できないと `snapshot_capacity_unavailable` です。どちらも `accepted` は `false`、終了コードは1です。既存のrunを再開するときの検査には、そのrunに保存されたコミットを使います。
+レシピが有効なら、`factory_recipe_check.py` は検査開始時の HEAD を `revision` に、追跡ファイルの件数と合計バイト数、各上限を `snapshot_capacity` に返します。同じ内容でもパスごとに数え、未コミットの変更は含めません。[上限](runtime-controls.md#preview-snapshot-capacity)の2,000件か16 MiBを超えると `snapshot_capacity_exceeded`、Gitの読み取りエラーや通常ファイル以外の項目で集計できないと `snapshot_capacity_unavailable` です。どちらも `accepted` は `false`、終了コードは1です。
+
+`factory` コマンドが既存のrunを再開して容量を検査するときは、そのrunに保存されたコミットを使います。再開前に `factory_recipe_check.py` を使う場合は、出力の `revision` とrunに保存されたコミットが一致することを確認してください。
 
 受け入れ検査が意図的な要件違反を見つけるかは、`factory_mutation_check.py` で確かめます。使い方は[受け入れ検査の証拠](acceptance-evidence.md)を参照してください。
 
