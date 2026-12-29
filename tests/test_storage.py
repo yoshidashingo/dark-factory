@@ -101,6 +101,14 @@ class LayoutTests(StorageCase):
             codekb_draft._read_draft(Repository(self.root), "a" * 32)
         self.assertEqual(caught.exception.reason_code, "draft_changed")
 
+    def test_stray_files_in_the_drafts_folder_do_not_hide_drafts(self):
+        record = {"id": "a" * 32}
+        codekb_draft._write_draft(Repository(self.root), record)
+        for name in (".DS_Store", ".ignore-0123abcd", "notes"):
+            self.write(f"codekb/drafts/{name}", "x")
+        self.assertEqual(codekb_draft._read_draft(Repository(self.root), "a" * 32), record)
+        self.assertIsNone(codekb_draft._read_draft(Repository(self.root), "d" * 32))
+
     def test_tracked_private_files_other_content_and_links_stop(self):
         self.write("codekb/state/forged.json", "{}")
         self.git("add", "-f", "codekb/state/forged.json")
@@ -254,7 +262,11 @@ class MigrationTests(StorageCase):
     def test_different_content_at_the_new_place_is_not_overwritten(self):
         run_id, _ = self.old_layout()
         self.write(GRAPH, "mine\n")
-        self.refused("storage_migration_conflict", storage.migrate, Repository(self.root))
+        with self.assertRaises(storage.StorageError) as caught:
+            storage.migrate(Repository(self.root))
+        self.assertEqual(caught.exception.reason_code, "storage_migration_conflict")
+        for path in (self.root / OLD_GRAPH, self.root / GRAPH):
+            self.assertIn(str(path), str(caught.exception))
         self.assertEqual((self.root / GRAPH).read_text(), "mine\n")
         self.assertTrue((self.root / ".git/dark-factory/runs" / run_id).is_dir())
         self.assertTrue((self.root / OLD_GRAPH).is_file())

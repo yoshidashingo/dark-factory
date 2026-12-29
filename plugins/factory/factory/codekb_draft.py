@@ -275,7 +275,8 @@ def _read_draft(repo: sources.Repository, draft_id: str) -> dict[str, Any] | Non
     """Find a draft of any worktree. It must be the one whose digest was stored privately."""
     drafts = repo.state_dir.parents[1] / "drafts"
     try:
-        names = sorted(path.name for path in drafts.iterdir() if path.name != ".gitignore")
+        # Only real folders are worktrees. Files such as .DS_Store are not records, and links are not followed.
+        names = sorted(path.name for path in drafts.iterdir() if path.is_dir() and not path.is_symlink())
     except FileNotFoundError:
         return None
     except OSError:

@@ -1040,10 +1040,14 @@ class DraftTests(DraftCase):
         folder.chmod(0o755)
         self.refused("private_storage_unsafe", codekb_draft.show, self.repo, result["draft"])
         folder.chmod(0o700)
-        folder.rename(folder.with_name("elsewhere"))
-        folder.symlink_to(folder.with_name("elsewhere"))
-        self.refused("private_storage_unsafe", codekb_draft.show, self.repo, result["draft"])
-        self.refused("private_storage_unsafe", self.draft)
+        with tempfile.TemporaryDirectory() as outside:
+            elsewhere = Path(outside) / "elsewhere"
+            folder.rename(elsewhere)
+            folder.symlink_to(elsewhere)
+            self.refused("draft_not_found", codekb_draft.show, self.repo, result["draft"])  # a link is not followed
+            self.refused("private_storage_unsafe", self.draft)
+            folder.unlink()
+            elsewhere.rename(folder)
 
     # --- command line
 

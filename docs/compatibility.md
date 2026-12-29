@@ -116,6 +116,24 @@ factory storage migrate --repo /path/to/repo
 - 移行後に0.17.0以前を同じリポジトリで使うと、旧配置がもう一度作られ、新しい版は停止します。併用しないでください。
 - `codekb/` に自分のファイルがあるリポジトリでは、別の場所へ移すまで停止します。
 
+### `storage_migration_conflict` が出たとき
+
+表示には、妨げになっているパスが含まれます。移行は何も上書きしていません。表示されたものを**削除せず**、下の手順で控えとして別の場所へ移してから、`storage migrate` をもう一度実行してください。移した側の記録は新しい場所へ統合されないので、控えは保管してください。
+
+コマンドはリポジトリのルートで実行します。控え先は `mktemp` で新しく作るので、以前の控えを上書きしません。
+
+- **移行後に0.17.0以前を実行し、Gitディレクトリの `dark-factory/` が作り直された場合**は、旧フォルダーごと控えへ移します。新しい `codekb/state/` の記録はそのまま使えます。0.17.0で作ったrunと承認は控えに残り、新しい版からは見えません。
+  ```sh
+  backup=$(mktemp -d ../dark-factory-old.XXXXXX) && mv "$(git rev-parse --git-common-dir)/dark-factory" "$backup/"
+  ```
+- **`dark-factory-publications/` の下のファイル2つ（old, new）が表示された場合**は、old側の1ファイルを控えへ移します。
+- **`.dark-factory/` と `codekb/` のファイルが違う場合**は、両方を見比べて残す内容を決めます。`codekb/` 側を残すなら、旧ファイルを控えへ移します。旧ファイルをGitが追跡かステージしている場合は、ステージした内容も控えてから、indexから外します（`<旧パス>` は表示された `.dark-factory/...` です）。
+  ```sh
+  backup=$(mktemp -d ../dark-factory-old.XXXXXX) && git show ":<旧パス>" > "$backup/staged" && cp "<旧パス>" "$backup/working" && git rm --cached -f --quiet -- "<旧パス>" && mv "<旧パス>" "$backup/"
+  ```
+  追跡していない場合は、`mv` だけを実行します。旧ファイル側を残すなら、`codekb/` 側を同じように控えへ移します。
+- Git操作の実行中や、CodeKBの保存が中断したと表示された場合は、表示された対象を移さず、先にその操作を終わらせてください。
+
 この節より後の手順にある `.dark-factory/` のパスは、0.17.0以前の版が作ったファイルのものです。
 
 ## ソースグラフの版5（4,000文字を超えるPythonファイルのimport）

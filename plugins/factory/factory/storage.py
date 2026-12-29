@@ -227,7 +227,7 @@ def _legacy_index(root: Path) -> list[tuple[str, str, str]]:
         metadata, _, path = record.partition(b"\t")
         mode, oid, stage = metadata.decode("ascii").split()
         if stage != "0":
-            raise StorageError("storage_migration_conflict", "Old artifacts have unmerged index entries")
+            raise _conflict("Old artifacts have unmerged index entries", path.decode("utf-8", "replace"))
         entries.append((mode, oid, path.decode("utf-8", "surrogateescape")))
     return entries
 
@@ -348,8 +348,10 @@ def _write_marker(state_dir: Path) -> None:
 # --- migration ---------------------------------------------------------------
 
 
-def _conflict(message: str) -> StorageError:
-    return StorageError("storage_migration_conflict", message + ". Nothing was overwritten")
+def _conflict(message: str, *paths: Path | str) -> StorageError:
+    """Name what stands in the way, so that a person can move it aside."""
+    named = ", ".join(str(path) for path in paths)
+    return StorageError("storage_migration_conflict", f"{message}: {named}. Nothing was overwritten")
 
 
 def _same_file(one: Path, two: Path) -> bool:
@@ -362,13 +364,13 @@ def _plan_tree(source: Path, target: Path) -> None:
         raise _unsafe()
     if source.is_dir():
         if os.path.lexists(target) and not target.is_dir():
-            raise _conflict("The new private folder holds a file where the old one holds a folder")
+            raise _conflict("The new place holds a file where the old one holds a folder", source, target)
         for child in source.iterdir():
             _plan_tree(child, target / child.name)
     elif not source.is_file():
         raise _unsafe()
     elif os.path.lexists(target) and not _same_file(source, target):
-        raise _conflict("The new place already holds different content")
+        raise _conflict("The new place already holds different content (old, new)", source, target)
 
 
 def _sync(path: Path) -> None:
@@ -388,7 +390,7 @@ def _copy_file(source: Path, target: Path) -> None:
         if os.name == "posix":
             _sync(temporary)
         if not _same_file(source, temporary):
-            raise _conflict("A copy differs from its source")
+            raise _conflict("A copy differs from its source", source, temporary)
         os.replace(temporary, target)
         if os.name == "posix":
             _sync(target.parent)
@@ -410,7 +412,7 @@ def _move(source: Path, target: Path) -> None:
         source.rmdir()
     elif os.path.lexists(target):
         if not _same_file(source, target):
-            raise _conflict("The new place already holds different content")
+            raise _conflict("The new place already holds different content (old, new)", source, target)
         source.unlink()
     else:
         _copy_file(source, target)
@@ -525,7 +527,7 @@ def migrate(repo: sources.Repository) -> dict[str, Any]:
     if LEGACY_NAME in files or _is_link(repo.root / LEGACY_NAME):
         raise _unsafe()
     if os.path.lexists(repo.root / LEGACY_NAME / ".codekb-previous"):
-        raise _conflict("A CodeKB save was interrupted (.dark-factory/.codekb-previous exists). Resolve it first")
+        raise _conflict("A CodeKB save was interrupted. Resolve it first", repo.root / LEGACY_NAME / ".codekb-previous")
     legacy_paths = set(files) | {path for _, _, path in index}
 
     def destination(legacy: str) -> str:
@@ -533,7 +535,8 @@ def migrate(repo: sources.Repository) -> dict[str, Any]:
         if legacy.startswith(f"{LEGACY_NAME}/.codekb-new/"):
             relative = f"{ROOT_NAME}/.docs-new/" + legacy.rsplit("/", 1)[1]
         if relative is None:
-            raise _conflict("An old artifact folder holds a file that Factory did not make. Move it elsewhere")
+            raise _conflict("An old artifact folder holds a file that Factory did not make. Move it elsewhere",
+                            repo.root / legacy)
         return relative
 
     moves = {legacy: destination(legacy) for legacy in legacy_paths}
@@ -554,12 +557,14 @@ def migrate(repo: sources.Repository) -> dict[str, Any]:
         staged[path.decode("utf-8", "surrogateescape")] = tuple(metadata.decode("ascii").split()[:2])
     for mode, oid, legacy in index:
         if staged.get(moves[legacy], (mode, oid)) != (mode, oid):
-            raise _conflict("The index already holds different content at the new path")
+            raise _conflict("The index holds different content at the old and new path", legacy, moves[legacy])
     operations = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
-    if index and any((repo.git_dir / name).exists() for name in operations):
-        raise _conflict("A Git operation is active. Finish it first")
+    active = [repo.git_dir / name for name in operations if (repo.git_dir / name).exists()]
+    if index and active:
+        raise _conflict("A Git operation is active. Finish it first", *active)
     if (repo.git_dir / "dark-factory-codekb.owner").exists():
-        raise _conflict("A CodeKB save was interrupted. Run factory codekb status with the previous version first")
+        raise _conflict("A CodeKB save was interrupted. Run factory codekb status with the previous version first",
+                        repo.git_dir / "dark-factory-codekb.owner")
     has_private = os.path.lexists(legacy_private)
     if has_private:
         _folder(legacy_private)
