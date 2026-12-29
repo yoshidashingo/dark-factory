@@ -20,11 +20,11 @@ _STAGES = frozenset(
 _TIMEOUT_STAGES = _STAGES | {"codekb"}
 _CALL_RECORD_STAGES = _TIMEOUT_STAGES | {"issue_triage"}
 _ROLES = frozenset({"worker", "reviewer"})
-_MODEL = "gpt-6.3-astra"
+_MODEL = "codex-default"
+# Requested by earlier releases, so that their saved runs stay readable.
+_EARLIER_MODELS = ("gpt-6-luna",)
 _EFFORT = "max"
-_CODEX_VERSION = "0.179.0"
-# Model and Codex version of earlier releases, so that their saved runs stay readable.
-_EARLIER_CODEX = (("gpt-6-luna", "0.162.1"),)
+_CODEX_VERSION = "0.162.1"
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 DEFAULT_TIMEOUT_SECONDS = 1_800
 MIN_TIMEOUT_SECONDS = 30
@@ -61,14 +61,14 @@ class _Executor(NamedTuple):
     version_source: str
     provider_source: str
     provider_model_supported: Callable[[Any], bool]
-    earlier: tuple[tuple[str, str], ...] = ()
+    earlier_models: tuple[str, ...] = ()
 
 
 # Each executor has one fixed set of values, so a record cannot mix two of them.
 _EXECUTORS = {
     "codex-cli": _Executor(
         _MODEL, _EFFORT, lambda value: value == _CODEX_VERSION,
-        "codex --version", "codex JSONL events", lambda value: True, _EARLIER_CODEX,
+        "codex --version", "codex JSONL events", lambda value: True, _EARLIER_MODELS,
     ),
     "claude-code": _Executor(
         CLAUDE_MODEL, CLAUDE_EFFORT, claude_version_supported,
@@ -168,7 +168,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
         not isinstance(requested, dict)
         or set(requested) != {"model", "effort", "timeout_seconds"}
         or not isinstance(requested.get("model"), str)
-        or requested.get("model") not in (profile.model, *(model for model, _ in profile.earlier))
+        or requested.get("model") not in (profile.model, *profile.earlier_models)
         or not isinstance(requested.get("effort"), str)
         or requested.get("effort") != profile.effort
         or type(requested.get("timeout_seconds")) is not int
@@ -208,12 +208,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
     version_status = executor.get("status")
     version_source = executor.get("source")
     if version_status == "observed":
-        # An earlier model goes only with the version that it ran on.
-        supported = (
-            profile.version_supported(version) if requested["model"] == profile.model
-            else (requested["model"], version) in profile.earlier
-        )
-        if not supported or version_source != profile.version_source:
+        if not profile.version_supported(version) or version_source != profile.version_source:
             raise RuntimeProfileError("Runtime executor observation is unsupported")
     elif version is not None or version_source is not None:
         raise RuntimeProfileError("Unobserved runtime executor values must remain empty")

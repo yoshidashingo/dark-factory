@@ -39,7 +39,7 @@ class CaptureAgent:
             },
             {
                 "session_id": f"analysis-review-{self.sequence}",
-                "requested_model": "gpt-6.3-astra",
+                "requested_model": "codex-default",
                 "requested_effort": "max",
             },
         )

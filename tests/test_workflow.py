@@ -166,7 +166,7 @@ class FixtureAgents:
         )
         metadata = {
             "session_id": session,
-            "requested_model": "gpt-6.3-astra",
+            "requested_model": "codex-default",
             "requested_effort": "max",
         }
         if stage == "issue_triage":
@@ -4425,7 +4425,7 @@ class WorkflowTests(unittest.TestCase):
                     patch.object(
                         agent_module,
                         "_probe_codex_runtime",
-                        return_value={"version": "0.179.0", "version_source": "synthetic test"},
+                        return_value={"version": "0.162.1", "version_source": "synthetic test"},
                     ),
                     patch.object(agent_module, "_run_bounded", side_effect=synthetic_run_bounded),
                 ):

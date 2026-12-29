@@ -50,7 +50,7 @@ class ScriptedReviewer:
         self.sessions.append(session_id)
         return response, {
             "session_id": session_id,
-            "requested_model": "gpt-6.3-astra",
+            "requested_model": "codex-default",
             "requested_effort": "max",
         }
 
@@ -1181,13 +1181,13 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
                         "BLOCK", "insufficient_context", [catalog[0]["id"]]
                     ), {
                         "session_id": self.analysis_session,
-                        "requested_model": "gpt-6.3-astra",
+                        "requested_model": "codex-default",
                         "requested_effort": "max",
                     }
                 if stage == "analyze" and len(self.calls) == 2:
                     return _review_response("PASS", "none", []), {
                         "session_id": "second-analysis-review-session-72",
-                        "requested_model": "gpt-6.3-astra",
+                        "requested_model": "codex-default",
                         "requested_effort": "max",
                     }
                 if stage == "graph":
@@ -1195,7 +1195,7 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
                         # Reuse the initial BLOCK review's session after the
                         # retry passed. Its hash is available only in the retry audit.
                         "session_id": self.analysis_session,
-                        "requested_model": "gpt-6.3-astra",
+                        "requested_model": "codex-default",
                         "requested_effort": "max",
                     }
                 raise AssertionError("Unexpected extra review call")

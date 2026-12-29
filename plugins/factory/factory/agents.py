@@ -43,12 +43,13 @@ from .runtime_profile import (
 )
 
 
-MODEL = "gpt-6.3-astra"
+# Recorded as the requested model: no -m is passed, so the pinned Codex CLI picks its default.
+MODEL = "codex-default"
 EFFORT = "max"
 DEFAULT_TIMEOUT = float(DEFAULT_TIMEOUT_SECONDS)
 MIN_TIMEOUT = MIN_TIMEOUT_SECONDS
 MAX_TIMEOUT = MAX_TIMEOUT_SECONDS
-SUPPORTED_CODEX_VERSION = "0.179.0"
+SUPPORTED_CODEX_VERSION = "0.162.1"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -720,10 +721,12 @@ def _forbidden_event(event: dict[str, Any]) -> bool:
             return True
     elif item is not None:
         return True
-    for key in ("model", "resolved_model", "fallback_model"):
+    if "fallback_model" in event:
+        return True
+    for key in ("model", "resolved_model"):
         if key in event:
             reported_model = event[key]
-            if not isinstance(reported_model, str) or reported_model != MODEL:
+            if not isinstance(reported_model, str) or not 1 <= len(reported_model) <= 128:
                 return True
     return False
 
@@ -1302,8 +1305,6 @@ class CodexAgents:
                     "read-only",
                     "-C",
                     str(directory),
-                    "-m",
-                    MODEL,
                     "-c",
                     'model_reasoning_effort="max"',
                     "-c",

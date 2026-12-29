@@ -65,7 +65,7 @@ flowchart TB
 | やりたいこと | 必要なもの |
 | --- | --- |
 | 概要を見る | GitとPython 3.11以降 |
-| アプリを分析する | サインイン済みのモデルCLIを1つ。Codex CLI 0.179.0（既定）、またはClaude Code 2.1.351以降の2.x |
+| アプリを分析する | サインイン済みのモデルCLIを1つ。Codex CLI 0.162.1（既定）、またはClaude Code 2.1.351以降の2.x |
 | GitHub Issueを読み込む | サインイン済みの `gh` と、`origin` がIssueと同じ `github.com` のリポジトリを指すアプリ |
 | プレビュー、検証、ローカル表示 | ローカルのDocker Engine、レシピ、レシピで指定した取得済みのイメージ |
 

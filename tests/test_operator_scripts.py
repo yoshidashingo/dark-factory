@@ -282,7 +282,7 @@ class DoctorScriptTests(unittest.TestCase):
         with patch.object(
             agents,
             "_probe_codex_runtime",
-            return_value={"version": "0.179.0", "version_source": "codex --version"},
+            return_value={"version": "0.162.1", "version_source": "codex --version"},
         ):
             report = self.module.diagnose(
                 path=str(bin_dir),
@@ -305,7 +305,7 @@ class DoctorScriptTests(unittest.TestCase):
         )
         self.assertEqual(report["checks"]["git"], {"status": "available", "version": "2.50.1"})
         self.assertEqual(report["checks"]["gh"], {"status": "available", "version": "2.82.1"})
-        self.assertEqual(report["checks"]["codex"]["version"], "0.179.0")
+        self.assertEqual(report["checks"]["codex"]["version"], "0.162.1")
         self.assertEqual(report["checks"]["docker"]["status"], "available")
         self.assertEqual(report["checks"]["docker"]["context_kind"], "local_unix")
         self.assertEqual(repeated_report, report)
