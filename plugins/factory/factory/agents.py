@@ -823,6 +823,8 @@ def _read_events(raw: bytes, *, failed: bool = False) -> dict[str, Any]:
         event_type = event["type"]
         for model_key in ("model", "resolved_model"):
             if model_key in event:
+                if provider_model not in (None, event[model_key]):
+                    raise AgentError("Codex attempted a forbidden tool or model fallback")
                 provider_model = event[model_key]
         for effort_key in ("reasoning_effort", "effort"):
             if effort_key in event:

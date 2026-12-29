@@ -975,10 +975,15 @@ class CodexAgentsTests(unittest.TestCase):
                 {"type": "turn.completed"},
             ),
             event_stream(
-                {"type": "thread.started", "thread_id": "session-1"},
+                {"type": "thread.started", "thread_id": "session-1", "model": "first-model"},
                 {"type": "turn.completed", "model": "other-model"},
             ),
         )
+        single = event_stream(
+            {"type": "thread.started", "thread_id": "session-1", "model": "some-model"},
+            {"type": "turn.completed", "model": "some-model"},
+        )
+        self.assertEqual(agents._read_events(single)["provider_model"], "some-model")
         for event_bytes in failures:
             factory, _instances = self.fake_process(stdout=event_bytes)
             with patch.object(agents.subprocess, "Popen", side_effect=factory):
