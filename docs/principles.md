@@ -128,7 +128,7 @@ Factory builds a source graph of the dependencies between files from the pinned 
 A stage gives the model at most 8 files and 256,000 bytes in total. Files are chosen in order of how closely they relate to the request. When fewer than four of them are program source, documents are replaced by source files. For each of those 8 files that does not fit in the byte limit, Factory tells the model the name and the reason. This keeps a model that read only a part from judging as if it had read everything. A file written in the Issue by its path from the repository root, enclosed in backticks (for example, `src/price.py`), is chosen first, but the run does not stop if that file does not fit. A range written as a directory such as `src/` or a glob such as `src/**/*.py` stops the run unless all of it can be given.
 
 - **Source**:
-  - Definitions and references come from [SCIP](https://github.com/scip-code/scip) (#13, #14). Ranking files and choosing only those that fit in a fixed budget comes from the [Aider repo map](https://aider.chat/2023/10/22/repomap.html) (#10). Aider ranks by importance in the whole repository. Factory ranks by how closely a file relates to the request.
+  - Definitions and references come from [SCIP](https://github.com/scip-code/scip) (#13, #14). Ranking files and choosing only what fits in a fixed budget comes from the [Aider repo map](https://aider.chat/2023/10/22/repomap.html) (#10). In the cited 2023 article, Aider ranks by importance computed from the dependencies between files. Factory ranks by how closely a file relates to the request.
   - Reading a given range of lines (#9) and reporting what was left out (#15) are our own decisions. The Issues also link to [SWE-agent](https://swe-agent.com/latest/reference/repo/) and the [Aider FAQ](https://aider.chat/docs/faq) as grounds.
   - Finding the affected files by following dependencies backwards comes from [Bazel](https://bazel.build/query/language) (#12).
   - Separating extracted from inferred edges, wiki links and the JSON export come from [Graphify](https://github.com/Graphify-Labs/graphify) (#49, #50, #51).
@@ -240,7 +240,7 @@ Factory starts the changed application in Docker and runs the checks of the reci
 
 The change is treated as untrusted code written by a model. The container has no network, is read-only and runs as a user other than root. Its limits are 512 MB of memory, one CPU and 64 processes. `serve`, which shows the application on your computer, ends after one hour by default and after 24 hours at most.
 
-- **Source**: [GitLab Review Apps](https://docs.gitlab.com/ci/review_apps/), which create an environment per change and remove it on a deadline (#8, #29), and [Dagger](https://docs.dagger.io/getting-started/introduction/), which runs the same checks on your machine and in CI (#8, #36). From StrongDM's [Digital Twin Universe](https://factory.strongdm.ai/techniques/dtu), which builds stand-ins for external services, we took the tests that reproduce GitHub responses (#27). These are used in Factory's own tests.
+- **Source**: [GitLab Review Apps](https://docs.gitlab.com/ci/review_apps/), which create an environment per change and remove it on a deadline (#8, #29), and [Dagger](https://docs.dagger.io/getting-started/introduction/), which runs the same checks on your machine and in CI (#8, #36). From Dagger we took repeating the same checks on your own machine. From StrongDM's [Digital Twin Universe](https://factory.strongdm.ai/techniques/dtu), which builds stand-ins for external services, we took the tests that reproduce GitHub responses (#27). These are used in Factory's own tests.
 - **In the code**: [`preview.py`](../plugins/factory/factory/preview.py), [Runtime controls](runtime-controls.md).
 - **Limits**: without a network, the connection to an external service cannot be checked.
 
@@ -398,7 +398,7 @@ The numbers are the Issues or pull requests that link to the material as grounds
 | [StrongDM](https://factory.strongdm.ai/) | Scenarios kept outside the code, [stand-ins for external services](https://factory.strongdm.ai/techniques/dtu) | 12, 13 | #27, #28 |
 | [Stripe's evaluation](https://stripe.dev/blog/stripe-integration-evals-methodology) | Scoring against fixed criteria, recording the conditions | 12, 21 | #25, #28, #30, #40 |
 | [GitLab Review Apps](https://docs.gitlab.com/ci/review_apps/) | An environment per change, with a deadline | 13 | #8, #29, #32 |
-| [Dagger](https://docs.dagger.io/getting-started/introduction/) | Running the same checks on your machine and in CI | 13 | #6, #8, #14, #36 |
+| [Dagger](https://docs.dagger.io/getting-started/introduction/) | Repeating the same checks on your own machine (Factory has no CI integration) | 13 | #6, #8, #14, #36 |
 | [Lean](https://lean-lang.org/doc/reference/latest/), [AWS Well-Architected](https://docs.aws.amazon.com/wellarchitected/latest/framework/ops04.html) | Proving the stage conditions | 15 | #34 |
 | [GitHub protected environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) | Waiting for a named person's approval | 17 | #32, #36, #38 |
 | [Secret scanning](https://docs.github.com/en/code-security/concepts/secret-security/about-secret-scanning) | Finding credentials that match a known format | 18 | #1 |
