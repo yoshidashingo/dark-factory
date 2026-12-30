@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from scripts import package_factory
@@ -109,9 +111,17 @@ def create_fixture_repository(
         files["README-ja.md"] = japanese_readme
         if include_japanese_guide:
             files["docs/japanese-only.md"] = "# 日本語ガイド\n"
+    for operator in package_factory.OPERATOR_PATHS:
+        files[operator] = (
+            f"# {operator}\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n"
+            'PLUGIN_ROOT = ROOT / "plugins" / "factory"\n'
+        )
     for skill in package_factory.SKILLS:
         files[f"plugins/factory/skills/{skill}/SKILL.md"] = (
-            f"---\nname: {skill}\ndescription: Test skill.\n---\n\nTest.\n"
+            f"---\nname: {skill}\ndescription: Test skill.\n---\n\n"
+            "For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, "
+            "resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. "
+            "Never skip a gate.\n"
         )
     for relative, body in files.items():
         path = root / relative
@@ -234,7 +244,82 @@ class PackageFactoryTests(unittest.TestCase):
                 {name for name in claude_names if name.startswith("plugins/factory/factory/")},
             )
 
-    def test_packages_declared_japanese_readme_and_its_guides_for_both_targets(self):
+    def test_opencode_has_deterministic_namespaced_skills_and_no_marketplace(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            commit = create_fixture_repository(root)
+            first, second = [
+                package_factory.build(
+                    Path(temporary) / f"{name}.zip", target="opencode", source_commit=commit, repo_root=root
+                )
+                for name in ("first", "second")
+            ]
+            self.assertEqual(first.output.read_bytes(), second.output.read_bytes())
+            self.assertEqual(first.provenance.read_bytes(), second.provenance.read_bytes())
+            self.assertEqual(package_factory._default_output("opencode").name,
+                             f"factory-{package_factory.VERSION}-opencode.zip")
+            metadata = json.loads(first.provenance.read_bytes())
+            self.assertEqual(metadata["target"], "opencode")
+            self.assertEqual(metadata["source_commit"], commit)
+            self.assertEqual(metadata["zip_sha256"], hashlib.sha256(first.output.read_bytes()).hexdigest())
+            with zipfile.ZipFile(first.output) as archive:
+                paths = archive.namelist()
+                self.assertEqual(paths, sorted(paths))
+                self.assertIn(package_factory.CODEX_PLUGIN, paths)
+                self.assertIn("plugins/factory/bin/factory", paths)
+                for excluded in (package_factory.CODEX_MARKETPLACE, package_factory.CLAUDE_MARKETPLACE,
+                                 package_factory.CLAUDE_PLUGIN):
+                    self.assertNotIn(excluded, paths)
+                self.assertEqual([member["path"] for member in metadata["members"]], paths)
+                for member in metadata["members"]:
+                    path = member["path"]
+                    self.assertEqual(member["sha256"], hashlib.sha256(archive.read(path)).hexdigest())
+                    self.assertEqual(member["mode"], f"{archive.getinfo(path).external_attr >> 16:o}")
+                self.assertEqual(
+                    {path for path in paths if path.endswith("/SKILL.md")},
+                    {f"plugins/factory/skills/factory-{skill}/SKILL.md" for skill in package_factory.SKILLS},
+                )
+                for skill in package_factory.SKILLS:
+                    body = archive.read(f"plugins/factory/skills/factory-{skill}/SKILL.md").decode()
+                    self.assertIn(f"\nname: factory-{skill}\ndescription: Test skill.\n", body)
+                    self.assertIn("../../bin/factory", body)
+                    self.assertIn("OpenCode", body)
+                    self.assertNotIn("CLAUDE_PLUGIN_ROOT", body)
+                    self.assertTrue(body.endswith("Never skip a gate.\n"))
+
+    def test_operator_copy_rejects_missing_changed_and_ambiguous_root_definitions(self):
+        line = b'PLUGIN_ROOT = ROOT / "plugins" / "factory"\n'
+        for bad in (b"", b"# " + line, line + line, line + b"PLUGIN_ROOT = bad\n"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(package_factory.PackageError, "PLUGIN_ROOT"):
+                package_factory.installed_operator(bad)
+
+    def test_opencode_rejects_unrecognized_root_instructions_and_ambiguous_names(self):
+        header = b"---\nname: start\ndescription: Start.\n---\n"
+        for data in (header + b"Do something else.", header.replace(b"name: start", b"name: start-extra")):
+            with self.subTest(data=data), self.assertRaises(package_factory.PackageError):
+                package_factory._opencode_skill("start", data)
+
+    def test_rejects_dirty_operator_and_tracked_path_conflicting_with_generated_member(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repo"
+            commit = create_fixture_repository(root)
+            output = Path(temporary) / "out.zip"
+            doctor = root / "scripts/factory_doctor.py"
+            original = doctor.read_bytes()
+            doctor.write_bytes(original + b"# local change\n")
+            with self.assertRaisesRegex(package_factory.PackageError, "differ from HEAD"):
+                package_factory.build(output, source_commit=commit, repo_root=root)
+            doctor.write_bytes(original)
+            conflict = root / "plugins/factory/Scripts/factory_doctor.py"
+            conflict.parent.mkdir()
+            conflict.write_bytes(original)
+            subprocess.run(["git", "-C", str(root), "add", str(conflict)], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "collision"], check=True)
+            commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            with self.assertRaisesRegex(package_factory.PackageError, "collision"):
+                package_factory.build(output, target="opencode", source_commit=commit, repo_root=root)
+
+    def test_packages_operators_and_declared_japanese_readme_for_all_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "repo"
             root.mkdir()
@@ -250,6 +335,17 @@ class PackageFactoryTests(unittest.TestCase):
                     self.assertIn("README-ja.md", result.files)
                     self.assertIn("docs/japanese-only.md", result.files)
                     with __import__("zipfile").ZipFile(result.output) as archive:
+                        for path in ("scripts/factory_doctor.py", "scripts/factory_recipe_check.py"):
+                            original = (root / path).read_bytes()
+                            self.assertEqual(archive.read(path), original)
+                            self.assertEqual(
+                                archive.read(f"plugins/factory/{path}"),
+                                original.replace(b'ROOT / "plugins" / "factory"', b"ROOT"),
+                            )
+                        if target in package_factory.MARKETPLACE_TARGETS:
+                            for skill in package_factory.SKILLS:
+                                name = f"plugins/factory/skills/{skill}/SKILL.md"
+                                self.assertEqual(archive.read(name), (root / name).read_bytes())
                         self.assertIn("README-ja.md", archive.namelist())
                         self.assertIn("docs/japanese-only.md", archive.namelist())
                         self.assertIn('<a href="README-ja.md">', archive.read("README.md").decode("utf-8"))

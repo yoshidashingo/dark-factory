@@ -22,13 +22,18 @@ from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "0.17.4"
-TARGETS = ("codex", "claude-code")
+MARKETPLACE_TARGETS = ("codex", "claude-code")
+TARGETS = (*MARKETPLACE_TARGETS, "opencode")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve", "issue-refine", "knowledge-update")
+OPENCODE_VERSION = "2.7.0"
+OPENCODE_SKILLS = tuple(f"factory-{skill}" for skill in SKILLS)
+OPERATOR_PATHS = ("scripts/factory_doctor.py", "scripts/factory_recipe_check.py")
 CODEX_MARKETPLACE = ".agents/plugins/marketplace.json"
 CLAUDE_MARKETPLACE = ".claude-plugin/marketplace.json"
 CODEX_PLUGIN = "plugins/factory/plugin.json"
 CLAUDE_PLUGIN = "plugins/factory/.claude-plugin/plugin.json"
 COMMON_STATIC_PATHS = (
+    *OPERATOR_PATHS,
     "README.md",
     "docs/acceptance.md",
     "docs/business-rules.md",
@@ -306,7 +311,7 @@ def _package_paths(
 ) -> tuple[str, ...]:
     if target not in TARGETS:
         raise PackageError(f"Unsupported target: {target}")
-    marketplace = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
+    marketplaces = {"codex": (CODEX_MARKETPLACE,), "claude-code": (CLAUDE_MARKETPLACE,), "opencode": ()}
     python_files = [
         path
         for path in tree
@@ -352,12 +357,12 @@ def _package_paths(
             readme_ja = _read_blob(repo_root, source_commit, readme_ja_file)
     linked_docs = _readme_package_paths(readme, readme_ja)
     formal_roots = _formal_library_paths(lakefile)
-    # The isolated launcher fingerprints plugin.json on both targets, so the
+    # The isolated launcher fingerprints plugin.json on all targets, so the
     # Codex plugin manifest is shared runtime identity metadata. Claude also
     # receives its native .claude-plugin manifest and marketplace separately.
     plugin_manifests = (CODEX_PLUGIN, CLAUDE_PLUGIN) if target == "claude-code" else (CODEX_PLUGIN,)
     paths = tuple(sorted({
-        marketplace,
+        *marketplaces[target],
         *plugin_manifests,
         *COMMON_STATIC_PATHS,
         *linked_docs,
@@ -380,13 +385,55 @@ def _read_blob(repo_root: Path, commit: str, git_file: GitFile) -> bytes:
     except PackageError as exc:
         raise PackageError(f"Could not read committed package file: {git_file.path}") from exc
     assert isinstance(data, bytes)
-    if _DEVELOPER_ABSOLUTE_PATH.search(data):
-        raise PackageError(f"Developer-specific absolute path found in {git_file.path}")
-    if any(marker in data for marker in _SECRET_MARKERS):
-        raise PackageError(f"Private-key material found in {git_file.path}")
-    if any(pattern.search(data) for pattern in _CREDENTIAL_PATTERNS):
-        raise PackageError(f"Credential-like token found in {git_file.path}")
+    _check_content(git_file.path, data)
     return data
+
+
+def _check_content(path: str, data: bytes) -> None:
+    if _DEVELOPER_ABSOLUTE_PATH.search(data):
+        raise PackageError(f"Developer-specific absolute path found in {path}")
+    if any(marker in data for marker in _SECRET_MARKERS):
+        raise PackageError(f"Private-key material found in {path}")
+    if any(pattern.search(data) for pattern in _CREDENTIAL_PATTERNS):
+        raise PackageError(f"Credential-like token found in {path}")
+
+
+def installed_operator(data: bytes) -> bytes:
+    """The installed copy lives under the plugin root, outside the ZIP root."""
+    assignment = b'PLUGIN_ROOT = ROOT / "plugins" / "factory"'
+    definition = re.compile(rb"^PLUGIN_ROOT\b[^\n]*", re.MULTILINE)
+    if definition.findall(data) != [assignment]:
+        raise PackageError("Unexpected operator PLUGIN_ROOT definition")
+    return definition.sub(b"PLUGIN_ROOT = ROOT", data)
+
+
+_SKILL_ROOT_INSTRUCTIONS = (
+    "For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, "
+    "resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`.",
+    "For Claude Code resolve the plugin root from `${CLAUDE_PLUGIN_ROOT}`. For Codex\n"
+    "resolve the loaded SKILL.md with `Path(skill_md).resolve().parents[2]`.",
+    "For Claude Code use the expanded `${CLAUDE_PLUGIN_ROOT}`. For Codex resolve\n"
+    "the loaded SKILL.md absolute path and use `Path(skill_md).resolve().parents[2]`.",
+)
+_OPENCODE_ROOT = (
+    "In OpenCode, use the absolute base directory of this loaded skill. "
+    "Resolve `../../bin/factory` from that directory (`<plugin-root>` is two levels up). "
+    "Stop if the path is unavailable or does not match the trusted Factory installation. "
+    "OpenCode hosts this skill. Factory model steps still require Codex or Claude Code."
+)
+
+
+def _opencode_skill(skill: str, data: bytes) -> bytes:
+    """Adapt only the ID and launcher instructions. Preserve the skill's gates."""
+    text = data.decode("utf-8")
+    header = f"---\nname: {skill}\ndescription: "
+    if not text.startswith(header) or not re.match(r"\S[^\n]*\n---\n", text[len(header):]):
+        raise PackageError(f"Unexpected skill frontmatter for OpenCode: {skill}")
+    matches = [instruction for instruction in _SKILL_ROOT_INSTRUCTIONS if instruction in text]
+    if len(matches) != 1 or text.count("${CLAUDE_PLUGIN_ROOT}") != 1:
+        raise PackageError(f"Unexpected skill root instructions for OpenCode: {skill}")
+    text = text.replace(f"name: {skill}\n", f"name: factory-{skill}\n", 1)
+    return text.replace(matches[0], _OPENCODE_ROOT, 1).encode("utf-8")
 
 
 def _json_object(contents: dict[str, bytes], path: str) -> dict[str, object]:
@@ -506,13 +553,34 @@ def build(
     repo_root = repo_root.resolve()
     source = _resolve_commit(repo_root, source_commit)
     tree = _git_tree(repo_root, source)
-    paths = _package_paths(target, tree, repo_root=repo_root, source_commit=source)
-    contents = {path: _read_blob(repo_root, source, tree[path]) for path in paths}
-    # Check both targets' manifests even though each archive contains only its own.
+    inputs = _package_paths(target, tree, repo_root=repo_root, source_commit=source)
+    contents = {path: _read_blob(repo_root, source, tree[path]) for path in inputs}
+    # Check both marketplaces before deriving any target-specific files.
     for required in (CODEX_MARKETPLACE, CODEX_PLUGIN, CLAUDE_MARKETPLACE, CLAUDE_PLUGIN):
         if required not in contents:
             contents[required] = _read_blob(repo_root, source, tree[required])
     _validate_manifests(contents)
+
+    # Only these entries are shipped. Each derived file inherits its source's Git mode.
+    modes = {path: tree[path].mode for path in inputs}
+    tracked = {_collision_key(path) for path in tree}
+
+    def derive(path: str, original: str, data: bytes) -> None:
+        if _collision_key(path) in tracked or path in modes:
+            raise PackageError(f"Generated package path collision: {path}")
+        _check_content(path, data)
+        contents[path] = data
+        modes[path] = tree[original].mode
+
+    for operator in OPERATOR_PATHS:
+        derive(f"plugins/factory/{operator}", operator, installed_operator(contents[operator]))
+    if target == "opencode":
+        for skill, skill_id in zip(SKILLS, OPENCODE_SKILLS, strict=True):
+            original = f"plugins/factory/skills/{skill}/SKILL.md"
+            del modes[original]
+            derive(f"plugins/factory/skills/{skill_id}/SKILL.md", original, _opencode_skill(skill, contents[original]))
+    paths = tuple(sorted(modes))
+    _check_paths(paths)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     provenance = provenance_path(output)
@@ -522,7 +590,7 @@ def build(
         raise PackageError("Output path must end in .zip")
     source_outputs = {
         _collision_key(str((repo_root / PurePosixPath(path)).resolve(strict=False)))
-        for path in (*paths, CODEX_MARKETPLACE, CLAUDE_MARKETPLACE, CODEX_PLUGIN, CLAUDE_PLUGIN)
+        for path in contents
     }
     if _collision_key(str(output.resolve(strict=False))) in source_outputs:
         raise PackageError("Output path would overwrite a package input")
@@ -537,7 +605,7 @@ def build(
                 info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
                 info.compress_type = zipfile.ZIP_STORED
-                mode = int(tree[relative].mode, 8)
+                mode = int(modes[relative], 8)
                 info.external_attr = (mode & 0xFFFF) << 16
                 archive.writestr(info, contents[relative])
 
@@ -549,7 +617,7 @@ def build(
         members = [
             {
                 "path": path,
-                "mode": tree[path].mode,
+                "mode": modes[path],
                 "size": len(contents[path]),
                 "sha256": _sha256(contents[path]),
             }
@@ -583,8 +651,9 @@ def build(
 
 
 def _default_output(target: str) -> Path:
-    safe_target = "claude-code" if target == "claude-code" else "codex"
-    return ROOT / "dist" / f"factory-{VERSION}-{safe_target}.zip"
+    if target not in TARGETS:
+        raise PackageError(f"Unsupported target: {target}")
+    return ROOT / "dist" / f"factory-{VERSION}-{target}.zip"
 
 
 def main(argv: list[str] | None = None) -> int:
