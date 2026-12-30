@@ -225,6 +225,10 @@ A review can name a finding only by an ID in `feedback_registry`. A valid ID has
 
 A value that has the form of a valid ID but is not in the registry has a stronger effect. If a `BLOCK` that keeps the contract names one, or names an ID twice, all its IDs are dropped, including the registered ones, and `feedback_status` is `unidentified`. For a `requirements` review with `requirement_mismatch`, this applies to every ID that is not a requirement of the reviewed artifact, also when the BLOCK breaks the contract. The BLOCK still counts, but the next reviewer does not have to clear a specific finding from it. A BLOCK that breaks the contract in an `analyze` review with `insufficient_context` also loses all its IDs. In all other cases, a BLOCK that breaks the contract keeps its registered IDs, and so does a BLOCK from a graph recheck.
 
+When implementation stops, look for `stages.implement.diagnostic` in `status`. For a reviewer’s `requirement_mismatch`, `targets` links each unambiguous approved criterion ID to its requirement ID and its one-based position in `acceptance_mapping.requirements`. Read that row against the approved specification. Only deterministic failures appear in `failed_checks`. An empty list means the reviewer alone blocked the proposal.
+
+For `edit_rejected`, `check` identifies the validation rule. For example, `duplicate_full_path` with `positions` of `[1, 3]` means the first and third entries in the original list both target the same file for replacement or deletion. Combine them into one full edit. Alternatively, use only partial edits on that file, each with unique original text and no overlap. The diagnostic adds no paths or proposal text. It applies only to the latest attempt and leaves the retry limit unchanged.
+
 ## Preview lifetime and residue
 
 `serve` starts a loopback-only preview owned by the run ID and stops it after the requested TTL, at most 24 hours. Container labels identify the exact owner and expiry. Cleanup status is returned by the command. `status` reports bounded branch, snapshot, and run-owned container residue; it never cleans up containers belonging to another run.

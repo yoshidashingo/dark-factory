@@ -65,6 +65,7 @@ from .state import (
     STAGES,
     Store,
     bounded_scope_diagnostic,
+    public_implement_diagnostic,
     normalize_requirement_repair,
     safe_spec_repair_context,
     scope_diagnostic_from_error,
@@ -3074,6 +3075,20 @@ def _safe_status(value: Any) -> dict[str, Any]:
 
     safe_gate = summary.get("stop_gate")
     if isinstance(safe_gate, dict):
+        if (
+            safe_gate.get("stage") == "implement"
+            and _attempt_history_disposition(value, safe_gate) in {"retryable", "limit"}
+        ):
+            stage = value["stages"]["implement"]
+            supplied = stage.get("diagnostic")
+            if isinstance(supplied, dict) and type(supplied.get("attempt")) is int:
+                expected = public_implement_diagnostic(
+                    stage, summary.get("acceptance_mapping"), summary.get("checks", {}).get("implement"), supplied
+                )
+                if expected == supplied and all(
+                    type(row["position"]) is int for row in supplied.get("targets", [])
+                ):
+                    summary["stages"]["implement"]["diagnostic"] = expected
         unidentified_action = None
         spec_diagnostic_action_applied = False
         latest_requirement_repair: dict[str, Any] | None = None

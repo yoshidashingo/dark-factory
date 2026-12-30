@@ -479,14 +479,15 @@ def _seed_review(stage: str) -> dict[str, Any]:
 
 
 def _seeded_artifact(
-    stage: str, factory: workflow.Factory, run_id: str, revision: str
+    stage: str, factory: workflow.Factory, run_id: str, revision: str,
+    *, edit_content: str = "# Updated fixture\n", edit_path: str = "README.md",
 ) -> dict[str, Any]:
     if stage == "requirements":
         return _requirements()
     if stage == "spec":
         return _spec()
     if stage == "implement":
-        edits = [{"path": "README.md", "content": "# Updated fixture\n"}]
+        edits = [{"path": edit_path, "content": edit_content}]
         state = factory.store.load(run_id)
         graph = state["stages"]["graph"]["artifact"]
         analysis = state["stages"]["analyze"]["artifact"]
@@ -512,7 +513,7 @@ def _seeded_artifact(
             "change_risk": change_risk,
             "edits": edits,
             "validation": [{
-                "path": "README.md",
+                "path": edit_path,
                 "mode": "100644",
                 "size": len(edits[0]["content"].encode("utf-8")),
                 "sha256": hashlib.sha256(edits[0]["content"].encode("utf-8")).hexdigest(),
@@ -1526,6 +1527,88 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(final_status["stop_gate"]["stage"], "implement")
             self.assertEqual(final_status["stages"]["implement"]["status"], "pending")
             self.assertEqual(final_status["stages"]["preview"]["status"], "pending")
+
+    def test_implement_block_diagnostic_uses_current_approved_rows_and_exhausts_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            factory, _ = self._factory(repo, "BLOCK", "requirement_mismatch")
+            run_id = factory.new_run()
+            ids = ("REQ-001", "REQ-007")
+            self._seed_before(factory, run_id, "spec", _requirements(ids))
+            self._seed_passed(factory, run_id, "spec", _spec_for_requirements(ids))
+            first = {"criterion_id": "AC-001", "requirement_id": ids[0], "position": 1}
+            second = {"criterion_id": "AC-002", "requirement_id": ids[1], "position": 2}
+            for attempt, targets in enumerate(([first], [second, first], [second]), 1):
+                feedback = [item["criterion_id"] for item in targets]
+                agent = FixedReviewAgent("BLOCK", "requirement_mismatch", feedback)
+                agent.sequence = attempt * 10
+                factory.agents = agent
+                candidate = _seeded_artifact(
+                    "implement", factory, run_id, repo.revision, edit_content=f"EDIT_CANARY_161_{attempt}\n",
+                )
+                candidate["agent"] = {"session_id": f"synthetic-worker-{attempt}"}
+                if attempt == 2:
+                    candidate["base_revision"] = "0" * 40  # Also fail the deterministic edit check.
+                state, internal, public = self._run_blocked(
+                    factory, agent, run_id, "implement", candidate,
+                    retry_reason="review_feedback_applied" if attempt > 1 else None,
+                )
+                self.assertNotEqual(state["reviews"]["implement"]["session_id"], candidate["agent"]["session_id"])
+                self.assertNotIn("artifact", state["stages"]["implement"])
+                expected = {
+                    "kind": "requirement_mismatch", "attempt": attempt, "targets": targets,
+                    "source": "both" if attempt == 2 else "reviewer_only",
+                    "failed_checks": ["reviewed_proposed_edits"] if attempt == 2 else [],
+                }
+                for stage in (internal, public):
+                    self.assertEqual(stage["diagnostic"], expected)
+                    self.assertEqual(stage["attempts"], attempt)
+                    self.assertNotIn("EDIT_CANARY_161", json.dumps(stage))
+                    self.assertTrue(all("diagnostic" not in entry for entry in stage["history"]))
+                self.assertNotIn("EDIT_CANARY_161", json.dumps(state))
+                if attempt == 1:
+                    forged = factory.status(run_id)
+                    forged["stages"]["implement"]["diagnostic"]["targets"][0]["position"] = True
+                    self.assertNotIn("diagnostic", cli._safe_status(forged)["stages"]["implement"])
+
+            code, stdout, stderr = self._cli_status(factory, run_id)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(stdout)["status"]["stages"]["implement"]["diagnostic"], expected)
+            self.assertNotIn("EDIT_CANARY_161", stdout + stderr)
+            with self.assertRaisesRegex(StateError, "exhausted its 3-attempt budget"):
+                factory.store.run_stage(
+                    run_id, "implement", lambda _: self.fail("fourth worker"),
+                    lambda *_: self.fail("fourth review"), retry_reason="review_feedback_applied",
+                )
+            self.assertEqual(factory.store.load(run_id), state)
+
+            stale = copy.deepcopy(state)
+            stale["stages"]["implement"]["history"][-1]["review_sha256"] = "0" * 64
+            with patch.object(factory.store, "load_status", return_value=stale):
+                self.assertNotIn("diagnostic", factory.status(run_id)["stages"]["implement"])
+            for key, value in (("attempt", 1), ("targets", [first]), ("body", "UNTRUSTED_161")):
+                forged = factory.status(run_id)
+                forged["stages"]["implement"]["diagnostic"][key] = value
+                safe = cli._safe_status(forged)
+                self.assertNotIn("diagnostic", safe["stages"]["implement"])
+                self.assertNotIn("UNTRUSTED_161", json.dumps(safe))
+
+    def test_implement_block_without_current_criterion_keeps_block_without_diagnostic(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _repository(Path(td))
+            for ids, path in (([], "README.md"), (["AC-999"], "README.md"), (["README.md"], "README.md"),
+                              (["AC-001"], "AC-001")):  # Both candidate_edit and approved_acceptance.
+                with self.subTest(ids=ids, path=path):
+                    factory, agent = self._factory(repo, "BLOCK", "requirement_mismatch")
+                    agent.feedback_ids = ids
+                    run_id = factory.new_run()
+                    self._seed_before(factory, run_id, "implement")
+                    _, internal, public = self._run_blocked(
+                        factory, agent, run_id, "implement",
+                        _seeded_artifact("implement", factory, run_id, repo.revision, edit_path=path),
+                    )
+                    for stage in (internal, public):
+                        self.assertNotIn("diagnostic", stage)
 
     def test_three_spec_blocks_show_latest_gaps_and_exhaust_same_run_before_retry(self) -> None:
         with tempfile.TemporaryDirectory() as td:

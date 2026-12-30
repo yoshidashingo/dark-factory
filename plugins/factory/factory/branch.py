@@ -45,9 +45,10 @@ class BranchError(ValueError):
 class EditValidationError(BranchError):
     """Raised when proposed edit data violates an explicit edit policy."""
 
-    def __init__(self, message: str, *, reason_code: str = "unsafe_edit"):
+    def __init__(self, message: str, *, reason_code: str = "unsafe_edit", check: str = "edit_validation"):
         super().__init__(message)
         self.reason_code = reason_code
+        self.check = check
 
 
 class SnapshotCapacityError(BranchError):
@@ -315,7 +316,7 @@ def _normalized_edits(
             raise EditValidationError("Edit path must be a string")
         reasons = _path_violations(path)
         if reasons:
-            raise EditValidationError(f"Unsafe edit path {path!r}: {reasons[0]}")
+            raise EditValidationError(f"Unsafe edit path {path!r}: {reasons[0]}", check="path_policy")
         if sources._is_sensitive_path(path):
             raise EditValidationError(
                 "Edit path is classified as sensitive", reason_code="sensitive_path"
@@ -388,7 +389,7 @@ def _normalized_edits(
         # introduced by the proposed final path set, such as a case collision.
         _validate_tree_paths(final)
     except BranchError as exc:
-        raise EditValidationError("Proposed edits create an invalid final path set") from exc
+        raise EditValidationError("Proposed edits create an invalid final path set", check="path_policy") from exc
     return normalized, base
 
 
@@ -440,9 +441,9 @@ def _validate_scoped_edits(
         raise EditValidationError("A scoped self-host change must contain an effective edit")
     for path in touched:
         if _scoped_hard_denied(path):
-            raise EditValidationError(f"Scoped edit targets a hard-denied control path: {path!r}")
+            raise EditValidationError(f"Scoped edit targets a hard-denied control path: {path!r}", check="path_policy")
     if not touched.issubset(allowed):
-        raise EditValidationError("Scoped edits exceed the exact paths in the self-host grant")
+        raise EditValidationError("Scoped edits exceed the exact paths in the self-host grant", check="path_policy")
     raw_by_path = {item["path"]: item for item in edits}
     effective = 0
     for item in normalized:
@@ -462,7 +463,7 @@ def _validate_scoped_edits(
         if current is not None and current[0] == item["mode"]:
             current_bytes = _git(repo, "cat-file", "blob", current[2]).stdout
             if current_bytes == content.encode("utf-8", "strict"):
-                raise EditValidationError(f"Scoped edit is a no-op: {path!r}")
+                raise EditValidationError(f"Scoped edit is a no-op: {path!r}", check="no_effective_edit")
         effective += 1
         # Confirm this exact path was present in the caller's normalized input.
         if path not in raw_by_path:
