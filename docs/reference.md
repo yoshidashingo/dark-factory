@@ -78,7 +78,7 @@ It shows which tests cover each requirement.
 
 ## Files to list in `regression_paths`
 
-Except for a change to documents only, list every file that the change affects in `regression_paths` of the `acceptance` checks. If one is missing, the run stops before preview. The CLI error does not name the missing file. Look at `change_risk.affected_paths` in `status`. Listing a file that is not affected does not stop the run.
+Except for a change rated `low`, list every file that the change affects in `regression_paths` of the `acceptance` checks. If one is missing, the run stops before preview. The CLI error does not name the missing file. Look at `change_risk.affected_paths` in `status`. It shows at most 32 paths, and `affected_paths_omitted` gives the number of the rest. Listing a file that is not affected does not stop the run.
 
 | State of the repository and the change | Files to list |
 | --- | --- |
@@ -94,6 +94,19 @@ A **document** is a file whose name ends in `.md`, `.markdown`, `.rst`, `.adoc` 
 - `.env.example`, `.env.sample` and `.env.template`. Leave these out of the commit.
 
 **The limits** are 64 paths in one check and 512 in a recipe. Put the paths beyond 64 in another `acceptance` check.
+
+### Files that stop the run even when the list is complete
+
+If one of these is committed, a code change does not reach preview even when `regression_paths` is right.
+
+| File | What happens |
+| --- | --- |
+| A symbolic link (such as `CLAUDE.md` pointing to `AGENTS.md`) or a submodule | A run with a recipe stops with `BranchError` |
+| A file other than a document that is binary, not UTF-8 (such as a Shift_JIS CSV) or larger than 1 MiB (such as a large `package-lock.json`) | The change is rated `unknown` |
+| A Python file that cannot be analyzed (for example, it has a syntax error, starts with a BOM, or uses a relative import of a missing module) | The change is rated `unknown` |
+| 65 or more files over 4,000 characters, not counting documents | The change is rated `unknown` |
+
+Approval cannot move `unknown` forward. `change_risk.omissions` in `status` gives only the reason and the count, not the names of the files.
 
 ## More on installing and updating the plugin
 
