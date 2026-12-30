@@ -445,4 +445,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # scoped self-host refuses __pycache__
     raise SystemExit(main())

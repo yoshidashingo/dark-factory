@@ -350,7 +350,7 @@ def support_environment(**extra):
 
 def run_clean(command, **environment):
     return subprocess.run(
-        command, env=support_environment(**environment), capture_output=True, text=True, timeout=30, check=False,
+        command, env=support_environment(**environment), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
     )
 
 
@@ -504,6 +504,16 @@ class OldInterpreterTests(unittest.TestCase):
                 continue  # It reports the version instead of stopping.
             with self.subTest(script=script.name):
                 self.assert_stops(run_clean([self.old, "-B", str(script), "--help"]))
+
+    def test_operator_scripts_leave_no_bytecode_in_the_plugin(self):
+        # Scoped self-host refuses a plugin that contains __pycache__.
+        for name in ("scripts", "plugins/factory"):
+            shutil.copytree(ROOT / name, self.bin / name, ignore=shutil.ignore_patterns("__pycache__"))
+        for script in sorted((self.bin / "scripts").glob("*.py")):
+            with self.subTest(script=script.name):
+                # run_metrics takes no options; none of these needs one to import the package.
+                run_clean([sys.executable, str(script), "--help"], PATH=os.environ.get("PATH", ""))
+                self.assertEqual(list((self.bin / "plugins").rglob("__pycache__")), [])
 
     def test_old_python3_without_a_supported_one_stops_clearly(self):
         path = self.path_with(python3=self.old, python3_14=self.old)

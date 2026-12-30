@@ -20,6 +20,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # before the imports below
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "factory"))
 from factory import branch, preview, self_host  # noqa: E402
@@ -409,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # scoped self-host refuses __pycache__
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "factory"))
     from factory import check_python
 
