@@ -58,7 +58,7 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
    {"skills": ["/absolute/path/to/factory-0.17.4-opencode.XXXXXXXX/plugins/factory/skills"]}
    ```
 
-4. Restart OpenCode v2.7.0 in a trusted project. Discovery can still be running at the first request. Query the same authenticated loopback server each time. A standalone command starts a fresh instance on each attempt. Use a private terminal for `opencode serve --hostname 127.0.0.1 --port 41980` with an unused port and a fresh, random `OPENCODE_PASSWORD` supplied through the environment. Confirm that the server itself reports the expected loopback URL. Stop if startup fails or the address differs. In another private terminal in the same project with the same password in the environment, run the commands below with that port. Keep credentials out of command arguments and logs. The raw response contains skill bodies.
+4. Restart OpenCode v2.7.0 in a trusted project. Discovery can still be running at the first request. Query the same authenticated loopback server each time. A standalone command starts a fresh instance on each attempt. In two private terminals in the same project, set both `OPENCODE_PASSWORD` and `OPENCODE_SERVER_PASSWORD` to the same fresh, random value through the environment. Keep credentials out of command arguments and logs. In the first terminal, run `opencode serve --hostname 127.0.0.1 --port 41980` with an unused port. Confirm that the server itself reports the expected loopback URL. Stop if startup fails or the address differs. In the second terminal, run the commands below with that port. The raw response contains skill bodies.
 
    ```sh
    opencode --version

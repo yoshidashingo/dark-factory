@@ -469,10 +469,14 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         (self.root / "opencode.jsonc").write_text("{}", encoding="utf-8")
         home = self.root / "home"
         home.mkdir()
-        with mock.patch.object(smoke_module, "_run") as run:
+        with (
+            mock.patch.object(smoke_module, "_run") as run,
+            mock.patch.object(smoke_module.subprocess, "Popen", side_effect=AssertionError) as popen,
+        ):
             with self.assertRaisesRegex(smoke_module.SmokeError, "outside project configuration"):
                 smoke_module._install_opencode("opencode", self.root, home, self.root, {}, None)
             run.assert_not_called()
+            popen.assert_not_called()
 
     def test_failed_operator_check_fails_the_installation(self):
         self.operator_checks.side_effect = [{"ok": True}, ValueError("operator failed")]
