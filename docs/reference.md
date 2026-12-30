@@ -78,7 +78,7 @@ It shows which tests cover each requirement.
 
 ## Files to list in `regression_paths`
 
-Except for a change rated `low`, list every file that the change affects in `regression_paths` of the `acceptance` checks. If one is missing, the run stops before preview. The CLI error does not name the missing file. Look at `change_risk.affected_paths` in `status`. It shows at most 32 paths, and `affected_paths_omitted` gives the number of the rest. Listing a file that is not affected does not stop the run.
+Except for a change rated `low`, list every file that the change affects in `regression_paths` of the `acceptance` checks. If one is missing, the run stops before preview. The CLI error does not name the missing file. Look at `change_risk.affected_paths` in `status`. It shows at most 32 paths. With 33 to 256 affected files, `affected_paths_omitted` gives the number of the rest. With 257 or more, that number is too small. Listing a file that is not affected does not stop the run.
 
 | State of the repository and the change | Files to list |
 | --- | --- |
