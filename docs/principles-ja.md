@@ -128,7 +128,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 1つの工程でモデルに渡すソースは、8ファイル、合計256,000バイトまでです。依頼との関係が強い順に選び、プログラムのソースが4つに満たないときは、文書を減らしてソースを足します。選んだ8ファイルのうち、バイト数の上限に入らなかったものは、名前と理由をモデルに伝えます。一部しか読んでいないモデルが、全部を読んだつもりで判断するのを防ぐためです。Issueに、リポジトリのルートからのパス（例: `src/price.py`）をバッククォートで囲んで書くと、そのファイルを優先して選びます。ただし、入らなくてもrunは止まりません。`src/` のようなディレクトリか、`src/**/*.py` のようなグロブで書いた範囲は、全部を渡せなければrunが止まります。
 
 - **出どころ**:
-  - 定義と参照の記録は[SCIP](https://github.com/scip-code/scip)（#13、#14）。依頼に関係するファイルを順位付けして選ぶ方法は[AiderのRepoMap](https://aider.chat/2023/10/22/repomap.html)（#10）。
+  - 定義と参照の記録は[SCIP](https://github.com/scip-code/scip)（#13、#14）。ファイルを順位付けし、決めた容量に収まる分だけ選ぶ方法は[AiderのRepoMap](https://aider.chat/2023/10/22/repomap.html)（#10）。Aiderはリポジトリ全体での重要度で順位を付けます。Factoryは、依頼との関係の強さで順位を付けます。
   - 行の範囲を指定した読み取り（#9）と、渡せなかった部分の通知（#15）は独自の判断です。Issueは、[SWE-agent](https://swe-agent.com/latest/reference/repo/)と[AiderのFAQ](https://aider.chat/docs/faq)へのリンクも根拠に挙げています。
   - 逆向きの依存から影響範囲を出す方法は[Bazel](https://bazel.build/query/language)（#12）。
   - 抽出と推定の区別、Wikiリンク、JSONでの書き出しは[Graphify](https://github.com/Graphify-Labs/graphify)（#49、#50、#51）。
@@ -141,7 +141,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 文書を作ったあとにソースが変わると `stale` と判定し、runには渡しません。渡す場合も、要件と仕様の工程だけです。実装、プレビュー、検証では、要約ではなく、ソースと検査結果を使います。
 
-- **出どころ**: AWS Labsの[AI-DLCワークフロー](https://github.com/awslabs/aidlc-workflows/tree/a278ff752ef08068e491adaebd191767e4e203d9)（MIT-0）にある、既存システムを調べて9つの文書にまとめる工程（#96）。
+- **出どころ**: AWS Labsの[AI-DLCワークフロー](https://github.com/awslabs/aidlc-workflows/tree/a278ff752ef08068e491adaebd191767e4e203d9)（MIT-0）にある、既存システムを調べて9つの文書にまとめる[工程](https://github.com/awslabs/aidlc-workflows/blob/a278ff752ef08068e491adaebd191767e4e203d9/core/aidlc-common/stages/inception/reverse-engineering.md)（#96）。
 - **変えた点**: 説明ごとの根拠の行、独立レビュー、鮮度の判定、人の承認を加えました。
 - **実装**: [`codekb.py`](../plugins/factory/factory/codekb.py)、[`codekb_draft.py`](../plugins/factory/factory/codekb_draft.py)、[CodeKB](codekb.md)。
 - **限界**: プログラムが確かめるのは、根拠の行が存在することです。説明が正しいかどうかは、レビュアーと人が判断します。ソースが変わっても、自動では作り直しません。
@@ -240,7 +240,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 変更案は、モデルが書いた信頼できないコードとして扱います。コンテナーは、ネットワークなし、読み取り専用、root以外の利用者で動かします。上限は、メモリー512MB、CPU 1つ、プロセス64個です。手元で画面を見る `serve` は、既定で1時間、最長で24時間で終了します。
 
-- **出どころ**: 変更ごとに確認用の環境を作り、期限で消す[GitLabのReview Apps](https://docs.gitlab.com/ci/review_apps/)（#8、#29）と、同じ検査をコンテナーで再現する[Dagger](https://docs.dagger.io/getting-started/introduction/)（#8、#36）。外部サービスの代役を作るStrongDMの[Digital Twin Universe](https://factory.strongdm.ai/techniques/dtu)からは、GitHubの応答を再現するテスト（#27）を取り入れました。これはFactory自身のテストで使います。
+- **出どころ**: 変更ごとに確認用の環境を作り、期限で消す[GitLabのReview Apps](https://docs.gitlab.com/ci/review_apps/)（#8、#29）と、手元とCIで同じ検査を動かす[Dagger](https://docs.dagger.io/getting-started/introduction/)（#8、#36）。外部サービスの代役を作るStrongDMの[Digital Twin Universe](https://factory.strongdm.ai/techniques/dtu)からは、GitHubの応答を再現するテスト（#27）を取り入れました。これはFactory自身のテストで使います。
 - **実装**: [`preview.py`](../plugins/factory/factory/preview.py)、[実行時の制御](runtime-controls.md)。
 - **限界**: ネットワークを使わないため、外部サービスとの連携は確かめられません。
 
@@ -379,7 +379,7 @@ Dark Factoryは、自分自身の変更にも使えます。そのとき、変�
 | [GitHubのIssue依存関係](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/creating-issue-dependencies) | 依存の順序と循環の検出 | 3 | #20 |
 | [GitHubのマージキュー](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | 元が進んだときの確かめ直し | 4 | #19、#31 |
 | [SCIP](https://github.com/scip-code/scip) | 定義と参照、変わった部分だけの再解析 | 5 | #9、#13、#14 |
-| [Aider](https://aider.chat/2023/10/22/repomap.html) | 関係するファイルの選び方 | 5 | #10、#12、#13 |
+| [Aider](https://aider.chat/2023/10/22/repomap.html) | ファイルの順位付けと、容量に収まる分だけの選択 | 5 | #10、#12、#13 |
 | [SWE-agent](https://swe-agent.com/latest/reference/repo/) | runごとの分離 | 10 | #43 |
 | [Bazel](https://bazel.build/query/language) | 逆向きの依存による影響範囲 | 5 | #12 |
 | [Graphify](https://github.com/Graphify-Labs/graphify) | 抽出と推定の区別、Wikiリンク、JSONの書き出し | 5 | #49、#50、#51 |
@@ -398,7 +398,7 @@ Dark Factoryは、自分自身の変更にも使えます。そのとき、変�
 | [StrongDM](https://factory.strongdm.ai/) | コードの外に置いたシナリオ、[外部サービスの代わり](https://factory.strongdm.ai/techniques/dtu) | 12、13 | #27、#28 |
 | [Stripeの評価](https://stripe.dev/blog/stripe-integration-evals-methodology) | 決めた基準での採点、条件の記録 | 12、21 | #25、#28、#30、#40 |
 | [GitLab Review Apps](https://docs.gitlab.com/ci/review_apps/) | 変更ごとの確認環境と有効期限 | 13 | #8、#29、#32 |
-| [Dagger](https://docs.dagger.io/getting-started/introduction/) | 再現できる検査の手順 | 13 | #6、#8、#14、#36 |
+| [Dagger](https://docs.dagger.io/getting-started/introduction/) | 手元とCIで同じ検査を動かすこと | 13 | #6、#8、#14、#36 |
 | [Lean](https://lean-lang.org/doc/reference/latest/)、[AWS Well-Architected](https://docs.aws.amazon.com/wellarchitected/latest/framework/ops04.html) | 工程の条件の証明 | 15 | #34 |
 | [GitHubの環境保護](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) | 指定した人の承認を待つこと | 17 | #32、#36、#38 |
 | [シークレットスキャン](https://docs.github.com/en/code-security/concepts/secret-security/about-secret-scanning) | 既知の形式に一致する認証情報の検出 | 18 | #1 |
