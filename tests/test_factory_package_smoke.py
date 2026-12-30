@@ -358,7 +358,10 @@ class OpenCodeCleanupTests(unittest.TestCase):
                 smoke_module._install_opencode("opencode", root, home, root, {}, None)
             popen.assert_not_called()
 
-    def cleanup_scenario(self, exits, signals, *, platform="darwin", timeout=False, late=False, immediate=False):
+    def cleanup_scenario(
+        self, exits, signals, *, platform="darwin", timeout=False, late=False, immediate=False,
+        tick=3, expected_sleeps=None, body_failure=None,
+    ):
         # Simulate the kernel responses without ever signalling a real group.
         events = []
         child = mock.Mock(pid=42)
@@ -371,11 +374,16 @@ class OpenCodeCleanupTests(unittest.TestCase):
             self.assertEqual(pgid, child.pid)
             self.assertEqual(sig == 0, "wait" in events)
             events.append(sig)
-            if sig == 0 and late:
-                clock.monotonic.return_value = 3
             reply = next(replies)
+            if sig == 0 and late and isinstance(reply, ProcessLookupError):
+                clock.monotonic.return_value = 3
             if isinstance(reply, Exception):
                 raise reply
+
+        def advance(seconds):
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 0.02)
+            clock.monotonic.return_value += tick
 
         with (
             mock.patch.object(smoke_module, "os") as system,
@@ -387,15 +395,18 @@ class OpenCodeCleanupTests(unittest.TestCase):
             system.killpg.side_effect = send
             system.waitid.side_effect = exits
             clock.monotonic.return_value = 0
-            clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value", 3)
+            clock.sleep.side_effect = advance
             try:
                 with smoke_module._opencode_process(["opencode"], {}, Path(".")):
-                    pass
+                    if body_failure is not None:
+                        raise body_failure
             finally:
                 child.wait.assert_called_once_with(timeout=2)
                 child.stdout.close.assert_called_once_with()
                 if immediate:
                     clock.sleep.assert_not_called()
+                if expected_sleeps is not None:
+                    self.assertEqual(clock.sleep.call_count, expected_sleeps)
         return events
 
     def test_darwin_denial_requires_exit_and_immediate_absence_after_reaping(self):
@@ -403,6 +414,7 @@ class OpenCodeCleanupTests(unittest.TestCase):
         denied = PermissionError(errno.EPERM, "denied")
         absent = ProcessLookupError(errno.ESRCH, "gone")
         self.assertEqual(self.cleanup_scenario([exited] * 3, [denied, absent]), [9, "wait", 0])
+        self.assertEqual(self.cleanup_scenario([exited] * 2, [absent, absent]), [9, "wait", 0])
         # The server exits between waitid and TERM. KILL must still cover helpers.
         self.assertEqual(
             self.cleanup_scenario([None] + [exited] * 4, [denied, denied, absent]), [15, 9, "wait", 0]
@@ -430,6 +442,50 @@ class OpenCodeCleanupTests(unittest.TestCase):
         ):
             with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
                 self.cleanup_scenario(exits, signals, **options)
+
+    def test_darwin_rechecks_only_after_delivering_kill_and_preserves_the_command_error(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        self.assertEqual(
+            self.cleanup_scenario([exited] * 2, [None, denied, absent], tick=0.02, expected_sleeps=1),
+            [9, "wait", 0, 0],
+        )
+        self.assertEqual(
+            self.cleanup_scenario([None, exited, exited], [None, None, denied, denied, absent],
+                                  tick=0.02, expected_sleeps=2),
+            [15, 9, "wait", 0, 0, 0],
+        )
+        with self.assertRaisesRegex(smoke_module.SmokeError, "command failed"):
+            self.cleanup_scenario([exited] * 2, [None, denied, absent], tick=0.02, expected_sleeps=1,
+                                  body_failure=smoke_module.SmokeError("command failed"))
+
+    def test_darwin_rechecks_share_one_deadline_and_require_timely_absence(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        for name, probes in (("denied", [denied, denied]), ("still present", [denied, None])):
+            with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario([exited] * 2, [None, *probes, absent], tick=1, expected_sleeps=2)
+        with self.assertRaises(smoke_module.SmokeError):
+            self.cleanup_scenario([exited] * 2, [None, denied, absent], tick=0.02, late=True, expected_sleeps=1)
+
+    def test_denied_group_probe_cannot_extend_other_failures(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        for name, exits, signals, platform in (
+            ("other OS", [exited] * 2, [None, denied], "linux"),
+            ("other errno", [exited] * 2, [None, PermissionError(errno.EACCES, "denied")], "darwin"),
+            ("unknown", [exited] * 2, [None, OSError(errno.EIO, "unknown")], "darwin"),
+            ("KILL group absent", [exited] * 2, [absent, denied], "darwin"),
+            ("group reappeared", [exited] * 2, [absent, None], "darwin"),
+            ("KILL denied", [exited] * 3, [denied, denied], "darwin"),
+            ("TERM denied", [None] + [exited] * 3, [denied, None, denied], "darwin"),
+            ("TERM group absent", [None, exited, exited], [absent, None, denied], "darwin"),
+        ):
+            with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario(exits, [*signals, absent], platform=platform, immediate=True)
 
 
 _requires_opencode_processes = unittest.skipUnless(

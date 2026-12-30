@@ -24,7 +24,7 @@ import tomllib
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 try:  # Support both `python scripts/factory_package_smoke.py` and test imports.
     from .operator_smoke import check_operators
@@ -1065,28 +1065,30 @@ def _opencode_exit(child: subprocess.Popen):
     return status
 
 
-def _signal_opencode_group(child: subprocess.Popen, sig: int) -> bool:
-    """Return True for a Darwin denial that still needs proof of group absence."""
+def _signal_opencode_group(child: subprocess.Popen, sig: int) -> Literal["sent", "absent", "denied_after_exit"]:
+    """Distinguish a delivered signal from a group already gone or a Darwin denial."""
     try:
         os.killpg(child.pid, sig)
-    except ProcessLookupError:
-        pass
+    except ProcessLookupError as exc:
+        if exc.errno == errno.ESRCH:
+            return "absent"
+        raise
     except PermissionError as exc:
         # Darwin can report EPERM when only the unreaped leader remains.
         # It can also exit between observing a live process and sending TERM.
         if sys.platform == "darwin" and exc.errno == errno.EPERM and _opencode_exit(child) is not None:
-            return True
+            return "denied_after_exit"
         raise
-    return False
+    return "sent"
 
 
 def _stop_opencode_group(child: subprocess.Popen) -> None:
-    denied_after_exit = False
+    term = None
     try:
         running = _opencode_exit(child) is None
         try:
             if running:
-                denied_after_exit = _signal_opencode_group(child, signal.SIGTERM)
+                term = _signal_opencode_group(child, signal.SIGTERM)
                 grace = time.monotonic() + 2
                 while _opencode_exit(child) is None and time.monotonic() < grace:
                     time.sleep(0.02)
@@ -1094,7 +1096,7 @@ def _stop_opencode_group(child: subprocess.Popen) -> None:
             # A helper may still be alive. Check ownership before the last
             # signal, even when TERM failed. Preserve any earlier failure.
             _opencode_exit(child)
-            denied_after_exit |= _signal_opencode_group(child, signal.SIGKILL)
+            kill = _signal_opencode_group(child, signal.SIGKILL)
     finally:
         try:
             child.wait(timeout=2)
@@ -1102,7 +1104,9 @@ def _stop_opencode_group(child: subprocess.Popen) -> None:
             raise SmokeError("Could not stop isolated OpenCode process") from None
 
     # The PID can be reused after wait. Only probe existence from now on.
-    # After a denied signal even a transient remaining group is ambiguous.
+    # Only a successful KILL with no prior signal failure allows time for
+    # helpers to disappear. An absent group must stay absent.
+    allow_settle = kill == "sent" and term in (None, "sent")
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         try:
@@ -1111,9 +1115,17 @@ def _stop_opencode_group(child: subprocess.Popen) -> None:
             if exc.errno == errno.ESRCH and time.monotonic() < deadline:
                 return
             break
-        if denied_after_exit:
+        except PermissionError as exc:
+            # On Darwin a killed helper can briefly remain as a zombie.
+            # EPERM is never evidence of absence. Keep the original deadline.
+            if not allow_settle or sys.platform != "darwin" or exc.errno != errno.EPERM:
+                raise
+        if not allow_settle:
             break
-        time.sleep(0.02)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
     raise SmokeError("Could not confirm isolated OpenCode process group removal")
 
 
