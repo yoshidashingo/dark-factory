@@ -492,6 +492,8 @@ Open the application repository and ask in plain language. Both clients run the 
 
 ## OpenCode
 
+**At the time of the 0.17.4 candidate review, installation, updates and skill invocation with the actual OpenCode v2.7.0 CLI remain unverified.**
+
 The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
 
 1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-0.17.4-opencode.zip` and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.

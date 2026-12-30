@@ -492,6 +492,8 @@ codex plugin add factory@dark-factory
 
 ## OpenCode
 
+**0.17.4候補の審査時点では、OpenCode v2.7.0の実CLIでの導入・更新・スキル呼び出しは未確認です。**
+
 [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)向けに、8つの[ローカルスキル](https://opencode.ai/docs/skills/)とFactory CLIを配布します。モデルを使う工程の実行先はCodex CLIまたはClaude Codeです。`.agents/skills` や `.claude/skills` にある互換スキルをOpenCodeが見つけただけでは、この版のFactoryを導入したことにはなりません。
 
 1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、`factory-0.17.4-opencode.zip` と付属のprovenanceを信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。

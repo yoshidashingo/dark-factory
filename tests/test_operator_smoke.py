@@ -37,13 +37,22 @@ class PackagedOperatorTests(unittest.TestCase):
                 with self.subTest(installed=installed):
                     self.assertEqual(operator_smoke.check_operators(root, installed=installed), {
                         "location": "installed" if installed else "archive",
-                        "doctor_missing_tools": True, "recipe_snapshot": True, "recipe_redaction": True,
+                        "doctor_missing_tools": True, "doctor_claude_stub": True,
+                        "recipe_snapshot": True, "recipe_redaction": True,
                     })
         self.assertFalse((self.root / "foreign.git").exists())
         self.assertFalse(list(self.root.rglob("__pycache__")))
 
+    def test_doctor_requires_packaged_agents(self):
+        (self.plugin / "factory" / "agents.py").unlink()
+        for root, installed in ((self.root, False), (self.plugin, True)):
+            with self.subTest(installed=installed):
+                with self.assertRaisesRegex(ValueError, "doctor runtime probe"):
+                    operator_smoke.check_operators(root, installed=installed)
+
     def test_missing_installed_modules_cannot_fall_back_to_checkout(self):
-        (self.plugin / "factory" / "sources.py").unlink()
+        # sources.py is also imported by the earlier doctor runtime probe.
+        (self.plugin / "factory" / "preview.py").unlink()
         with self.assertRaisesRegex(ValueError, "recipe snapshot"):
             operator_smoke.check_operators(self.plugin, installed=True)
 

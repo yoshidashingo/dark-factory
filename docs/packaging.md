@@ -45,10 +45,12 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
    ```sh
    DIR="$(mktemp -d "$HOME/factory-0.17.4-opencode.XXXXXXXX")" &&
      unzip -q "$ZIP" -d "$DIR" &&
-     python3 "$DIR/plugins/factory/bin/factory" --help &&
-     python3 "$DIR/plugins/factory/bin/factory" self-host identity &&
+     python3 -I -S -B "$DIR/plugins/factory/bin/factory" --help &&
+     python3 -I -S -B "$DIR/plugins/factory/bin/factory" self-host identity &&
      printf '%s\n' "$DIR/plugins/factory/skills"
    ```
+
+   Use all three flags for both commands. The identity check requires isolated startup and rejects bytecode caches in the runtime directory. If you previously ran the launcher without these flags, repeat step 2 in a fresh directory. Continue only when the final line prints the absolute skills path.
 
 3. Back up the active OpenCode configuration. In `opencode.json` or `opencode.jsonc`, add the absolute path printed above once to the `skills` array. Merge this example into the existing configuration, preserving other settings and skill sources. Replace the example path with the real one.
 
@@ -71,7 +73,9 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
 
 To update, verify the new release and extract to a separate versioned directory. Replace just the previous Factory entry in `skills`, then restart and repeat the path checks. Keep the previous directory and configuration backup. To roll back, restore the previous path, restart and repeat the checks. For a first install, remove only the new entry to undo registration.
 
-For a full smoke check use `--target opencode --opencode-cli /path/to/opencode` with the same ZIP and commit arguments, omitting `--static-only`. Use an isolated temporary directory outside project configuration. The CLI must report v2.7.0. With `--upgrade-from`, the check switches the single registration between separately extracted directories and checks the previous copy is intact. There is no earlier published OpenCode ZIP for this first release. A distinct trusted candidate of the same version with different plugin files can exercise replacement. Without one, report the update check as untested.
+For a full smoke check use `--target opencode --opencode-cli /path/to/opencode` with the same ZIP and commit arguments, omitting `--static-only`. Run in an isolated environment outside project configuration, without credentials or user data. Block external network access and automatic updates before starting the CLI. Allow local loopback for the standalone skill API. Temporary profiles alone cannot enforce these restrictions. If isolation is unavailable, record the real CLI check as untested.
+
+The CLI must report v2.7.0. With `--upgrade-from`, the check switches the single registration between separately extracted directories and checks the previous copy is intact. There is no earlier published OpenCode ZIP for this first release. A distinct trusted candidate of the same version with different plugin files can exercise replacement. Without one, report the update check as untested.
 
 ## Check an update from an older release
 

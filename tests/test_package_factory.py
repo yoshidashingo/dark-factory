@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
-from scripts import package_factory
+from scripts import factory_package_smoke, operator_smoke, package_factory
 
 
 def create_fixture_repository(
@@ -139,7 +142,109 @@ def create_fixture_repository(
     ).stdout.strip()
 
 
+def _commit_distribution_inputs(repo: Path) -> str:
+    """Use production files in a disposable repository, even from a source export."""
+    source = Path(__file__).resolve().parents[1]
+    inputs = {
+        *package_factory.COMMON_STATIC_PATHS,
+        package_factory.CODEX_MARKETPLACE, package_factory.CLAUDE_MARKETPLACE,
+        package_factory.CODEX_PLUGIN, package_factory.CLAUDE_PLUGIN,
+        *package_factory._readme_package_paths(
+            (source / "README.md").read_bytes(), (source / "README-ja.md").read_bytes()
+        ),
+        *package_factory._formal_library_paths((source / "formal/lakefile.toml").read_bytes()),
+        *(f"plugins/factory/skills/{name}/SKILL.md" for name in package_factory.SKILLS),
+        *(path.relative_to(source).as_posix() for path in source.glob("plugins/factory/factory/*.py")),
+    }
+    for relative in inputs:
+        src = source / relative
+        if src.is_symlink() or not src.resolve(strict=True).is_relative_to(source):
+            raise ValueError(f"Unexpected distribution input: {relative}")
+        dst = repo / relative
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+    (repo / "plugins/factory/bin/factory").chmod(0o755)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+
+    git("init", "--template=", "-q")
+    git("add", ".")
+    git("update-index", "--chmod=+x", "plugins/factory/bin/factory")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "inputs")
+    return git("rev-parse", "HEAD")
+
+
 class PackageFactoryTests(unittest.TestCase):
+    def _check_documented_opencode_launcher(self, archive: Path) -> None:
+        guide = (archive / "docs/packaging.md").read_text(encoding="utf-8")
+        section = guide.split("## Install the OpenCode package\n", 1)[1].split("\n## ", 1)[0]
+        step = section.split("\n2. ", 1)[1].split("\n3. ", 1)[0]
+        block = step.split("```sh\n", 1)[1].split("```", 1)[0]
+        flags = ["-I", "-S", "-B"]
+        command = f'python3 {" ".join(flags)} "$DIR/plugins/factory/bin/factory"'
+        self.assertEqual([line.strip() for line in block.splitlines() if line.strip()], [
+            f'DIR="$(mktemp -d "$HOME/factory-{package_factory.VERSION}-opencode.XXXXXXXX")" &&',
+            'unzip -q "$ZIP" -d "$DIR" &&',
+            f"{command} --help &&",
+            f"{command} self-host identity &&",
+            r'''printf '%s\n' "$DIR/plugins/factory/skills"''',
+        ])
+        # Exercise only fixed arguments. Never evaluate shell code from the guide.
+        plugin = archive / "plugins/factory"
+
+        def run(*args: str) -> bytes:
+            result = subprocess.run(
+                [sys.executable, *flags, str(plugin / "bin/factory"), *args],
+                cwd=archive.parent, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((plugin / "factory/__pycache__").exists())
+            return result.stdout
+
+        self.assertIn(b"usage:", run("--help").lower())
+        identity = json.loads(run("self-host", "identity"))
+        self.assertRegex(identity["runner_sha256"], r"^[0-9a-f]{64}$")
+        for flag in ("isolated", "no_site", "dont_write_bytecode"):
+            self.assertIs(identity["python"][flag], True)
+        self.assertTrue((plugin / "skills").is_dir())
+
+    def test_built_archives_run_both_operators_and_documented_opencode_launcher(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+            }
+            for name in ("SystemRoot", "SystemDrive", "PATHEXT"):
+                if name in os.environ:
+                    env[name] = os.environ[name]
+            # Exclude inherited Git settings and PYTHONDONTWRITEBYTECODE.
+            with patch.dict(os.environ, env, clear=True):
+                repo = root / "source"
+                commit = _commit_distribution_inputs(repo)
+                for target in ("codex", "claude-code", "opencode"):
+                    with self.subTest(target=target):
+                        output = root / f"{target}.zip"
+                        package_factory.build(output, target=target, source_commit=commit, repo_root=repo)
+                        package = factory_package_smoke.inspect_package(
+                            output, target=target, expected_source_commit=commit,
+                        )
+                        archive = factory_package_smoke.extract_validated(package, root / f"{target} archive")
+                        if target == "opencode":
+                            self._check_documented_opencode_launcher(archive)
+                        plugin = archive / "plugins/factory"
+                        for path, installed in ((archive, False), (plugin, True)):
+                            report = operator_smoke.check_operators(path, installed=installed)
+                            for probe in (
+                                "doctor_missing_tools", "doctor_claude_stub", "recipe_snapshot", "recipe_redaction",
+                            ):
+                                self.assertIs(report[probe], True)
+                        factory_package_smoke.verify_loaded_payload(package, plugin)
+
     def test_rejects_formal_lakefile_that_omits_a_required_root(self):
         lakefile = (
             b'[[lean_lib]]\nname = "FactoryFormal"\nroots = ['

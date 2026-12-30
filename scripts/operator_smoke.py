@@ -31,8 +31,35 @@ def _environment(home: Path, tools: Path) -> dict[str, str]:
     return env
 
 
+def _claude_stub(directory: Path) -> None:
+    """Exercise the packaged runtime probe without a login or a real CLI."""
+    directory.mkdir()
+    options = (
+        "--disable-slash-commands --effort --include-hook-events --json-schema --mcp-config "
+        "--model --no-session-persistence --output-format --permission-mode --print "
+        "--safe-mode --setting-sources --strict-mcp-config --system-prompt --tools"
+    )
+    if os.name == "nt":
+        (directory / "claude.cmd").write_text(
+            '@echo off\nif not "%~2"=="" exit /b 2\n'
+            'if "%~1"=="--version" goto version\nif not "%~1"=="--help" exit /b 2\n'
+            f'echo {options}\nexit /b 0\n:version\necho 2.1.351 (Claude Code)\n',
+            encoding="ascii",
+        )
+    else:
+        cli = directory / "claude"
+        cli.write_text(
+            '#!/bin/sh\n[ "$#" = 1 ] || exit 2\ncase "$1" in\n'
+            "  --version) echo '2.1.351 (Claude Code)' ;;\n"
+            f"  --help) echo '{options}' ;;\n"
+            "  *) exit 2 ;;\nesac\n",
+            encoding="ascii",
+        )
+        cli.chmod(0o700)
+
+
 def _git_fixture(cwd: Path, env: dict[str, str]) -> tuple[Path, str]:
-    # Only Git is needed after the empty-PATH probe. Exclude the caller's
+    # Only Git is needed after the doctor probes. Exclude the caller's
     # Git environment, template hooks and configuration.
     search = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p))
     git = shutil.which("git", path=search)
@@ -92,12 +119,28 @@ def check_operators(root: Path, *, installed: bool) -> dict[str, object]:
             home.mkdir()
             tools.mkdir()
             env = _environment(home, tools)
-            _probe(scripts / "factory_doctor.py", ["--json"], cwd, env, 1, {
+            doctor = scripts / "factory_doctor.py"
+            missing = {
+                "python": {"status": "available", "version": ".".join(map(str, sys.version_info[:3]))},
+                **{tool: {"status": "missing"} for tool in ("git", "gh", "codex", "claude_code")},
+                "docker": {"status": "missing", "client_status": "missing", "daemon_status": "not_checked"},
+            }
+            _probe(doctor, ["--json"], cwd, env, 1, {
+                "candidate_check_id": "doctor", "checks": missing,
+            })
+
+            # Git, gh and Docker are still absent, so the overall exit is 1.
+            # An import failure in factory.agents would report "unsupported".
+            stage = "doctor runtime probe"
+            stub = cwd / "stub"
+            _claude_stub(stub)
+            _probe(doctor, ["--json"], cwd, _environment(home, stub), 1, {
                 "candidate_check_id": "doctor",
                 "checks": {
-                    "python": {"status": "available", "version": ".".join(map(str, sys.version_info[:3]))},
-                    **{tool: {"status": "missing"} for tool in ("git", "gh", "codex", "claude_code")},
-                    "docker": {"status": "missing", "client_status": "missing", "daemon_status": "not_checked"},
+                    **missing,
+                    "claude_code": {
+                        "status": "available", "version": "2.1.351", "runtime_capabilities": "verified",
+                    },
                 },
             })
 
@@ -142,5 +185,6 @@ def check_operators(root: Path, *, installed: bool) -> dict[str, object]:
         raise ValueError(f"Packaged operator check failed ({stage})") from None
     return {
         "location": "installed" if installed else "archive",
-        "doctor_missing_tools": True, "recipe_snapshot": True, "recipe_redaction": True,
+        "doctor_missing_tools": True, "doctor_claude_stub": True,
+        "recipe_snapshot": True, "recipe_redaction": True,
     }
