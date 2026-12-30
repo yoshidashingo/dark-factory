@@ -132,7 +132,7 @@ These steps start with no code at all. The repository contains one committed fil
    - The acceptance conditions, each as an input and its expected output (for example, `total(100, 3)` returns `300`)
    - What is out of scope (for example, authentication and saving data)
 
-4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the files from step 2 that use the files to create, directly or through other files, such as tests. If you create source files in a language other than Python, list every file except documents, including files such as `package.json`. If one is missing, the run stops before preview.
+4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the files from step 2 that use the files to create, directly or through other files, such as tests. If any file, already committed or to be created, is neither Python nor a document, list every file except documents, including `package.json` and `.gitignore`. If one is missing, the run stops before preview.
 
    ```json
    "regression_paths": ["price.py", "app.py"]
@@ -181,11 +181,13 @@ These steps continue development from a working prototype. The step numbers matc
      --repo /path/to/prototype --through graph --allow-model-data
    ```
 
-4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write the paths of the files to change, examples of inputs and expected outputs, and what is out of scope. Write each path from the repository root (for example, `src/price.py`). Do not start with payments, authentication or databases, because those changes are rated `high`.
+4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write the paths of the files to change, examples of inputs and expected outputs, and what is out of scope. Write each path from the repository root and enclose it in backticks (for example, `src/price.py`). Do not start with payments, authentication or databases, because those changes are rated `high`.
 
 5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true ([change risk](docs/change-risk.md), in Japanese).
-   - The prototype has source files in a language other than Python
+   - The prototype has a file that is neither Python nor a document (for example, HTML, JavaScript, JSON or `.gitignore`)
    - Its Python code calls `eval`, `exec`, `importlib.import_module` or a similar function, even if the call does not load a module
+
+   One check accepts at most 64 paths. Put the rest in another `acceptance` check. A path that contains `*`, `?`, `[` or `]` is not accepted. In a prototype with a folder such as `[slug]` in Next.js, a code change therefore stops before preview.
 
    If a check's `argv` contains the path of a file to change, the change is rated `high`.
 
