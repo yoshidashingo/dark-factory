@@ -29,6 +29,7 @@ CLAUDE_MARKETPLACE = ".claude-plugin/marketplace.json"
 CODEX_PLUGIN = "plugins/factory/plugin.json"
 CLAUDE_PLUGIN = "plugins/factory/.claude-plugin/plugin.json"
 COMMON_STATIC_PATHS = (
+    "LICENSE",
     "README.md",
     "docs/acceptance.md",
     "docs/business-rules.md",
@@ -43,6 +44,7 @@ COMMON_STATIC_PATHS = (
     "formal/runtime_order_model.py",
     "formal/self_host_policy_vectors.json",
     "tests/test_lean.py",
+    "plugins/factory/LICENSE",
     "plugins/factory/bin/factory",
 )
 FORMAL_TEST_SUPPORT_PATHS = (
