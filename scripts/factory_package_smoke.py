@@ -20,12 +20,16 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:  # Support both `python scripts/factory_package_smoke.py` and test imports.
+    from .operator_smoke import check_operators
     from .package_factory import (
         CLAUDE_MARKETPLACE,
         CLAUDE_PLUGIN,
         CODEX_MARKETPLACE,
         CODEX_PLUGIN,
         FORMAL_TEST_SUPPORT_PATHS,
+        OPENCODE_SKILLS,
+        OPENCODE_VERSION,
+        OPERATOR_PATHS,
         SKILLS,
         TARGETS,
         VERSION,
@@ -36,15 +40,20 @@ try:  # Support both `python scripts/factory_package_smoke.py` and test imports.
         _readme_package_paths,
         _sha256,
         README_JA_PATH,
+        installed_operator,
         provenance_path,
     )
 except ImportError:  # pragma: no cover - exercised by the command-line entry point
+    from operator_smoke import check_operators
     from package_factory import (
         CLAUDE_MARKETPLACE,
         CLAUDE_PLUGIN,
         CODEX_MARKETPLACE,
         CODEX_PLUGIN,
         FORMAL_TEST_SUPPORT_PATHS,
+        OPENCODE_SKILLS,
+        OPENCODE_VERSION,
+        OPERATOR_PATHS,
         SKILLS,
         TARGETS,
         VERSION,
@@ -55,6 +64,7 @@ except ImportError:  # pragma: no cover - exercised by the command-line entry po
         _readme_package_paths,
         _sha256,
         README_JA_PATH,
+        installed_operator,
         provenance_path,
     )
 
@@ -169,27 +179,36 @@ def _validate_identity(
     return members
 
 
-def _validate_archive_manifests(contents: dict[str, bytes], target: str) -> None:
-    marketplace_path = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
-    plugin_path = CODEX_PLUGIN if target == "codex" else CLAUDE_PLUGIN
+def _validate_archive_manifests(contents: dict[str, bytes], target: str, version: str) -> None:
+    plugin_path = CLAUDE_PLUGIN if target == "claude-code" else CODEX_PLUGIN
     try:
-        marketplace = json.loads(contents[marketplace_path].decode("utf-8"))
         manifest = json.loads(contents[plugin_path].decode("utf-8"))
         runtime_manifest = json.loads(contents[CODEX_PLUGIN].decode("utf-8"))
     except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SmokeError("ZIP is missing valid target marketplace or plugin manifests") from exc
-    if not isinstance(marketplace, dict) or not isinstance(manifest, dict) or not isinstance(runtime_manifest, dict):
-        raise SmokeError("Marketplace and plugin manifests must be JSON objects")
+        raise SmokeError("ZIP is missing valid plugin manifests") from exc
+    if not isinstance(manifest, dict) or not isinstance(runtime_manifest, dict):
+        raise SmokeError("Plugin manifests must be JSON objects")
     if (
         manifest.get("name") != "factory"
-        or manifest.get("version") != VERSION
+        or manifest.get("version") != version
         or not isinstance(manifest.get("description"), str)
         or not manifest.get("description")
         or runtime_manifest.get("name") != "factory"
-        or runtime_manifest.get("version") != VERSION
+        or runtime_manifest.get("version") != version
         or runtime_manifest.get("$schema") != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
     ):
         raise SmokeError("Plugin manifest identity or version is invalid")
+    if target == "opencode":
+        if {CODEX_MARKETPLACE, CLAUDE_MARKETPLACE, CLAUDE_PLUGIN}.intersection(contents):
+            raise SmokeError("OpenCode skills must not include marketplace or Claude manifests")
+        return
+    marketplace_path = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
+    try:
+        marketplace = json.loads(contents[marketplace_path].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SmokeError("ZIP is missing a valid marketplace manifest") from exc
+    if not isinstance(marketplace, dict):
+        raise SmokeError("Marketplace manifest must be a JSON object")
     plugins = marketplace.get("plugins")
     if not isinstance(plugins, list) or len(plugins) != 1 or not isinstance(plugins[0], dict):
         raise SmokeError("Marketplace must expose exactly one Factory plugin")
@@ -216,7 +235,7 @@ def _validate_archive_manifests(contents: dict[str, bytes], target: str) -> None
             or not isinstance(owner, dict)
             or not isinstance(owner.get("name"), str)
             or entry.get("source") != "./plugins/factory"
-            or entry.get("version") != VERSION
+            or entry.get("version") != version
         ):
             raise SmokeError("Claude marketplace does not use its packaged relative plugin path")
 
@@ -290,6 +309,9 @@ def _packaged_skills(contents: dict[str, bytes]) -> set[str]:
 def inspect_previous_package(zip_path: Path, *, target: str) -> dict[str, Any]:
     """Inspect an older release, which has other required files than this version."""
     metadata, members, contents = _read_archive(zip_path, target=target, previous=True)
+    if target == "opencode":
+        # OpenCode has no legacy archives predating the versioned skill layout.
+        return _inspect_contents(metadata, members, contents)
     if not _packaged_skills(contents):
         raise SmokeError("The previous package has no Factory skills")
     return {"version": metadata["version"], "source_commit": metadata["source_commit"],
@@ -306,12 +328,33 @@ def inspect_package(
     metadata, expected_members, contents = _read_archive(
         zip_path, target=target, expected_source_commit=expected_source_commit
     )
-    marketplace_path = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
-    plugin_path = CODEX_PLUGIN if target == "codex" else CLAUDE_PLUGIN
+    return _inspect_contents(metadata, expected_members, contents)
+
+
+def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
+    """Read the two plain frontmatter fields emitted by the OpenCode packager."""
+    try:
+        text = contents[f"plugins/factory/skills/{skill}/SKILL.md"].decode("utf-8")
+    except (KeyError, UnicodeDecodeError) as exc:
+        raise SmokeError(f"Invalid OpenCode skill: {skill}") from exc
+    match = re.fullmatch(
+        rf"---\nname: {re.escape(skill)}\ndescription: ([^\n]+)\n---\n(.*)", text, re.DOTALL
+    )
+    if not match or not match[1].strip() or "OpenCode" not in match[2] or "../../bin/factory" not in match[2]:
+        raise SmokeError(f"Invalid OpenCode skill format or launcher: {skill}")
+    return match[1].strip(), match[2].strip()
+
+
+def _inspect_contents(
+    metadata: dict[str, Any], expected_members: list[dict[str, Any]], contents: dict[str, bytes]
+) -> dict[str, Any]:
+    target = metadata["target"]
+    skills = OPENCODE_SKILLS if target == "opencode" else SKILLS
+    skill_paths = {f"plugins/factory/skills/{skill}/SKILL.md" for skill in skills}
     required = {
-        marketplace_path,
         CODEX_PLUGIN,
-        plugin_path,
+        *OPERATOR_PATHS,
+        *(f"plugins/factory/{path}" for path in OPERATOR_PATHS),
         "README.md",
         "formal/lakefile.toml",
         "formal/lean-toolchain",
@@ -334,12 +377,25 @@ def inspect_package(
         "plugins/factory/bin/factory",
         "plugins/factory/factory/__init__.py",
         "plugins/factory/factory/__main__.py",
-        *(f"plugins/factory/skills/{skill}/SKILL.md" for skill in SKILLS),
+        *skill_paths,
     }
+    if target == "codex":
+        required.add(CODEX_MARKETPLACE)
+    elif target == "claude-code":
+        required.update((CLAUDE_MARKETPLACE, CLAUDE_PLUGIN))
     missing = sorted(required - set(contents))
     if missing:
         raise SmokeError(f"ZIP is missing required package members: {missing}")
+    if target == "opencode":
+        # OpenCode also discovers flat Markdown and nested SKILL.md files.
+        if {p for p in contents if p.startswith("plugins/factory/skills/")} != skill_paths:
+            raise SmokeError("OpenCode package has unexpected skill files")
+    modes = {member["path"]: member["mode"] for member in expected_members}
     try:
+        for path in OPERATOR_PATHS:
+            installed = f"plugins/factory/{path}"
+            if contents[installed] != installed_operator(contents[path]) or modes[installed] != modes[path]:
+                raise SmokeError(f"Installed operator differs from the archive script: {path}")
         linked_docs = set(
             _readme_package_paths(contents["README.md"], contents.get(README_JA_PATH))
         )
@@ -358,10 +414,13 @@ def inspect_package(
     if not python_modules:
         raise SmokeError("ZIP has no Factory Python modules")
     launcher = contents["plugins/factory/bin/factory"]
-    launcher_mode = next(member["mode"] for member in expected_members if member["path"] == "plugins/factory/bin/factory")
+    launcher_mode = modes["plugins/factory/bin/factory"]
     if launcher_mode != "100755" or not launcher.startswith(b"#!"):
         raise SmokeError("Factory launcher must be an executable script")
-    for skill in SKILLS:
+    for skill in skills:
+        if target == "opencode":
+            _opencode_skill(contents, skill)
+            continue
         skill_path = f"plugins/factory/skills/{skill}/SKILL.md"
         try:
             text = contents[skill_path].decode("utf-8")
@@ -370,14 +429,14 @@ def inspect_package(
         frontmatter = text.split("---", 2)
         if len(frontmatter) != 3 or f"name: {skill}" not in frontmatter[1] or "description:" not in frontmatter[1]:
             raise SmokeError(f"Skill frontmatter is incomplete: {skill_path}")
-    _validate_archive_manifests(contents, target)
+    _validate_archive_manifests(contents, target, metadata["version"])
     return {
         "target": target,
         "version": metadata["version"],
         "source_commit": metadata["source_commit"],
         "zip_sha256": metadata["zip_sha256"],
         "files": len(contents),
-        "skills": list(SKILLS),
+        "skills": list(skills),
         "python_modules": python_modules,
         "members": expected_members,
         "contents": contents,
@@ -500,7 +559,7 @@ def _minimal_env(home: Path, target: str) -> dict[str, str]:
     if target == "codex":
         env["CODEX_HOME"] = str(home / ".codex")
         Path(env["CODEX_HOME"]).mkdir()
-    else:
+    elif target == "claude-code":
         env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
         Path(env["CLAUDE_CONFIG_DIR"]).mkdir()
     return env
@@ -966,6 +1025,110 @@ def _install_claude(
     }
 
 
+def _opencode_output(command: list[str], env: dict[str, str], cwd: Path) -> str:
+    """The skill API can include full Markdown bodies, including on errors."""
+    try:
+        return _run(command, env, cwd).stdout.strip()
+    except SmokeError:
+        raise SmokeError("Isolated OpenCode command failed") from None
+
+
+def _check_opencode_skills(raw: str, plugin: Path, package: dict[str, Any]) -> list[str]:
+    try:
+        response = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise SmokeError("Invalid OpenCode skill response") from None
+    rows = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(rows, list):
+        raise SmokeError("OpenCode did not return the skill list")
+    visible: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise SmokeError("Invalid OpenCode skill record")
+        skill = row["id"]
+        if not skill.startswith("factory-"):  # Built-in skills belong to OpenCode.
+            continue
+        if skill not in OPENCODE_SKILLS or skill in visible:
+            raise SmokeError("Duplicate or unexpected OpenCode Factory skill")
+        description, content = _opencode_skill(package["contents"], skill)
+        expected = plugin / "skills" / skill / "SKILL.md"
+        if (
+            row.get("name") != skill
+            or row.get("autoinvoke", True) is not True
+            or row.get("description") != description
+            or not isinstance(row.get("content"), str)
+            or row["content"].strip() != content
+            or not isinstance(row.get("path"), str)
+            or Path(row["path"]) != expected
+        ):
+            raise SmokeError(f"OpenCode loaded an inactive or mismatched skill: {skill}")
+        visible.add(skill)
+    if visible != set(OPENCODE_SKILLS):
+        raise SmokeError("OpenCode did not register all Factory skills")
+    return sorted(visible)
+
+
+def _install_opencode(
+    binary: str, archive: Path, home: Path, root: Path,
+    package: dict[str, Any], previous: dict[str, Any] | None,
+) -> dict[str, Any]:
+    env = _minimal_env(home, "opencode")
+    # OpenCode walks to the filesystem root for project settings and skills.
+    # Keep both the archive contents and any calling project out of that search.
+    workdir = root.resolve() / "workspace"
+    workdir.mkdir()
+    for parent in workdir.parents:
+        for name in (".opencode", "opencode.json", "opencode.jsonc", ".agents/skills", ".claude/skills"):
+            if os.path.lexists(parent / name):
+                raise SmokeError("OpenCode smoke needs a temporary directory outside project configuration")
+    config = Path(env["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
+    config.parent.mkdir()
+    version = _opencode_output([binary, "--version"], env, workdir)
+    if not re.fullmatch(rf"(?:opencode )?v?{re.escape(OPENCODE_VERSION)}", version, re.IGNORECASE):
+        raise SmokeError(f"OpenCode {OPENCODE_VERSION} is required")
+
+    def register(folder: Path, inspected: dict[str, Any]) -> dict[str, Any]:
+        # Replace just the one skills entry in this disposable profile. Never
+        # submit a ZIP to plugin add: it only accepts npm or Git packages.
+        plugin = folder / "plugins/factory"
+        with tempfile.NamedTemporaryFile(dir=config.parent, delete=False) as stream:
+            stream.write(_canonical_json({"skills": [str(plugin / "skills")]}))
+        os.replace(stream.name, config)
+        result = _opencode_output([binary, "api", "--standalone", "GET", "/api/skill"], env, workdir)
+        visible = _check_opencode_skills(result, plugin, inspected)
+        return {
+            "version": inspected["version"],
+            "source_commit": inspected["source_commit"],
+            "zip_sha256": inspected["zip_sha256"],
+            "loaded_path": str(plugin),
+            "cli_visible_skills": visible,
+            "installed_file_count": verify_loaded_payload(inspected, plugin),
+        }
+
+    upgrade = {}
+    if previous is not None:
+        old = extract_validated(previous, root / f"previous-{previous['version']}")
+        before = register(old, previous)
+        upgrade = {
+            "from": before,
+            "same_version": previous["version"] == package["version"],
+            "previous_copy_remains": old.exists(),
+            "loaded_path_changed": before["loaded_path"] != str(archive / "plugins/factory"),
+        }
+    loaded = register(archive, package)
+    plugin = Path(loaded["loaded_path"])
+    if previous is not None:
+        verify_loaded_payload(previous, Path(upgrade["from"]["loaded_path"]))
+    return {
+        **loaded,
+        "cli_version": version,
+        "skills": sorted(_packaged_skills(package["contents"])),
+        "skill_visibility_evidence": "OpenCode skill.list matched Factory IDs, paths, descriptions and bodies.",
+        **_verify_installed_runner(package, plugin, env, workdir),
+        **({"upgrade": upgrade} if previous is not None else {}),
+    }
+
+
 def _environment() -> dict[str, Any]:
     """Record where the check ran; a result says nothing about another platform."""
     git_version = None
@@ -997,6 +1160,7 @@ def smoke(
     static_only: bool = False,
     codex_cli: str = "codex",
     claude_cli: str = "claude",
+    opencode_cli: str = "opencode",
     upgrade_from: Path | None = None,
 ) -> dict[str, Any]:
     package = inspect_package(
@@ -1021,21 +1185,40 @@ def smoke(
         return report
 
     with tempfile.TemporaryDirectory(prefix="factory-package-smoke-") as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         home = root / "home"
         home.mkdir()
-        marketplace = extract_validated(previous or package, root / "marketplace")
-        if target == "codex":
-            install_result = _install_codex(codex_cli, marketplace, home, root, package, previous)
+        if target == "opencode":
+            archive = extract_validated(package, root / f"factory-{package['version']}")
+            install_result = _install_opencode(opencode_cli, archive, home, root, package, previous)
         else:
-            install_result = _install_claude(claude_cli, marketplace, home, root, package, previous)
-        required_skills = sorted(SKILLS)
+            archive = extract_validated(previous or package, root / "marketplace")
+            install = _install_codex if target == "codex" else _install_claude
+            binary = codex_cli if target == "codex" else claude_cli
+            install_result = install(binary, archive, home, root, package, previous)
+        required_skills = sorted(package["skills"])
         if install_result["skills"] != required_skills:
             raise SmokeError("Installed plugin does not contain all configured Factory skills")
         if install_result["cli_visible_skills"] != required_skills:
             raise SmokeError("Native CLI does not expose all configured Factory skills")
         if install_result["runner_identity"].get("runner_sha256") is None:
             raise SmokeError("Installed Factory runner identity was not verified")
+        # Only the current release must ship both operators. Previous Codex
+        # and Claude Code packages can predate their inclusion.
+        plugin = Path(install_result["loaded_path"])
+        verify_loaded_payload(package, archive / "plugins/factory")
+        for path in OPERATOR_PATHS:
+            script = archive / path
+            if script.resolve(strict=True) != script or script.read_bytes() != package["contents"][path]:
+                raise SmokeError("Extracted operator differs from the inspected package")
+        try:
+            report["operators"] = {
+                "archive_root": check_operators(archive, installed=False),
+                "installed": check_operators(plugin, installed=True),
+            }
+        except ValueError as exc:
+            raise SmokeError("Factory operator smoke failed") from exc
+        verify_loaded_payload(package, plugin)
         report["result"] = "isolated-upgrade-passed" if previous else "isolated-install-passed"
         report["install"] = install_result
     return report
@@ -1053,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--codex-cli", default="codex")
     parser.add_argument("--claude-cli", default="claude")
+    parser.add_argument("--opencode-cli", default="opencode")
     args = parser.parse_args(argv)
     try:
         result = smoke(
@@ -1062,6 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
             static_only=args.static_only,
             codex_cli=args.codex_cli,
             claude_cli=args.claude_cli,
+            opencode_cli=args.opencode_cli,
             upgrade_from=args.upgrade_from,
         )
     except (OSError, SmokeError, PackageError) as exc:

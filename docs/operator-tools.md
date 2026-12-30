@@ -4,11 +4,14 @@
 
 ## 事前診断とrecipe検証
 
-`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` は、`dark-factory` のソースをチェックアウトしたディレクトリの直下で実行してください。どちらもCodex用・Claude Code用のプラグインZIPには含まれません。
+0.17.4のCodex用、Claude Code用、OpenCode用の各ZIPには、`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` の原本が入ります。`plugins/factory/scripts/` にも、導入先に合わせて `PLUGIN_ROOT` の1行だけを変更したコピーが入ります。Gitからマーケットプレイス経由で直接導入する場合、2本はソースのルートにある `scripts/` にだけあります。ほかのスクリプトと `examples/` はZIPに含まれないため、この文書のほかのコマンドにはソースを用意してください。
+
+以下はソースのルート、ZIPの展開先直下、またはZIPから導入したFactoryのルートで実行します。事前診断はDocker CLIを調べ、ローカルのデーモンに接続することがあります。安全な専用環境でのみ実行し、共有Macでは省いてください。
 
 ```sh
-python3 scripts/factory_doctor.py --json
-python3 scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to/recipe.json
+# 事前診断は専用環境のみ
+python3 -I -S -B scripts/factory_doctor.py --json
+python3 -I -S -B scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to/recipe.json
 ```
 
 `factory_doctor.py` はPython、Git、GitHub CLI、Codex CLI、Claude Code、Dockerを診断します。モデルを使う工程に必要なのは、CodexとClaude Codeのうち選んだ一方だけです。終了コードも、どちらか一方が使えれば0になります（ほかの項目がすべて `available` の場合）。環境変数 `DARK_FACTORY_AGENT_RUNTIME` を設定しているときは、その実行系が使える必要があります。Codexの診断では、空の一時 `CODEX_HOME` から版、無効化機能、`exec` の必要なオプションをローカルで確認します。Claude Codeの診断では、空の一時 `CLAUDE_CONFIG_DIR` から版と必要なオプションをローカルで確認します。Docker daemonへ接続するのはローカルUnix socket（Windowsではlocal named pipe）だけです。TCP、SSH、その他のremote contextは接続せず、`remote_not_probed` として報告します。診断はissueの取得、認証、model呼び出し、Dockerコンテナ起動を行いません。

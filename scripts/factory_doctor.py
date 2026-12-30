@@ -436,4 +436,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The isolated launcher rejects extra files in the installed Factory package.
+    sys.dont_write_bytecode = True
     raise SystemExit(main())

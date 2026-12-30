@@ -123,15 +123,23 @@ def write_test_zip(
         if include_japanese_guide:
             members["docs/japanese-only.md"] = (b"# Japanese guide\n", "100644")
     members[package_factory.CODEX_PLUGIN] = (json.dumps(runtime_plugin).encode(), "100644")
+    if target == "opencode":
+        del members[marketplace_path], members[plugin_path]
+    for script in package_factory.OPERATOR_PATHS:
+        source = b'PLUGIN_ROOT = ROOT / "plugins" / "factory"\n'
+        members[script] = (source, "100644")
+        members[f"plugins/factory/{script}"] = (b"PLUGIN_ROOT = ROOT\n", "100644")
+    skills = package_factory.OPENCODE_SKILLS if target == "opencode" else package_factory.SKILLS
+    skill_body = b"\nOpenCode: ../../bin/factory\n" if target == "opencode" else b""
+    for skill in skills:
+        members[f"plugins/factory/skills/{skill}/SKILL.md"] = (
+            f"---\nname: {skill}\ndescription: test.\n---\n".encode() + skill_body,
+            "100644",
+        )
     for name, body in (member_overrides or {}).items():
         if name not in members:
             raise AssertionError(f"test override target is not a package member: {name}")
         members[name] = (body, members[name][1])
-    for skill in package_factory.SKILLS:
-        members[f"plugins/factory/skills/{skill}/SKILL.md"] = (
-            f"---\nname: {skill}\ndescription: test.\n---\n".encode(),
-            "100644",
-        )
     for name, body in extra_members or []:
         members[name] = (body, "100644")
     for name in omit or set():
@@ -236,6 +244,40 @@ print(json.dumps({"runner_sha256": "a" * 64, "python": {"python_version": "3.14.
       "no_site": True, "dont_write_bytecode": True}}) if "identity" in sys.argv else "usage: factory")
 """
 
+_FAKE_OPENCODE = """#!%s -B
+import json, os, sys
+from pathlib import Path
+bug = %r
+if sys.argv[1:] == ["--version"]:
+    print("opencode v2.7.0-beta" if bug == "version" else "opencode v2.7.0")
+    sys.exit(0)
+assert sys.argv[1:] == ["api", "--standalone", "GET", "/api/skill"]
+if bug == "error":
+    sys.exit("SECRET-CLI-OUTPUT")
+config = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
+assert config.is_relative_to(Path.home())
+source, = json.loads(config.read_text())["skills"]
+assert Path(source).is_absolute()
+cache = config.with_name("cache")
+if bug == "stale" and cache.exists():
+    source = cache.read_text()
+cache.write_text(source)
+rows = []
+for path in Path(source).glob("*/SKILL.md"):
+    rows.append(dict(id=path.parent.name, name=path.parent.name, description="test.",
+                     path=str(path), content=path.read_text().split("---", 2)[2].strip()))
+if bug == "missing":
+    rows.pop()
+if bug == "duplicate":
+    rows.append(rows[0])
+if bug == "disabled":
+    rows[0]["autoinvoke"] = False
+if bug in ("content", "description", "path", "name"):
+    rows[0][bug] = "SECRET-CLI-OUTPUT"
+rows.append(dict(id="builtin", content="SECRET-CLI-OUTPUT"))
+print(json.dumps({"location": {"directory": os.getcwd()}, "data": rows}))
+"""
+
 
 @unittest.skipUnless(os.name == "posix", "the fake CLI starts by its shebang line")
 class FactoryPackageUpgradeTests(unittest.TestCase):
@@ -246,6 +288,9 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         patcher = mock.patch.object(smoke_module, "_fallback_launcher_env", return_value="not part of this test")
         patcher.start()
         self.addCleanup(patcher.stop)
+        operators = mock.patch.object(smoke_module, "check_operators", return_value={"fixture": True})
+        self.operator_checks = operators.start()
+        self.addCleanup(operators.stop)
 
     def upgrade(self, target, bug="", *, old_version="0.14.11", install_only=False):
         cli = self.root / "cli"
@@ -263,17 +308,23 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             metadata_overrides={"version": old_version},
             extra_members=[("plugins/factory/factory/removed_later.py", b"OLD = True\n")],
             omit={f"plugins/factory/skills/{name}/SKILL.md" for name in ("issue-refine", "knowledge-update")}
-            | {"plugins/factory/factory/domain_knowledge.py"},
+            | {"plugins/factory/factory/domain_knowledge.py", *package_factory.OPERATOR_PATHS}
+            | {f"plugins/factory/{script}" for script in package_factory.OPERATOR_PATHS},
         )
         return smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli),
                                   upgrade_from=None if install_only else old)
 
     def test_update_replaces_the_old_release_for_both_targets(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             with self.subTest(target):
+                self.operator_checks.reset_mock()
                 report = self.upgrade(target)
                 self.assertEqual(report["result"], "isolated-upgrade-passed")
                 install = report["install"]
+                self.assertEqual(self.operator_checks.call_args_list, [
+                    mock.call(mock.ANY, installed=False),
+                    mock.call(Path(install["loaded_path"]), installed=True),
+                ])
                 before = install["upgrade"]["from"]
                 self.assertEqual((before["version"], before["enabled"]), ("0.14.11", True))
                 self.assertNotEqual(before["loaded_path"], install["loaded_path"])
@@ -286,7 +337,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 self.assertTrue(report["environment"]["system"])
 
     def test_failed_updates_are_detected(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             bugs = [("not updated", "version"), ("old files stay", "inventory differs"), ("disabled", "is not enabled"),
                     ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state"),
                     ("enabled is null", "no enabled state"), ("two records", "2 Factory plugin records")]
@@ -296,8 +347,62 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
                     self.upgrade(target, bug)
 
+    def opencode(self, *, upgrade=False, bug=""):
+        cli = self.root / "opencode"
+        cli.write_text(_FAKE_OPENCODE % (sys.executable, bug), encoding="utf-8")
+        cli.chmod(0o755)
+        launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+        new = write_test_zip(self.root / "new.zip", target="opencode", member_overrides=launcher)
+        # Two different builds of the same version work even on the first OpenCode release.
+        old = write_test_zip(self.root / "old.zip", target="opencode",
+                             member_overrides={**launcher, "plugins/factory/factory/risk.py": b"old = 1\n"},
+                             metadata_overrides={"source_commit": "2" * 40})
+        return smoke_module.smoke(new, target="opencode", opencode_cli=str(cli), upgrade_from=old if upgrade else None)
+
+    def test_opencode_registers_and_switches_versioned_skill_sources(self):
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade):
+                self.operator_checks.reset_mock()
+                report = self.opencode(upgrade=upgrade)
+                self.assertNotIn("SECRET-CLI-OUTPUT", json.dumps(report))
+                self.assertEqual(report["result"], "isolated-upgrade-passed" if upgrade else "isolated-install-passed")
+                install = report["install"]
+                self.assertEqual(install["cli_visible_skills"], sorted(package_factory.OPENCODE_SKILLS))
+                self.assertEqual(install["runner_identity"]["runner_sha256"], "a" * 64)
+                loaded = Path(install["loaded_path"])
+                self.assertEqual(self.operator_checks.call_args_list, [
+                    mock.call(loaded.parents[1], installed=False), mock.call(loaded, installed=True),
+                ])
+                if upgrade:
+                    self.assertTrue(install["upgrade"]["previous_copy_remains"])
+                    self.assertTrue(install["upgrade"]["loaded_path_changed"])
+                    self.assertEqual(install["upgrade"]["from"]["source_commit"], "2" * 40)
+
+    def test_opencode_rejects_wrong_version_and_incorrect_skill_registrations(self):
+        for bug in ("version", "stale", "missing", "duplicate", "disabled", "content", "description", "path",
+                    "name", "error"):
+            with self.subTest(bug=bug):
+                with self.assertRaises(smoke_module.SmokeError) as caught:
+                    self.opencode(upgrade=True, bug=bug)
+                self.assertNotIn("SECRET-CLI-OUTPUT", str(caught.exception))
+        self.operator_checks.assert_not_called()
+
+    def test_opencode_does_not_start_under_an_existing_project_configuration(self):
+        (self.root / "opencode.jsonc").write_text("{}", encoding="utf-8")
+        home = self.root / "home"
+        home.mkdir()
+        with mock.patch.object(smoke_module, "_run") as run:
+            with self.assertRaisesRegex(smoke_module.SmokeError, "outside project configuration"):
+                smoke_module._install_opencode("opencode", self.root, home, self.root, {}, None)
+            run.assert_not_called()
+
+    def test_failed_operator_check_fails_the_installation(self):
+        self.operator_checks.side_effect = [{"ok": True}, ValueError("operator failed")]
+        with self.assertRaisesRegex(smoke_module.SmokeError, "operator smoke failed"):
+            self.opencode()
+
     def test_new_installation_needs_an_explicit_enabled_state(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             for bug in ("no enabled state", "enabled is text", "enabled is null"):
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(
                     smoke_module.SmokeError, "no enabled state in the CLI response"
@@ -306,7 +411,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             self.assertEqual(self.upgrade(target, install_only=True)["result"], "isolated-install-passed")
 
     def test_previous_package_must_be_another_intact_release(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             report = self.upgrade(target, old_version=package_factory.VERSION)["install"]
             self.assertTrue(report["upgrade"]["same_version"])
             self.assertFalse(report["upgrade"]["loaded_path_changed"])
@@ -317,7 +422,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             self.upgrade("codex", "not updated", old_version=package_factory.VERSION)
         # One file differs, or none does: neither may pass as an update when nothing was replaced.
         cli = self.root / "cli"
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             for bug, note, message in (("not updated", b"x = 1\n", "bytes|inventory"), ("", None, "same plugin files")):
                 cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
                 launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
@@ -346,6 +451,45 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
 
 
 class FactoryPackageSmokeTests(unittest.TestCase):
+    def test_all_targets_require_both_operator_paths_and_matching_copies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for target in package_factory.TARGETS:
+                for source in package_factory.OPERATOR_PATHS:
+                    installed = f"plugins/factory/{source}"
+                    for path in (source, installed):
+                        with self.subTest(target=target, path=path):
+                            archive = write_test_zip(Path(temporary) / "test.zip", target=target, omit={path})
+                            with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
+                                smoke_module.inspect_package(archive, target=target)
+                    archive = write_test_zip(Path(temporary) / "test.zip", target=target,
+                                             member_overrides={installed: b"PLUGIN_ROOT = ROOT.parent\n"})
+                    with self.assertRaisesRegex(smoke_module.SmokeError, "operator differs"):
+                        smoke_module.inspect_package(archive, target=target)
+
+    def test_opencode_static_layout_and_upgrade_source_are_checked_before_execution(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(smoke_module, "check_operators") as check:
+            path = Path(temporary) / "opencode.zip"
+            report = smoke_module.smoke(write_test_zip(path, target="opencode"), target="opencode", static_only=True)
+            self.assertEqual(report["skills"], list(package_factory.OPENCODE_SKILLS))
+            check.assert_not_called()
+            cases = [
+                {"extra_members": [(name, b"{}")]} for name in (
+                    package_factory.CODEX_MARKETPLACE, package_factory.CLAUDE_MARKETPLACE,
+                    package_factory.CLAUDE_PLUGIN, "plugins/factory/skills/extra.md",
+                    "plugins/factory/skills/status/SKILL.md",
+                )
+            ] + [
+                {"omit": {"plugins/factory/skills/factory-start/SKILL.md"}},
+                {"member_overrides": {"plugins/factory/skills/factory-start/SKILL.md": b"---\nname: start\n---\n"}},
+                {"member_overrides": {package_factory.CODEX_PLUGIN: b'{"name":"factory","version":"0.0.1"}'}},
+            ]
+            for case in cases:
+                with self.subTest(case=case):
+                    archive = write_test_zip(path, target="opencode", **case)
+                    for inspect in (smoke_module.inspect_package, smoke_module.inspect_previous_package):
+                        with self.assertRaises(smoke_module.SmokeError):
+                            inspect(archive, target="opencode")
+
     def test_file_modes_are_compared_only_where_they_exist(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = smoke_module.inspect_package(write_test_zip(Path(temporary) / "factory.zip"), target="codex")
@@ -474,7 +618,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("(docs/self-hosting.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/self-host-migration.md)", package["contents"]["README.md"].decode("utf-8"))
 
-    def test_accepts_japanese_readme_and_its_guides_for_both_targets(self):
+    def test_accepts_japanese_readme_and_its_guides_for_all_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             for target in package_factory.TARGETS:
                 with self.subTest(target=target):
@@ -525,7 +669,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke_module.SmokeError, "README links to missing packaged guides"):
                 smoke_module.inspect_package(missing_guide, target="codex")
 
-    def test_rejects_unlinked_japanese_readme_for_both_targets(self):
+    def test_rejects_unlinked_japanese_readme_for_all_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             for target in package_factory.TARGETS:
                 with self.subTest(target=target):

@@ -22,7 +22,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="#ガイド">ガイド</a>
 </p>
 
-AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude CodeとCodexからも使えます。
+AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude Code、Codex、[OpenCode](#opencode)からも使えます。
 
 ```mermaid
 flowchart TB
@@ -52,12 +52,12 @@ flowchart TB
 
 ## 全体の仕組み
 
-Factoryは、手元で動くPythonのコマンドです。Claude CodeやCodexのスキルも、同じコマンドを呼びます。
+Factoryは、手元で動くPythonのコマンドです。Claude Code、Codex、OpenCodeのスキルも、同じコマンドを呼びます。
 
 ```mermaid
 flowchart LR
   P[人] --> C[factoryコマンド]
-  S[Claude Code / Codex<br>のスキル] --> C
+  S[Claude Code / Codex / OpenCode<br>のスキル] --> C
   C --> W[工程とゲート]
   W -->|固定したコミットを読む| G[(対象リポジトリのGit)]
   W -->|作成とレビュー| M[モデルのCLI<br>Codex または Claude Code]
@@ -115,16 +115,19 @@ macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.1
 
 リポジトリをcloneし、工程の一覧と必要なツールの状態を確認します。ここではモデルにデータを送りません。
 
-`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` は、`dark-factory` のソースをチェックアウトしたディレクトリの直下で実行してください。どちらもCodex用・Claude Code用のプラグインZIPには含まれません。
+`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` は、ソースのチェックアウト先か、0.17.4の各ZIPを展開したディレクトリの直下で実行できます。ZIPには導入後に使えるコピーも `plugins/factory/scripts/` に入ります。Gitからマーケットプレイス経由で直接導入した場合は、ソースのチェックアウト先にある2本を使います。
+
+事前診断はDocker CLIを調べ、ローカルのデーモンに接続する場合があります。専用の隔離環境でのみ実行し、共有Macでは省いてください。
 
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory
 python3 plugins/factory/bin/factory workflow
-python3 scripts/factory_doctor.py --json
+# 専用の隔離環境でのみ実行
+python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-次に、アプリを分析します。このREADMEのコマンドはすべてdark-factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
+次に、アプリを分析します。以下のコマンドはdark-factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
 > **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** コミット済みのソースコード、Issueの本文、質問への回答などが送られることがあります。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookに送信内容が渡るおそれがあるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。
 
@@ -359,12 +362,12 @@ jobs:
 
 ### 1. レシピを用意する
 
-アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。`examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。
+アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。ソースにある `examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。ZIPには `examples/` と上記2本以外の `scripts/` のツールは含まれません。
 
 通常の文書だけの変更を除き、`acceptance` の検査には、影響するすべてのファイルを `regression_paths` に正確なパスで列挙します（ワイルドカードは使えません）。変更したコードに依存するファイルも含みます。不足があるとプレビューの前で止まり、レシピを直して新しいrunを始める必要があります。次のコマンドではこの不足を検出できません。書き方は[受け入れ確認と影響範囲](docs/change-risk.md)を参照してください。
 
 ```sh
-python3 scripts/factory_recipe_check.py \
+python3 -I -S -B scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
 
@@ -486,6 +489,15 @@ codex plugin add factory@dark-factory
 | `factory:knowledge-update` | この資料からドメイン知識の案を作ってください。 |
 
 </details>
+
+## OpenCode
+
+[OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)向けに、8つの[ローカルスキル](https://opencode.ai/docs/skills/)とFactory CLIを配布します。モデルを使う工程の実行先はCodex CLIまたはClaude Codeです。`.agents/skills` や `.claude/skills` にある互換スキルをOpenCodeが見つけただけでは、この版のFactoryを導入したことにはなりません。
+
+1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、`factory-0.17.4-opencode.zip` と付属のprovenanceを信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。
+2. OpenCodeの `opencode.json` または `opencode.jsonc` の `skills` 配列に、展開先の `plugins/factory/skills` の**絶対パス**を1件だけ追加します。既存の設定を残してください。ローカルZIPには `opencode plugin add` や `plugin update` は使いません。
+3. OpenCodeを再起動し、8つのIDがこの導入先を指すことを確認します。信頼できるプロジェクトで、既存のrun IDを指定して `@factory-status` に状態確認を依頼できます。上の表のほかのスキルも `factory:` を `@factory-` に置き換えて呼べます。
+4. 更新時は新版を確認して別のディレクトリに展開し、該当する設定1件だけを差し替えます。再起動後に読込先を再確認してください。旧版のフォルダーを残しておけば、設定を戻して切り戻せます。
 
 ## runが止まったら
 
@@ -646,7 +658,7 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 | --- | --- |
 | [`plugins/factory/factory/`](plugins/factory/factory) | 本体のPythonパッケージ |
 | [`plugins/factory/bin/factory`](plugins/factory/bin/factory) | コマンドラインの入口 |
-| [`plugins/factory/skills/`](plugins/factory/skills) | Claude CodeとCodexから使うスキル |
+| [`plugins/factory/skills/`](plugins/factory/skills) | Claude CodeとCodexから使うスキル。OpenCode用スキルの生成元 |
 | [`scripts/`](scripts) | 事前診断、レシピ確認、配布物の作成などの補助ツール |
 | [`tests/`](tests) | テスト |
 | [`formal/`](formal) | Leanのモデルと証明 |

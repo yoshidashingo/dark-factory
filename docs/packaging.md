@@ -1,6 +1,8 @@
 # Packaging
 
-`scripts/package_factory.py` creates deterministic target archives from committed Git blobs. Both ZIPs include every `docs/*.md` guide linked by `README.md`, every Lean root declared in `formal/lakefile.toml`, the Lean toolchain and project file, and the static support files used by `tests/test_lean.py`. They also include the same committed `factory` Python package, portable `bin/factory` launcher, and eight skills. Each archive includes its native marketplace manifest and the shared `plugins/factory/plugin.json` identity file that the isolated launcher fingerprints. Claude Code also receives its native `plugins/factory/.claude-plugin/plugin.json` manifest. The version must agree across both plugin manifests and the Claude Code marketplace entry.
+`scripts/package_factory.py` creates deterministic target archives from committed Git blobs. All three ZIPs include every `docs/*.md` guide linked by `README.md`, every Lean root declared in `formal/lakefile.toml`, the Lean toolchain and project file, and the static support files used by `tests/test_lean.py`. They share the committed `factory` Python package, portable `bin/factory` launcher and `plugins/factory/plugin.json` identity file that the isolated launcher fingerprints. Codex and Claude Code retain their native marketplace manifests and eight skills. Claude Code also receives its native `plugins/factory/.claude-plugin/plugin.json` manifest. The version must agree across both plugin manifests and the Claude Code marketplace entry. OpenCode receives eight local skills with `factory-` IDs and launcher instructions specific to OpenCode.
+
+All three ZIPs ship the committed `scripts/factory_doctor.py` and `scripts/factory_recipe_check.py` at the archive root. Each copy under `plugins/factory/scripts/` changes only the `PLUGIN_ROOT` line so it works after installation. Direct marketplace installs from Git have these scripts only in the source checkout at its root. Other repository scripts and `examples/` are excluded from the ZIPs. See [operator tools](operator-tools.md) for invocation and Docker precautions.
 
 The package command requires `--source-commit` with the full SHA of the clean worktree `HEAD`. It refuses staged, unstaged, or untracked files in package paths. To build an older revision, check it out in a clean worktree first. A build does not read uncommitted files even if they have the same path as committed inputs.
 
@@ -12,17 +14,68 @@ python3 scripts/package_factory.py --target codex \
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
   --output dist/factory-0.17.4-claude-code.zip
+python3 scripts/package_factory.py --target opencode \
+  --source-commit "$SOURCE_COMMIT" \
+  --output dist/factory-0.17.4-opencode.zip
 ```
 
 For each ZIP, the packager writes a detached file named `<zip-name>.provenance.json`. It lists the target, version, source commit, ZIP SHA-256, and each member's path, Git mode, size, and SHA-256. This metadata is an integrity record, not a digital signature.
 
-`scripts/factory_package_smoke.py` validates provenance and all archive members before extraction. It rejects unsafe, duplicate, case-fold-colliding, or Unicode-normalization-colliding paths; Windows-reserved names, invalid characters, and trailing spaces or periods; missing manifests; target or version mismatches; and changed ZIP or member bytes. After these checks it installs the plugin using the intended native CLI under a temporary home and config directory, compares every installed plugin byte and mode with the ZIP, checks the installed plugin path, enabled state, and eight skills, then invokes both `factory --help` and `factory self-host identity`. The identity result must have a valid runner fingerprint and confirm isolated Python 3.11 or newer; the smoke run exercises launcher fallback when an older system Python is available, and otherwise records `fallback: not_exercised` with the reason. Use `--static-only` to run archive checks without installation.
+`scripts/factory_package_smoke.py` validates provenance and all archive members before extraction. It rejects unsafe, duplicate, case-fold-colliding, or Unicode-normalization-colliding paths, Windows-reserved names, invalid characters, trailing spaces or periods, missing manifests, target or version mismatches, and changed ZIP or member bytes. Use `--static-only` to stop after archive checks.
+
+The full smoke check uses temporary home and config directories. It checks the marketplace installation and enabled state through the Codex or Claude Code CLI, or registers the extracted skill directory with OpenCode and checks the loaded IDs, paths, descriptions and bodies. It compares installed plugin bytes and modes with the ZIP, checks the loaded path and eight skills, then invokes both `factory --help` and `factory self-host identity`. The identity result must have a valid runner fingerprint and confirm isolated Python 3.11 or newer. The smoke run exercises launcher fallback when an older system Python is available, and otherwise records `fallback: not_exercised` with the reason.
 
 The report records the operating system, architecture, Python and Git versions under `environment`. A result covers only that platform. On Windows, file modes do not exist and are not compared (`installed_modes_verified: false`), and the launcher is started with the current Python. This Windows path has been tested only with substitutes, not on a Windows computer.
 
-### Check an update from an older release
+## Install the OpenCode package
 
-`--upgrade-from` installs an older build first, replaces the contents of the same registered marketplace, and updates the plugin with the native CLI. Build the older ZIP with the packager of its own tagged commit.
+The `opencode` target uses the [local skills configuration](https://opencode.ai/docs/skills/) of OpenCode v2.7.0. It ships Skills and the Factory CLI. There is no JavaScript plugin or marketplace registration. Neither `opencode plugin add` nor `opencode plugin update` applies to this ZIP. Factory model stages still use Codex CLI or Claude Code. These instructions describe the target version. Record actual CLI results separately.
+
+1. Obtain the ZIP and its adjacent `.provenance.json` from a trusted release. Compare the target (`opencode`), version (`0.17.4`), full source commit and ZIP SHA-256 with independently trusted values. Stop on any mismatch or missing value. From a trusted source checkout, set `SOURCE_COMMIT` to the approved full commit and run the archive check before extracting.
+
+   ```sh
+   ZIP=/path/to/factory-0.17.4-opencode.zip
+   shasum -a 256 "$ZIP"
+   python3 scripts/factory_package_smoke.py --target opencode \
+     --zip "$ZIP" --source-commit "$SOURCE_COMMIT" --static-only
+   ```
+
+2. After verification, extract into a new, empty directory in a private location outside any project or automatic skill search path. Keep the whole tree together. Use Python 3.11 or newer.
+
+   ```sh
+   DIR="$(mktemp -d "$HOME/factory-0.17.4-opencode.XXXXXXXX")" &&
+     unzip -q "$ZIP" -d "$DIR" &&
+     python3 "$DIR/plugins/factory/bin/factory" --help &&
+     python3 "$DIR/plugins/factory/bin/factory" self-host identity &&
+     printf '%s\n' "$DIR/plugins/factory/skills"
+   ```
+
+3. Back up the active OpenCode configuration. In `opencode.json` or `opencode.jsonc`, add the absolute path printed above once to the `skills` array. Merge this example into the existing configuration, preserving other settings and skill sources. Replace the example path with the real one.
+
+   ```json
+   {"skills": ["/absolute/path/to/factory-0.17.4-opencode.XXXXXXXX/plugins/factory/skills"]}
+   ```
+
+4. Restart OpenCode. From a trusted project, check the CLI version and show only the Factory IDs and paths from `data[]`. Keep the raw response private because it contains skill bodies.
+
+   ```sh
+   opencode --version
+   opencode api --standalone GET /api/skill | python3 -I -S -B -c '
+   import json, sys
+   for item in json.load(sys.stdin)["data"]:
+       if item["id"].startswith("factory-"):
+           print(item["id"], item["path"])'
+   ```
+
+   Expect exactly one entry for each of `@factory-start`, `@factory-issue`, `@factory-status`, `@factory-stage`, `@factory-graph`, `@factory-serve`, `@factory-issue-refine` and `@factory-knowledge-update`. The API omits the leading `@`. Every path must end in `<registered-directory>/<id>/SKILL.md` under this installation. The skill resolves `../../bin/factory` from that file's directory. Stop if paths differ or IDs are missing or duplicated. Inspect user and project settings, parent directories, `.opencode` and compatibility sources such as `.agents/skills` and `.claude/skills` for conflicts. Resolve conflicting registrations and restart before using a skill.
+
+To update, verify the new release and extract to a separate versioned directory. Replace just the previous Factory entry in `skills`, then restart and repeat the path checks. Keep the previous directory and configuration backup. To roll back, restore the previous path, restart and repeat the checks. For a first install, remove only the new entry to undo registration.
+
+For a full smoke check use `--target opencode --opencode-cli /path/to/opencode` with the same ZIP and commit arguments, omitting `--static-only`. Use an isolated temporary directory outside project configuration. The CLI must report v2.7.0. With `--upgrade-from`, the check switches the single registration between separately extracted directories and checks the previous copy is intact. There is no earlier published OpenCode ZIP for this first release. A distinct trusted candidate of the same version with different plugin files can exercise replacement. Without one, report the update check as untested.
+
+## Check an update from an older release
+
+For Codex and Claude Code, `--upgrade-from` installs an older build first, replaces the contents of the same registered marketplace, and updates the plugin with the native CLI. Build the older ZIP with the packager of its own tagged commit.
 
 ```sh
 python3 scripts/factory_package_smoke.py --target codex \
