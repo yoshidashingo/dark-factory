@@ -271,6 +271,30 @@ class LocalVerificationContractTests(unittest.TestCase):
                         ).stdout.strip()
                     self.assertTrue(not state or state.startswith("Z"), state)
 
+    def test_timeout_without_ps_kills_the_group_and_restores_the_handlers(self):
+        before = [signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+        real_run = subprocess.run
+
+        def without_ps(command, *args, **kwargs):
+            if command[0] == "ps":
+                raise FileNotFoundError("ps")
+            return real_run(command, *args, **kwargs)
+
+        source = "import time\nclass T(unittest.TestCase):\n    def test_x(self): time.sleep(60)\n"
+        started = time.monotonic()
+        with patch.object(self.contract.subprocess, "run", without_ps):
+            result = self.parallel({"test_a.py": self.PASSING, "test_bad.py": source}, timeout=2)
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("test_bad.py: timed out", result["reason"])
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(
+            [signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], before
+        )
+
+    def test_parallel_ignores_discovery_text_printed_by_a_test_module(self):
+        result = self.parallel({"test_a.py": "print('discovery=not json')\n" + self.PASSING})
+        self.assertEqual(result["status"], "PASS", result)
+
     def test_one_job_keeps_the_single_discover_command(self):
         with patch.object(self.contract.shutil, "which", return_value=None), \
                 patch.object(self.contract, "_parallel_acceptance") as parallel:

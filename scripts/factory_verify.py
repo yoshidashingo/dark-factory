@@ -156,10 +156,13 @@ def _kill_tree(root: int) -> None:
                 os.killpg(group, signal.SIGSTOP)
             except (ProcessLookupError, PermissionError):
                 pass
-        listing = subprocess.run(
-            ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="],
-            capture_output=True, text=True, check=False,
-        ).stdout
+        try:
+            listing = subprocess.run(
+                ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="],
+                capture_output=True, text=True, check=False,
+            ).stdout
+        except OSError:
+            break  # Without ps, only the groups already known can be killed.
         found = False
         for line in listing.splitlines():
             pid, parent, group = map(int, line.split())
@@ -215,13 +218,15 @@ def _run_pool(
                 del running[index]
             time.sleep(0.05)
     finally:
-        for process, stdout, stderr, _deadline in running.values():
-            _kill_tree(process.pid)
-            process.wait()
-            stdout.close()
-            stderr.close()
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+        try:
+            for process, stdout, stderr, _deadline in running.values():
+                _kill_tree(process.pid)
+                process.wait()
+                stdout.close()
+                stderr.close()
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
     if received:
         if received[0] == signal.SIGINT:
             raise KeyboardInterrupt
@@ -251,8 +256,9 @@ def _parallel_acceptance(
         return _status(name, "FAIL", reason=f"could not run the test processes: {type(exc).__name__}")
 
     discovery_code, discovery_output = results[0]
-    marker = re.search(r"^discovery=(.*)$", discovery_output, re.MULTILINE)
-    discovery = json.loads(marker.group(1)) if discovery_code == 0 and marker else None
+    # The last line is ours; importing the tests may print the same text before it.
+    markers = re.findall(r"^discovery=(.*)$", discovery_output, re.MULTILINE)
+    discovery = json.loads(markers[-1]) if discovery_code == 0 and markers else None
 
     test_count = not_run = skipped_count = exit_code = 0
     skip_reasons: list[str] = []
