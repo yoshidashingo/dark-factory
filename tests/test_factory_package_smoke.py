@@ -719,6 +719,14 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                     with self.assertRaisesRegex(smoke_module.SmokeError, "operator differs"):
                         smoke_module.inspect_package(archive, target=target)
 
+    def test_license_is_required_in_new_packages_but_not_in_an_older_opencode_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for omitted in ("LICENSE", "plugins/factory/LICENSE"):
+                archive = write_test_zip(Path(temporary) / "test.zip", target="opencode", omit={omitted})
+                with self.assertRaisesRegex(smoke_module.SmokeError, "missing required package members"):
+                    smoke_module.inspect_package(archive, target="opencode")
+                smoke_module.inspect_previous_package(archive, target="opencode")
+
     def test_opencode_static_layout_and_upgrade_source_are_checked_before_execution(self):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(smoke_module, "check_operators") as check:
             path = Path(temporary) / "opencode.zip"

@@ -318,7 +318,7 @@ def inspect_previous_package(zip_path: Path, *, target: str) -> dict[str, Any]:
     metadata, members, contents = _read_archive(zip_path, target=target, previous=True)
     if target == "opencode":
         # OpenCode has no legacy archives predating the versioned skill layout.
-        return _inspect_contents(metadata, members, contents)
+        return _inspect_contents(metadata, members, contents, require_license=False)
     if not _packaged_skills(contents):
         raise SmokeError("The previous package has no Factory skills")
     return {"version": metadata["version"], "source_commit": metadata["source_commit"],
@@ -354,7 +354,8 @@ def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
 
 
 def _inspect_contents(
-    metadata: dict[str, Any], expected_members: list[dict[str, Any]], contents: dict[str, bytes]
+    metadata: dict[str, Any], expected_members: list[dict[str, Any]], contents: dict[str, bytes],
+    *, require_license: bool = True,
 ) -> dict[str, Any]:
     target = metadata["target"]
     skills = OPENCODE_SKILLS if target == "opencode" else SKILLS
@@ -363,8 +364,6 @@ def _inspect_contents(
         CODEX_PLUGIN,
         *OPERATOR_PATHS,
         *(f"plugins/factory/{path}" for path in OPERATOR_PATHS),
-        "LICENSE",
-        "plugins/factory/LICENSE",
         "README.md",
         "formal/lakefile.toml",
         "formal/lean-toolchain",
@@ -393,6 +392,9 @@ def _inspect_contents(
         required.add(CODEX_MARKETPLACE)
     elif target == "claude-code":
         required.update((CLAUDE_MARKETPLACE, CLAUDE_PLUGIN))
+    if require_license:
+        # Builds made before the license was added remain valid upgrade sources.
+        required.update(("LICENSE", "plugins/factory/LICENSE"))
     missing = sorted(required - set(contents))
     if missing:
         raise SmokeError(f"ZIP is missing required package members: {missing}")
