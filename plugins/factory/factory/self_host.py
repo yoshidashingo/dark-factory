@@ -257,8 +257,8 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_workflow_definition.py",
     }
 )
-# Reviewed training material. It is listed so that the inventory stays complete,
-# but a self-host grant cannot include it.
+# Inventory training material and the operator smoke test without granting
+# self-host access to either.
 _UNGRANTABLE_PATHS = frozenset(
     {
         "docs/prototype-to-production/README.md",
@@ -279,6 +279,7 @@ _UNGRANTABLE_PATHS = frozenset(
         "docs/prototype-to-production/guide.html",
         "docs/prototype-to-production/guide.pdf",
         "docs/prototype-to-production/verification.md",
+        "tests/test_operator_smoke.py",
     }
 )
 _SELF_HOST_PATH_CLASSES = {
