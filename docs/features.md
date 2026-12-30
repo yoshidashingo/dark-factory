@@ -61,7 +61,7 @@ Each edge records the commit, file and line.
 
 - Code in other languages appears as file nodes only, with no dependency edges ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)).
 - Python definitions and references come only from files of 4,000 characters or fewer. `import` lines are read from larger files too.
-- The limits are 2,000 files, 1 MiB per file, 16 MiB in total and 20,000 edges. Binary files, text that is not UTF-8 and files that match the credential check are left out.
+- The limits are 2,000 files, 1 MiB per file, 16 MiB in total and 20,000 edges. Binary files, text that is not UTF-8, symbolic links and submodules are left out. If a file matches the credential check, the run stops at `analyze` before it builds the graph.
 - Dynamic calls are not resolved.
 
 `graph query` returns the files whose path or excerpt (first 4,000 characters) contains your term, with their edges. An approved graph is staged as `codekb/graphs/graph.json`. CodeKB is separate: `codekb draft` does not read `graph.json`. See [source graph and tools](source-tools.md).

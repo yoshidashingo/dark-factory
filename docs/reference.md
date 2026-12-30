@@ -38,7 +38,9 @@ These are the main codes. A command error appears in `reason_code` or `error`; a
 | `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
 | `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
 | `sensitive_path` | The name or content of a committed file matches the credential check ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
-| `unborn_branch` | The current branch has no commit. Switch to one that does |
+| `initial_commit_required` | The repository has no commit. Create the first one |
+| `unborn_branch` | Other branches have commits, but the current one has none. Switch to one that does |
+| `asset_publication_failed` | `codekb/graphs/graph.json` has a change that is not staged, or a change that Factory did not make. Commit it to keep it, or undo it with `git restore --staged --worktree codekb`, then rerun the stage |
 | `unsupported_platform` | Not macOS, Linux or WSL |
 | `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/dark-factory/issues/155)) |
 | `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it. A new `start` reports `reason_code` `run_not_created` with `next_action` `correct_recipe_then_retry_start` |

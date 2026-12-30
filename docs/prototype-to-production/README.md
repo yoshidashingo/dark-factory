@@ -501,8 +501,9 @@ git -C hrms status
 git -C hrms diff --cached
 ```
 
-残すなら中身を確認してコミットします。残さないなら `git -C hrms restore --staged codekb` で
-ステージから外します。そのあと、通常の Git 手順でマージします。
+残すなら中身を確認してコミットします。残さないなら `git -C hrms restore --staged --worktree codekb` で
+最後のコミットの状態に戻します。新しく作られたファイルは消えます。ステージから外すだけでファイルを残すと、
+次の run が `graph` で止まります。そのあと、通常の Git 手順でマージします。
 
 ```sh
 git -C hrms merge "factory/$RUN"
@@ -538,4 +539,4 @@ Factory は push、Pull Request の作成、デプロイをしません。本番
 - [依頼の始め方と、扱わない範囲](../entry-points.md)
 - [今回の実行記録](verification.md)
 - [0.14.11 向けの旧演習](field-master-lab/)（[ZIP](field-master-lab.zip)）。この版向けには確かめていません。
-- このガイドの [HTML](guide.html) 版と [PDF](guide.pdf) 版
+- このガイドの [HTML](guide.html) 版と [PDF](guide.pdf) 版。PDF版は 0.17.0 の時点の内容で、その後の変更は入っていません。

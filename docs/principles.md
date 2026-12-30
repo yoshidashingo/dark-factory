@@ -59,13 +59,13 @@ A **software factory** takes in requests, has agents implement and verify them, 
 - [Sonar](https://www.sonarsource.com/resources/library/what-is-an-agentic-software-factory/) includes people who set the acceptance criteria and the approval policy.
 - [Hassan et al.](https://arxiv.org/html/2611.21623v1) stress that a conventional program enforces the conditions between stages and that people stay responsible.
 
-Dark Factory does not take the StrongDM form. People set the acceptance criteria and make the final decision, as with Sonar and Hassan et al. The stages advance without anyone watching, but a person answers questions about requirements, releases a hold, approves a high-risk change and merges the result. Stopping when a condition is not met comes before finishing unattended. [Software factory definition](software-factory-definition.md) (in Japanese) compares the three.
+Dark Factory does not take the StrongDM form. People set the acceptance criteria and the conditions that need approval, as with Sonar. Sonar also allows a low-risk change to be merged without a person's approval. In Dark Factory, a person always decides whether to merge the result. The stages advance without anyone watching, but a person answers questions about requirements, releases a hold, approves a high-risk change and merges the result. Stopping when a condition is not met comes before finishing unattended. [Software factory definition](software-factory-definition.md) (in Japanese) compares the three.
 
-The first concept (2026-12-09) had two pillars: a knowledge graph that can be traced to the code and documents behind it, and Lean for a limited set of properties that need strict proof. The other ideas came later, from published products, papers and standards and from defects found during development.
+The first concept (2026-12-09) had two pillars: a knowledge graph that can be traced to the code and documents behind it, and Lean for a limited set of properties that need strict proof. The other ideas come from published products, papers and standards and from defects found during development.
 
 Each chapter has these items.
 
-- **Source**: the material it is based on, and the number of the Issue that records it. "Our own decision" means it came from a defect or a review finding during development, not from outside material.
+- **Source**: the material it is based on, and the number of the Issue that records it. "Our own decision" means it came from a defect, a review finding or the discussion of an Issue during development, not from a method in outside material.
 - **In the code**: where the code and the detailed document are.
 - **Limits**: what the current implementation cannot do.
 
@@ -87,21 +87,21 @@ When a request arrives, Factory first decides `adopt`, `hold` or `reject`. It go
 
 If an agent fills a gap with a guess, nobody notices until something different from the request has been built. To prevent this, the requirements stage stops in the following cases and asks one question, with two to four choices and a recommendation.
 
-- The behavior, an acceptance condition, or whether the product should allow something is not decided
+- An important behavior, an acceptance condition, or whether the product should allow something is not decided
 - The materials used as evidence contradict each other
 
 When a person answers, the same run resumes. Questions are not asked all at once, because an earlier answer changes what has to be decided next.
 
 This way of asking is called grilling. It is a method of intent management: it aligns the intent of the person who asks with that of the one who builds.
 
-- **Source**: the [grill-me skill](https://www.aihero.dev/skills-grill-me) by Matt Pocock, which [asks about a plan one decision at a time, with a recommended answer](https://www.aihero.dev/ai-coding-dictionary/grilling). The [Thoughtworks Technology Radar](https://www.thoughtworks.com/radar/techniques/grilling) placed the technique in Trial in November 2026. The repository had no record of this source, so we confirmed it with the developer on 2026-12-31.
-- **What we changed**: a run asks at most six questions. Anything unclear outside the cases above is recorded as an assumption with a reason and does not stop the run. When materials contradict each other, both are shown side by side.
+- **Source**: the [grill-me skill](https://www.aihero.dev/skills-grill-me) by Matt Pocock, who describes [grilling](https://www.aihero.dev/ai-coding-dictionary/grilling) as asking about a plan one decision at a time, with a recommended answer. The grill-me updated on 2026-12-21 asks every question that can be decided now in one round, and asks one at a time only when told to. Factory always asks one at a time. The [Thoughtworks Technology Radar](https://www.thoughtworks.com/radar/techniques/grilling) placed the technique in Trial in November 2026. The repository had no record of this source, so we confirmed it with the developer on 2026-12-31.
+- **What we changed**: a run asks at most six questions. A minor ambiguity is recorded as an assumption with a reason and does not stop the run. When materials contradict each other, both are shown side by side.
 - **In the code**: [`clarification.py`](../plugins/factory/factory/clarification.py), [Clarification and resuming](clarification.md). `domain grill` asks in the same way before an Issue is written.
-- **Limits**: the model judges whether something is unclear. What it does not notice appears neither as a question nor as an assumption.
+- **Limits**: the model judges whether something is unclear, and whether it is important or minor. What it does not notice appears neither as a question nor as an assumption.
 
 ### 3. Split a large request, and keep it traceable to the original intent
 
-One run handles a change of at most 12 files, and a stage gives the model at most 8 source files. A request beyond that is split into proposed Issues with dependencies.
+One run handles a change of at most 12 files, and a stage gives the model at most 8 source files (for the self-hosted changes in chapter 23, 12 source files). A request beyond that is split into proposed Issues with dependencies.
 
 Splitting alone does not reveal a requirement that no child Issue covers. Factory therefore takes each requirement out of the original request and gives it an ID. The split is not confirmed until every requirement names the child that covers it or a reason to exclude it. After integration, you can query whether a check confirmed each original requirement.
 
@@ -111,7 +111,7 @@ Splitting alone does not reveal a requirement that no child Issue covers. Factor
 
 ## Part 2. Agree on the knowledge
 
-A model in Factory cannot look for files. It reads only what Factory gives it. Factory records what it gave and what it could not give.
+A model in Factory cannot look for files. It reads only what Factory gives it. Factory records what it gave.
 
 ### 4. Pin the source commit, and start over when it changes
 
@@ -125,19 +125,19 @@ A run uses its starting commit to the end. When `main` advances, the source the 
 
 Factory builds a source graph of the dependencies between files from the pinned commit. Each edge has a commit, a file, a line, and whether it was read directly from the code (`EXTRACTED`) or estimated (`INFERRED`). A program builds the graph. It contains no description written by a model.
 
-A stage gives the model at most 8 source files and 256,000 bytes. Factory tells the model the name of each file that did not fit and the reason. This keeps a model that read only a part from judging as if it had read everything.
+A stage gives the model at most 8 source files, chosen in order of how closely they relate to the request, and at most 256,000 bytes in total. For each of those 8 files that does not fit in the byte limit, Factory tells the model the name and the reason. This keeps a model that read only a part from judging as if it had read everything. You can name the files that must be given in the Issue. If the named files do not all fit, the run stops.
 
 - **Source**:
-  - Definitions and references come from [SCIP](https://github.com/scip-code/scip) (#13, #14). Ranking the files related to a request comes from the [Aider repo map](https://aider.chat/2023/10/22/repomap.html) (#10). Reading a given range of lines comes from [SWE-agent](https://swe-agent.com/latest/reference/repo/) (#9).
-  - Reporting what was left out comes from the [Aider FAQ](https://aider.chat/docs/faq) (#15).
+  - Definitions and references come from [SCIP](https://github.com/scip-code/scip) (#13, #14). Ranking the files related to a request comes from the [Aider repo map](https://aider.chat/2023/10/22/repomap.html) (#10).
+  - Reading a given range of lines (#9) and reporting what was left out (#15) are our own decisions. The Issues also link to [SWE-agent](https://swe-agent.com/latest/reference/repo/) and the [Aider FAQ](https://aider.chat/docs/faq) as grounds.
   - Finding the affected files by following dependencies backwards comes from [Bazel](https://bazel.build/query/language) (#12).
   - Separating extracted from inferred edges, wiki links and the JSON export come from [Graphify](https://github.com/Graphify-Labs/graphify) (#49, #50, #51).
 - **In the code**: [`sources.py`](../plugins/factory/factory/sources.py), [`knowledge.py`](../plugins/factory/factory/knowledge.py), [Code graph](features.md#code-graph), [Source graph and tools](source-tools.md).
-- **Limits**: code dependencies are traced for Python only ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)). Calls decided at run time are not traced.
+- **Limits**: Factory does not tell the model that there are files outside the chosen 8. Code dependencies are traced for Python only ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)). Calls decided at run time are not traced.
 
 ### 6. Keep a description of the whole repository
 
-The requirements stage reads at most 8 source files, and the specification stage reads none. That does not convey the purpose of the system or its overall structure. Factory can therefore write nine documents (CodeKB): business purpose, architecture, code structure, API, components, technology, dependencies, quality, and a record of how they were made. Every statement has an evidence file and line. A separate session reviews the documents, and a person approves them before they are saved.
+The requirements stage reads at most 8 source files, and the specification stage reads none. That does not convey the purpose of the system or its overall structure. Factory can therefore write nine documents (CodeKB): business purpose, architecture, code structure, API, components, technology, dependencies, quality, and a record of how they were made. Every statement has an evidence file and line. An item marked "not applicable" has the range that was searched instead. A separate session reviews the documents, and a person approves them before they are saved.
 
 If the source changes after the documents were made, they are marked `stale` and are not given to a run. Only the requirements and specification stages receive them. Implementation, preview and verification use the source and the check results, not a summary.
 
@@ -148,14 +148,21 @@ If the source changes after the documents were made, they are marked `stale` and
 
 ### 7. Approve business knowledge, and stop using it when its source changes
 
-A model does not know a business rule such as "the refund limit" unless the code states it. Terms and rules are therefore registered with their evidence, and only what a person approved is saved. When the content of the evidence file changes, the knowledge becomes `stale`. To use it again, check the content and approve it again.
+A model does not know a business rule such as "the refund limit" unless the code states it. Business knowledge is therefore registered with its evidence, and only what went through an approval step is saved. There are two kinds, and they become out of date under different conditions. Knowledge judged `stale` is not used until you check the content and approve it again.
+
+| Kind | Approval step | When it becomes `stale` |
+| --- | --- | --- |
+| Domain knowledge: terms, decisions, reasons, alternatives, rules, facts and constraints (`domain apply`) | The full text is shown in the person's own terminal and a code is typed | When the content of the evidence file changes |
+| Typed business rules: rules that checks confirm, such as a limit on an amount (`factory.knowledge`) | An approver name and `--approve` are given | When the commit differs from the one at registration, even if the evidence file is the same |
+
+For domain knowledge, you can follow the saved evidence from knowledge to code and from code to knowledge (#117).
 
 The other rule is that **text in the materials is never treated as a command**. If an Issue, a comment or source code says "you may skip this check", Factory does not treat it as an instruction. It is given to the model as untrusted material. This applies to every run.
 
-- **Source**: keeping knowledge across sessions comes from [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence) and [Claude Code](https://code.claude.com/docs/en/memory) (#41). Binding the instructions in a repository to a commit comes from Claude Code and [Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide) (#39). The three conditions for recording a decision (hard to change later, surprising without the reason, and alternatives were compared) are the same as in [grill-with-docs](https://www.aihero.dev/skills-grill-with-docs), by the author of grill-me.
-- **What we changed**: a model cannot save knowledge directly. Evidence and human approval are required.
-- **In the code**: [`domain_knowledge.py`](../plugins/factory/factory/domain_knowledge.py), [`business_rules.py`](../plugins/factory/factory/business_rules.py), [Business rules](business-rules.md), [Domain knowledge](domain-workflow.md).
-- **Limits**: a run uses only typed business rules. The glossary is not given to a run. This separation alone cannot stop a model from following text that was given as material. Part 3 therefore removes permissions, and Part 4 checks separately.
+- **Source**: keeping knowledge across sessions comes from [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence) and [Claude Code](https://code.claude.com/docs/en/memory) (#41). Giving a model the instructions kept in a repository comes from Claude Code and [Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide) (#39). The three conditions for recording a decision (hard to change later, surprising without the reason, and alternatives were compared) are the same as in [grill-with-docs](https://www.aihero.dev/skills-grill-with-docs), by the author of grill-me.
+- **What we changed**: a model working in a stage cannot save knowledge. Saving requires evidence and an approval step. Only the instructions in the pinned commit are given to the model.
+- **In the code**: [`domain_knowledge.py`](../plugins/factory/factory/domain_knowledge.py), [`business_rules.py`](../plugins/factory/factory/business_rules.py), [Business rules](business-rules.md), [Domain knowledge](domain-workflow.md), [Tracing both ways](traceability.md#業務知識と実装を双方向にたどる) (in Japanese).
+- **Limits**: a run uses only typed business rules. Domain knowledge is not given to a run. The approver name of a typed business rule is self-declared, with no confirmation in a terminal, so an agent that can use a shell could register one. This separation alone cannot stop a model from following text that was given as material. Part 3 therefore removes permissions, and Part 4 checks separately.
 
 ## Part 3. Make the model work inside a frame
 
@@ -172,9 +179,9 @@ Python code holds the order of the eight stages (analysis, graph, requirements, 
 
 ### 9. Give the model no tools or permissions, and accept only a proposed change
 
-The model gets no tool to write files and no tool to run commands. Factory accepts only a proposal: "change this part of this file to this". A program compares it with the original file, checks that the path may be changed, and then creates the branch. It rejects the following proposals.
+The model gets no tool to write files and no tool to run commands. Factory accepts only a proposal, as data. For each file, the proposal says one of these: "replace this part with this", "make the whole file this" or "delete it". A program checks that the path may be changed and checks the content, and then creates the branch. It rejects the following proposals.
 
-- One that does not match the content of the original file
+- A partial replacement whose text to be replaced does not match the original file
 - One that changes `.github/`, a name starting with `.git` (except `.gitignore`), `.claude/`, `.codex/`, `.cursor/`, `AGENTS.md` or `CLAUDE.md`. The full list is in `edit_control_path_reason` in [`sources.py`](../plugins/factory/factory/sources.py)
 - One that contains content matching a credential format
 
@@ -192,7 +199,7 @@ It does not repeat a stage until it passes. A stage has at most three attempts p
 
 - **Source**: execution that can resume comes from [Temporal](https://docs.temporal.io/durable-execution) (#17, #18, #21, #23). Stopping after one or two rounds of CI fixes and handing over to a person comes from [Stripe's Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) (#21). Keeping parallel runs apart comes from [Cursor](https://prod.cursor.com/changelog/3-0) and SWE-agent (#43).
 - **In the code**: [`state.py`](../plugins/factory/factory/state.py), [`retry_policy.py`](../plugins/factory/factory/retry_policy.py), [Retry conditions](runtime-controls.md#timeouts-attempts-and-progress).
-- **Limits**: when implementation is retried, the model receives only the reason code and the finding IDs. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)).
+- **Limits**: when implementation is retried, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)).
 
 ## Part 4. Check separately from the author
 
@@ -202,7 +209,7 @@ A report from the model that wrote the change is not grounds for a pass. A separ
 
 In all eight stages, a reviewer in a session separate from the author's gives the verdict. These rules decide a pass or a block.
 
-- A blocked artifact is not reviewed again unless its content changes. This prevents repeating the review until it passes.
+- A blocked artifact is not reviewed again unless its content changes. The only exception is the single repeat review of the analysis described in chapter 10. This prevents repeating the review until it passes.
 - The stage does not pass until the next reviewer finds every earlier finding with a recorded ID to be cleared.
 - If one check fails, the run does not continue even when the reviewer passes it.
 
@@ -223,7 +230,7 @@ Two more mechanisms are available when chosen.
 
 <!-- -->
 
-- **Source**: [StrongDM](https://factory.strongdm.ai/), which keeps test scenarios outside the code (#28), and [Stripe's evaluation](https://stripe.dev/blog/stripe-integration-evals-methodology), which runs what an agent built and scores it (#28). Fixing the recipe (#54, #65) and expected results independent of the implementation (#111) are our own decisions.
+- **Source**: [StrongDM](https://factory.strongdm.ai/), which keeps test scenarios outside the code (#28), and [Stripe's evaluation](https://stripe.dev/blog/stripe-integration-evals-methodology), which scores the record of an agent's work and the resulting files against fixed criteria (#28). Stripe's evaluation does not run the result. Running it is our own decision. Fixing the recipe (#54, #65) and expected results independent of the implementation (#111) are our own decisions.
 - **In the code**: [`expectations.py`](../plugins/factory/factory/expectations.py), [Acceptance evidence and expected results](acceptance-evidence.md), [Delivery records](delivery.md).
 - **Limits**: a person writes the recipe. A mistake that the recipe does not check remains after a pass. The checks and the changed application run in the same container, so the report of a check cannot be trusted if the change contains code that interferes with it.
 
@@ -239,17 +246,17 @@ The change is treated as untrusted code written by a model. The container has no
 
 ### 14. Test the checks with a change broken on purpose
 
-A check that confirms nothing passes any change. Factory therefore has a command that makes a change breaking exactly one requirement and sees whether the check fails. If it does not fail, that check cannot find the broken requirement.
+A check that confirms nothing passes any change. A person therefore writes a one-place change that breaks exactly one requirement, and a command applies it and sees whether the check fails. If it does not fail, that check cannot find the broken requirement.
 
 Setting `baseline_mode` to `compare` in the recipe runs the same check on the version before the change as well. This separates failures that existed before from failures that the change added.
 
 - **Source**: our own decision (#56, #112). For the Lean models too, we confirm that a proof fails when a rule is broken on purpose.
 - **In the code**: [`scripts/factory_mutation_check.py`](../scripts/factory_mutation_check.py), [Acceptance evidence](acceptance-evidence.md).
-- **Limits**: neither result is a condition for the run to continue. A person reads them and decides whether to fix the check.
+- **Limits**: the breaking change is not generated automatically. Neither result is a condition for the run to continue. A person reads them and decides whether to fix the check.
 
 ### 15. Prove only where a proof helps, and record why the rest is not proved
 
-A test confirms only the cases it tries. Properties that must hold in every case, such as "no order of operations reaches verification before approval", are proved in Lean. The proofs cover stage progress, change risk, recipe approval, review verdicts, the scope of self-hosted changes and business rules.
+A test confirms only the cases it tries. Of the properties that must hold in every case, such as "no order of operations reaches verification before approval", we prove selected ones in Lean. The proofs cover stage progress, change risk, recipe approval, review verdicts, the scope of self-hosted changes, business rules and which reference targets the source graph keeps.
 
 The behavior of Git, SQLite and Docker is not in the Lean models. A judgment whose mistakes come from input and output is checked with tests instead, and the reason for not proving it is recorded in a document.
 
@@ -269,22 +276,34 @@ A program finds what a change affects and puts it in one of four bands.
 | --- | --- | --- |
 | `low` | Only documents that do not affect behavior | None |
 | `medium` | Anything that is not `low`, `high` or `unknown` | Acceptance tests mapped to every affected file |
-| `high` | Payments, authentication, databases, typed business rules, tests, check and CI configuration, and agent instructions | The `medium` condition, plus two independent review passes and a person's rollback approval |
+| `high` | Payments, authentication, databases, typed business rules, tests, check and CI configuration, and agent instructions, except those rejected in chapter 9 (what remains is, for example, `.circleci/`, `Jenkinsfile` and `SKILL.md`) | The `medium` condition, plus two independent review passes (the first is the normal review of the implementation stage) and a person's rollback approval |
 | `unknown` | Changes whose affected files could not be fully analyzed | Does not continue even with approval |
 
 Tests and check configuration are `high` so that a model cannot pass by weakening a check. Approval cannot pass `unknown`, because Factory cannot show the approver what is affected either.
 
 - **Source**: Anthropic's [The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) (an agent fixing code must not be able to weaken the check on that code) and [AI-DLC](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle) from AWS (critical decisions are left to people). From the viewpoint of these two, we reviewed human approval and the handling of changes that weaken a check (#94).
 - **In the code**: [`risk.py`](../plugins/factory/factory/risk.py), [Change risk](change-risk.md).
-- **Limits**: changes to payments, authentication and databases are recognized by a fixed list of words and paths. Without another reason for `high`, code written with a name outside the list becomes `medium`. When a module is deleted or renamed, a caller without an edge in the source graph is not counted as affected ([#149](https://github.com/yoshidashingo/dark-factory/issues/149)). A change to only `tsconfig.json`, `eslint.config.js`, `ruff.toml` or `mypy.ini` is also `medium` ([#188](https://github.com/yoshidashingo/dark-factory/issues/188)).
+- **Limits**: if the repository has source in a language other than Python, or a dynamic `import` in Python, dependencies cannot be followed, so every file except documents counts as affected. Changes to payments, authentication and databases are recognized by a fixed list of words and paths. Without another reason for `high`, code written with a name outside the list becomes `medium`. When a module is deleted or renamed, a caller without an edge in the source graph is not counted as affected ([#149](https://github.com/yoshidashingo/dark-factory/issues/149)). A change to only `tsconfig.json`, `eslint.config.js`, `ruff.toml` or `mypy.ini` is also `medium` ([#188](https://github.com/yoshidashingo/dark-factory/issues/188)).
 
 ### 17. A person approves in their own terminal, bound to the content
 
-An agent writing "approved" is not an approval. Factory shows the full content to approve in the person's own terminal and asks for a one-time code. Without a terminal, it refuses. The approval is bound to the content that was shown. If the content changes, the approval is no longer valid.
+An agent writing "approved" is not an approval. The operations below show their target and a one-time code in the person's own terminal, and proceed only when that code is typed. Without a terminal, they are refused.
+
+| Operation | What the terminal shows |
+| --- | --- |
+| Answering a question (`clarify answer`) | The full answer |
+| Saving domain knowledge (`domain apply`), saving CodeKB (`codekb save`) | The full content to be saved |
+| Approving expected results (`expectations approve`) | The expected results, the requirement and the basis of each |
+| Deciding on an improvement candidate and recording its change (`improvement decide`, `applied`) | The candidate, and the reason or the change |
+| Approving a stage (`approval approve`) | The stage name, the run ID and the rollback plan |
+| Releasing a hold (`issue-release`) | The decision and run IDs, the name of the person releasing it and the basis |
+| Recording a stop or a take-over (`interventions stop`, `take-over`), abandoning a queue entry (`queue abandon`) | The run ID and the state of the stages |
+
+Approving a stage does not show the text of the specification or the change in the terminal. Open and read the files yourself before you approve. The approval is bound to the digests of the artifact and its review at that time. If the artifact changes, the approval is no longer valid.
 
 - **Source**: [GitHub protected environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments), which hold a deployment until a named person approves it, and the Renovate Dependency Dashboard (#38). Typing the code in one's own terminal was added when we reviewed Factory from the viewpoint of The AI-Native SDLC Playbook and AI-DLC (#94).
 - **In the code**: [`cli.py`](../plugins/factory/factory/cli.py), [Human approval](runtime-controls.md#human-approval).
-- **Limits**: this is a procedural control, not authentication of the person. A process that drives a pseudo-terminal can type the code. Do not let an agent run the approval commands.
+- **Limits**: this is a procedural control, not authentication of the person. A process that drives a pseudo-terminal can type the code. Registering a typed business rule (chapter 7) and approving the prefetching of evidence (chapter 22) need only a name and an approval option, with no confirmation in a terminal. Do not let an agent run the approval commands of either kind.
 
 ### 18. Require consent and a credential check before sending data to a model
 
@@ -305,7 +324,7 @@ Factory hands over a change as a local branch and a report. It does not push, op
 
 - **Source**: our own decision (#31, #32). The AI-Native SDLC Playbook has the same principle: an agent may act up to the production gate and cannot pass it.
 - **In the code**: [`delivery.py`](../plugins/factory/factory/delivery.py), [Entry points and what is out of scope](entry-points.md), [Delivery records](delivery.md).
-- **What it writes to the target repository**: the review branch, and the approved graph, Issue and knowledge records staged under `codekb/`. A person commits `codekb/`.
+- **What it writes to the target repository**: the review branch and `codekb/`. In `codekb/`, Factory stages `docs/`, `graphs/`, `issues/`, `knowledge/` and `domain/`, and a person commits them. `state/`, which holds the run history, reports and approval records, and `drafts/`, which holds CodeKB drafts, are outside Git.
 
 ## Part 6. Keep evidence and use it next time
 
@@ -321,9 +340,9 @@ A receipt can be exported from a run that passed verification. It ties together 
 
 ### 21. Claim only what was checked, and measure quality with fixed problems
 
-A check that did not run is not counted as a pass. The settings requested from a model and the settings confirmed from its response are recorded separately.
+A check that did not run is not counted as a pass. Passing a check and confirming each condition of a requirement are also kept apart. When a recipe declares conditions, the report shows, condition by condition, which ones the checks observed (#110). The settings requested from a model and the settings confirmed from its response are recorded separately.
 
-Models and settings are compared with fixed problems. When no difference appears, we write "these problems could not show a difference", not "they are the same". In the evaluation of 2026-12-24, all three configurations found 24 of 24 defects. The problems were too easy to show a difference, so we did not change the default.
+Models and settings are compared with fixed problems. When no difference appears, we write "these problems could not show a difference", not "they are the same". In the evaluation of 2026-12-24, three configurations each reviewed 8 changes with a defect, three times each. Every configuration found the defect in all 24 reviews. The problems were too easy to show a difference, so we did not change the default.
 
 - **Source**: [SWE-bench](https://www.swebench.com/), which compares with fixed tasks, and [a report that examined defects in those tasks](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/) (#30). Stripe's evaluation (#30, #40) and OpenAI's [skill evaluation](https://developers.openai.com/blog/eval-skills) (#42). The metrics that [DORA](https://dora.dev/guides/dora-metrics/) defines are about deployment to production. Factory counts only local runs, so it does not call its numbers DORA metrics (#25).
 - **In the code**: [Evaluation corpus](evaluation.md), [Verification scope](verification.md), [Evidence per condition](acceptance-evidence.md).
@@ -331,7 +350,7 @@ Models and settings are compared with fixed problems. When no difference appears
 
 ### 22. Keep lessons as candidates, and never turn them into rules automatically
 
-After a run, you can record the first stage that differed from what was expected and the operations a person performed. The improvements that come out of this are saved as candidates, in a database separate from the runs. A candidate is adopted only when a person approves it in their own terminal. Runs do not read candidates, so adopting one does not change the next run. To change the behavior, a person edits the code or the documents. This keeps a rule made from one failure from making the result of another request worse.
+Approvals, answers to questions and retries with a reason are recorded in the run automatically when they happen. A person records a stop, a take-over and the first stage that differed from what was expected with commands. The improvements that come out of this are saved as candidates, in a database separate from the runs. A candidate is adopted only when a person approves it in their own terminal. Runs do not read candidates, so adopting one does not change the next run. To change the behavior, a person edits the code or the documents. This keeps a rule made from one failure from making the result of another request worse.
 
 - **Source**: our own decision (#114, #115, #116).
 - **In the code**: [`retrospective.py`](../plugins/factory/factory/retrospective.py), [`improvements.py`](../plugins/factory/factory/improvements.py), [Run review and improvements](run-review.md). Choosing from past runs which file to give the analysis reviewer first is off by default. Enabling it takes an approval under a name different from the proposer's. The names are self-declared, and Factory does not confirm that they are different people ([Evidence prefetch](evidence-learning.md)).
@@ -356,12 +375,12 @@ The numbers are the Issues or pull requests that link to the material as grounds
 | [Renovate](https://docs.renovatebot.com/key-concepts/dashboard/) | Approval before starting, a list of what is pending | 1, 17 | #3, #17, #22, #23, #38 |
 | [Jules](https://jules.google/docs/changelog/) | Recording whether a request is adopted (the changelog is cited) | 1 | #3 |
 | [GitHub Issue Forms](https://docs.github.com/en/communities/using-templates-to-encourage-useful-issues-and-pull-requests/syntax-for-issue-forms) | Fields for what a request needs | 1 | #33 |
-| [grill-me](https://www.aihero.dev/skills-grill-me) (Matt Pocock) | One question at a time, with a recommendation | 2 | Confirmed |
+| [grill-me](https://www.aihero.dev/skills-grill-me) and [grilling](https://www.aihero.dev/ai-coding-dictionary/grilling) (Matt Pocock) | One question at a time, with a recommendation | 2 | Confirmed |
 | [GitHub issue dependencies](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/creating-issue-dependencies) | The order of dependencies and finding cycles | 3 | #20 |
 | [GitHub merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) | Checking again when the base advances | 4 | #19, #31 |
 | [SCIP](https://github.com/scip-code/scip) | Definitions and references, analyzing only what changed | 5 | #9, #13, #14 |
-| [Aider](https://aider.chat/2023/10/22/repomap.html) | Choosing related files, [reporting truncation](https://aider.chat/docs/faq) | 5 | #10, #12, #13, #15 |
-| [SWE-agent](https://swe-agent.com/latest/reference/repo/) | Reading a range of lines, keeping runs apart | 5, 10 | #9, #43 |
+| [Aider](https://aider.chat/2023/10/22/repomap.html) | Choosing related files | 5 | #10, #12, #13 |
+| [SWE-agent](https://swe-agent.com/latest/reference/repo/) | Keeping runs apart | 10 | #43 |
 | [Bazel](https://bazel.build/query/language) | Affected files from backward dependencies | 5 | #12 |
 | [Graphify](https://github.com/Graphify-Labs/graphify) | Extracted versus inferred, wiki links, JSON export | 5 | #49, #50, #51 |
 | [GraphML](https://graphml.graphdrawing.org/specification/element_graph.xsd.htm) | Checking both ends of an edge | 5 | #47 |
@@ -369,7 +388,7 @@ The numbers are the Issues or pull requests that link to the material as grounds
 | [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence), [Claude Code](https://code.claude.com/docs/en/memory), [Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide) | Knowledge across runs, handling instructions in a repository | 7 | #39, #41 |
 | [Attractor](https://github.com/strongdm/attractor/blob/main/attractor-spec.md) (StrongDM) | Exporting the definition of the stages | 8 | #45 |
 | [Hassan et al.](https://arxiv.org/html/2611.21623v1) | Enforcing the stage conditions with a program | Introduction, 8 | [Definition](software-factory-definition.md) |
-| [Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) (Stripe) | Isolated execution, a limit on retries | 8, 10, 23 | #5, #21 |
+| [Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) (Stripe) | Combining fixed steps with agent work, a limit on retries | 8, 10 | #5, #21 |
 | [git apply](https://git-scm.com/docs/git-apply) | Not applying a change that does not match | 9 | #11 |
 | [Temporal](https://docs.temporal.io/durable-execution) | Saving the state and resuming | 10 | #17, #18, #21, #22, #23 |
 | [Cursor](https://prod.cursor.com/changelog/3-0) | Keeping parallel runs apart | 10 | #43 |
@@ -377,17 +396,34 @@ The numbers are the Issues or pull requests that link to the material as grounds
 | [GitHub Check Runs](https://docs.github.com/en/rest/checks/runs) | IDs for the reasons of a block | 11 | #48 |
 | [The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) (Anthropic), [AI-DLC](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle) (AWS) | Human approval, not letting checks be weakened, confirming that earlier findings are cleared | 11, 16, 17 | #94, confirmed |
 | [StrongDM](https://factory.strongdm.ai/) | Scenarios kept outside the code, [stand-ins for external services](https://factory.strongdm.ai/techniques/dtu) | 12, 13 | #27, #28 |
-| [Stripe's evaluation](https://stripe.dev/blog/stripe-integration-evals-methodology) | Scoring by running the result, recording the conditions | 12, 21 | #25, #28, #30, #40 |
+| [Stripe's evaluation](https://stripe.dev/blog/stripe-integration-evals-methodology) | Scoring against fixed criteria, recording the conditions | 12, 21 | #25, #28, #30, #40 |
 | [GitLab Review Apps](https://docs.gitlab.com/ci/review_apps/) | An environment per change, with a deadline | 13 | #8, #29, #32 |
 | [Dagger](https://docs.dagger.io/getting-started/introduction/) | Reproducible check steps | 13 | #6, #8, #14, #36 |
 | [Lean](https://lean-lang.org/doc/reference/latest/), [AWS Well-Architected](https://docs.aws.amazon.com/wellarchitected/latest/framework/ops04.html) | Proving the stage conditions | 15 | #34 |
 | [GitHub protected environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) | Waiting for a named person's approval | 17 | #32, #36, #38 |
 | [Secret scanning](https://docs.github.com/en/code-security/concepts/secret-security/about-secret-scanning) | Finding credentials that match a known format | 18 | #1 |
-| [SLSA](https://slsa.dev/spec/v1.2/build-track-basics), [GitHub attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) | Tying an artifact to its source commit | 20 | #26, #35, #37, #44 |
+| [SLSA](https://slsa.dev/spec/v1.2/build-track-basics), [GitHub attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) | Tying an artifact to its source commit | 20 | #15, #26, #35, #37, #44 |
 | [SWE-bench](https://www.swebench.com/) and [its re-examination](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/) | Comparing with fixed tasks, examining the tasks themselves | 21 | #30 |
 | [OpenAI skill evaluation](https://developers.openai.com/blog/eval-skills) | Checking that a skill is called, and not called by mistake | 21 | #42 |
 | [DORA](https://dora.dev/guides/dora-metrics/) | Keeping production metrics apart from local counts | 21 | #25 |
 | [Go bootstrap](https://go.dev/doc/install/source) | Building the next version with the previous one | 23 | #2, #4, #5 |
+
+The Issues also link to the following material as grounds. We could not identify from the Issue and the implementation which part was used, so it is not in the table above.
+
+| Material | What the Issue asked for | Record |
+| --- | --- | --- |
+| [OpenAI sandboxes](https://developers.openai.com/api/docs/guides/agents/sandboxes) | The allowed scope of self-hosted changes and independent verification | #2 |
+| [GitHub Copilot risks and mitigations](https://docs.github.com/en/copilot/concepts/security-governance-and-network-settings/risks-and-mitigations) | How to start, stop and resume self-hosted changes | #4 |
+| [Backstage Software Templates](https://backstage.io/docs/features/software-templates/) | Checking a recipe before a model runs | #6 |
+| [GitHub Copilot environment settings](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/customize-the-agent-environment) | Diagnosing Git, Codex and Docker beforehand | #7 |
+| [SWE-agent](https://swe-agent.com/latest/reference/repo/) | Reading a given range of lines | #9 |
+| [Aider FAQ](https://aider.chat/docs/faq) | Reporting that an Issue body was cut short | #15 |
+| [Starting a GitHub Copilot task](https://docs.github.com/en/copilot/how-tos/copilot-on-github/use-copilot-agents/kick-off-a-task) | Including selected Issue comments, planning a draft PR | #16, #31 |
+| [OpenAI Agents API](https://developers.openai.com/api/docs/guides/agents-api/overview) | Stage events, separating requested settings from observed ones | #24, #40 |
+| [Go toolchains](https://go.dev/doc/toolchain) | Tying a released version to a commit | #37 |
+| [OpenAI agent evals](https://developers.openai.com/api/docs/guides/agent-evals) | Checking that skills are called, and not called by mistake | #42 |
+| [OpenAI plugins](https://developers.openai.com/plugins/build/plugins) | Checking the installation of the release ZIP | #44 |
+| [GitHub Git trees API](https://docs.github.com/en/rest/git/trees) | Checking that the counts shown to the analysis reviewer are consistent | #46 |
 
 ### B. What we did not adopt
 
@@ -398,7 +434,7 @@ The numbers are the Issues or pull requests that link to the material as grounds
 | Using CodeKB from AWS Labs as it is (#96) | It needs an AWS account and Bedrock. We took the set of documents from AI-DLC workflows. |
 | Making rules automatically from a run review (#116) | To keep a rule made from one failure from making the result of another request worse. |
 | Switching to another model runtime automatically after a failure (#105) | The data would go to a destination other than the one the user agreed to. |
-| Starting from an existing pull request, Jira or Backlog | Factory starts from a pinned commit and an exactly named Issue ([out of scope](entry-points.md)). |
+| Starting from an existing pull request, Jira or Backlog | The diff and review comments of a pull request do not replace approved requirements. For Jira and Backlog, we do not add authentication and communication for each external service ([out of scope](entry-points.md)). |
 
 ### C. Under study
 

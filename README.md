@@ -121,31 +121,41 @@ These steps start with no code at all. The repository contains one committed fil
    git -C /path/to/my-app commit -m "Start project"
    ```
 
-   If you use `package.json`, `pyproject.toml` or a test configuration file, write it yourself and include it in this commit. If Factory creates it, the change is rated `high` and needs two independent review passes and a person's rollback approval. Factory cannot create files under `.github/`.
+   The files below stop the run or need approval when Factory creates them. If you use them, write and commit them yourself.
+   - `package.json`, `pyproject.toml`, test configuration files and test files (for example, files in `tests/` and `test_*.py`): the change is rated `high` and needs two independent review passes and a person's rollback approval ([change risk](docs/change-risk.md), in Japanese).
+   - `.github/`, `.claude/`, `AGENTS.md` and `CLAUDE.md`: Factory cannot create them.
+
+   Do not commit binary files such as images and fonts. With even one, a code change is rated `unknown`, and approval cannot move it forward.
 
 3. **Write the first feature as one GitHub Issue.** One Issue covers one screen or one calculation. Set the repository's `origin` to the GitHub repository that holds the Issue. Write three things in it:
    - The names of the files to create (for example, `price.py` and `app.py`)
    - The acceptance conditions, each as an input and its expected output (for example, `total(100, 3)` returns `300`)
    - What is out of scope (for example, authentication and saving data)
 
-4. **Write a recipe outside the application repository.** List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. If one is missing, the run stops before preview.
+4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. If one is missing, the run stops before preview.
 
    ```json
    "regression_paths": ["price.py", "app.py"]
+   ```
+
+   If a check's command (`argv`) contains the path of a file to create, the change is rated `high`. Instead of `["python3", "price.py"]`, import the file and check it like this.
+
+   ```json
+   "argv": ["python3", "-c", "from price import total; assert total(100, 3) == 300"]
    ```
 
    The preview has no network access. Prepare a local Docker image that already contains the libraries the application uses.
 
 5. **Follow steps 2 to 6 of [From an Issue to a report](#from-an-issue-to-a-report).** Start a new run with `start --issue` instead of continuing the quick start run.
 
-6. **Merge the result.** Factory stages files under `codekb/` in the application. Read them, and commit them if you want to keep them. If not, the first line below unstages them. Then merge.
+6. **Merge the result.** Factory stages files under `codekb/` in the application. Read them, and commit them if you want to keep them. If not, the first line below returns `codekb/` to the last commit and deletes the files that were created. The run records (`codekb/state/`) stay. If you only unstage the files and leave them there, the next run stops at `graph` (`asset_publication_failed`). Then merge.
 
    ```sh
-   git -C /path/to/my-app restore --staged codekb
+   git -C /path/to/my-app restore --staged --worktree codekb
    git -C /path/to/my-app merge factory/RUN_ID
    ```
 
-For the second feature and later ones, repeat steps 3 to 6. Start each run from the commit after the merge. In `regression_paths`, also list the existing files that use the files you change, as in step 5 of "Add it to a prototype" below.
+For the second feature and later ones, repeat steps 3 to 6. Start each run from the commit after the merge. In `regression_paths`, also list the existing files that use the files you change, directly or through other files, as in step 5 of "Add it to a prototype" below.
 
 We confirmed that these steps go from `analyze` to `report` with test stand-ins for the model responses and Docker. We have not confirmed them with a real model and real Docker.
 
@@ -153,11 +163,11 @@ We confirmed that these steps go from `analyze` to `report` with test stand-ins 
 
 These steps continue development from a working prototype. The step numbers match the [adoption guide](docs/prototype-to-production/README.md) (in Japanese), which has the full code, Issues and recipes of two prototypes and the results of running them.
 
-1. **Commit the prototype.** Factory reads only committed files. Leave out `.env`, keys, customer information and real data. Add files by name, and read the staged content before you commit.
+1. **Commit the prototype.** Factory reads only committed files. Leave out `.env`, keys, customer information and real data. Leave out binary files such as images and fonts too. With even one, a code change is rated `unknown`, and approval cannot move it forward. Add files by name, and read the staged content before you commit.
 
    ```sh
    git -C /path/to/prototype init
-   git -C /path/to/prototype add README.md app.py progress.py
+   git -C /path/to/prototype add app.py progress.py
    git -C /path/to/prototype diff --cached
    git -C /path/to/prototype commit -m "Record prototype"
    ```
@@ -173,7 +183,11 @@ These steps continue development from a working prototype. The step numbers matc
 
 4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write examples of inputs and expected outputs, and what is out of scope. Do not start with payments, authentication or databases, because those changes are rated `high`.
 
-5. **Write a recipe outside the prototype repository.** List the files to change and the files that use them in `regression_paths`. If the prototype has source files in a language other than Python, list every file except documents. If a check's `argv` contains the path of a file to change, the change is rated `high`.
+5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true ([change risk](docs/change-risk.md), in Japanese).
+   - The prototype has source files in a language other than Python
+   - Its Python code loads a module chosen at run time, for example with `eval`, `exec` or `importlib.import_module`
+
+   If a check's `argv` contains the path of a file to change, the change is rated `high`.
 
 6. **Attach the Issue to the run from step 3 and continue to the specification.**
 
@@ -270,7 +284,7 @@ To change a result that has already passed review, edit the Issue and start a ne
 
 ## Use it from Claude Code or Codex
 
-Register the GitHub repository with the client you use. Later versions then install with the update commands. They install the content of the `main` branch, including changes that are not released yet.
+Register the GitHub repository with the client you use. After the version number goes up, the update commands install the new version. They install the content of the `main` branch at that time.
 
 **Claude Code**
 
@@ -338,7 +352,7 @@ These always apply once the run reaches their stage.
 | --- | --- | --- |
 | Code graph | Reads a pinned commit statically and maps its files and dependencies. Code dependencies are traced for Python only. | [Code graph](docs/features.md#code-graph) (EN) |
 | Issue decision | Decides adopt, hold or reject before any work starts. The run continues only when an agent and an independent reviewer both adopt. | [Issue intake](docs/issue-intake.md) (EN) |
-| Requirements questions | When behavior or an acceptance condition is undecided, asks instead of guessing, one question at a time, with choices and a recommendation. The same run resumes after your answer. | [Clarification and resuming](docs/clarification.md) |
+| Requirements questions | Stops when something important about behavior or an acceptance condition is unknown, and asks one question at a time, with choices and a recommendation. The same run resumes after your answer. | [Clarification and resuming](docs/clarification.md) |
 | Independent review | A reviewer other than the author judges the result of all eight stages. | [Safety and approvals](#safety-and-approvals) |
 | Change risk | Rates a change by what it affects and adds conditions as the risk rises. A change rated `unknown`, because its impact could not be analyzed, does not continue even with approval. | [Change risk and gates](docs/change-risk.md) |
 | Human approval | Approving a high-risk change or answering a question takes a code shown in the person's own terminal. | [Safety and approvals](#safety-and-approvals) |
@@ -387,7 +401,7 @@ The [reference](docs/reference.md#error-and-stop-codes) lists the stop codes and
 - If you had run only `stage requirements`, rerun only that stage in the same run.
 - Otherwise use `start --run RUN_ID` with the original `--through`, or without it if you gave none. Do not give `--issue` again.
 - Keep the original `--recipe`, `--self-host-grant` and `--agent-runtime`. Add `--allow-model-data` only if your existing consent covers this same operation.
-- Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It asks when behavior, an acceptance condition or product permission is undecided, or when sources contradict each other. It records any other ambiguity as an assumption. The model judges what is ambiguous, so an ambiguity it overlooks is not recorded.
+- Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It asks when important behavior, an acceptance condition or product permission is undecided, or when sources contradict each other. It records a minor ambiguity as an assumption with a reason. The model judges what is important and what is minor. An ambiguity that the model does not notice is not recorded.
 
 ### Rerun a stage after a `BLOCK`
 
@@ -399,7 +413,7 @@ python3 plugins/factory/bin/factory stage STAGE \
   --retry-reason review_feedback_applied --allow-model-data
 ```
 
-- If you started the run with `--recipe`, `--holdout-scenario`, `--agent-runtime` or `--agent-timeout`, give the same options again.
+- If you started the run with `--recipe`, `--holdout-scenario`, `--agent-runtime`, `--agent-timeout` or `--self-host-grant`, give the same options again.
 - The reason is a fixed value. In `status`, find the last `blocked` entry in `stages.STAGE.history`. If `feedback_ids` or `failed_check_ids` names an ID, use `review_feedback_applied`; if neither does, use `independent_evidence_added`.
 - If the artifact is still the same as a blocked one, the run stops without another review. A missing or unsuitable reason also stops it.
 - A stage has three attempts per run, and a stop like the ones above still uses one.
@@ -410,7 +424,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 
 - **Independent review.** A separate reviewer evaluates every stage, and the required checks run before the next stage.
 - **Human approval.** Approving a stage, releasing a `hold`, answering a question, saving domain knowledge or CodeKB, fixing independent expectations, recording an intervention, deciding on an improvement candidate and abandoning a queue entry each require a one-time code typed in a person's own terminal. This is a procedural control, not authentication: a process that drives a pseudo-terminal could answer it. Do not let an agent run these commands.
-- **Risk.** Medium risk and above requires acceptance tests mapped to every affected file. High risk also requires two independent reviews and rollback approval. It includes changes to payments, authentication, databases, tests, check or CI configuration and agent instructions. `unknown` risk stops before preview, and approval cannot waive it. The rating compares file paths and changed content with fixed rules. It does not detect a danger outside those rules, so a lower rating does not prove that a change is safe ([change risk](docs/change-risk.md)).
+- **Risk.** Medium risk and above requires acceptance tests mapped to every affected file. High risk also requires two independent reviews and rollback approval. It includes changes to payments, authentication, databases, tests, check or CI configuration and agent instructions. `unknown` risk stops before preview, and approval cannot waive it. The rating compares the paths and content of the changed and affected files, and the paths named in the recipe's checks, with fixed rules. It does not detect a danger outside those rules, so a lower rating does not prove that a change is safe ([change risk](docs/change-risk.md)).
 - **Model tools.** With Codex, Factory confirms that prohibited tools are disabled before it sends data. With Claude Code, it requests a session without tools and rejects the response if one was used.
 - **Credentials.** The credential check detects only fixed names such as `.env` and `*.pem`, private key headers, known token formats such as those of GitHub, Slack and AWS, and quoted assignments such as `password="…"`. It does not detect a secret written in any other form.
 - **Docker.** Previews run without network access, as a non-root user, on a read-only copy. Factory never pulls images or connects to a remote Docker.
