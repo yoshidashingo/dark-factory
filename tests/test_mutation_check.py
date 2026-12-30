@@ -115,8 +115,13 @@ elif kind in ("stop", "rm"):
         path.unlink()
     print(args[-1])
 elif kind == "ps":
-    wanted = next(a for a in args if a.startswith("name="))[5:]
-    print("\n".join(p.name for p in containers.iterdir() if wanted in p.name))
+    selector, wanted = args[args.index("--filter") + 1].split("=", 1)
+    for path in containers.iterdir():
+        record = json.loads(path.read_text())
+        if selector == "id" and record["id"].startswith(wanted):
+            print(record["id"], record["name"])
+        elif selector == "name" and wanted in record["name"]:
+            print(record["name"])
 '''
 
 
