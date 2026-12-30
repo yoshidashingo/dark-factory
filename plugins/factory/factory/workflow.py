@@ -415,10 +415,14 @@ class SensitiveSourcePreflightError(WorkflowError):
 
     factory_failure_class = "sensitive_path"
 
-    def __init__(self, message: str, sensitive_files: list[tuple[str, str]] | None = None) -> None:
-        # The message is saved in the run; the paths are only for the operator's terminal.
+    def __init__(
+        self, message: str, sensitive_files: list[tuple[str, str]] | None = None, *,
+        sensitive_locations: dict[str, sources.SecretLocation] | None = None,
+    ) -> None:
+        # Only the message is saved. File details are for the operator's terminal.
         super().__init__(message)
         self.sensitive_files = sensitive_files or []
+        self.sensitive_locations = sensitive_locations or {}
 
 
 class IssueScopeIncompleteError(WorkflowError):
@@ -6423,7 +6427,10 @@ class Factory:
         if stage == "analyze":
             revision = state["revision"]
             sensitive_files: list[tuple[str, str]] = []
-            artifact = sources.analyze(self.repo, revision, sensitive_paths=sensitive_files)
+            sensitive_locations: dict[str, sources.SecretLocation] = {}
+            artifact = sources.analyze(
+                self.repo, revision, sensitive_paths=sensitive_files, sensitive_locations=sensitive_locations,
+            )
             if artifact.get("revision") != revision:
                 raise WorkflowError("Analysis did not use the persisted pinned revision")
             omissions = artifact.get("summary", {}).get("omissions", {})
@@ -6439,7 +6446,7 @@ class Factory:
             ):
                 raise SensitiveSourcePreflightError(
                     "Analysis found sensitive source omissions; no model payload was sent",
-                    sensitive_files,
+                    sensitive_files, sensitive_locations=sensitive_locations,
                 )
             artifact.update(
                 {

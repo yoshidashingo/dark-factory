@@ -155,7 +155,8 @@ _VERIFICATION_RECOVERY_ACTIONS = {
         "retry or a fresh run only after understanding what remains uncertain."
     ),
 }
-_MAX_SENSITIVE_FILES = 20
+_MAX_SENSITIVE_FILES = sources.MAX_SENSITIVE_FILES_SHOWN
+_WITHHELD_PATH = "(path withheld: the name itself looks like a credential)"
 _MAX_SENSITIVE_PATH_CHARS = 200
 _SCOPE_NEXT_ACTION = (
     "Review scope_diagnostic and the listed paths. Correct the issue's directory or pattern declarations, "
@@ -164,6 +165,8 @@ _SCOPE_NEXT_ACTION = (
 )
 _SENSITIVE_SOURCE_ACTION = (
     "Open the committed version of each listed file first; the working copy may differ. "
+    "If shown, file_index starts at 0 in sensitive_files. Line and column start at 1 and point to "
+    "the first match. Check the entire file even when no location is shown. "
     "If it holds or may hold a real credential, remove the file or the value from Git, "
     "keep the value outside the repository, and replace the credential at its issuer, because Git history keeps it. "
     "Never rename a file or split a value to get a real credential past this check. Rename a sensitive_name file only "
@@ -3418,7 +3421,7 @@ def _safe_query(value: Any) -> dict[str, Any]:
 def _sensitive_file_path(path: str) -> str:
     """Show one repository path on a single line, without control characters or credentials."""
     if sources._contains_obvious_secret(path) or any(pattern.search(path) for pattern in _CREDENTIAL_IN_PATH_RES):
-        return "(path withheld: the name itself looks like a credential)"
+        return _WITHHELD_PATH
     # Repository paths with a backslash are never analyzed, so an escape is unambiguous.
     parts = [
         char if char.isprintable() and not _BLANK_CHARACTER_RE.match(char)
@@ -3445,16 +3448,30 @@ def _sensitive_source_files(error: BaseException) -> dict[str, Any]:
         seen.add(id(current))
         files = getattr(current, "sensitive_files", None)
         if isinstance(files, list) and files:
+            details = getattr(current, "sensitive_locations", None)
+            shown = []
+            locations = []
+            for index, (path, reason) in enumerate(files[:_MAX_SENSITIVE_FILES]):
+                display = _sensitive_file_path(path)
+                shown.append({"path": display, "reason": reason})
+                if reason != "obvious_secret_content" or display == _WITHHELD_PATH or type(details) is not dict:
+                    continue
+                location = details.get(path)
+                if type(location) is not tuple or len(location) != 3:
+                    continue
+                line, column, category = location
+                if not all(type(n) is int and 1 <= n <= sources.MAX_BLOB_BYTES for n in (line, column)):
+                    continue
+                if type(category) is str and category in ("private_key_header", "recognizable_token", "quoted_credential"):
+                    locations.append({"file_index": index, "line": line, "column": column, "category": category})
             return {
                 "reason_code": "sensitive_path",
                 "message": (
                     "Source analysis found files that look like they hold credentials. No model was called. "
                     "Matched text is never shown."
                 ),
-                "sensitive_files": [
-                    {"path": _sensitive_file_path(path), "reason": reason}
-                    for path, reason in files[:_MAX_SENSITIVE_FILES]
-                ],
+                "sensitive_files": shown,
+                **({"sensitive_locations": locations} if locations else {}),
                 "sensitive_files_not_shown": max(0, len(files) - _MAX_SENSITIVE_FILES),
                 "next_action": _SENSITIVE_SOURCE_ACTION,
             }

@@ -41,9 +41,11 @@ Open each listed file before you change anything. Read the committed version wit
 
 Commit the change and start a new run, because a run stays on its original commit.
 
-The error shows at most 20 files and the last 200 characters of a long path; `sensitive_files_not_shown` counts the rest. It never shows the matched text or its line. Control, invisible, and blank characters in names appear as escapes. A path is withheld when it contains a known token form, anywhere in the name, or an assignment such as `password=...`; other secrets in a name cannot be recognized and are shown. To find a withheld file, list the tracked names yourself with `git ls-files`.
+The error shows at most 20 files and the last 200 characters of a long path; `sensitive_files_not_shown` counts the rest. It never shows the matched text or the contents of the line. Control, invisible, and blank characters in names appear as escapes. A path is withheld when it contains a known token form, anywhere in the name, or an assignment such as `password=...`; other secrets in a name cannot be recognized and are shown. To find a withheld file, list the tracked names yourself with `git ls-files`.
 
-The list goes to stderr of that command. Factory does not save it in the run or send it to a model, so `status` shows only the failure class. A coding agent that runs Factory for you reads stderr, so it does see the listed paths. To see the list again, rerun `factory stage analyze --repo <PATH> --run <RUN_ID> --allow-model-data`, which uses one of the three attempts, or start a new run. The check covers known forms only and is not a complete secret scan.
+For a visible `obvious_secret_content` file, `sensitive_locations` identifies the first match in the committed file. `file_index` counts from 0 in `sensitive_files`. Both `line` and `column` count from 1. LF and CRLF each end one line. Columns count Unicode code points, including a tab as one character. The category is `private_key_header`, `recognizable_token`, or `quoted_credential`. For an assignment spanning several lines the position points to the key, including its opening quote if present. Check the whole file for other matches. Name-only omissions and withheld paths have no location.
+
+The lists go to stderr of that command. Factory does not save them in the run or send them to a model, so `status` shows only the failure class. A coding agent that runs Factory for you reads stderr, so it does see the listed paths. To see the list again, rerun `factory stage analyze --repo <PATH> --run <RUN_ID> --allow-model-data`, which uses one of the three attempts, or start a new run. The check covers known forms only and is not a complete secret scan.
 
 ## Platforms
 
