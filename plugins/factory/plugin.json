@@ -2,5 +2,6 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "factory",
   "version": "0.17.2",
-  "description": "Run a local, gated software factory workflow from a target Git repository."
+  "description": "Run a local, gated software factory workflow from a target Git repository.",
+  "license": "MIT"
 }

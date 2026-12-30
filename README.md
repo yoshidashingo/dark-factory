@@ -708,3 +708,7 @@ Most guides are in Japanese. **(EN)** marks those in English.
 | [Compatibility results](docs/compatibility.md) | Where install and update were checked |
 | [Packaging](docs/packaging.md) (EN) | Building the distribution ZIPs |
 | [Release versioning](docs/release-versioning.md) (EN) | Version numbers and provenance |
+
+## License
+
+AI Dark Factory is released under the [MIT License](LICENSE).

@@ -281,11 +281,13 @@ _UNGRANTABLE_PATHS = frozenset(
         "docs/prototype-to-production/verification.md",
     }
 )
+# The license terms are chosen by a person, never by a self-host grant.
+_LICENSE_PATHS = frozenset({"LICENSE", "plugins/factory/LICENSE"})
 _SELF_HOST_PATH_CLASSES = {
     **{path: "execution" for path in _EXECUTION_MODULE_PATHS},
     **{path: "ordinary" for path in _ORDINARY_PATHS},
     **{path: "verification" for path in _VERIFICATION_PATHS},
-    **{path: "ungrantable" for path in _UNGRANTABLE_PATHS},
+    **{path: "ungrantable" for path in _UNGRANTABLE_PATHS | _LICENSE_PATHS},
 }
 _IGNORABLE_CONTROL_CHARACTERS = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"}
 _DENIED_COMPONENT_NAMES = {
