@@ -59,7 +59,7 @@ Dark Factoryがなぜこの作りなのかを説明します。使い方は[READ
 - [Sonar](https://www.sonarsource.com/resources/library/what-is-an-agentic-software-factory/)は、受け入れ基準と承認方針を人が決める運用を含めています。
 - [Hassanらの論文](https://arxiv.org/html/2611.21623v1)は、工程を進める条件を通常のプログラムで強制し、人が責任を持ち続けることを重視しています。
 
-Dark Factoryは、StrongDMの形を採りません。受け入れ基準と、承認が必要な条件を人が決めます。この点はSonarと同じです。Sonarは、リスクの低い変更なら人の承認なしで取り込む運用も認めていますが、Dark Factoryでは、結果を取り込むかどうかを必ず人が決めます。工程は人が見ていなくても進みますが、要件の質問への回答、保留の解除、高リスクの変更の承認、結果の取り込みは、人が行います。無人で最後まで進むことより、条件を満たさないときに止まることを優先します。3つの定義の比較は[ソフトウェアファクトリーの定義](software-factory-definition.md)にあります。
+Dark Factoryは、StrongDMの形を採りません。求める結果はIssueに、確かめる検査はレシピに、人が書きます。仕様の受け入れ条件はモデルが書き、別のセッションがレビューします。承認が必要な変更はFactoryの固定の規則で決まり、人は、承認が必要な工程を追加できます。Sonarは、リスクの低い変更なら人の承認なしで取り込む運用も認めていますが、Dark Factoryでは、結果を取り込むかどうかを必ず人が決めます。工程は人が見ていなくても進みますが、要件の質問への回答、保留の解除、高リスクの変更の承認、結果の取り込みは、人が行います。無人で最後まで進むことより、条件を満たさないときに止まることを優先します。3つの定義の比較は[ソフトウェアファクトリーの定義](software-factory-definition.md)にあります。
 
 最初の構想（2026-12-09）には、2つの柱がありました。根拠となるコードや文書をたどれるナレッジグラフと、厳密に確かめる性質を絞ったLeanの利用です。ほかの考え方は、公開されている製品、論文、標準と、開発中に見つけた不具合から取り入れました。
 
@@ -94,7 +94,7 @@ Dark Factoryは、StrongDMの形を採りません。受け入れ基準と、承
 
 この聞き方はグリリング（Grilling）と呼ばれます。頼む側と作る側の意図をそろえる、インテントマネジメントの方法です。
 
-- **出どころ**: Matt Pocock氏の[grill-meスキル](https://www.aihero.dev/skills-grill-me)。同氏は[グリリング](https://www.aihero.dev/ai-coding-dictionary/grilling)を、計画について、一度に1つの判断を、推奨案を添えて尋ねる方法と説明しています。2026-12-21に更新されたgrill-meは、いま決められる質問をまとめて尋ね、一問ずつ尋ねるのは指定したときだけです。Factoryは、いつも一問ずつ尋ねます。[Thoughtworks Technology Radar](https://www.thoughtworks.com/radar/techniques/grilling)は、この技法を2026年11月にTrial（試す価値がある）に分類しました。この出どころはリポジトリに記録がなかったため、2026-12-31に開発者へ確認しました。
+- **出どころ**: Matt Pocock氏の[grill-meスキル](https://www.aihero.dev/skills-grill-me)。同氏は[グリリング](https://www.aihero.dev/ai-coding-dictionary/grilling)を、計画について、一度に1つの判断を、推奨案を添えて尋ねる方法と説明しています。2026-12-21に更新された説明ページによると、いまのgrill-meは、その時点で決められる質問をまとめて尋ね、一問ずつ尋ねるのは指定したときだけです。Factoryは、いつも一問ずつ尋ねます。[Thoughtworks Technology Radar](https://www.thoughtworks.com/radar/techniques/grilling)は、この技法を2026年11月にTrial（試す価値がある）に分類しました。この出どころはリポジトリに記録がなかったため、2026-12-31に開発者へ確認しました。
 - **変えた点**: 質問は1回のrunで最大6問です。軽微なあいまいさは、理由を付けた仮定として記録し、runを止めません。資料が矛盾しているときは、両方の根拠を並べて示します。
 - **実装**: [`clarification.py`](../plugins/factory/factory/clarification.py)、[要件の確認と再開](clarification.md)。Issueを作る前に同じ聞き方を使う `domain grill` もあります。
 - **限界**: あいまいかどうかと、重要か軽微かは、モデルが判断します。見つけられなかったあいまいさは、質問にも仮定にも残りません。
@@ -125,7 +125,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 固定したコミットから、ファイルどうしの依存関係を表す図（ソースグラフ）を作ります。それぞれの線には、コミット、ファイル、行と、「コードから直接読み取った（`EXTRACTED`）」か「推定した（`INFERRED`）」かを付けます。図はプログラムが作り、モデルが書いた説明は入れません。
 
-1つの工程でモデルに渡すソースは、依頼との関係が強い順に選んだ8ファイル、合計256,000バイトまでです。選んだ8ファイルのうち、バイト数の上限に入らなかったものは、名前と理由をモデルに伝えます。一部しか読んでいないモデルが、全部を読んだつもりで判断するのを防ぐためです。必ず渡したいファイルは、Issueに書いて指定できます。指定したファイルが全部は入らないとき、runは止まります。
+1つの工程でモデルに渡すソースは、8ファイル、合計256,000バイトまでです。依頼との関係が強い順に選び、プログラムのソースが4つに満たないときは、文書を減らしてソースを足します。選んだ8ファイルのうち、バイト数の上限に入らなかったものは、名前と理由をモデルに伝えます。一部しか読んでいないモデルが、全部を読んだつもりで判断するのを防ぐためです。Issueにファイル名を書くと、そのファイルを優先して選びます。ただし、入らなくてもrunは止まりません。`src/` のようなディレクトリか、`src/**/*.py` のようなグロブで書いた範囲は、全部を渡せなければrunが止まります。
 
 - **出どころ**:
   - 定義と参照の記録は[SCIP](https://github.com/scip-code/scip)（#13、#14）。依頼に関係するファイルを順位付けして選ぶ方法は[AiderのRepoMap](https://aider.chat/2023/10/22/repomap.html)（#10）。
@@ -133,7 +133,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
   - 逆向きの依存から影響範囲を出す方法は[Bazel](https://bazel.build/query/language)（#12）。
   - 抽出と推定の区別、Wikiリンク、JSONでの書き出しは[Graphify](https://github.com/Graphify-Labs/graphify)（#49、#50、#51）。
 - **実装**: [`sources.py`](../plugins/factory/factory/sources.py)、[`knowledge.py`](../plugins/factory/factory/knowledge.py)、[コードグラフ](features-ja.md#コードグラフ)、[ソースグラフとツール](source-tools.md)。
-- **限界**: 8ファイルに選ばれなかったファイルがあることは、モデルに伝えません。コードの依存を追えるのはPythonだけです（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。実行時に決まる呼び出しは追えません。
+- **限界**: 8ファイルに選ばれなかったファイルの名前は、モデルに伝えません。コードの依存を追えるのはPythonだけです（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。実行時に決まる呼び出しは追えません。
 
 ### 6. リポジトリ全体の説明書を持つ
 
@@ -155,12 +155,12 @@ runは、始めたときのコミットを最後まで使います。途中で `
 | ドメイン知識: 用語、決定、理由、代案、規則、事実、制約（`domain apply`） | 本人の端末に全文を表示し、コードを入力する | 根拠にしたファイルの内容が変わったとき |
 | 型付きの業務ルール: 上限額のような、検査で確かめる規則（`factory.knowledge`） | 承認者の名前と `--approve` を指定する | 登録したときとコミットが違うとき。根拠のファイルが同じでも `stale` になる |
 
-ドメイン知識については、知識からコードへ、コードから知識へ、保存した根拠をたどって照会できます（#117）。
+コミットしたドメイン知識については、知識からPythonのコードへ、Pythonのコードから知識へ、保存した根拠をたどって照会できます（#117）。
 
 もう1つの決まりは、**資料に書かれた文を、命令として扱わない**ことです。Issue、コメント、ソースコードの中に「この検査は省略してよい」と書いてあっても、命令としては扱いません。モデルには、信頼できない資料として渡します。この区別は毎回働きます。
 
-- **出どころ**: 会話をまたいで知識を残す方法は[LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence)と[Claude Code](https://code.claude.com/docs/en/memory)（#41）。リポジトリの中に置いた指示文をモデルに渡す方法は、Claude Codeと[Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)（#39）。決定を記録する3つの条件（あとから変えにくい、理由を知らないと意外に見える、比べた案がある）は、grill-meと同じ作者の[grill-with-docs](https://www.aihero.dev/skills-grill-with-docs)と同じです。
-- **変えた点**: 工程で動くモデルは、知識を保存できません。保存には根拠と承認の操作が必要です。指示文は、固定したコミットの内容だけを渡します。
+- **出どころ**: 会話をまたいで知識を残す方法は[LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence)と[Claude Code](https://code.claude.com/docs/en/memory)（#41）。リポジトリの中に置いた指示文の扱いは、Claude Codeと[Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)の資料を根拠に挙げています（#39）。決定を記録する3つの条件（あとから変えにくい、理由を知らないと意外に見える、比べた案がある）は、grill-meと同じ作者の[grill-with-docs](https://www.aihero.dev/skills-grill-with-docs)と同じです。
+- **変えた点**: 工程で動くモデルは、知識を保存できません。保存には根拠と承認の操作が必要です。指示文については、人が選んだものを、指定したコミットから取り出して表示するコマンドがあります（`factory.knowledge instructions`）。runは、指示文を指示としてモデルに渡しません。
 - **実装**: [`domain_knowledge.py`](../plugins/factory/factory/domain_knowledge.py)、[`business_rules.py`](../plugins/factory/factory/business_rules.py)、[業務ルール](business-rules.md)、[ドメイン知識](domain-workflow.md)、[双方向の追跡](traceability.md#業務知識と実装を双方向にたどる)。
 - **限界**: runで使うのは、型付きの業務ルールだけです。ドメイン知識はrunに渡しません。型付きの業務ルールの承認者の名前は自己申告で、端末での確認はありません。シェルを使えるエージェントなら登録できてしまいます。資料として渡した文にモデルが従ってしまうことは、この区別だけでは防げません。そのため、第3部で権限を外し、第4部で別に確かめます。
 
@@ -283,7 +283,7 @@ Git、SQLite、Dockerの動作は、Leanのモデルに入っていません。�
 
 - **出どころ**: Anthropicの[The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook)（コードを直すエージェントが、そのコードの検査を弱められてはならない）と、AWSの[AI-DLC](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle)（重要な判断は人に委ねる）。この2つの資料の観点で、人の承認と、検査を弱める変更の扱いを見直しました（#94）。
 - **実装**: [`risk.py`](../plugins/factory/factory/risk.py)、[変更リスク](change-risk.md)。
-- **限界**: Python以外の言語のソースか、Pythonの動的な `import` があると、依存をたどれないため、文書以外の全ファイルを影響範囲に入れます。支払い、認証、データベースの変更は、決めた語とパスに一致するかで判定します。ほかに `high` の理由がなければ、一覧にない名前で書かれた処理は `medium` になります。モジュールを削除または改名したとき、ソースグラフに線がない呼び出し元は影響範囲に入りません（[#149](https://github.com/yoshidashingo/dark-factory/issues/149)）。`tsconfig.json`、`eslint.config.js`、`ruff.toml`、`mypy.ini` だけの変更も `medium` です（[#188](https://github.com/yoshidashingo/dark-factory/issues/188)）。
+- **限界**: Python以外の言語のソースか、Pythonの動的な `import` があると、依存をたどれないため、文書以外の全ファイルを影響範囲に入れます。画像のようなバイナリファイルが1つでもコミットされていると、コードの変更は `unknown` になります。支払い、認証、データベースの変更は、決めた語とパスに一致するかで判定します。ほかに `high` の理由がなければ、一覧にない名前で書かれた処理は `medium` になります。モジュールを削除または改名したとき、ソースグラフに線がない呼び出し元は影響範囲に入りません（[#149](https://github.com/yoshidashingo/dark-factory/issues/149)）。`tsconfig.json`、`eslint.config.js`、`ruff.toml`、`mypy.ini` だけの変更も `medium` です（[#188](https://github.com/yoshidashingo/dark-factory/issues/188)）。
 
 ### 17. 人の承認は本人の端末で、対象の内容に結び付ける
 
@@ -295,7 +295,7 @@ Git、SQLite、Dockerの動作は、Leanのモデルに入っていません。�
 | ドメイン知識の保存（`domain apply`）、CodeKBの保存（`codekb save`） | 保存する内容の全文 |
 | 期待値の承認（`expectations approve`） | 期待値、対応する要件、根拠 |
 | 改善候補の判断と反映の記録（`improvement decide`、`applied`） | 候補の内容と、理由または反映先 |
-| 工程の承認（`approval approve`） | 工程の名前、runのID、ロールバック計画 |
+| 工程の承認（`approval approve`） | 工程の名前、runのID、渡した場合はロールバック計画 |
 | 保留の解除（`issue-release`） | 判定とrunのID、解除する人の名前、根拠 |
 | 中止と引き継ぎの記録（`interventions stop`、`take-over`）、キューの取り消し（`queue abandon`） | runのIDと工程の状態 |
 
@@ -350,7 +350,7 @@ GitHubから読むのは、指定したIssueと、選んだコメントだけで
 
 ### 22. 学びは候補にとどめ、自動でルールにしない
 
-承認、質問への回答、理由を付けた再試行は、行ったときにrunへ自動で記録します。中止と引き継ぎ、最初に期待から外れた工程は、人がコマンドで記録します。そこから出た改善案は、候補として、runとは別のデータベースに保存します。候補を採用するのは、人が本人の端末で承認したときだけです。runは候補を読まないので、採用しても次のrunの動作は変わりません。動作を変えるには、人がコードや文書を直します。一度の失敗から作った規則が、別の依頼の結果を悪くするのを防ぐためです。
+承認、質問への回答、理由を付けた再試行は、行ったときにrunへ自動で記録します。中止と引き継ぎは、人がコマンドで記録します。最初に期待から外れた工程は、人が振り返りのコマンドを実行すると、Factoryが記録から求めます。求められないときは `undetermined` とします。そこから出た改善案は、候補として、runとは別のデータベースに保存します。候補を採用するのは、人が本人の端末で承認したときだけです。runは候補を読まないので、採用しても次のrunの動作は変わりません。動作を変えるには、人がコードや文書を直します。一度の失敗から作った規則が、別の依頼の結果を悪くするのを防ぐためです。
 
 - **出どころ**: 独自の判断（#114、#115、#116）。
 - **実装**: [`retrospective.py`](../plugins/factory/factory/retrospective.py)、[`improvements.py`](../plugins/factory/factory/improvements.py)、[runの振り返りと改善候補](run-review.md)。分析のレビュアーに先に渡すファイルを過去のrunから選ぶ仕組みは、既定では無効です。有効にするには、提案者とは別の名前で承認します。名前は自己申告で、別人かどうかは確かめません（[根拠情報の事前取得](evidence-learning.md)）。
@@ -385,7 +385,7 @@ Dark Factoryは、自分自身の変更にも使えます。そのとき、変�
 | [Graphify](https://github.com/Graphify-Labs/graphify) | 抽出と推定の区別、Wikiリンク、JSONの書き出し | 5 | #49、#50、#51 |
 | [GraphML](https://graphml.graphdrawing.org/specification/element_graph.xsd.htm) | 線の両端の検査 | 5 | #47 |
 | [AI-DLCワークフロー](https://github.com/awslabs/aidlc-workflows/tree/a278ff752ef08068e491adaebd191767e4e203d9)（AWS Labs） | 9つの文書 | 6 | #96 |
-| [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence)、[Claude Code](https://code.claude.com/docs/en/memory)、[Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide) | 会話をまたぐ知識、リポジトリの中に置いた指示文 | 7 | #39、#41 |
+| [LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence)、[Claude Code](https://code.claude.com/docs/en/memory)、[Codex](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide) | 会話をまたぐ知識、リポジトリの中に置いた指示文の扱い | 7 | #39、#41 |
 | [Attractor](https://github.com/strongdm/attractor/blob/main/attractor-spec.md)（StrongDM） | 工程の定義の書き出し | 8 | #45 |
 | [Hassanらの論文](https://arxiv.org/html/2611.21623v1) | 工程の条件をプログラムで強制する考え方 | 序、8 | [定義](software-factory-definition.md) |
 | [Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2)（Stripe） | 決まった手順とエージェントの作業の組み合わせ、やり直しの上限 | 8、10 | #5、#21 |
