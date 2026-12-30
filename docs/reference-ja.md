@@ -1,0 +1,129 @@
+# リファレンス
+
+[English](reference.md) • 日本語
+
+コマンド、停止コード、プラグインの導入の補足、Factoryが書き込む場所、コードの場所をまとめています。使い方は[README](../README-ja.md)を参照してください。
+
+## コマンド一覧
+
+`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。
+
+| コマンド | すること |
+| --- | --- |
+| `workflow` | 工程とゲートの定義を表示する |
+| `start` | runを作成または再開して、指定の工程まで進める |
+| `stage` | 1つの工程だけを実行する |
+| `issue` / `issue-release` | runにIssueを結び付ける / Issueの保留を解除する |
+| `status` | runの状態を表示する |
+| `clarify` | 要件の質問を表示し、回答する |
+| `approval` / `expectations` | 人の承認 / 実装前の期待値の固定 |
+| `requirement-evidence` | `BLOCK` になった試行の要件案を読む |
+| `serve` | 検証済みのプレビューを開く |
+| `graph` | ソースグラフの検索、書き出し、公開 |
+| `codekb` | CodeKBの下書き、表示、保存、鮮度の確認、検査 |
+| `domain` | ドメイン知識の管理とIssueの分割案 |
+| `queue` | 複数のIssueを順に処理する |
+| `assets` | コミットしたメタデータの参照と公開 |
+| `storage` | 以前の保存先からの移行 |
+| `interventions` / `retrospective` / `improvement` | 人の操作の記録、振り返り、改善候補 |
+| `delivery` | 受け渡しの受領記録 |
+| `self-host` | 自己ホスト用runnerの確認 |
+
+## エラーと停止理由の一覧
+
+主なコードを載せています。コマンドのエラーは `reason_code` か `error`、runの停止は `status` の `stop_gate.reason` に出ます。出力に `next_action` があれば、それに従ってください。
+
+| コード | 意味と対処 |
+| --- | --- |
+| `storage_migration_required` | 0.17.0以前の保存先がある。`factory storage migrate --repo <アプリ>` を実行する |
+| `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
+| `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
+| `unborn_branch` | 現在のブランチにコミットがない。コミットのあるブランチに切り替える |
+| `unsupported_platform` | macOS、Linux、WSL以外で実行した |
+| `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/dark-factory/issues/155)） |
+| `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す。新しい `start` では `reason_code` が `run_not_created`、`next_action` が `correct_recipe_then_retry_start` になる |
+| `issue_scope_incomplete` | Issueで宣言した範囲のファイルを渡しきれない。宣言を直すか、Issueを分ける |
+| `review_blocked` / `spec_review_blocked` | レビューが不合格。原因を直してから[工程を再実行](../README-ja.md#block-のあとに再実行する)する |
+| `clarification_required` | 質問に回答する |
+| `operator_approval_required` / `change_risk_approval_required` | 人の承認が必要 |
+| `change_risk_coverage_unresolved` | 影響範囲を解析しきれない。承認では越えられないので、原因を直して新しいrunを始める |
+| `stage_running` / `stage_lease_expired` | 実行中、または実行していたプロセスが止まった。終了を確認してから再実行する |
+| `human_confirmation_required` | `codekb save`、`domain apply`、`interventions`、`improvement` は本人が対話できる端末で実行する。`approval`、`expectations`、`clarify answer`、`issue-release`、`queue abandon` では、`error` が `operation_failed`、`error_type` が `HumanConfirmationError` になる |
+
+`codekb` のコマンドの `reason_code`:
+
+| コード | 意味と対処 |
+| --- | --- |
+| `model_timeout` | 1回の呼び出しが時間切れ。`--agent-timeout` を延ばして同じコマンドを実行する |
+| `time_limit_reached` | `--max-minutes` に達した。`stopped` の行の指示に従う |
+| `source_changed` / `store_changed` | 下書きのあとでソースか保存済み文書が変わった。下書きを作り直す |
+| `draft_already_running` | 同じ下書きがほかで実行中 |
+| `review_unread` | レビューの判定を確認できない。[停止を回避しない](codekb.md#作成とレビュー) |
+| `save_interrupted` | 保存が途中で止まった（[復旧手順](codekb.md#保存の仕組み)） |
+| `uncommitted_deletion` | 9文書の削除がステージされたまま。コミットするか戻す |
+| `private_storage_unsafe` | 非公開フォルダーの権限やリンクが不正。権限を直す |
+
+## `status.acceptance_mapping` の読み方
+
+各要件をどのテストで確かめるかが分かります。
+
+| 状態 | 意味 |
+| --- | --- |
+| `approved` | 承認済み |
+| `proposed` | 仕様が `BLOCK` になった未承認の案 |
+| `unevaluated` | レシピがないなどの理由で未評価 |
+| `unavailable` | 表示不可。理由は `reason` を参照 |
+
+## プラグインの導入と更新の補足
+
+インストールと更新のコマンドは[README](../README-ja.md#claude-codeやcodexから使う)にあります。
+
+Claude Codeの更新コマンドは、版番号が変わったときだけプラグインを入れ替えます。版番号が同じまま `main` に入った変更を取り込むには、まず `claude plugin marketplace update dark-factory` を実行し、次に `claude plugin uninstall factory@dark-factory --scope user` を実行してから、`claude plugin install` のコマンドをもう一度実行します。
+
+**ローカルのフォルダーから切り替える場合:** 先に `claude plugin marketplace remove dark-factory`（プラグインもアンインストールされます）または `codex plugin marketplace remove dark-factory` で以前の登録を削除してから、インストールのコマンドを実行します。
+
+**ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@dark-factory` だけです。
+
+## Factoryが書き込む場所
+
+| 既定の場所 | 内容 |
+| --- | --- |
+| アプリの `codekb/`（`docs/`、`graphs/`、`issues/`、`knowledge/`、`domain/`） | CodeKBの文書と、承認済みのグラフ、Issue、知識のメタデータ。ステージまで行い、コミットやpushはしない |
+| アプリの本体worktreeの `codekb/state/.git/` | runの履歴とレポート（`runs/<RUN_ID>/`）、承認などの非公開の記録。Gitの管理外 |
+| アプリの本体worktreeの `codekb/drafts/` | CodeKBの下書き。Gitの管理外 |
+| `~/.local/state/dark-factory/snapshots`（Linux）、`~/Library/Application Support/dark-factory/snapshots`（macOS） | プレビュー用のコードのコピー |
+| `~/.config/dark-factory/runtime-auth.key` | プレビューの記録を保護する鍵 |
+
+`codekb/` のコミット対象をコミットすると、リポジトリを読める人は誰でも内容を見られます。コミットする前に確認してください。コミットしたメタデータは参照用で、runの承認には使えません。次のコマンドで検索できます。
+
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+```
+
+0.17.0以前の保存先（`.dark-factory/` と Gitディレクトリの `dark-factory/`）があるリポジトリでは、最初に一度 `factory storage migrate --repo /path/to/application` を実行してください。`git clean -fdx` は非公開の記録を削除します。詳しくは[互換性](compatibility.md#保存先の統合0171)を参照してください。
+
+## コードの場所
+
+| 場所 | 内容 |
+| --- | --- |
+| [`plugins/factory/factory/`](../plugins/factory/factory) | 本体のPythonパッケージ |
+| [`plugins/factory/bin/factory`](../plugins/factory/bin/factory) | コマンドラインの入口 |
+| [`plugins/factory/skills/`](../plugins/factory/skills) | Claude CodeとCodexから使うスキル |
+| [`scripts/`](../scripts) | 事前診断、レシピ確認、配布物の作成などの補助ツール |
+| [`tests/`](../tests) | テスト |
+| [`formal/`](../formal) | Leanのモデルと証明 |
+| [`examples/`](../examples) | レシピの例 |
+| [`docs/`](../docs) | ガイド |
+
+コードを読み始めるなら、次のファイルが手がかりになります（いずれも `plugins/factory/factory/` にあります）。
+
+| 知りたいこと | ファイル |
+| --- | --- |
+| コマンドと引数 | [`cli.py`](../plugins/factory/factory/cli.py) |
+| 工程とゲートの進み方 | [`workflow.py`](../plugins/factory/factory/workflow.py) |
+| runの状態の保存 | [`state.py`](../plugins/factory/factory/state.py) |
+| モデルの呼び出し | [`agents.py`](../plugins/factory/factory/agents.py) |
+| ソースの読み取りとグラフ | [`sources.py`](../plugins/factory/factory/sources.py)、[`knowledge.py`](../plugins/factory/factory/knowledge.py) |
+| 変更リスクの判定 | [`risk.py`](../plugins/factory/factory/risk.py) |
+| レビュー用ブランチの作成 | [`branch.py`](../plugins/factory/factory/branch.py) |
+| Dockerでのプレビュー | [`preview.py`](../plugins/factory/factory/preview.py) |

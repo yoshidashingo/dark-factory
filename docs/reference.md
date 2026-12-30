@@ -1,0 +1,129 @@
+# Reference
+
+English • [日本語](reference-ja.md)
+
+Commands, stop codes, plugin notes, the places Factory writes to and where the code is. For everyday use, see the [README](../README.md).
+
+## Commands
+
+`python3 plugins/factory/bin/factory <command> --help` shows the options.
+
+| Command | What it does |
+| --- | --- |
+| `workflow` | Show the stage and gate definitions |
+| `start` | Create or resume a run and go to the stage you name |
+| `stage` | Run one stage |
+| `issue` / `issue-release` | Bind an Issue to a run / release an Issue hold |
+| `status` | Show a run's state |
+| `clarify` | Show and answer a requirements question |
+| `approval` / `expectations` | Operator approval / fix expected results before implementation |
+| `requirement-evidence` | Read the candidate requirements of a blocked attempt |
+| `serve` | Open a verified preview |
+| `graph` | Query, export and publish the source graph |
+| `codekb` | Draft, show, save, check freshness and check candidates |
+| `domain` | Manage domain knowledge and propose Issue splits |
+| `queue` | Process several Issues in order |
+| `assets` | Read and publish committed metadata |
+| `storage` | Migrate from the old storage layout |
+| `interventions` / `retrospective` / `improvement` | Record human operations, look back, track improvements |
+| `delivery` | Delivery receipts |
+| `self-host` | Inspect the self-host runner |
+
+## Error and stop codes
+
+These are the main codes. A command error appears in `reason_code` or `error`; a stopped run shows `stop_gate.reason` in `status`. When the output has a `next_action`, follow it.
+
+| Code | Meaning and action |
+| --- | --- |
+| `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
+| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
+| `sensitive_path` | The name or content of a committed file matches the credential check ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
+| `unborn_branch` | The current branch has no commit. Switch to one that does |
+| `unsupported_platform` | Not macOS, Linux or WSL |
+| `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/dark-factory/issues/155)) |
+| `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it. A new `start` reports `reason_code` `run_not_created` with `next_action` `correct_recipe_then_retry_start` |
+| `issue_scope_incomplete` | The files declared by the Issue could not all be supplied. Fix the declaration or split the Issue |
+| `review_blocked` / `spec_review_blocked` | A review failed. Fix the cause, then [rerun the stage](../README.md#rerun-a-stage-after-a-block) |
+| `clarification_required` | Answer the question |
+| `operator_approval_required` / `change_risk_approval_required` | A person's approval is needed |
+| `change_risk_coverage_unresolved` | The impact could not be analyzed. Approval cannot waive it; fix the cause and start a new run |
+| `stage_running` / `stage_lease_expired` | A stage is running, or its process stopped. Confirm it has ended, then rerun |
+| `human_confirmation_required` | A person must run `codekb save`, `domain apply`, `interventions` or `improvement` in an interactive terminal. `approval`, `expectations`, `clarify answer`, `issue-release` and `queue abandon` report `error` `operation_failed` with `error_type` `HumanConfirmationError` |
+
+`reason_code` from `codekb` commands:
+
+| Code | Meaning and action |
+| --- | --- |
+| `model_timeout` | One call timed out. Raise `--agent-timeout` and run the same command |
+| `time_limit_reached` | `--max-minutes` was reached. Follow the `stopped` line |
+| `source_changed` / `store_changed` | The source or saved documents changed after the draft. Draft again |
+| `draft_already_running` | The same draft is running elsewhere |
+| `review_unread` | A review verdict could not be read. [Do not work around the stop](codekb.md#作成とレビュー) |
+| `save_interrupted` | A save stopped partway ([recovery](codekb.md#保存の仕組み)) |
+| `uncommitted_deletion` | Deletion of the nine documents is staged. Commit or restore it |
+| `private_storage_unsafe` | A private folder has wrong permissions or is a link. Fix the permissions |
+
+## How to read `status.acceptance_mapping`
+
+It shows which tests cover each requirement.
+
+| State | Meaning |
+| --- | --- |
+| `approved` | Approved |
+| `proposed` | The specification was blocked, so this is not approved |
+| `unevaluated` | Not evaluated, for example because there is no recipe |
+| `unavailable` | Cannot be shown; see its `reason` |
+
+## More on installing and updating the plugin
+
+The install and update commands are in the [README](../README.md#use-it-from-claude-code-or-codex).
+
+Claude Code's update command replaces the plugin only when its version number changes. To get newer changes from `main` under the same version number, run `claude plugin marketplace update dark-factory` first, then `claude plugin uninstall factory@dark-factory --scope user`, then the `claude plugin install` command again.
+
+**Switching from a local folder:** first remove the old registration with `claude plugin marketplace remove dark-factory` (this also uninstalls the plugin) or `codex plugin marketplace remove dark-factory`, then run the install commands.
+
+**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
+
+## What Factory writes
+
+| Default location | Contents |
+| --- | --- |
+| `codekb/` in the application (`docs/`, `graphs/`, `issues/`, `knowledge/`, `domain/`) | CodeKB documents and approved graph, Issue and knowledge metadata, staged but never committed or pushed |
+| `codekb/state/.git/` in the main worktree | Run history and reports (`runs/<RUN_ID>/`), approvals and other private records, outside Git |
+| `codekb/drafts/` in the main worktree | CodeKB drafts, outside Git |
+| `~/.local/state/dark-factory/snapshots` (Linux), `~/Library/Application Support/dark-factory/snapshots` (macOS) | Preview copies of the code |
+| `~/.config/dark-factory/runtime-auth.key` | Key that protects preview records |
+
+Review the committed part of `codekb/` before you commit it, because anyone who can read the repository can then read it. Committed metadata is for reference and never authorizes a run. To search it:
+
+```sh
+python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+```
+
+If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and `dark-factory/` in the Git directory), run `factory storage migrate --repo /path/to/application` once. `git clean -fdx` deletes the private records. See [compatibility](compatibility.md#保存先の統合0171).
+
+## Where the code is
+
+| Path | Contents |
+| --- | --- |
+| [`plugins/factory/factory/`](../plugins/factory/factory) | The Python package that does the work |
+| [`plugins/factory/bin/factory`](../plugins/factory/bin/factory) | Command-line entry point |
+| [`plugins/factory/skills/`](../plugins/factory/skills) | Skills for Claude Code and Codex |
+| [`scripts/`](../scripts) | Helper tools, such as the doctor, the recipe check and the packager |
+| [`tests/`](../tests) | Tests |
+| [`formal/`](../formal) | Lean models and proofs |
+| [`examples/`](../examples) | Example recipes |
+| [`docs/`](../docs) | Guides |
+
+To start reading the code, pick a file in `plugins/factory/factory/`.
+
+| You want to know about | File |
+| --- | --- |
+| Commands and options | [`cli.py`](../plugins/factory/factory/cli.py) |
+| How stages and gates advance | [`workflow.py`](../plugins/factory/factory/workflow.py) |
+| How run state is saved | [`state.py`](../plugins/factory/factory/state.py) |
+| Model calls | [`agents.py`](../plugins/factory/factory/agents.py) |
+| Reading sources and the graph | [`sources.py`](../plugins/factory/factory/sources.py), [`knowledge.py`](../plugins/factory/factory/knowledge.py) |
+| Change risk | [`risk.py`](../plugins/factory/factory/risk.py) |
+| Creating the review branch | [`branch.py`](../plugins/factory/factory/branch.py) |
+| Docker previews | [`preview.py`](../plugins/factory/factory/preview.py) |
