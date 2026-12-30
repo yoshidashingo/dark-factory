@@ -292,8 +292,11 @@ class LocalVerificationContractTests(unittest.TestCase):
         )
 
     def test_parallel_ignores_discovery_text_printed_by_a_test_module(self):
-        result = self.parallel({"test_a.py": "print('discovery=not json')\n" + self.PASSING})
-        self.assertEqual(result["status"], "PASS", result)
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream):
+                printed = f"import sys\nprint('discovery=not json', file=sys.{stream})\n"
+                result = self.parallel({"test_a.py": printed + self.PASSING})
+                self.assertEqual(result["status"], "PASS", result)
 
     def test_one_job_keeps_the_single_discover_command(self):
         with patch.object(self.contract.shutil, "which", return_value=None), \

@@ -62,7 +62,8 @@ def visit(suite):
 suite = unittest.defaultTestLoader.discover(sys.argv[1], 'test_*.py')
 total = suite.countTestCases()
 visit(suite)
-print('\ndiscovery=' + json.dumps({'total': total, 'counts': counts}))
+# stderr is appended after stdout, so writing here keeps our line the last one.
+print('\ndiscovery=' + json.dumps({'total': total, 'counts': counts}), file=sys.stderr)
 """
 
 
