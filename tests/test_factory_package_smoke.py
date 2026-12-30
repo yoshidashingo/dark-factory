@@ -74,6 +74,8 @@ def write_test_zip(
     members: dict[str, tuple[bytes, str]] = {
         marketplace_path: (json.dumps(marketplace).encode(), "100644"),
         plugin_path: (json.dumps(plugin).encode(), "100644"),
+        "LICENSE": (b"Test license.\n", "100644"),
+        "plugins/factory/LICENSE": (b"Test license.\n", "100644"),
         "README.md": (english_readme, "100644"),
         "docs/business-rules.md": (b"# Business rules\n", "100644"),
         "docs/change-risk.md": (b"# Change risk\n", "100644"),

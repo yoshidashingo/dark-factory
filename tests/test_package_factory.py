@@ -52,6 +52,8 @@ def create_fixture_repository(
         "plugins/factory/.claude-plugin/plugin.json": json.dumps({
             "name": "factory", "version": package_factory.VERSION, "description": "Test Factory plugin."
         }),
+        "LICENSE": "Test license.\n",
+        "plugins/factory/LICENSE": "Test license.\n",
         "plugins/factory/bin/factory": "#!/usr/bin/env python3\nprint('factory')\n",
         "README.md": english_readme,
         "docs/acceptance.md": "Acceptance\n",

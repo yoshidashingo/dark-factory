@@ -728,3 +728,7 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 | [互換性の確認結果](docs/compatibility.md) | 導入と更新を確かめた環境 |
 | [配布物の作成](docs/packaging.md)（英語） | 配布ZIPの作り方 |
 | [版管理](docs/release-versioning.md)（英語） | 版番号と配布物の来歴 |
+
+## ライセンス
+
+AI Dark Factoryは[MITライセンス](LICENSE)で公開しています。

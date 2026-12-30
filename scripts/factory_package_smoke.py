@@ -363,6 +363,8 @@ def _inspect_contents(
         CODEX_PLUGIN,
         *OPERATOR_PATHS,
         *(f"plugins/factory/{path}" for path in OPERATOR_PATHS),
+        "LICENSE",
+        "plugins/factory/LICENSE",
         "README.md",
         "formal/lakefile.toml",
         "formal/lean-toolchain",
