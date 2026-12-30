@@ -132,7 +132,7 @@ These steps start with no code at all. The repository contains one committed fil
    - The acceptance conditions, each as an input and its expected output (for example, `total(100, 3)` returns `300`)
    - What is out of scope (for example, authentication and saving data)
 
-4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the files from step 2 that use the files to create, directly or through other files, such as tests. If any file, already committed or to be created, is neither Python nor a document, list every file except documents, including `package.json` and `.gitignore`. If one is missing, the run stops before preview.
+4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the committed files that use the files to create, directly or through other files. If at least one file is neither Python nor a document, such as HTML, JavaScript, `package.json` or `.gitignore`, list every file except documents. If one is missing, the run stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) has the exact conditions.
 
    ```json
    "regression_paths": ["price.py", "app.py"]
@@ -183,11 +183,11 @@ These steps continue development from a working prototype. The step numbers matc
 
 4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write the paths of the files to change, examples of inputs and expected outputs, and what is out of scope. Write each path from the repository root and enclose it in backticks (for example, `src/price.py`). Do not start with payments, authentication or databases, because those changes are rated `high`.
 
-5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true ([change risk](docs/change-risk.md), in Japanese).
+5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true.
    - The prototype has a file that is neither Python nor a document (for example, HTML, JavaScript, JSON or `.gitignore`)
-   - Its Python code calls `eval`, `exec`, `importlib.import_module` or a similar function, even if the call does not load a module
+   - Its Python code calls `eval`, `exec`, `importlib.import_module` or a similar function
 
-   One check accepts at most 64 paths. Put the rest in another `acceptance` check. A path that contains `*`, `?`, `[` or `]` is not accepted. In a prototype with a folder such as `[slug]` in Next.js, a code change therefore stops before preview.
+   `regression_paths` does not accept `.env.example` or a file whose path contains `[`, such as `[slug]` in Next.js. In a prototype that has to list one of them, a code change stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) defines a document and gives the files that are not accepted and the limits.
 
    If a check's `argv` contains the path of a file to change, the change is rated `high`.
 
@@ -220,7 +220,7 @@ These steps continue development from a working prototype. The step numbers matc
 
 Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json`, which tests dark-factory itself.
 
-For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [acceptance checks and affected files](docs/change-risk.md).
+For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) for which files to list, and [change risk](docs/change-risk.md) (in Japanese) for the format.
 
 ```sh
 python3 scripts/factory_recipe_check.py \
@@ -441,7 +441,7 @@ Open the guide for each feature from [Features](#features).
 | --- | --- |
 | [Design principles](docs/principles.md) (EN) | Why it is built this way: the ideas it adopted and where they came from |
 | [How it works and main features](docs/features.md) (EN) | Architecture, stage conditions, the code graph, CodeKB and drift-detection examples |
-| [Reference](docs/reference.md) (EN) | Commands, stop codes, what Factory writes and where the code is |
+| [Reference](docs/reference.md) (EN) | Commands, stop codes, files to list in `regression_paths`, what Factory writes and where the code is |
 | [Software factory definition](docs/software-factory-definition.md) | How StrongDM, Sonar and Hassan et al. define it |
 | [Lean and Dafny](docs/lean-and-dafny.md) | Choosing a formal verification tool |
 

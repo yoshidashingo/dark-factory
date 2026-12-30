@@ -132,7 +132,7 @@ python3 plugins/factory/bin/factory graph query \
    - 受け入れ条件。入力と、期待する出力を組にします（例: `total(100, 3)` は `300` を返す）
    - 対象外（例: 認証、データの保存）
 
-4. **レシピを、アプリのリポジトリの外に作ります。** 書く検査と、形式を確かめるコマンドは、[1. レシピを用意する](#1-レシピを用意する)にあります。`acceptance` の検査の `regression_paths` に、手順3で決めたファイル名をすべて書きます。まだ存在しないファイルも書きます。手順2でコミットしたファイルのうち、作るファイルを直接または間接に使うもの（テストなど）も書きます。Pythonでも文書でもないファイルが、コミット済みのものか作るものに1つでもある場合は、`package.json` や `.gitignore` を含めて、文書を除くすべてのファイルを書きます。1つでも足りないと、プレビューの前で止まります。
+4. **レシピを、アプリのリポジトリの外に作ります。** 書く検査と、形式を確かめるコマンドは、[1. レシピを用意する](#1-レシピを用意する)にあります。`acceptance` の検査の `regression_paths` に、手順3で決めたファイル名をすべて書きます。まだ存在しないファイルも書きます。コミット済みのファイルのうち、作るファイルを直接または間接に使うものも書きます。HTML、JavaScript、`package.json`、`.gitignore` のように、Pythonでも文書でもないファイルが1つでもある場合は、文書を除くすべてのファイルを書きます。1つでも足りないと、プレビューの前で止まります。詳しい条件は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)にあります。
 
    ```json
    "regression_paths": ["price.py", "app.py"]
@@ -183,11 +183,11 @@ python3 plugins/factory/bin/factory graph query \
 
 4. **変更の依頼を、GitHub Issueに1件書きます。** 最初の依頼は、1つの関数か1つの画面の変更にします。変更するファイルのパス、入力と期待する出力の例、対象外を書きます。パスは、リポジトリのルートから書き、バッククォートで囲みます（例: `src/price.py`）。支払い、認証、データベースの変更は `high` になるため、最初の依頼にはしません。
 
-5. **レシピを、試作のリポジトリの外に作ります。** `regression_paths` に、変更するファイルと、それを直接または間接に使うファイルを書きます。次のどちらかに当たる試作では、文書を除くすべてのファイルを書きます（[変更リスク](docs/change-risk.md)）。
+5. **レシピを、試作のリポジトリの外に作ります。** `regression_paths` に、変更するファイルと、それを直接または間接に使うファイルを書きます。次のどちらかに当たる試作では、文書を除くすべてのファイルを書きます。
    - Pythonでも文書でもないファイルがある（HTML、JavaScript、JSON、`.gitignore` など）
-   - Pythonのコードが `eval`、`exec`、`importlib.import_module` などを呼び出す（モジュールを読み込まない呼び出しも含む）
+   - Pythonのコードが `eval`、`exec`、`importlib.import_module` などを呼び出す
 
-   1つの検査に書けるのは64個までです。超える分は、別の `acceptance` の検査に書きます。パスに `*`、`?`、`[`、`]` を含むファイルは書けません。Next.jsの `[slug]` のようなフォルダーがある試作は、このため、コードの変更がプレビューの前で止まります。
+   `.env.example` と、Next.jsの `[slug]` のようにパスに `[` を含むファイルは、`regression_paths` に書けません。これらを書く必要がある試作では、コードの変更がプレビューの前で止まります。文書の定義、書けないファイル、上限は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)にあります。
 
    検査の `argv` に変更するファイルのパスを書くと、変更リスクは `high` になります。
 
@@ -220,7 +220,7 @@ python3 plugins/factory/bin/factory graph query \
 
 アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。`examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。
 
-通常の文書だけの変更を除き、`acceptance` の検査には、影響するすべてのファイルを `regression_paths` に正確なパスで列挙します（ワイルドカードは使えません）。変更したコードに依存するファイルも含みます。不足があるとプレビューの前で止まり、レシピを直して新しいrunを始める必要があります。次のコマンドではこの不足を検出できません。書き方は[受け入れ確認と影響範囲](docs/change-risk.md)を参照してください。
+通常の文書だけの変更を除き、`acceptance` の検査には、影響するすべてのファイルを `regression_paths` に正確なパスで列挙します（ワイルドカードは使えません）。変更したコードに依存するファイルも含みます。不足があるとプレビューの前で止まり、レシピを直して新しいrunを始める必要があります。次のコマンドではこの不足を検出できません。書くファイルの決め方は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)、書式は[変更リスク](docs/change-risk.md)を参照してください。
 
 ```sh
 python3 scripts/factory_recipe_check.py \
@@ -441,7 +441,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 | --- | --- |
 | [大原則](docs/principles-ja.md) | なぜこの作りなのか。取り入れた考え方と、その出どころ |
 | [仕組みと主な機能](docs/features-ja.md) | 全体の図、工程ごとの条件、コードグラフ、CodeKBと乖離検知の設定例 |
-| [リファレンス](docs/reference-ja.md) | コマンド、停止コード、書き込む場所、コードの場所 |
+| [リファレンス](docs/reference-ja.md) | コマンド、停止コード、`regression_paths` に書くファイル、書き込む場所、コードの場所 |
 | [ソフトウェアファクトリーの定義](docs/software-factory-definition.md) | StrongDM、Sonar、Hassanらの定義の比較 |
 | [LeanとDafnyの比較](docs/lean-and-dafny.md) | 形式検証の道具の選び方 |
 
