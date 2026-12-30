@@ -245,19 +245,52 @@ print(json.dumps({"runner_sha256": "a" * 64, "python": {"python_version": "3.14.
 """
 
 _FAKE_OPENCODE = """#!%s -B
-import json, os, sys
+import hashlib, json, os, sys, time
 from pathlib import Path
 bug = %r
+assert os.environ["OPENCODE_DISABLE_AUTOUPDATE"] == os.environ["OPENCODE_DISABLE_MODELS_FETCH"] == "1"
 if sys.argv[1:] == ["--version"]:
     print("opencode v2.7.0-beta" if bug == "version" else "opencode v2.7.0")
     sys.exit(0)
-assert sys.argv[1:] == ["api", "--standalone", "GET", "/api/skill"]
-if bug == "error":
-    sys.exit("SECRET-CLI-OUTPUT")
+secret = os.environ["OPENCODE_PASSWORD"]
+assert secret and os.environ["OPENCODE_SERVER_PASSWORD"] == secret
+assert not any(secret in arg for arg in sys.argv)
+fingerprint = hashlib.sha256(secret.encode()).hexdigest()
 config = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
 assert config.is_relative_to(Path.home())
 source, = json.loads(config.read_text())["skills"]
 assert Path(source).is_absolute()
+state = config.with_name("server")
+if sys.argv[1] == "serve":
+    assert sys.argv[2:5] == ["--hostname", "127.0.0.1", "--port"]
+    port = int(sys.argv[5])
+    assert 0 < port <= 65535
+    count = json.loads(state.read_text())["count"] + 1 if state.exists() else 1
+    url = "http://127.0.0.1:" + str(port)
+    with Path(__file__).with_name("servers").open("a") as log:
+        print(os.getpid(), file=log)
+    state.write_text(json.dumps(dict(pid=os.getpid(), url=url, key=fingerprint,
+                                     source=source, count=count, attempt=0)))
+    if bug == "early exit":
+        sys.exit("SECRET-CLI-OUTPUT")
+    if bug == "no readiness":
+        time.sleep(60)
+    print("server listening on " + ("http://127.0.0.1:0" if bug == "address" else url) + "/", flush=True)
+    time.sleep(60)
+    sys.exit(1)
+server = json.loads(state.read_text())
+assert sys.argv[1:] == ["api", "--server", server["url"], "GET", "/api/skill"]
+assert server["key"] == fingerprint and server["source"] == source
+os.kill(server["pid"], 0)
+server["attempt"] += 1
+state.write_text(json.dumps(server))
+if bug == "error":
+    sys.exit("SECRET-CLI-OUTPUT")
+if bug == "blocked":
+    time.sleep(60)
+if bug == "malformed":
+    print("SECRET-CLI-OUTPUT")
+    sys.exit(0)
 cache = config.with_name("cache")
 if bug == "stale" and cache.exists():
     source = cache.read_text()
@@ -265,9 +298,24 @@ cache.write_text(source)
 rows = []
 for path in Path(source).glob("*/SKILL.md"):
     rows.append(dict(id=path.parent.name, name=path.parent.name, description="test.",
-                     path=str(path), content=path.read_text().split("---", 2)[2].strip()))
+                     path=str(path), content=path.read_text().split("---", 2)[2][1:]))
+if bug == "delayed" and server["attempt"] <= 2:
+    rows = rows[:0 if server["attempt"] == 1 else 7]
 if bug == "missing":
     rows.pop()
+if bug == "whitespace":
+    rows[0]["content"] += " "
+if bug == "unknown":
+    rows.append(dict(id="factory-unknown"))
+if (bug == "rollback" and server["count"] == 3) or (bug == "restore" and server["count"] == 4):
+    rows[0]["path"] = "SECRET-CLI-OUTPUT"
+if bug == "server died":
+    import signal
+    os.kill(server["pid"], signal.SIGTERM)
+    time.sleep(0.1)
+if bug == "bad partial" and server["attempt"] == 1:
+    rows.pop()
+    rows[0]["content"] = "SECRET-CLI-OUTPUT"
 if bug == "duplicate":
     rows.append(rows[0])
 if bug == "disabled":
@@ -275,6 +323,9 @@ if bug == "disabled":
 if bug in ("content", "description", "path", "name"):
     rows[0][bug] = "SECRET-CLI-OUTPUT"
 rows.append(dict(id="builtin", content="SECRET-CLI-OUTPUT"))
+if bug == "duplicate field":
+    print('{"data": [], "data": ' + json.dumps(rows) + '}')
+    sys.exit(0)
 print(json.dumps({"location": {"directory": os.getcwd()}, "data": rows}))
 """
 
@@ -377,10 +428,37 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                     self.assertTrue(install["upgrade"]["previous_copy_remains"])
                     self.assertTrue(install["upgrade"]["loaded_path_changed"])
                     self.assertEqual(install["upgrade"]["from"]["source_commit"], "2" * 40)
+                    self.assertEqual(install["upgrade"]["rollback"], install["upgrade"]["from"])
+                    self.assertEqual(install["upgrade"]["to"]["loaded_path"], install["loaded_path"])
+                    self.assertEqual(install["upgrade"]["to"]["source_commit"], TEST_COMMIT)
+
+    def assert_servers_reaped(self, count):
+        pids = (self.root / "servers").read_text().splitlines()
+        self.assertEqual(len(pids), count)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+
+    def test_opencode_polls_one_server_per_registration_until_all_skills_match(self):
+        install = self.opencode(upgrade=True, bug="delayed")["install"]
+        upgrade = install["upgrade"]
+        for record in (upgrade["from"], upgrade["to"], upgrade["rollback"], install):
+            self.assertEqual(record["discovery_attempts"], 3)
+            self.assertEqual(record["cli_visible_skills"], sorted(package_factory.OPENCODE_SKILLS))
+        self.assert_servers_reaped(4)
+
+    def test_opencode_times_out_and_stops_the_server_during_startup_or_discovery(self):
+        with mock.patch.object(smoke_module, "_OPENCODE_DISCOVERY_SECONDS", 1):
+            for count, bug in enumerate(("no readiness", "blocked", "missing"), start=1):
+                with self.subTest(bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, "timed out"):
+                    self.opencode(upgrade=True, bug=bug)
+                self.assert_servers_reaped(count)
+        self.operator_checks.assert_not_called()
 
     def test_opencode_rejects_wrong_version_and_incorrect_skill_registrations(self):
-        for bug in ("version", "stale", "missing", "duplicate", "disabled", "content", "description", "path",
-                    "name", "error"):
+        for bug in ("version", "stale", "duplicate", "disabled", "content", "description", "path",
+                    "name", "error", "whitespace", "unknown", "bad partial", "malformed", "address",
+                    "early exit", "server died", "duplicate field", "rollback", "restore"):
             with self.subTest(bug=bug):
                 with self.assertRaises(smoke_module.SmokeError) as caught:
                     self.opencode(upgrade=True, bug=bug)

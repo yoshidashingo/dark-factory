@@ -9,13 +9,19 @@ import json
 import os
 import platform
 import re
+import secrets
+import selectors
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import zipfile
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -342,7 +348,8 @@ def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
     )
     if not match or not match[1].strip() or "OpenCode" not in match[2] or "../../bin/factory" not in match[2]:
         raise SmokeError(f"Invalid OpenCode skill format or launcher: {skill}")
-    return match[1].strip(), match[2].strip()
+    # The skill API returns the entire body following the frontmatter line.
+    return match[1].strip(), match[2]
 
 
 def _inspect_contents(
@@ -1025,21 +1032,101 @@ def _install_claude(
     }
 
 
-def _opencode_output(command: list[str], env: dict[str, str], cwd: Path) -> str:
-    """The skill API can include full Markdown bodies, including on errors."""
+_OPENCODE_DISCOVERY_SECONDS = 30.0
+
+
+class _SkillsPending(SmokeError):
+    """Only a valid, incomplete list can be retried during discovery."""
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SmokeError("OpenCode skill discovery timed out")
+    return remaining
+
+
+def _opencode_exit(child: subprocess.Popen):
+    # Keep the leader's PID reserved until the last signal to its process group.
+    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+@contextmanager
+def _opencode_process(command: list[str], env: dict[str, str], cwd: Path):
+    """Keep credentials, skill bodies and CLI diagnostics out of reports."""
     try:
-        return _run(command, env, cwd).stdout.strip()
-    except SmokeError:
+        child = subprocess.Popen(
+            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
         raise SmokeError("Isolated OpenCode command failed") from None
+    try:
+        yield child
+    finally:
+        child.stdout.close()
+        try:
+            if _opencode_exit(child) is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGTERM)
+                grace = time.monotonic() + 2
+                while _opencode_exit(child) is None and time.monotonic() < grace:
+                    time.sleep(0.02)
+        finally:
+            # Include helpers even if the leader exited. Never signal after wait.
+            with suppress(ChildProcessError, ProcessLookupError):
+                _opencode_exit(child)
+                os.killpg(child.pid, signal.SIGKILL)
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                raise SmokeError("Could not stop isolated OpenCode process") from None
+
+
+def _opencode_read(child: subprocess.Popen, deadline: float, *, startup: bool = False) -> str:
+    """Wait for one startup line, or for the complete output of a CLI call."""
+    data = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ)
+        while True:
+            if not selector.select(_remaining(deadline)):
+                raise SmokeError("OpenCode skill discovery timed out")
+            chunk = os.read(child.stdout.fileno(), 65536)
+            if not chunk:
+                if startup:
+                    raise SmokeError("OpenCode server exited before readiness")
+                break
+            data.extend(chunk)
+            if len(data) > (4096 if startup else 8 * 1024 * 1024):
+                raise SmokeError("OpenCode output exceeded the size limit")
+            if startup and b"\n" in data:
+                data = data.partition(b"\n")[0].removesuffix(b"\r")
+                break
+    if not startup:
+        while (status := _opencode_exit(child)) is None:
+            time.sleep(min(0.01, _remaining(deadline)))
+        if status.si_code != os.CLD_EXITED or status.si_status != 0:
+            raise SmokeError("Isolated OpenCode command failed")
+    _remaining(deadline)
+    try:
+        return data.decode("utf-8")
+    except UnicodeError:
+        raise SmokeError("Invalid OpenCode response") from None
 
 
 def _check_opencode_skills(raw: str, plugin: Path, package: dict[str, Any]) -> list[str]:
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate OpenCode response field")
+        return fields
+
     try:
-        response = json.loads(raw)
+        response = json.loads(raw, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         raise SmokeError("Invalid OpenCode skill response") from None
     rows = response.get("data") if isinstance(response, dict) else None
-    if not isinstance(rows, list):
+    if not isinstance(rows, list) or response.get("error") is not None:
         raise SmokeError("OpenCode did not return the skill list")
     visible: set[str] = set()
     for row in rows:
@@ -1056,16 +1143,52 @@ def _check_opencode_skills(raw: str, plugin: Path, package: dict[str, Any]) -> l
             row.get("name") != skill
             or row.get("autoinvoke", True) is not True
             or row.get("description") != description
-            or not isinstance(row.get("content"), str)
-            or row["content"].strip() != content
-            or not isinstance(row.get("path"), str)
-            or Path(row["path"]) != expected
+            or row.get("content") != content
+            or row.get("path") != str(expected)
+            or expected.resolve(strict=True) != expected
         ):
             raise SmokeError(f"OpenCode loaded an inactive or mismatched skill: {skill}")
         visible.add(skill)
     if visible != set(OPENCODE_SKILLS):
-        raise SmokeError("OpenCode did not register all Factory skills")
+        raise _SkillsPending("OpenCode did not register all Factory skills")
     return sorted(visible)
+
+
+def _discover_opencode(
+    binary: str, env: dict[str, str], cwd: Path, plugin: Path, package: dict[str, Any],
+) -> tuple[list[str], int]:
+    # A new standalone request restarts discovery. Keep one authenticated server
+    # per registration and only trust its own readiness line, never an open port.
+    password = secrets.token_hex(32)
+    private = dict(env, OPENCODE_PASSWORD=password, OPENCODE_SERVER_PASSWORD=password)
+    deadline = time.monotonic() + _OPENCODE_DISCOVERY_SECONDS
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = str(listener.getsockname()[1])
+    url = f"http://127.0.0.1:{port}"
+    serve = [binary, "serve", "--hostname", "127.0.0.1", "--port", port]
+    query = [binary, "api", "--server", url, "GET", "/api/skill"]
+    with _opencode_process(serve, private, cwd) as server:
+        ready = _opencode_read(server, deadline, startup=True)
+        if ready.removesuffix("/") != f"server listening on {url}":
+            raise SmokeError("Unexpected OpenCode server address")
+        attempts = 0
+        while True:
+            _remaining(deadline)
+            if _opencode_exit(server) is not None:
+                raise SmokeError("OpenCode server exited during discovery")
+            attempts += 1
+            with _opencode_process(query, private, cwd) as client:
+                raw = _opencode_read(client, deadline)
+            if _opencode_exit(server) is not None:
+                raise SmokeError("OpenCode server exited during discovery")
+            try:
+                visible = _check_opencode_skills(raw, plugin, package)
+            except _SkillsPending:
+                time.sleep(min(0.25, _remaining(deadline)))
+                continue
+            _remaining(deadline)
+            return visible, attempts
 
 
 def _install_opencode(
@@ -1073,6 +1196,7 @@ def _install_opencode(
     package: dict[str, Any], previous: dict[str, Any] | None,
 ) -> dict[str, Any]:
     env = _minimal_env(home, "opencode")
+    env.update(OPENCODE_DISABLE_AUTOUPDATE="1", OPENCODE_DISABLE_MODELS_FETCH="1")
     # OpenCode walks to the filesystem root for project settings and skills.
     # Keep both the archive contents and any calling project out of that search.
     workdir = root.resolve() / "workspace"
@@ -1083,7 +1207,10 @@ def _install_opencode(
                 raise SmokeError("OpenCode smoke needs a temporary directory outside project configuration")
     config = Path(env["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
     config.parent.mkdir()
-    version = _opencode_output([binary, "--version"], env, workdir)
+    if os.name != "posix" or not all(hasattr(os, key) for key in ("waitid", "WNOWAIT", "CLD_EXITED")):
+        raise SmokeError("Isolated OpenCode discovery requires POSIX process groups and waitid with WNOWAIT")
+    with _opencode_process([binary, "--version"], env, workdir) as client:
+        version = _opencode_read(client, time.monotonic() + 30).strip()
     if not re.fullmatch(rf"(?:opencode )?v?{re.escape(OPENCODE_VERSION)}", version, re.IGNORECASE):
         raise SmokeError(f"OpenCode {OPENCODE_VERSION} is required")
 
@@ -1094,14 +1221,16 @@ def _install_opencode(
         with tempfile.NamedTemporaryFile(dir=config.parent, delete=False) as stream:
             stream.write(_canonical_json({"skills": [str(plugin / "skills")]}))
         os.replace(stream.name, config)
-        result = _opencode_output([binary, "api", "--standalone", "GET", "/api/skill"], env, workdir)
-        visible = _check_opencode_skills(result, plugin, inspected)
+        visible, attempts = _discover_opencode(binary, env, workdir, plugin, inspected)
+        if config.read_bytes() != _canonical_json({"skills": [str(plugin / "skills")]}):
+            raise SmokeError("OpenCode registration changed during discovery")
         return {
             "version": inspected["version"],
             "source_commit": inspected["source_commit"],
             "zip_sha256": inspected["zip_sha256"],
             "loaded_path": str(plugin),
             "cli_visible_skills": visible,
+            "discovery_attempts": attempts,
             "installed_file_count": verify_loaded_payload(inspected, plugin),
         }
 
@@ -1118,6 +1247,9 @@ def _install_opencode(
     loaded = register(archive, package)
     plugin = Path(loaded["loaded_path"])
     if previous is not None:
+        upgrade["to"] = loaded
+        upgrade["rollback"] = register(old, previous)
+        loaded = register(archive, package)
         verify_loaded_payload(previous, Path(upgrade["from"]["loaded_path"]))
     return {
         **loaded,

@@ -58,24 +58,24 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
    {"skills": ["/absolute/path/to/factory-0.17.4-opencode.XXXXXXXX/plugins/factory/skills"]}
    ```
 
-4. Restart OpenCode. From a trusted project, check the CLI version and show only the Factory IDs and paths from `data[]`. Keep the raw response private because it contains skill bodies.
+4. Restart OpenCode v2.7.0 in a trusted project. Discovery can still be running at the first request. Query the same authenticated loopback server each time. A standalone command starts a fresh instance on each attempt. Use a private terminal for `opencode serve --hostname 127.0.0.1 --port 41980` with an unused port and a fresh, random `OPENCODE_PASSWORD` supplied through the environment. Confirm that the server itself reports the expected loopback URL. Stop if startup fails or the address differs. In another private terminal in the same project with the same password in the environment, run the commands below with that port. Keep credentials out of command arguments and logs. The raw response contains skill bodies.
 
    ```sh
    opencode --version
-   opencode api --standalone GET /api/skill | python3 -I -S -B -c '
+   opencode api --server http://127.0.0.1:41980 GET /api/skill | python3 -I -S -B -c '
    import json, sys
    for item in json.load(sys.stdin)["data"]:
        if item["id"].startswith("factory-"):
            print(item["id"], item["path"])'
    ```
 
-   Expect exactly one entry for each of `@factory-start`, `@factory-issue`, `@factory-status`, `@factory-stage`, `@factory-graph`, `@factory-serve`, `@factory-issue-refine` and `@factory-knowledge-update`. The API omits the leading `@`. Every path must end in `<registered-directory>/<id>/SKILL.md` under this installation. The skill resolves `../../bin/factory` from that file's directory. Stop if paths differ or IDs are missing or duplicated. Inspect user and project settings, parent directories, `.opencode` and compatibility sources such as `.agents/skills` and `.claude/skills` for conflicts. Resolve conflicting registrations and restart before using a skill.
+   Expect exactly one entry for each of `@factory-start`, `@factory-issue`, `@factory-status`, `@factory-stage`, `@factory-graph`, `@factory-serve`, `@factory-issue-refine` and `@factory-knowledge-update`. The API omits the leading `@`. Each path must match the absolute `<registered-directory>/<id>/SKILL.md` under this installation. The skill resolves `../../bin/factory` from that file's directory. If only entries are missing, repeat the query on that server for up to 30 seconds. Stop on any error, unexpected or duplicate Factory ID, path mismatch or timeout. Stop the temporary server and clear its credentials in both terminals when finished, including on failure. Inspect user and project settings, parent directories, `.opencode` and compatibility sources such as `.agents/skills` and `.claude/skills` for conflicts. Resolve conflicting registrations and restart before using a skill.
 
 To update, verify the new release and extract to a separate versioned directory. Replace just the previous Factory entry in `skills`, then restart and repeat the path checks. Keep the previous directory and configuration backup. To roll back, restore the previous path, restart and repeat the checks. For a first install, remove only the new entry to undo registration.
 
-For a full smoke check use `--target opencode --opencode-cli /path/to/opencode` with the same ZIP and commit arguments, omitting `--static-only`. Run in an isolated environment outside project configuration, without credentials or user data. Block external network access and automatic updates before starting the CLI. Allow local loopback for the standalone skill API. Temporary profiles alone cannot enforce these restrictions. If isolation is unavailable, record the real CLI check as untested.
+For a full smoke check use `--target opencode --opencode-cli /path/to/opencode` with the same ZIP and commit arguments, omitting `--static-only`. Run in an isolated POSIX environment outside project configuration, without credentials or user data. Python must support `os.waitid` with `WNOWAIT` to clean up the process group safely. Block external network access and automatic updates before starting the CLI. Allow private loopback for the skill API. Temporary profiles alone cannot enforce these restrictions. If isolation is unavailable, record the real CLI check as untested.
 
-The CLI must report v2.7.0. With `--upgrade-from`, the check switches the single registration between separately extracted directories and checks the previous copy is intact. There is no earlier published OpenCode ZIP for this first release. A distinct trusted candidate of the same version with different plugin files can exercise replacement. Without one, report the update check as untested.
+The CLI must report v2.7.0. For each registration the check starts one authenticated server and allows 30 seconds for startup and discovery. Only an incomplete list of otherwise valid entries can be retried. All eight Factory IDs, paths, names, descriptions and exact bodies must match the inspected ZIP. A missing `autoinvoke` field provides no evidence of the effective setting. With `--upgrade-from`, the check switches one registration between separately extracted directories in the same temporary profile. It verifies the previous build, the candidate, rollback to the previous build and restoration of the candidate. The report records the first three stages under `install.upgrade` as `from`, `to` and `rollback`, and the restored candidate under `install`. There is no earlier published OpenCode ZIP for this first release. A distinct trusted candidate of the same version with different plugin files can exercise replacement. Without one, report the update and rollback checks as untested.
 
 ## Check an update from an older release
 
