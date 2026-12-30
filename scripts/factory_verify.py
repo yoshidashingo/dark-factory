@@ -51,19 +51,24 @@ print(f'static_sources={count}')
 _DISCOVERY_COUNT = r"""
 import collections, json, sys, unittest
 sys.path.insert(0, sys.argv[1])
-counts = collections.Counter()
-def visit(suite):
+def visit(suite, counts):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
-            visit(test)
+            visit(test, counts)
         else:
             counts[f'{type(test).__module__}.{type(test).__qualname__}'] += 1
             counts[type(test).__module__] += 1
-suite = unittest.defaultTestLoader.discover(sys.argv[1], 'test_*.py')
-total = suite.countTestCases()
-visit(suite)
+def discover(pattern):
+    return unittest.defaultTestLoader.discover(sys.argv[1], pattern)
+total = discover('test_*.py').countTestCases()
+files = {}
+for name in sys.argv[2:]:
+    suite = discover(name)
+    owners = collections.Counter()
+    visit(suite, owners)
+    files[name] = {'total': suite.countTestCases(), 'owners': owners}
 # stderr is appended after stdout, so writing here keeps our line the last one.
-print('\ndiscovery=' + json.dumps({'total': total, 'counts': counts}), file=sys.stderr)
+print('\ndiscovery=' + json.dumps({'total': total, 'files': files}), file=sys.stderr)
 """
 
 
@@ -249,7 +254,7 @@ def _parallel_acceptance(
     sizes = {path.name: path.stat().st_size for path in tests.rglob("test_*.py")}
     modules = sorted(sizes, key=lambda module: (-sizes[module], module))
     prefix = [python, "-W", "error::ResourceWarning"]
-    commands = [prefix + ["-c", _DISCOVERY_COUNT, str(tests)]]
+    commands = [prefix + ["-c", _DISCOVERY_COUNT, str(tests), *modules]]
     commands += [prefix + ["-m", "unittest", "discover", "-s", str(tests), "-p", module, "-v"] for module in modules]
     try:
         results = _run_pool(commands, environment=environment, jobs=jobs, timeout=timeout)
@@ -263,6 +268,7 @@ def _parallel_acceptance(
 
     test_count = not_run = skipped_count = exit_code = 0
     skip_reasons: list[str] = []
+    mismatches: list[str] = []
     failures: list[tuple[str, str]] = []
     for module, (returncode, output) in sorted(zip(modules, results[1:])):
         counts = _TEST_COUNT_RE.findall(output)
@@ -271,7 +277,13 @@ def _parallel_acceptance(
         skip_reasons += _SKIP_RE.findall(output)
         skipped_count += sum(int(n) for n in _SKIPPED_COUNT_RE.findall(output))
         if discovery:
-            not_run += sum(discovery["counts"].get(owner, 0) for owner in set(_FIXTURE_SKIP_RE.findall(output)))
+            found = discovery["files"][module]
+            unrun = sum(found["owners"].get(owner, 0) for owner in set(_FIXTURE_SKIP_RE.findall(output)))
+            not_run += unrun
+            if (ran or 0) + unrun != found["total"]:
+                mismatches.append(
+                    f"{module}: ran {ran or 0} tests and skipped {unrun} by fixture, but discovery found {found['total']}"
+                )
         # Python 3.12+ exits 5 for a file that holds no tests; discover as a whole does not.
         if ran is None or (returncode != 0 and not (returncode == 5 and ran == 0)):
             outcome = "timed out" if returncode is None else f"exit {returncode}"
@@ -284,6 +296,8 @@ def _parallel_acceptance(
     elif discovery is None:
         reason = "could not count the discovered tests"
         failures.append(("discovery", discovery_output))
+    elif mismatches:
+        reason = "; ".join(mismatches)
     elif test_count + not_run != discovery["total"]:
         reason = f"ran {test_count} tests and skipped {not_run} by fixture, but discovery found {discovery['total']}"
     elif not test_count:
