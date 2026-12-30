@@ -597,6 +597,8 @@ def _base_observation(
     repo: Repository,
     run_id: str,
     state: dict[str, Any],
+    *,
+    previous_ranking: bool = False,
 ) -> _Observation | None:
     from . import workflow
 
@@ -661,7 +663,9 @@ def _base_observation(
             or state.get("issue_sha256") != _state_digest(issue)
         ):
             return None
-        initial_sources = workflow._source_context(repo, revision, artifact, issue)
+        initial_sources = workflow._source_context(
+            repo, revision, artifact, issue, previous_ranking=previous_ranking
+        )
         catalog = workflow._available_source_evidence(run_id, 1, artifact, initial_sources)
     except Exception:
         return None
@@ -688,9 +692,10 @@ def _base_observation(
 
 
 def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) -> _Observation | None:
-    from . import workflow
-
     observation = _base_observation(repo, run_id, state)
+    previous_only = observation is None
+    if previous_only:
+        observation = _base_observation(repo, run_id, state, previous_ranking=True)
     issue = state.get("issue")
     if observation is None or not isinstance(issue, dict):
         return None
@@ -714,6 +719,29 @@ def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) 
         )
     ):
         return None
+    if not previous_only:
+        replayed = _replay_positive(repo, run_id, state, audit, observation, previous_ranking=False)
+        if replayed is not None:
+            return replayed
+        # The run may have been recorded with the earlier source ranking.
+        observation = _base_observation(repo, run_id, state, previous_ranking=True)
+        if observation is None:
+            return None
+    return _replay_positive(repo, run_id, state, audit, observation, previous_ranking=True)
+
+
+def _replay_positive(
+    repo: Repository,
+    run_id: str,
+    state: dict[str, Any],
+    audit: dict[str, Any],
+    observation: _Observation,
+    *,
+    previous_ranking: bool,
+) -> _Observation | None:
+    """Check one reconstruction of the run against its recorded evidence audit."""
+    from . import workflow
+
     issued = audit.get("issued_ids")
     requested = audit.get("requested_ids")
     included = audit.get("included_ids")
@@ -748,6 +776,7 @@ def _positive_observation(repo: Repository, run_id: str, state: dict[str, Any]) 
             run_id,
             observation.initial_sources,
             requested_paths,
+            previous_ranking=previous_ranking,
         )
     except Exception:
         return None

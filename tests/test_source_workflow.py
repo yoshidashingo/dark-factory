@@ -71,6 +71,231 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in after_untracked], paths)
         self.assertNotIn("UNTRACKED_CONTEXT_SENTINEL", json.dumps(after_untracked))
 
+    def _selected_paths(self, files, title, body, **options):
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("selection fixture")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": title, "body": body}
+        context = workflow._source_context(repo, repo.revision, analysis, issue, **options)
+        self._with_content = {item["path"] for item in context if isinstance(item["content"], str)}
+        return [item["path"] for item in context]
+
+    def test_every_source_file_is_compared_by_content_for_the_code_slots(self):
+        files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
+        files.update({f"lib/u{i:02}.js": "export const a = 1\n" for i in range(70)})
+        files["src/worker.js"] = "// " + "x" * 5000 + "\n// 上映 コマ 公開 作画指示 表示\n"
+        paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
+        self.assertIn("src/worker.js", paths)
+        self.assertIn("src/worker.js", self._with_content)
+
+    def test_unmatched_source_sorting_before_documents_does_not_take_the_code_slots(self):
+        files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
+        files.update({f"app/a{i:02}.js": "export const a = 1\n" for i in range(8)})
+        files.update({f".claude/h{i}.py": "a = 1\n" for i in range(8)})
+        files["src/worker.js"] = "// 上映 コマ 公開 作画指示 表示\n"
+        paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "")
+        self.assertIn("src/worker.js", paths)
+        self.assertIn("src/worker.js", self._with_content)
+
+    def test_code_slots_get_content_before_large_higher_ranked_documents(self):
+        document = "上映でコマを公開する。作画指示を表示する。\n"
+        document += "x" * (60_000 - len(document.encode("utf-8")))
+        files = {f"docs/n{i}.md": document for i in range(8)}
+        sources_text = "// 上映\n" + "y" * 20_000 + "\n"
+        files.update({f"src/part{i}.js": sources_text for i in range(4)})
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("large documents")
+        repo = Repository(self.root)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": ""}
+
+        context = workflow._source_context(repo, repo.revision, sources.analyze(repo, repo.revision), issue)
+
+        content = {item["path"] for item in context if isinstance(item["content"], str)}
+        self.assertLessEqual({f"src/part{i}.js" for i in range(4)}, content)
+        self.assertTrue(any(path.startswith("docs/") for path in content))
+        self.assertEqual(len(context), workflow.MAX_CONTEXT_FILES)
+        self.assertLessEqual(
+            len(workflow._json_text(context).encode("utf-8")), workflow.MAX_SOURCE_CONTEXT_JSON_BYTES
+        )
+
+    def test_source_the_previous_ranking_supplied_keeps_its_content(self):
+        head = "// Fix screening reveal prompts per panel view should the\n"
+        files = {"src/core.js": head + ("//" + "y" * 98 + "\n") * 1800}
+        mentions = "Fix screening reveal prompts panel lib/h0.js lib/h1.js lib/h2.js lib/h3.js\n"
+        files.update({f"docs/n{i}.md": mentions for i in range(8)})
+        files.update({f"lib/h{i}.js": "// view\n" + ("//" + "y" * 98 + "\n") * 300 for i in range(4)})
+        title, body = "Fix screening reveal prompts", "The screening view should reveal prompts per panel."
+
+        paths = self._selected_paths(files, title, body)
+
+        self.assertIn("src/core.js", self._with_content)
+        self.assertTrue({"lib/h0.js", "lib/h1.js"} <= self._with_content)
+        self.assertIn("lib/h3.js", paths)
+
+    def test_retry_view_keeps_the_source_the_first_review_read(self):
+        document = "上映でコマを公開する。作画指示を表示する。\n" + "x" * 60_000
+        files = {f"docs/n{i}.md": document for i in range(8)}
+        files.update({f"src/part{i}.js": "// 上映\n" + "y" * 20_000 + "\n" for i in range(4)})
+        files["zz/extra.txt"] = "extra\n"
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("retry view")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": ""}
+        first = workflow._source_context(repo, repo.revision, analysis, issue)
+        read = {item["path"] for item in first if isinstance(item["content"], str)}
+        factory = object.__new__(workflow.Factory)
+        factory.repo, factory._self_host_grant = repo, None
+
+        view, _displaced, _omitted = factory._analysis_retry_source_view(
+            analysis, {"revision": repo.revision, "issue": issue}, None, first, ["zz/extra.txt"]
+        )
+
+        content = {item["path"] for item in view if isinstance(item["content"], str)}
+        self.assertLessEqual({f"src/part{i}.js" for i in range(4)} | {"zz/extra.txt"}, content)
+        self.assertLessEqual(read & {f"src/part{i}.js" for i in range(4)}, content)
+
+    def test_retry_view_prefers_program_source_over_other_files_already_read(self):
+        padding = ("y" * 99 + "\n")
+        files = {
+            f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" + padding * 500 for i in range(8)
+        }
+        files["src/a.js"] = "// JSON 上映 コマ\n" + padding * 300
+        files["zz/extra.txt"] = padding * 1400
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("large request")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": "設定は JSON で保存する。"}
+        first = workflow._source_context(repo, repo.revision, analysis, issue)
+        self.assertIsInstance({item["path"]: item["content"] for item in first}["src/a.js"], str)
+        factory = object.__new__(workflow.Factory)
+        factory.repo, factory._self_host_grant = repo, None
+
+        view, _displaced, _omitted = factory._analysis_retry_source_view(
+            analysis, {"revision": repo.revision, "issue": issue}, None, first, ["zz/extra.txt"]
+        )
+
+        content = {item["path"] for item in view if isinstance(item["content"], str)}
+        self.assertLessEqual({"src/a.js", "zz/extra.txt"}, content)
+
+    def test_retry_view_keeps_the_document_the_issue_names(self):
+        padding = "y" * 99 + "\n"
+        files = {"docs/design.md": "screening reveal prompts design\n" + padding * 600}
+        files.update({f"src/s{i}.js": "// screening reveal prompts\n" + padding * 400 for i in range(4)})
+        files["zz/extra.txt"] = padding * 800
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("named document")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "Implement the screening reveal", "body": "Follow docs/design.md for the prompts."}
+        first = workflow._source_context(repo, repo.revision, analysis, issue)
+        factory = object.__new__(workflow.Factory)
+        factory.repo, factory._self_host_grant = repo, None
+
+        view, _displaced, _omitted = factory._analysis_retry_source_view(
+            analysis, {"revision": repo.revision, "issue": issue}, None, first, ["zz/extra.txt"]
+        )
+
+        content = {item["path"] for item in view if isinstance(item["content"], str)}
+        self.assertLessEqual({"docs/design.md", "zz/extra.txt"}, content)
+
+    def test_source_sharing_one_word_does_not_take_every_place(self):
+        files = {f"docs/n{i}.md": "上映でコマを公開する。作画指示を表示する。\n" for i in range(8)}
+        files.update({f"app/a{i}.js": 'JSON.parse("{}")\n' for i in range(8)})
+        files["src/worker.js"] = "// 上映 コマ 公開 作画指示 表示 JSON\n"
+
+        paths = self._selected_paths(files, "上映でコマを公開するたびに作画指示を表示する", "設定は JSON で保存する。")
+
+        self.assertIn("src/worker.js", paths)
+        self.assertIn("src/worker.js", self._with_content)
+
+    def test_large_source_of_the_previous_selection_is_not_displaced(self):
+        files = {f"docs/n{i}.md": "Fix screening reveal prompts per panel view should the\n" for i in range(5)}
+        files.update({f"docs/n{i}.md": "panel view\n" for i in range(5, 8)})
+        files.update({f"lib/z{i}.js": "// view\n" for i in range(6)})
+        files["src/big.js"] = "// Fix screening reveal prompts per panel\n" + ("//" + "y" * 98 + "\n") * 1400
+        title, body = "Fix screening reveal prompts", "The screening view should reveal prompts per panel."
+        previous = self._selected_paths(files, title, body, previous_ranking=True)
+        self.assertIn("src/big.js", previous)
+        repo = Repository(self.root)
+        current = {
+            item["path"]: item["content"] for item in workflow._source_context(
+                repo, repo.revision, sources.analyze(repo, repo.revision), {"title": title, "body": body}
+            )
+        }
+        self.assertIsInstance(current.get("src/big.js"), str)
+
+    def test_path_followed_by_japanese_is_named_and_keeps_its_graph_neighbor(self):
+        files = {f"docs/n{i}.md": "上映 コマ 公開 作画指示 表示\n" for i in range(9)}
+        files.update({f"lib/u{i}.js": "// 上映 コマ 公開\n" for i in range(6)})
+        files["src/__init__.py"] = ""
+        files["src/focus.py"] = "from .neighbor import value\n"
+        files["src/neighbor.py"] = "value = 1\n"
+        paths = self._selected_paths(files, "上映でコマを公開する", "src/focus.pyを直して、作画指示を表示する。")
+        self.assertEqual(paths[:2], ["src/focus.py", "src/neighbor.py"])
+        self.assertGreaterEqual(sum(path.startswith(("src/", "lib/")) for path in paths), workflow.MIN_CODE_CONTEXT_FILES)
+
+    def test_japanese_text_around_a_path_does_not_rename_it(self):
+        files = {f"docs/n{i}.md": "panel\n" for i in range(9)}
+        files.update({"worker.js": "a = 1\n", "src/画面.js": "a = 1\n"})
+        for path, content in files.items():
+            self.write(path, content)
+        self.commit("japanese paths")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+
+        def first(body):
+            issue = {"title": "panel", "body": body}
+            return workflow._source_context(repo, repo.revision, analysis, issue)
+
+        def named(body, path):
+            return first(body)[0]["path"] == path
+
+        self.assertTrue(named("worker.jsを直す", "worker.js"))
+        paths = {"README", "README日本語.md"}
+        explicit = lambda text: workflow._named_paths({}, paths, text, workflow._path_trailing)[0]
+        self.assertEqual(explicit("`README日本語.md` を直す"), {"README日本語.md"})
+        self.assertEqual(explicit("READMEを直す"), {"README"})
+        self.assertEqual(explicit("README と README日本語.md"), paths)
+        self.assertFalse(named("画面worker.js を直す", "worker.js"))
+        self.assertTrue(named("src/画面.jsを直す", "src/画面.js"))
+        self.assertFalse(named("src/画面.jsx を直す", "src/画面.js"))
+
+    def test_japanese_issue_without_paths_still_receives_program_source(self):
+        for index in range(10):
+            self.write(f"docs/note{index}.md", "上映でコマを公開する。作画指示を表示する。src/worker.js\n")
+        self.write("src/worker.js", "// " + "x" * 5000 + "\nexport const prompts = []\n")
+        self.write("public/screening.js", "// 作画指示\n")
+        self.write("test/room.test.mjs", "// 上映 コマ 公開 作画指示 表示\n")
+        self.write(".claude/hooks/check.py", "# 上映 コマ 公開 作画指示 表示\n")
+        self.commit("japanese documents")
+        repo = Repository(self.root)
+        analysis = sources.analyze(repo, repo.revision)
+        issue = {"title": "上映でコマを公開するたびに作画指示を表示する", "body": "絵の下に自動で表示する。"}
+
+        context = workflow._source_context(repo, repo.revision, analysis, issue)
+        paths = [item["path"] for item in context]
+
+        self.assertEqual(len(paths), workflow.MAX_CONTEXT_FILES)
+        content = {item["path"] for item in context if isinstance(item["content"], str)}
+        self.assertLessEqual({"src/worker.js", "public/screening.js", "test/room.test.mjs"}, content)
+        named = {"title": "文書を直す", "body": " ".join(f"docs/note{index}.md を直す" for index in range(8))}
+        self.assertEqual(
+            [item["path"] for item in workflow._source_context(repo, repo.revision, analysis, named)],
+            [f"docs/note{index}.md" for index in range(8)],
+        )
+
+    def test_ranking_terms_split_japanese_and_keep_identifiers(self):
+        terms = workflow._ranking_terms("showDoneを上映中のコマで表示する panel_count café")
+        self.assertLessEqual({"showDone", "上映中", "コマ", "表示", "panel_count", "café"}, terms)
+
     def test_graph_omission_is_reconciled_and_legacy_v1_v2_are_readable(self):
         self.write("app.py", "from helper import value\n\nVALUE = value()\n")
         self.write("helper.py", "def value():\n    return 1\n")
@@ -651,7 +876,7 @@ class SourceWorkflowTests(unittest.TestCase):
         with self.assertRaises(workflow.WorkflowError):
             workflow._validate_graph_review_artifact(corrupted, analysis, repo.revision)
 
-    def test_implement_accepts_typed_range_and_emits_validated_full_edits(self):
+    def test_implement_accepts_original_text_edit_and_emits_validated_full_edits(self):
         original = "first line\r\nheading = 'old'\r\nlast line"
         self.write("app.py", original)
         self.write("README.md", "Pinned workflow evidence.\n")
@@ -662,9 +887,7 @@ class SourceWorkflowTests(unittest.TestCase):
         typed = {
             "path": "app.py",
             "blob": blob["blob"],
-            "start_line": 2,
-            "end_line": 2,
-            "expected_sha256": hashlib.sha256(selected.encode("utf-8")).hexdigest(),
+            "original": selected,
             "replacement": "heading = 'new'\n",
         }
         recipe = {

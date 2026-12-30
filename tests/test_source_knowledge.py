@@ -92,6 +92,32 @@ class SourceKnowledgeTests(unittest.TestCase):
         with self.assertRaises(knowledge.KnowledgeError):
             knowledge.apply_line_edits(self.repo, self.revision, overlap)
 
+    def test_original_text_edits_need_no_hash_and_match_exactly_once(self):
+        self.write("src/repeat.py", "aaa\r\nvalue = 1\r\nvalue = 2\r\nlast = 3")
+        self.commit("repeated text")
+        repo = Repository(self.root)
+        blob = sources.read_pinned_blob(repo, repo.revision, "src/repeat.py")["blob"]
+
+        def edit(original, replacement="x", base=blob):
+            return {"path": "src/repeat.py", "blob": base, "original": original, "replacement": replacement}
+
+        edits = knowledge.apply_line_edits(
+            repo, repo.revision, [edit("last = 3", "last = 4"), edit("value = 1", "value = 9")]
+        )
+        self.assertEqual(edits[0]["content"], "aaa\r\nvalue = 9\r\nvalue = 2\r\nlast = 4")
+        for label, items in (
+            ("absent", [edit("value = 7")]),
+            ("repeated", [edit("value = ")]),
+            ("overlapping occurrences", [edit("aa")]),
+            ("overlapping edits", [edit("value = 1\r\n"), edit("1\r\nvalue = 2")]),
+            ("empty", [edit("")]),
+            ("wrong line endings", [edit("value = 1\n")]),
+            ("stale blob", [edit("last = 3", base="0" * len(blob))]),
+            ("mixed with full replacement", [edit("last = 3"), {"path": "src/repeat.py", "content": "y"}]),
+        ):
+            with self.subTest(label), self.assertRaises(knowledge.KnowledgeError):
+                knowledge.apply_line_edits(repo, repo.revision, items)
+
     def test_ranges_refuse_dirty_missing_symlink_binary_and_sensitive_sources(self):
         self.write("link.py", "target = 1\n")
         (self.root / "source-link.py").symlink_to("link.py")

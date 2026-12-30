@@ -211,6 +211,51 @@ class EvidenceLearningTests(unittest.TestCase):
         self.assertEqual(len(policy["holdout_input_sha256"]), 2)
         return policy, report
 
+    def test_a_run_recorded_with_the_previous_ranking_still_replays(self):
+        run_id = self.positive_ids[-1]
+        state = Factory(self.repo, ScriptedAgent("replay")).store.load(run_id)
+        self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+        original = workflow._source_context
+
+        def changed_ranking(*args, **kwargs):
+            context = original(*args, **kwargs)
+            if kwargs.get("previous_ranking") or kwargs.get("preferred_paths") is not None:
+                return context
+            return context[1:]
+
+        with patch.object(workflow, "_source_context", side_effect=changed_ranking):
+            self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+
+    def test_previous_ranking_is_replayed_when_the_current_one_fails_a_later_check(self):
+        run_id = self.positive_ids[-1]
+        state = Factory(self.repo, ScriptedAgent("replay")).store.load(run_id)
+        original = Factory._analysis_retry_source_view
+        calls = []
+
+        def first_view_differs(*args, **kwargs):
+            sources_view, displaced, omitted = original(*args, **kwargs)
+            calls.append(kwargs.get("previous_ranking"))
+            if len(calls) == 1:
+                sources_view = [{**item, "content": None} for item in sources_view or []]
+            return sources_view, displaced, omitted
+
+        with patch.object(Factory, "_analysis_retry_source_view", new=first_view_differs):
+            self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+        self.assertEqual(calls, [False, True])
+
+    def test_previous_ranking_is_replayed_when_the_current_one_cannot_be_built(self):
+        run_id = self.positive_ids[-1]
+        state = Factory(self.repo, ScriptedAgent("replay")).store.load(run_id)
+        original = workflow._source_context
+
+        def current_ranking_fails(*args, **kwargs):
+            if not kwargs.get("previous_ranking") and kwargs.get("preferred_paths") is None:
+                raise workflow.WorkflowError("the current ranking cannot be built")
+            return original(*args, **kwargs)
+
+        with patch.object(workflow, "_source_context", side_effect=current_ranking_fails):
+            self.assertIsNotNone(evidence_learning._positive_observation(self.repo, run_id, state))
+
     def test_valid_store_runs_holdout_controls_approval_and_prefetch(self):
         policy, report = self._build_approved_policy()
         positives, _controls = evidence_learning._collect_observations(self.repo)

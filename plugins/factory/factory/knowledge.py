@@ -126,13 +126,46 @@ def source_range(
     }
 
 
+def _apply_original_text_edits(
+    repo: Repository, pinned: str, path: str, edits: list[dict[str, Any]]
+) -> str:
+    """Replace each original text that occurs exactly once in the pinned blob."""
+    blobs = {item["blob"] for item in edits}
+    if len(blobs) != 1:
+        raise KnowledgeError("anchored edits for one path disagree on the base blob")
+    try:
+        source = sources.read_pinned_blob(repo, pinned, path, expected_blob=next(iter(blobs)))
+    except SourceError as exc:
+        raise KnowledgeError("anchored edit base blob is stale or unavailable") from exc
+    raw = source["content"].encode("utf-8", "strict")
+    patches: list[tuple[int, int, bytes]] = []
+    for item in edits:
+        original = item["original"].encode("utf-8", "strict")
+        begin = raw.find(original)
+        # Searching from the next byte also finds overlapping occurrences.
+        if begin < 0 or raw.find(original, begin + 1) >= 0:
+            raise KnowledgeError("anchored original text is absent or ambiguous")
+        patches.append((begin, begin + len(original), item["replacement"].encode("utf-8", "strict")))
+    patches.sort(key=lambda patch: patch[:2])
+    if any(later[0] < earlier[1] for earlier, later in zip(patches, patches[1:])):
+        raise KnowledgeError("anchored original texts overlap")
+    for begin, end, replacement in reversed(patches):
+        raw = raw[:begin] + replacement + raw[end:]
+    return raw.decode("utf-8", "strict")
+
+
 def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Apply unique blob- and line-hash-anchored edits, retaining other bytes exactly."""
+    """Apply blob-anchored edits, retaining other bytes exactly.
+
+    A partial edit names either the exact original text, which must occur once
+    in the pinned blob, or a line range with the SHA-256 of its bytes.
+    """
     pinned = _revision(repo, revision)
     if not isinstance(edits, list) or len(edits) > 100:
         raise KnowledgeError("edit list exceeds its bound")
     full: list[dict[str, Any]] = []
     ranges: dict[str, list[dict[str, Any]]] = {}
+    snippets: dict[str, list[dict[str, Any]]] = {}
     for item in edits:
         if not isinstance(item, dict):
             raise KnowledgeError("edit entry is malformed")
@@ -168,13 +201,36 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
             except UnicodeError as exc:
                 raise KnowledgeError("anchored replacement is not valid UTF-8") from exc
             ranges.setdefault(path, []).append(item)
+        elif set(item) == {"path", "blob", "original", "replacement"}:
+            path, blob = item.get("path"), item.get("blob")
+            original, replacement = item.get("original"), item.get("replacement")
+            if (
+                not isinstance(path, str) or not sources._safe_relative_path(path)
+                or not isinstance(blob, str) or not _OID_RE.fullmatch(blob)
+                or not isinstance(original, str) or not original
+                or not isinstance(replacement, str)
+            ):
+                raise KnowledgeError("anchored edit fields are invalid")
+            try:
+                if any(
+                    len(text.encode("utf-8", "strict")) > sources.MAX_BLOB_BYTES
+                    for text in (original, replacement)
+                ):
+                    raise KnowledgeError("anchored edit text exceeds its byte limit")
+            except UnicodeError as exc:
+                raise KnowledgeError("anchored edit text is not valid UTF-8") from exc
+            snippets.setdefault(path, []).append(item)
         else:
-            raise KnowledgeError("edit entry must be a full replacement or an anchored line range")
+            raise KnowledgeError("edit entry must be a full replacement or an anchored edit")
     full_paths = [item["path"] for item in full]
     if len(full_paths) != len(set(full_paths)):
         raise KnowledgeError("full edits contain duplicate paths")
-    if set(full_paths) & set(ranges):
-        raise KnowledgeError("full-file and range edits cannot target the same path")
+    if set(full_paths) & (set(ranges) | set(snippets)):
+        raise KnowledgeError("full-file and partial edits cannot target the same path")
+    if set(ranges) & set(snippets):
+        raise KnowledgeError("range and original-text edits cannot target the same path")
+    for path, edits_for_path in snippets.items():
+        full.append({"path": path, "content": _apply_original_text_edits(repo, pinned, path, edits_for_path)})
     for path, edits_for_path in ranges.items():
         blobs = {item["blob"] for item in edits_for_path}
         if len(blobs) != 1:
