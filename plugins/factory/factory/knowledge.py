@@ -2602,4 +2602,7 @@ def publish_asset(
 
 
 if __name__ == "__main__":
+    from factory import check_python
+
+    check_python()
     raise SystemExit(main())

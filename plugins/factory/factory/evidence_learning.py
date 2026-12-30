@@ -1325,4 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from factory import check_python
+
+    check_python()
     raise SystemExit(main())

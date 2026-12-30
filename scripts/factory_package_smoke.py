@@ -673,7 +673,7 @@ def _python_version(binary: str, env: dict[str, str], cwd: Path) -> tuple[int, i
 def _fallback_launcher_env(
     env: dict[str, str], cwd: Path
 ) -> tuple[dict[str, str], tuple[int, int, int]] | str:
-    """Put a pre-3.11 system Python first so self-host proves its safe re-exec.
+    """Put a pre-3.12 system Python first so self-host proves its safe re-exec.
 
     Return the reason instead when this system has no older Python to start from.
     """
@@ -683,20 +683,20 @@ def _fallback_launcher_env(
     if not initial_python.is_file():
         return "/usr/bin/python3 is unavailable"
     initial_version = _python_version(str(initial_python), env, cwd)
-    if initial_version >= (3, 11, 0):
-        return "the system Python is already 3.11 or newer"
+    if initial_version >= (3, 12, 0):
+        return "the system Python is already 3.12 or newer"
     supported_dirs: list[str] = []
     host_path = os.environ.get("PATH", "")
-    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
+    for name in ("python3.14", "python3.12"):
         candidate = shutil.which(name, path=host_path)
         if candidate:
             version = _python_version(candidate, env, cwd)
-            if version >= (3, 11, 0):
+            if version[:2] == tuple(map(int, name.removeprefix("python").split("."))):
                 directory = str(Path(candidate).resolve().parent)
                 if directory not in supported_dirs:
                     supported_dirs.append(directory)
     if not supported_dirs:
-        raise SmokeError("Cannot exercise launcher fallback: no trusted Python 3.11+ is installed")
+        raise SmokeError("Cannot exercise launcher fallback: no trusted Python 3.14 or 3.12 is installed")
     entries = ["/usr/bin", "/bin", *supported_dirs]
     launcher_env = dict(env)
     launcher_env["PATH"] = os.pathsep.join(dict.fromkeys(entries))
@@ -716,8 +716,8 @@ def _verify_self_host_identity(result: subprocess.CompletedProcess[str]) -> dict
     if not isinstance(version_text, str):
         raise SmokeError("Self-host identity omitted Python version")
     match = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", version_text)
-    if match is None or tuple(int(part or 0) for part in match.groups()) < (3, 11, 0):
-        raise SmokeError("Self-host launcher did not use Python 3.11 or newer")
+    if match is None or tuple(int(part or 0) for part in match.groups()) < (3, 12, 0):
+        raise SmokeError("Self-host launcher did not use Python 3.12 or newer")
     for key in ("isolated", "no_site", "dont_write_bytecode"):
         if python.get(key) is not True:
             raise SmokeError(f"Self-host identity did not confirm {key}=true")

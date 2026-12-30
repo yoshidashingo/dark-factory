@@ -341,6 +341,16 @@ def _docker_check(
     }
 
 
+def _python_check(version: tuple[int, ...]) -> dict[str, str]:
+    result = {"status": "available", "version": ".".join(map(str, version))}
+    if version[:2] not in ((3, 12), (3, 14)):
+        result["status"] = "unsupported" if version[:2] < (3, 12) else "unverified"
+        result["detail"] = (
+            "Factory supports Python 3.12 and 3.14 only; run it with python3.14 or python3.12."
+        )
+    return result
+
+
 def diagnose(
     *,
     path: str | None = None,
@@ -351,11 +361,9 @@ def diagnose(
     environment = dict(os.environ if env is None else env)
     search_path = path if path is not None else environment.get("PATH", os.defpath)
     current_dir = Path.cwd() if cwd is None else cwd
-    python_version = ".".join(map(str, sys.version_info[:3]))
-    python_status = "available" if sys.version_info >= (3, 11) else "unsupported"
 
     checks: dict[str, Any] = {
-        "python": {"status": python_status, "version": python_version},
+        "python": _python_check(tuple(sys.version_info[:3])),
         "git": _simple_tool(
             "git", ["--version"], re.compile(r"git version ([A-Za-z0-9][A-Za-z0-9._+-]{0,63})"),
             path=search_path, env=environment, cwd=current_dir, runner=runner,
@@ -427,6 +435,8 @@ def main(argv: list[str] | None = None) -> int:
     report = diagnose()
     sys.stdout.write(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
     ready = {name: item["status"] == "available" for name, item in report["checks"].items()}
+    # An unverified newer Python runs with a warning, so it does not block readiness.
+    ready["python"] = report["checks"]["python"]["status"] != "unsupported"
     # Model stages need only the runtime that the operator chose.
     runtimes = {"codex": ready.pop("codex"), "claude-code": ready.pop("claude_code")}
     chosen = os.environ.get("DARK_FACTORY_AGENT_RUNTIME")

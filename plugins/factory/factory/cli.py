@@ -4946,4 +4946,7 @@ def main(
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by the module launcher
+    from factory import check_python
+
+    check_python()
     raise SystemExit(main())

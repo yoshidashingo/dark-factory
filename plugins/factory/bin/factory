@@ -53,7 +53,11 @@ _MAX_FILE_BYTES = 2 * 1024 * 1024
 _MAX_TOTAL_BYTES = 16 * 1024 * 1024
 _MAX_PATH_ENTRIES = 128
 _REEXEC_MARKER = "--__factory_isolated_reexec_v1__"
-_SUPPORTED_INTERPRETER_NAMES = ("python3.14", "python3.13", "python3.12", "python3.11")
+# The versions that run Factory itself, in the order a restart tries them.
+_SUPPORTED_VERSIONS = ((3, 14), (3, 12))
+_FLOOR = min(_SUPPORTED_VERSIONS)
+_SUPPORTED_INTERPRETER_NAMES = tuple(f"python{major}.{minor}" for major, minor in _SUPPORTED_VERSIONS)
+_VERSIONED_NAME_RE = re.compile(r"python3\.\d+t?(\.exe)?\Z")
 _SOURCE_FILE_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*\.py\Z")
 
 
@@ -74,10 +78,10 @@ def _within(path: Path, parent: Path) -> bool:
     return True
 
 
-def _trusted_interpreter_candidates(plugin_root: Path) -> list[Path]:
+def _trusted_interpreter_candidates(plugin_root: Path) -> list[tuple[tuple[int, int], Path]]:
     """Find supported interpreters only in safe, absolute PATH directories."""
     if not hasattr(os, "getuid"):
-        raise _RunnerRefused("start Factory with Python 3.11 or later; this platform has no file ownership check")
+        raise _RunnerRefused("start Factory with Python 3.12 or 3.14; this platform has no file ownership check")
     try:
         blocked_roots = {
             Path.cwd().resolve(strict=True),
@@ -110,8 +114,8 @@ def _trusted_interpreter_candidates(plugin_root: Path) -> list[Path]:
             directories.append(directory)
             seen_directories.add(directory)
 
-    candidates: list[Path] = []
-    for name in _SUPPORTED_INTERPRETER_NAMES:
+    candidates: list[tuple[tuple[int, int], Path]] = []
+    for version, name in zip(_SUPPORTED_VERSIONS, _SUPPORTED_INTERPRETER_NAMES):
         for directory in directories:
             unresolved = directory / name
             try:
@@ -128,14 +132,14 @@ def _trusted_interpreter_candidates(plugin_root: Path) -> list[Path]:
                 or not os.access(candidate, os.X_OK)
             ):
                 continue
-            if candidate not in candidates:
-                candidates.append(candidate)
+            if (version, candidate) not in candidates:
+                candidates.append((version, candidate))
     return candidates
 
 
-def _candidate_supports_isolated_runner(candidate: Path) -> bool:
+def _candidate_supports_isolated_runner(candidate: Path, version: tuple[int, int]) -> bool:
     probe = (
-        "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) "
+        f"import sys; raise SystemExit(0 if sys.version_info[:2] == {version!r} "
         "and sys.flags.isolated and sys.flags.no_site "
         "and sys.flags.dont_write_bytecode and sys.dont_write_bytecode else 1)"
     )
@@ -158,8 +162,8 @@ def _reexec_with_supported_interpreter(
     plugin_root: Path,
     arguments: list[str],
 ) -> None:
-    for candidate in _trusted_interpreter_candidates(plugin_root):
-        if not _candidate_supports_isolated_runner(candidate):
+    for version, candidate in _trusted_interpreter_candidates(plugin_root):
+        if not _candidate_supports_isolated_runner(candidate, version):
             continue
         try:
             os.execv(
@@ -168,7 +172,21 @@ def _reexec_with_supported_interpreter(
             )
         except OSError as exc:
             raise _RunnerRefused("cannot restart with a supported isolated Python interpreter") from exc
-    raise _RunnerRefused("no compatible trusted Python 3.11+ interpreter was found on PATH")
+    raise _RunnerRefused(f"{_too_old()} No trusted python3.14 or python3.12 was found on PATH.")
+
+
+def _too_old() -> str:
+    found = ".".join(map(str, sys.version_info[:3]))
+    return (
+        f"dark-factory supports Python 3.12 and 3.14 only; this is Python {found}. "
+        "Run it again with python3.14 or python3.12 (install one first if neither is present)."
+    )
+
+
+def _explicitly_named() -> bool:
+    """Whether the operator asked for one version by name, such as python3.11."""
+    command = getattr(sys, "orig_argv", None) or [sys.executable]
+    return _VERSIONED_NAME_RE.fullmatch(os.path.basename(command[0])) is not None
 
 
 def _is_scoped_invocation(arguments: list[str]) -> bool:
@@ -363,15 +381,20 @@ def main() -> int:
         arguments = arguments[1:]
         if not _trusted_flags():
             raise _RunnerRefused("isolated Python re-execution requires Python -I -S -B")
-    if sys.version_info < (3, 11):
+    if sys.version_info[:2] < _FLOOR:
         if reexecuted:
-            raise _RunnerRefused("dark-factory requires Python 3.11 or later")
-        if _trusted_flags():
+            raise _RunnerRefused(_too_old())
+        if _trusted_flags() and not _explicitly_named():
             _reexec_with_supported_interpreter(script, plugin_root, arguments)
-        if _is_scoped_invocation(arguments):
+        if not _trusted_flags() and _is_scoped_invocation(arguments):
             raise _RunnerRefused("self-host commands require Python -I -S -B at process start")
-        raise _RunnerRefused(
-            "dark-factory requires Python 3.11 or later; use a supported Python interpreter"
+        raise _RunnerRefused(_too_old())
+    if sys.version_info[:2] not in _SUPPORTED_VERSIONS:
+        found = ".".join(map(str, sys.version_info[:3]))
+        print(
+            f"factory: warning: Python {found} is not supported or verified; "
+            "dark-factory supports Python 3.12 and 3.14 only.",
+            file=sys.stderr,
         )
     if _trusted_flags():
         return _isolated_main(plugin_root, arguments)

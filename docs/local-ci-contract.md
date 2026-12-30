@@ -2,13 +2,13 @@
 
 [`scripts/factory_verify.py`](../scripts/factory_verify.py) は外部の hosted CI 設定を変更せず、同じローカル検証コマンドを再現します。JSON report は各 check の `PASS`、`FAIL`、`SKIPPED`、終了コード、可能なら test 数と skip 理由を分けて記録します。SKIPPED は PASS として数えません。
 
-## Python 3.11–3.14
+## Python 3.12 と 3.14
 
 ```sh
 python3.14 scripts/factory_verify.py
 ```
 
-script は `python3.11`、`python3.12`、`python3.13`、`python3.14` を PATH から探し、起動後に各 interpreter が要求版を返すことを確認します。見つからない版は既定で `SKIPPED`、見つかった executable が別版を返す場合は `FAIL` です。各版について次を実行します。
+script は `python3.12`、`python3.14` を PATH から探し、起動後に各 interpreter が要求版を返すことを確認します。見つからない版は既定で `SKIPPED`、見つかった executable が別版を返す場合は `FAIL` です。各版について次を実行します。
 
 - **static**: `plugins/factory`、`scripts`、`tests`、`formal` の Python source をその interpreter で `compile()` します。Pyc は生成しません。
 - **acceptance**: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory` と `-W error::ResourceWarning` を設定し、`python -m unittest discover -s tests -p 'test_*.py' -v` を実行します。test case の skip は理由と個数を acceptance 結果に残します。失敗や警告は `FAIL` です。
