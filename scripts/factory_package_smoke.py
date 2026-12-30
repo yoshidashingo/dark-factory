@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ import tempfile
 import time
 import tomllib
 import zipfile
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -1046,9 +1047,74 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _opencode_processes_supported() -> bool:
+    return (
+        os.name == "posix"
+        and (sys.platform != "darwin" or sys.version_info >= (3, 13))
+        and all(hasattr(os, key) for key in (
+            "killpg", "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED",
+        ))
+    )
+
+
 def _opencode_exit(child: subprocess.Popen):
     # Keep the leader's PID reserved until the last signal to its process group.
-    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if status is not None and status.si_pid != child.pid:
+        raise SmokeError("Could not identify the isolated OpenCode process")
+    return status
+
+
+def _signal_opencode_group(child: subprocess.Popen, sig: int) -> bool:
+    """Return True for a Darwin denial that still needs proof of group absence."""
+    try:
+        os.killpg(child.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError as exc:
+        # Darwin can report EPERM when only the unreaped leader remains.
+        # It can also exit between observing a live process and sending TERM.
+        if sys.platform == "darwin" and exc.errno == errno.EPERM and _opencode_exit(child) is not None:
+            return True
+        raise
+    return False
+
+
+def _stop_opencode_group(child: subprocess.Popen) -> None:
+    denied_after_exit = False
+    try:
+        running = _opencode_exit(child) is None
+        try:
+            if running:
+                denied_after_exit = _signal_opencode_group(child, signal.SIGTERM)
+                grace = time.monotonic() + 2
+                while _opencode_exit(child) is None and time.monotonic() < grace:
+                    time.sleep(0.02)
+        finally:
+            # A helper may still be alive. Check ownership before the last
+            # signal, even when TERM failed. Preserve any earlier failure.
+            _opencode_exit(child)
+            denied_after_exit |= _signal_opencode_group(child, signal.SIGKILL)
+    finally:
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise SmokeError("Could not stop isolated OpenCode process") from None
+
+    # The PID can be reused after wait. Only probe existence from now on.
+    # After a denied signal even a transient remaining group is ambiguous.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(child.pid, 0)
+        except ProcessLookupError as exc:
+            if exc.errno == errno.ESRCH and time.monotonic() < deadline:
+                return
+            break
+        if denied_after_exit:
+            break
+        time.sleep(0.02)
+    raise SmokeError("Could not confirm isolated OpenCode process group removal")
 
 
 @contextmanager
@@ -1064,23 +1130,13 @@ def _opencode_process(command: list[str], env: dict[str, str], cwd: Path):
     try:
         yield child
     finally:
-        child.stdout.close()
         try:
-            if _opencode_exit(child) is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGTERM)
-                grace = time.monotonic() + 2
-                while _opencode_exit(child) is None and time.monotonic() < grace:
-                    time.sleep(0.02)
+            child.stdout.close()
         finally:
-            # Include helpers even if the leader exited. Never signal after wait.
-            with suppress(ChildProcessError, ProcessLookupError):
-                _opencode_exit(child)
-                os.killpg(child.pid, signal.SIGKILL)
             try:
-                child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                raise SmokeError("Could not stop isolated OpenCode process") from None
+                _stop_opencode_group(child)
+            except OSError:
+                raise SmokeError("Could not confirm isolated OpenCode process cleanup") from None
 
 
 def _opencode_read(child: subprocess.Popen, deadline: float, *, startup: bool = False) -> str:
@@ -1207,8 +1263,8 @@ def _install_opencode(
                 raise SmokeError("OpenCode smoke needs a temporary directory outside project configuration")
     config = Path(env["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
     config.parent.mkdir()
-    if os.name != "posix" or not all(hasattr(os, key) for key in ("waitid", "WNOWAIT", "CLD_EXITED")):
-        raise SmokeError("Isolated OpenCode discovery requires POSIX process groups and waitid with WNOWAIT")
+    if not _opencode_processes_supported():
+        raise SmokeError("OpenCode requires POSIX process groups and waitid with WNOWAIT (macOS Python 3.13+)")
     with _opencode_process([binary, "--version"], env, workdir) as client:
         version = _opencode_read(client, time.monotonic() + 30).strip()
     if not re.fullmatch(rf"(?:opencode )?v?{re.escape(OPENCODE_VERSION)}", version, re.IGNORECASE):

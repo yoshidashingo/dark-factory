@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -330,6 +331,113 @@ print(json.dumps({"location": {"directory": os.getcwd()}, "data": rows}))
 """
 
 
+class OpenCodeCleanupTests(unittest.TestCase):
+    def test_platform_and_waitid_requirements(self):
+        with mock.patch.object(smoke_module, "os") as system, mock.patch.object(smoke_module, "sys") as runtime:
+            system.name = "posix"
+            runtime.platform = "darwin"
+            for minor in (11, 12, 13, 14):
+                runtime.version_info = (3, minor)
+                self.assertEqual(smoke_module._opencode_processes_supported(), minor >= 13)
+            runtime.platform = "linux"
+            runtime.version_info = (3, 11)
+            self.assertTrue(smoke_module._opencode_processes_supported())
+            del system.WNOWAIT
+            self.assertFalse(smoke_module._opencode_processes_supported())
+
+    def test_missing_support_stops_before_version_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            with (
+                mock.patch.object(smoke_module, "_opencode_processes_supported", return_value=False),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError) as popen,
+                self.assertRaisesRegex(smoke_module.SmokeError, "waitid"),
+            ):
+                smoke_module._install_opencode("opencode", root, home, root, {}, None)
+            popen.assert_not_called()
+
+    def cleanup_scenario(self, exits, signals, *, platform="darwin", timeout=False, late=False, immediate=False):
+        # Simulate the kernel responses without ever signalling a real group.
+        events = []
+        child = mock.Mock(pid=42)
+        child.wait.side_effect = lambda timeout: events.append("wait")
+        if timeout:
+            child.wait.side_effect = subprocess.TimeoutExpired("opencode", 2)
+        replies = iter(signals)
+
+        def send(pgid, sig):
+            self.assertEqual(pgid, child.pid)
+            self.assertEqual(sig == 0, "wait" in events)
+            events.append(sig)
+            if sig == 0 and late:
+                clock.monotonic.return_value = 3
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+
+        with (
+            mock.patch.object(smoke_module, "os") as system,
+            mock.patch.object(smoke_module, "sys", platform=platform),
+            mock.patch.object(smoke_module, "signal", SIGTERM=15, SIGKILL=9),
+            mock.patch.object(smoke_module, "time") as clock,
+            mock.patch.object(subprocess, "Popen", return_value=child),
+        ):
+            system.killpg.side_effect = send
+            system.waitid.side_effect = exits
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value", 3)
+            try:
+                with smoke_module._opencode_process(["opencode"], {}, Path(".")):
+                    pass
+            finally:
+                child.wait.assert_called_once_with(timeout=2)
+                child.stdout.close.assert_called_once_with()
+                if immediate:
+                    clock.sleep.assert_not_called()
+        return events
+
+    def test_darwin_denial_requires_exit_and_immediate_absence_after_reaping(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        self.assertEqual(self.cleanup_scenario([exited] * 3, [denied, absent]), [9, "wait", 0])
+        # The server exits between waitid and TERM. KILL must still cover helpers.
+        self.assertEqual(
+            self.cleanup_scenario([None] + [exited] * 4, [denied, denied, absent]), [15, 9, "wait", 0]
+        )
+        for probe in (None, denied, OSError(errno.EIO, "unknown")):
+            with self.subTest(probe=probe), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario([exited] * 3, [denied, probe, absent], immediate=True)
+
+    def test_cleanup_rejects_real_denials_missing_ownership_and_unconfirmed_removal(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        for name, exits, signals, options in (
+            ("live TERM", [None, None, exited], [denied, None, absent], {}),
+            ("live KILL", [None] * 5, [None, denied, absent], {}),
+            ("other OS", [exited] * 3, [denied, absent], {"platform": "linux"}),
+            ("other errno", [exited] * 3, [PermissionError(errno.EACCES, "denied"), absent], {}),
+            ("lost child", [ChildProcessError()], [], {}),
+            ("lost before KILL", [exited, ChildProcessError()], [], {}),
+            ("wrong child", [mock.Mock(si_pid=43)], [], {}),
+            ("wait timeout", [exited] * 2, [None], {"timeout": True}),
+            ("persistent group", [exited] * 2, [None, None], {}),
+            ("unknown group", [exited] * 2, [None, denied], {}),
+            ("late absence", [exited] * 2, [None, absent], {"late": True}),
+        ):
+            with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario(exits, signals, **options)
+
+
+_requires_opencode_processes = unittest.skipUnless(
+    smoke_module._opencode_processes_supported(),
+    "OpenCode CLI needs POSIX process groups and waitid with WNOWAIT (macOS Python 3.13+)",
+)
+
+
 @unittest.skipUnless(os.name == "posix", "the fake CLI starts by its shebang line")
 class FactoryPackageUpgradeTests(unittest.TestCase):
     def setUp(self):
@@ -410,6 +518,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                              metadata_overrides={"source_commit": "2" * 40})
         return smoke_module.smoke(new, target="opencode", opencode_cli=str(cli), upgrade_from=old if upgrade else None)
 
+    @_requires_opencode_processes
     def test_opencode_registers_and_switches_versioned_skill_sources(self):
         for upgrade in (False, True):
             with self.subTest(upgrade=upgrade):
@@ -439,6 +548,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid), 0)
 
+    @_requires_opencode_processes
     def test_opencode_polls_one_server_per_registration_until_all_skills_match(self):
         install = self.opencode(upgrade=True, bug="delayed")["install"]
         upgrade = install["upgrade"]
@@ -447,6 +557,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             self.assertEqual(record["cli_visible_skills"], sorted(package_factory.OPENCODE_SKILLS))
         self.assert_servers_reaped(4)
 
+    @_requires_opencode_processes
     def test_opencode_times_out_and_stops_the_server_during_startup_or_discovery(self):
         with mock.patch.object(smoke_module, "_OPENCODE_DISCOVERY_SECONDS", 1):
             for count, bug in enumerate(("no readiness", "blocked", "missing"), start=1):
@@ -455,6 +566,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 self.assert_servers_reaped(count)
         self.operator_checks.assert_not_called()
 
+    @_requires_opencode_processes
     def test_opencode_rejects_wrong_version_and_incorrect_skill_registrations(self):
         for bug in ("version", "stale", "duplicate", "disabled", "content", "description", "path",
                     "name", "error", "whitespace", "unknown", "bad partial", "malformed", "address",
@@ -478,6 +590,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             run.assert_not_called()
             popen.assert_not_called()
 
+    @_requires_opencode_processes
     def test_failed_operator_check_fails_the_installation(self):
         self.operator_checks.side_effect = [{"ok": True}, ValueError("operator failed")]
         with self.assertRaisesRegex(smoke_module.SmokeError, "operator smoke failed"):
