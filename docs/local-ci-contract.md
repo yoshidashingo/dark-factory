@@ -13,6 +13,8 @@ script は `python3.11`、`python3.12`、`python3.13`、`python3.14` を PATH �
 - **static**: `plugins/factory`、`scripts`、`tests`、`formal` の Python source をその interpreter で `compile()` します。Pyc は生成しません。
 - **acceptance**: `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory` と `-W error::ResourceWarning` を設定し、`python -m unittest discover -s tests -p 'test_*.py' -v` を実行します。test case の skip は理由と個数を acceptance 結果に残します。失敗や警告は `FAIL` です。
 
+`--jobs N`（既定は1）で N を2以上にすると、各版の acceptance はテストファイルごとに別プロセスの `discover` を実行し、同時に N 個まで動かします。大きいファイルから始め、結果は1つの check にまとめます。どれかのファイルが失敗、異常終了、30分の時間切れになった場合、テストが1件も実行されなかった場合、実行件数が `discover` で数えた件数と合わない場合は `FAIL` です（class や module の setUp で skip した分は件数に含めて照合します）。中断すると子プロセスとその子孫を終了します。ただし、親が先に終了して切り離されたプロセスまでは追えません。static、Lean、Docker の検査は直列のままです。
+
 全 Python 版を必須にする場合は `--require-matrix` を付けます。欠けた版は `SKIPPED` から `FAIL` に変わります。
 
 ## Lean
