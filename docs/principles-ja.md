@@ -125,7 +125,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 固定したコミットから、ファイルどうしの依存関係を表す図（ソースグラフ）を作ります。それぞれの線には、コミット、ファイル、行と、「コードから直接読み取った（`EXTRACTED`）」か「推定した（`INFERRED`）」かを付けます。図はプログラムが作り、モデルが書いた説明は入れません。
 
-1つの工程でモデルに渡すソースは、8ファイル、合計256,000バイトまでです。依頼との関係が強い順に選び、プログラムのソースが4つに満たないときは、文書を減らしてソースを足します。選んだ8ファイルのうち、バイト数の上限に入らなかったものは、名前と理由をモデルに伝えます。一部しか読んでいないモデルが、全部を読んだつもりで判断するのを防ぐためです。Issueにファイル名を書くと、そのファイルを優先して選びます。ただし、入らなくてもrunは止まりません。`src/` のようなディレクトリか、`src/**/*.py` のようなグロブで書いた範囲は、全部を渡せなければrunが止まります。
+1つの工程でモデルに渡すソースは、8ファイル、合計256,000バイトまでです。依頼との関係が強い順に選び、プログラムのソースが4つに満たないときは、文書を減らしてソースを足します。選んだ8ファイルのうち、バイト数の上限に入らなかったものは、名前と理由をモデルに伝えます。一部しか読んでいないモデルが、全部を読んだつもりで判断するのを防ぐためです。Issueに、リポジトリのルートからのパス（例: `src/price.py`）を書くと、そのファイルを優先して選びます。ただし、入らなくてもrunは止まりません。`src/` のようなディレクトリか、`src/**/*.py` のようなグロブで書いた範囲は、全部を渡せなければrunが止まります。
 
 - **出どころ**:
   - 定義と参照の記録は[SCIP](https://github.com/scip-code/scip)（#13、#14）。依頼に関係するファイルを順位付けして選ぶ方法は[AiderのRepoMap](https://aider.chat/2023/10/22/repomap.html)（#10）。
@@ -133,7 +133,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
   - 逆向きの依存から影響範囲を出す方法は[Bazel](https://bazel.build/query/language)（#12）。
   - 抽出と推定の区別、Wikiリンク、JSONでの書き出しは[Graphify](https://github.com/Graphify-Labs/graphify)（#49、#50、#51）。
 - **実装**: [`sources.py`](../plugins/factory/factory/sources.py)、[`knowledge.py`](../plugins/factory/factory/knowledge.py)、[コードグラフ](features-ja.md#コードグラフ)、[ソースグラフとツール](source-tools.md)。
-- **限界**: 8ファイルに選ばれなかったファイルの名前は、モデルに伝えません。コードの依存を追えるのはPythonだけです（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。実行時に決まる呼び出しは追えません。
+- **限界**: 要件と実装の工程では、8ファイルに選ばれなかったファイルの一覧をモデルに渡しません。コードの依存を追えるのはPythonだけです（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。実行時に決まる呼び出しは追えません。
 
 ### 6. リポジトリ全体の説明書を持つ
 
@@ -283,7 +283,7 @@ Git、SQLite、Dockerの動作は、Leanのモデルに入っていません。�
 
 - **出どころ**: Anthropicの[The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook)（コードを直すエージェントが、そのコードの検査を弱められてはならない）と、AWSの[AI-DLC](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle)（重要な判断は人に委ねる）。この2つの資料の観点で、人の承認と、検査を弱める変更の扱いを見直しました（#94）。
 - **実装**: [`risk.py`](../plugins/factory/factory/risk.py)、[変更リスク](change-risk.md)。
-- **限界**: Python以外の言語のソースか、Pythonの動的な `import` があると、依存をたどれないため、文書以外の全ファイルを影響範囲に入れます。画像のようなバイナリファイルが1つでもコミットされていると、コードの変更は `unknown` になります。支払い、認証、データベースの変更は、決めた語とパスに一致するかで判定します。ほかに `high` の理由がなければ、一覧にない名前で書かれた処理は `medium` になります。モジュールを削除または改名したとき、ソースグラフに線がない呼び出し元は影響範囲に入りません（[#149](https://github.com/yoshidashingo/dark-factory/issues/149)）。`tsconfig.json`、`eslint.config.js`、`ruff.toml`、`mypy.ini` だけの変更も `medium` です（[#188](https://github.com/yoshidashingo/dark-factory/issues/188)）。
+- **限界**: Python以外の言語のソースか、Pythonの `eval`、`exec`、`importlib.import_module` などの呼び出しがあると、依存をたどれないため、文書以外の全ファイルを影響範囲に入れます。画像のようなバイナリファイルが1つでもコミットされていると、コードの変更は `unknown` になります。支払い、認証、データベースの変更は、決めた語とパスに一致するかで判定します。ほかに `high` の理由がなければ、一覧にない名前で書かれた処理は `medium` になります。モジュールを削除または改名したとき、ソースグラフに線がない呼び出し元は影響範囲に入りません（[#149](https://github.com/yoshidashingo/dark-factory/issues/149)）。`tsconfig.json`、`eslint.config.js`、`ruff.toml`、`mypy.ini` だけの変更も `medium` です（[#188](https://github.com/yoshidashingo/dark-factory/issues/188)）。
 
 ### 17. 人の承認は本人の端末で、対象の内容に結び付ける
 

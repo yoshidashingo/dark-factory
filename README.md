@@ -132,7 +132,7 @@ These steps start with no code at all. The repository contains one committed fil
    - The acceptance conditions, each as an input and its expected output (for example, `total(100, 3)` returns `300`)
    - What is out of scope (for example, authentication and saving data)
 
-4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. If one is missing, the run stops before preview.
+4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the files from step 2 that use the files to create, directly or through other files, such as tests. If you create source files in a language other than Python, list every file except documents, including files such as `package.json`. If one is missing, the run stops before preview.
 
    ```json
    "regression_paths": ["price.py", "app.py"]
@@ -181,11 +181,11 @@ These steps continue development from a working prototype. The step numbers matc
      --repo /path/to/prototype --through graph --allow-model-data
    ```
 
-4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write examples of inputs and expected outputs, and what is out of scope. Do not start with payments, authentication or databases, because those changes are rated `high`.
+4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write the paths of the files to change, examples of inputs and expected outputs, and what is out of scope. Write each path from the repository root (for example, `src/price.py`). Do not start with payments, authentication or databases, because those changes are rated `high`.
 
 5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true ([change risk](docs/change-risk.md), in Japanese).
    - The prototype has source files in a language other than Python
-   - Its Python code loads a module chosen at run time, for example with `eval`, `exec` or `importlib.import_module`
+   - Its Python code calls `eval`, `exec`, `importlib.import_module` or a similar function, even if the call does not load a module
 
    If a check's `argv` contains the path of a file to change, the change is rated `high`.
 
@@ -284,7 +284,7 @@ To change a result that has already passed review, edit the Issue and start a ne
 
 ## Use it from Claude Code or Codex
 
-Register the GitHub repository with the client you use. After the version number goes up, the update commands install the new version. They install the content of the `main` branch at that time.
+Register the GitHub repository with the client you use. After the version number goes up, the update commands install the new version. They install the content of the `main` branch at the time you run them.
 
 **Claude Code**
 

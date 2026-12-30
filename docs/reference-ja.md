@@ -39,8 +39,8 @@
 | `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
 | `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
 | `initial_commit_required` | リポジトリにコミットが1つもない。最初のコミットを作る |
-| `unborn_branch` | ほかのブランチにはコミットがあるが、現在のブランチにはない。コミットのあるブランチに切り替える |
-| `asset_publication_failed` | `codekb/graphs/graph.json` に、ステージしていない変更か、Factoryが作ったものではない変更がある。残すならコミットし、残さないなら `git restore --staged --worktree codekb` で戻してから工程を再実行する |
+| `unborn_branch` | ほかのブランチや履歴にはコミットがあるが、現在のブランチにはない。コミットのあるブランチに切り替えるか、最初のコミットを作る |
+| `asset_publication_failed` | 主な原因は3つある。`codekb/graphs/graph.json` をステージから外したまま残した、手で変更した、`codekb/` を `.gitignore` に入れた。Factoryが作ったままの内容を残すなら、`git add codekb/graphs` のあとコミットする。残さないなら `git add codekb/graphs && git restore --staged --worktree codekb/graphs` で最後のコミットの状態に戻す。`.gitignore` に入れた場合は外す。そのあと工程を再実行する |
 | `unsupported_platform` | macOS、Linux、WSL以外で実行した |
 | `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/dark-factory/issues/155)） |
 | `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す。新しい `start` では `reason_code` が `run_not_created`、`next_action` が `correct_recipe_then_retry_start` になる |
