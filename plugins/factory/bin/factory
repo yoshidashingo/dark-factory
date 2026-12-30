@@ -384,10 +384,10 @@ def main() -> int:
     if sys.version_info[:2] < _FLOOR:
         if reexecuted:
             raise _RunnerRefused(_too_old())
-        if _trusted_flags() and not _explicitly_named():
-            _reexec_with_supported_interpreter(script, plugin_root, arguments)
         if not _trusted_flags() and _is_scoped_invocation(arguments):
             raise _RunnerRefused("self-host commands require Python -I -S -B at process start")
+        if not _explicitly_named():
+            _reexec_with_supported_interpreter(script, plugin_root, arguments)
         raise _RunnerRefused(_too_old())
     if sys.version_info[:2] not in _SUPPORTED_VERSIONS:
         found = ".".join(map(str, sys.version_info[:3]))

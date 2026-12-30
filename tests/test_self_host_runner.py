@@ -484,6 +484,27 @@ class OldInterpreterTests(unittest.TestCase):
         version = json.loads(result.stdout)["python"]["python_version"]
         self.assertTrue(version.startswith("3.12."), version)
 
+    def test_skill_style_old_python3_restarts_with_an_installed_312(self):
+        path = self.path_with(python3=self.old, python3_12=shutil.which("python3.12"))
+        command = [str(self.bin / "python3"), str(LAUNCHER)]
+        result = run_clean([*command, "--help"], PATH=path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("usage:", result.stdout)
+
+        scoped = run_clean([*command, "self-host", "identity"], PATH=path)
+        self.assertEqual(scoped.returncode, 2)
+        self.assertEqual(scoped.stdout, "")
+        self.assertIn("-I -S -B at process start", scoped.stderr)
+
+    def test_operator_scripts_stop_clearly(self):
+        scripts = sorted((ROOT / "scripts").glob("*.py"))
+        self.assertTrue(scripts)
+        for script in scripts:
+            if script.name == "factory_doctor.py":
+                continue  # It reports the version instead of stopping.
+            with self.subTest(script=script.name):
+                self.assert_stops(run_clean([self.old, "-B", str(script), "--help"]))
+
     def test_old_python3_without_a_supported_one_stops_clearly(self):
         path = self.path_with(python3=self.old, python3_14=self.old)
         self.assert_stops(run_clean([str(LAUNCHER), "--help"], PATH=path))

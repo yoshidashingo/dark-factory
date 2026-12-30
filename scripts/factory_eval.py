@@ -600,4 +600,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "factory"))
+    from factory import check_python
+
+    check_python()
     raise SystemExit(main())
