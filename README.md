@@ -77,7 +77,7 @@ The application must be a Git repository with at least one commit. Analysis stop
 
 A run that you start with a recipe can target a commit of at most **2,000 files and 16 MiB in total**. Each path counts, even when several files share the same content. The [reference](docs/reference.md#size-check-of-the-commit) says when this is checked.
 
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1, 0.17.2 and 0.17.4 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1 and 0.17.2 are not recorded here yet. For 0.17.4, see [what was tested](docs/compatibility.md#0174で確かめたこと) (in Japanese) ([all results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
@@ -351,7 +351,7 @@ Open the application repository and ask in plain language. Both clients run the 
 
 ## OpenCode
 
-**At the time of the 0.17.4 candidate review, installation, updates and skill invocation with the actual OpenCode v2.7.0 CLI remain unverified.**
+With the actual OpenCode v2.7.0 CLI, a new installation of 0.17.4, an update and the loading of all eight skills were tested on Linux x86_64 and macOS arm64. The update started from an unreleased build of 0.17.4. **Calling a skill so that a model runs it was not tested** ([results](docs/compatibility.md#0174で確かめたこと), in Japanese).
 
 The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
 

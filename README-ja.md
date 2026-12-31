@@ -77,7 +77,7 @@ flowchart TB
 
 レシピを指定して始めるrunの対象コミットは、**2,000ファイル、合計16 MiB** までです。内容が同じファイルも、パスごとに数えます。検査する時期は[リファレンス](docs/reference-ja.md#対象コミットの容量の検査)にあります。
 
-macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0、0.17.0、0.17.1、0.17.2、0.17.4の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
+macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0、0.17.0、0.17.1、0.17.2の動作確認の結果は、まだ記録していません。0.17.4で確かめた範囲は[0.17.4で確かめたこと](docs/compatibility.md#0174で確かめたこと)にあります（[全体の確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
 
 ## クイックスタート
 
@@ -351,7 +351,7 @@ codex plugin add factory@dark-factory
 
 ## OpenCode
 
-**0.17.4候補の審査時点では、OpenCode v2.7.0の実CLIでの導入・更新・スキル呼び出しは未確認です。**
+OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのスキルの読み込みを確かめました。環境はLinux x86_64とmacOS arm64です。更新元には、公開前の0.17.4のビルドを使いました。**スキルを呼び出してモデルに実行させることは、確かめていません**（[確認結果](docs/compatibility.md#0174で確かめたこと)）。
 
 [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)向けに、8つの[ローカルスキル](https://opencode.ai/docs/skills/)とFactory CLIを配布します。モデルを使う工程の実行先はCodex CLIまたはClaude Codeです。`.agents/skills` や `.claude/skills` にある互換スキルをOpenCodeが見つけただけでは、この版のFactoryを導入したことにはなりません。
 
