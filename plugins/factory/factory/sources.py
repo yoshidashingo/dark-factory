@@ -517,25 +517,21 @@ def is_media_path(path: str) -> bool:
 
 
 def _is_media_blob(path: str, blob: bytes) -> bool:
-    """Return whether a blob the text analysis cannot read is a media file.
+    """Return whether a committed blob is a binary media file.
 
-    The name and the leading bytes must agree. A ZIP end record near the end of
-    the file means Python could run it as an archive, so it is not media.
+    The name and the leading bytes must agree. A NUL byte is required, because
+    Python does not run source that holds one, so a script behind a media
+    signature stays unread source. A ZIP end record near the end of the file
+    means Python could run it as an archive, so that is not media either.
     """
-    if not any(
-        all(blob.startswith(magic, offset) for offset, magic in signature)
-        for signature in _MEDIA_SIGNATURES.get(_media_suffix(path), ())
-    ):
-        return False
-    if b"PK\x05\x06" in blob[-65_557:]:
-        return False
-    if b"\0" in blob:
-        return True
-    try:
-        blob.decode("utf-8", "strict")
-    except UnicodeDecodeError:
-        return True
-    return False  # Readable text stays an ordinary source file.
+    return (
+        any(
+            all(blob.startswith(magic, offset) for offset, magic in signature)
+            for signature in _MEDIA_SIGNATURES.get(_media_suffix(path), ())
+        )
+        and b"\0" in blob
+        and b"PK\x05\x06" not in blob[-65_557:]
+    )
 
 
 MAX_UNREAD_MEDIA_PATHS = 12
@@ -662,11 +658,12 @@ def analyze(
             raise SourceError("Git returned an invalid blob size")
         blob = None
         if is_media_path(path) and size <= MAX_MEDIA_BYTES - media_bytes:
+            # Every read counts, including a file that turns out not to be media.
+            media_bytes += size
             blob = git_run(repo.root, "cat-file", "blob", object_id).stdout
             if len(blob) != size:
                 raise SourceError("Git blob size did not match its tree entry")
             if _is_media_blob(path, blob):
-                media_bytes += size
                 omit(MEDIA_ASSET_REASON, path, size=size)
                 continue
         if size > MAX_BLOB_BYTES:

@@ -25,7 +25,7 @@ SAMPLES = {
     "font.woff2": b"wOF2\0\x01\0\0",
     "font.ttf": b"\0\x01\0\0\0\x0c",
     "font.otf": b"OTTO\0\x0b",
-    "manual.pdf": b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n",
+    "manual.pdf": b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n\0",
 }
 
 
@@ -86,6 +86,29 @@ class MediaRepositoryTests(unittest.TestCase):
         self.commit({"tool.gif": script})
 
         self.assertEqual(self.reasons(), {"tool.gif": "blob_size_limit"})
+
+    def test_script_behind_a_media_signature_is_not_media(self) -> None:
+        self.commit({"app.py": b"X = 1\n", "run.gif": b"GIF89a=1\n#\xff\nimport app\n"})
+
+        self.assertEqual(self.reasons(), {"run.gif": "non_utf8_text"})
+        report = self.assess([{"path": "app.py", "content": "X = 2\n"}])
+        self.assertEqual(report["band"], "unknown")
+
+    def test_rejected_media_reads_count_against_the_budget(self) -> None:
+        self.commit({f"{n}.png": b"x" * 20 for n in range(4)})
+        real = sources.git_run
+        reads = []
+
+        def counting(root, *args, **kwargs):
+            if args[:2] == ("cat-file", "blob"):
+                reads.append(args[2])
+            return real(root, *args, **kwargs)
+
+        with patch.object(sources, "MAX_MEDIA_BYTES", 20), patch.object(sources, "MAX_BLOB_BYTES", 10), \
+                patch.object(sources, "git_run", counting):
+            sources.analyze(self.repo, self.repo.revision)
+
+        self.assertEqual(len(reads), 1)
 
     def test_secret_shaped_names_are_not_listed(self) -> None:
         name = "gh" + "p_" + "A" * 36 + ".png"

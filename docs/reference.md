@@ -162,8 +162,8 @@ Approval cannot move `unknown` forward. `change_risk.omissions` in `status` give
 The contents of images, fonts, PDF, audio and video files are not sent to a model. Committing them does not stop a change to other files. `stages.analyze.unread_media` in `status` gives their count and names (up to 12).
 
 - **Suffixes**: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.ico`, `.bmp`, `.tif`, `.tiff`, `.woff`, `.woff2`, `.ttf`, `.otf`, `.pdf`, `.mp3`, `.mp4`, `.webm`, `.ogg`, `.wav`
-- **Content check**: a file whose first bytes do not match its suffix, or that has a ZIP structure at its end, is not one of them. A file with no NUL that reads as UTF-8 (such as a text-only PDF or an `.svg`) is treated as text: **its contents are sent to the model**, and it counts among the files to list. If it is larger than 1 MiB, the change is rated `unknown`.
-- **Size**: up to 16 MiB in total. Files beyond that count as larger than 1 MiB or binary.
+- **Content check**: a file whose first bytes do not match its suffix, or that has a ZIP structure at its end, is not one of them. A file with no NUL is not one of them either. If it reads as UTF-8 (such as a text-only PDF or an `.svg`), it is treated as text: **its contents are sent to the model**, and it counts among the files to list (larger than 1 MiB, the change is rated `unknown`). If it does not, the change is rated `unknown`. A file built to be both an image and code is not detected for languages other than Python.
+- **Size**: at most 16 MiB of files with these suffixes are read. Files beyond that count as larger than 1 MiB or binary.
 - **Replacing and deleting**: if the change rewrites or deletes one of them, it is rated `unknown`, because the model has not seen it.
 - **Issue declarations**: if the issue names a folder that holds them as a change target, `requirements` stops with `issue_scope_incomplete`. Narrow the declaration to the files or folders that hold code.
 
