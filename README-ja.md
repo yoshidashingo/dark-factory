@@ -21,7 +21,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="#ガイド">ガイド</a>
 </p>
 
-AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude CodeとCodexからも使えます。
+AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude Code、Codex、[OpenCode](#opencode)からも使えます。
 
 ```mermaid
 flowchart TB
@@ -75,20 +75,25 @@ flowchart TB
 
 対象のアプリは、コミットが1つ以上あるGitリポジトリに置いてください。名前か内容が認証情報の検査に当たるファイルがコミットされていると、分析は止まります（[対処方法](docs/runtime-controls.md#files-that-stop-source-analysis)）。
 
-macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0、0.17.0、0.17.1、0.17.2の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
+レシピを指定して始めるrunの対象コミットは、**2,000ファイル、合計16 MiB** までです。内容が同じファイルも、パスごとに数えます。検査する時期は[リファレンス](docs/reference-ja.md#対象コミットの容量の検査)にあります。
+
+macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.15.0の動作を確認した環境はLinuxだけです。0.16.0、0.17.0、0.17.1、0.17.2、0.17.4の動作確認の結果は、まだ記録していません（[確認結果](docs/compatibility.md)、[対応環境](docs/runtime-controls.md#platforms)）。
 
 ## クイックスタート
 
 リポジトリをcloneし、工程の一覧と必要なツールの状態を確認します。ここではモデルにデータを送りません。
 
+事前診断（`factory_doctor.py`）は、Docker CLIの接続先がローカルのDockerデーモンのとき、デーモンに接続して版を確かめます。専用の隔離環境でのみ実行し、共有Macでは省いてください。
+
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory
 python3 plugins/factory/bin/factory workflow
-python3 scripts/factory_doctor.py --json
+# 専用の隔離環境でのみ実行
+python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-次に、アプリを分析します。このREADMEのコマンドはすべてdark-factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
+次に、アプリを分析します。以下の `factory` と `scripts/` のコマンドは、dark-factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
 > **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。
 
@@ -218,14 +223,16 @@ python3 plugins/factory/bin/factory graph query \
 
 ### 1. レシピを用意する
 
-アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。`examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。
+アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。ソースにある `examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。配布ZIPには `examples/` は入っていません。
 
 通常の文書だけの変更を除き、`acceptance` の検査には、影響するすべてのファイルを `regression_paths` に正確なパスで列挙します（ワイルドカードは使えません）。変更したコードに依存するファイルも含みます。不足があるとプレビューの前で止まり、レシピを直して新しいrunを始める必要があります。次のコマンドではこの不足を検出できません。書くファイルの決め方は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)、書式は[変更リスク](docs/change-risk.md)を参照してください。
 
 ```sh
-python3 scripts/factory_recipe_check.py \
+python3 -I -S -B scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
+
+このコマンドは、レシピの書式と、現在のコミット（`HEAD`）のファイル数と容量を確かめます。未コミットの変更は調べません。出力の `accepted` が `false` のときは、`errors` の値を[リファレンス](docs/reference-ja.md#事前診断とレシピ検査のツール)で確認してください。
 
 ### 2. 仕様を作る
 
@@ -342,6 +349,17 @@ codex plugin add factory@dark-factory
 
 </details>
 
+## OpenCode
+
+**0.17.4候補の審査時点では、OpenCode v2.7.0の実CLIでの導入・更新・スキル呼び出しは未確認です。**
+
+[OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)向けに、8つの[ローカルスキル](https://opencode.ai/docs/skills/)とFactory CLIを配布します。モデルを使う工程の実行先はCodex CLIまたはClaude Codeです。`.agents/skills` や `.claude/skills` にある互換スキルをOpenCodeが見つけただけでは、この版のFactoryを導入したことにはなりません。
+
+1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、`factory-0.17.4-opencode.zip` と付属のprovenanceを信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。
+2. OpenCodeの `opencode.json` または `opencode.jsonc` の `skills` 配列に、展開先の `plugins/factory/skills` の**絶対パス**を1件だけ追加します。既存の設定を残してください。ローカルZIPには `opencode plugin add` や `plugin update` は使いません。
+3. OpenCodeを再起動し、8つのIDがこの導入先を指すことを確認します。信頼できるプロジェクトで、既存のrun IDを指定して `@factory-status` に状態確認を依頼できます。上の表のほかのスキルも `factory:` を `@factory-` に置き換えて呼べます。
+4. 更新時は新版を確認して別のディレクトリに展開し、該当する設定1件だけを差し替えます。再起動後に読込先を再確認してください。旧版のフォルダーを残しておけば、設定を戻して切り戻せます。
+
 ## 機能一覧
 
 ガイドの多くは日本語です。英語のものには**（英語）**と付けています。
@@ -367,6 +385,7 @@ codex plugin add factory@dark-factory
 
 | 機能 | すること | 詳しく |
 | --- | --- | --- |
+| エージェントから使うスキル | Claude Code、Codex、OpenCodeから、8つのスキルで `factory` コマンドを呼び出します。モデルを使う工程は、Codex CLIかClaude Codeで動きます。 | [Claude CodeとCodex](#claude-codeやcodexから使う)、[OpenCode](#opencode) |
 | モデルの実行環境 | Codex CLI（既定）かClaude Codeを選びます。工程ごとの制限時間も変えられます。 | [モデルの実行環境](docs/runtime-controls.md#agent-runtime)（英語） |
 | CodeKB | リポジトリを説明する9つの文書を作り、レビューして保存します。コードとの乖離も検知できます。 | [概要と乖離検知](docs/features-ja.md#codekb)、[CodeKB](docs/codekb.md) |
 | 依頼の分割とドメイン知識 | 根拠のある用語や規則を保存し、依頼を依存関係のあるIssueの案に分けます。GitHubには何も作りません。 | [ドメイン知識](docs/domain-workflow.md) |
@@ -378,7 +397,7 @@ codex plugin add factory@dark-factory
 | 振り返りと改善候補 | 人の操作を記録し、runを振り返って改善候補を残します。 | [runの振り返りと改善候補](docs/run-review.md) |
 | ソースと知識のツール | 固定したコミットを読み取り、影響を確認し、知識を記録します。 | [ソースグラフとツール](docs/source-tools.md)（英語） |
 | 根拠情報の事前取得 | 分析レビューに先に渡すファイルを学習します。既定では無効です。 | [根拠情報の事前取得](docs/evidence-learning.md)（英語） |
-| 運用コマンド | 事前診断、runの一覧、メトリクスを表示します。 | [運用コマンド](docs/operator-tools.md) |
+| 運用コマンド | 事前診断、レシピの検査、runの一覧、メトリクスを表示します。 | [運用コマンド](docs/operator-tools.md) |
 | 自己ホスト | dark-factory自身の変更候補を作ります。独立検証して昇格する手順もあります。 | [自己ホスト運用](docs/self-hosting.md)、[自己ホスト移行](docs/self-host-migration.md) |
 
 `factory` のサブコマンドと、Factoryが書き込む場所は[リファレンス](docs/reference-ja.md)にあります。
@@ -417,6 +436,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 
 - runを始めたときに `--recipe`、`--holdout-scenario`、`--agent-runtime`、`--agent-timeout`、`--self-host-grant` を付けた場合は、同じ指定を付けてください。
 - 理由は固定の値から選びます。`status` の `stages.STAGE.history` で最後の `blocked` を見て、`feedback_ids` か `failed_check_ids` にIDがあれば `review_feedback_applied`、どちらもなければ `independent_evidence_added` を使います。
+- `implement` が、受け入れ条件との不一致か変更案の拒否で止まったときは、`status` の `stages.implement.diagnostic` で、合わなかった条件か、拒否した規則を確認します（[読み方](docs/reference-ja.md#stagesimplementdiagnostic-の読み方)）。
 - 成果物が `BLOCK` されたものと同じままなら、再レビューされずに止まります。理由の指定がない、または合わない場合も止まります。
 - 1つの工程を試せるのは、1回のrunで3回までです。上のように止まった場合も1回に数えます。
 - レポートは保存済みの記録から作るため、記録が同じなら内容も同じです。再実行の前に[再試行の条件](docs/runtime-controls.md#timeouts-attempts-and-progress)を確認してください。
@@ -462,7 +482,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 | [Leanモデルの境界](docs/lean.md) | 形式化した範囲（Lean 4.31.0が必要） |
 | [Issue別の実装対応](docs/issue-coverage.md) | Issueごとのファイルとテストの索引 |
 | [互換性の確認結果](docs/compatibility.md) | 導入と更新を確かめた環境 |
-| [配布物の作成](docs/packaging.md)（英語） | 配布ZIPの作り方 |
+| [配布物の作成](docs/packaging.md)（英語） | 配布ZIPの作り方と、OpenCode用ZIPの確認・導入 |
 | [版管理](docs/release-versioning.md)（英語） | 版番号と配布物の来歴 |
 
 ## ライセンス

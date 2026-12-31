@@ -397,7 +397,10 @@ elif kind == 'rm' and name:
     container.unlink()
     print(args[-1])
 elif kind == 'ps' and name:
-    print(name)
+    if 'id=' + 'b' * 64 in args:
+        print('b' * 64, name)
+    elif 'name=' + name in args:
+        print(name)
 """,
             encoding="utf-8",
         )
@@ -463,11 +466,13 @@ elif kind == 'ps' and name:
 
         def docker(kind, *_args, **_options):
             calls.append(kind)
-            present = preview.container_name if kind == "ps" else ""
+            present = f"{preview.container_id} {preview.container_name}" if kind == "ps" else ""
             return {"returncode": 0, "stdout": present, "timed_out": kind == "exec"}
 
-        with patch.object(preview, "_docker", side_effect=docker), self.assertRaisesRegex(
-            PreviewError, "timed-out check could not be removed"
+        with (
+            patch.object(preview, "_docker", side_effect=docker),
+            patch("factory.preview._REMOVE_SETTLE_SECONDS", 0.15),
+            self.assertRaisesRegex(PreviewError, "timed-out check could not be removed"),
         ):
             preview.run_checks()
         self.assertEqual(calls, ["exec", "stop", "rm", "ps"])
@@ -843,7 +848,8 @@ elif kind == 'ps' and name:
                 finally:
                     STOP_REQUESTED.set(None)
                 log = (root / "log").read_text(encoding="utf-8").splitlines()
-                self.assertEqual([line.split()[0] for line in log[-3:]], ["stop", "rm", "ps"])
+                removal = ["stop", "rm", "ps"] if hang == "run" else ["stop", "rm", "ps", "ps"]
+                self.assertEqual([line.split()[0] for line in log[-len(removal):]], removal)
                 self.assertEqual(sum(line.startswith("check ") for line in log), hang == "check")
                 self.assertFalse((root / "container").exists())
                 self.assertEqual(preview.cleanup_status["status"], "removed")
@@ -857,9 +863,95 @@ elif kind == 'ps' and name:
             with self.subTest(change=change):
                 preview = PreviewDeployment.__new__(PreviewDeployment)
                 preview.container_id, preview.container_name = "a" * 64, "dark-factory-preview-x"
-                with patch.object(preview, "_docker", side_effect=[done, done, dict(done, **change)]):
+                with patch.object(preview, "_docker", side_effect=[done, done, dict(done, **change), done]):
                     preview._remove_container()
                 self.assertEqual(preview.cleanup_status["status"], expected)
+
+    def test_auto_removal_polls_only_the_owned_id_then_checks_the_name(self):
+        deployment = PreviewDeployment(self._snapshot(), _recipe())
+        owned = deployment.container_id = "a" * 64
+        name = deployment.container_name
+        present = f"{owned} {name}\n"
+        now = 0.0
+        budgets = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def docker(*args, timeout):
+            if args[0] in ("stop", "rm"):
+                self.assertEqual(args[-1], owned)
+                return {"returncode": int(args[0] == "rm"), "stdout": owned if args[0] == "stop" else ""}
+            self.assertEqual(args[:4], ("ps", "--all", "--no-trunc", "--filter"))
+            self.assertEqual(args[5], "--format")
+            budgets.append(timeout)
+            if args[4] == f"id={owned}":
+                self.assertEqual(args[6], "{{.ID}} {{.Names}}")
+                output = present if now < 0.35 else ""
+            else:
+                self.assertEqual(args[4:], (f"name={name}", "--format", "{{.Names}}"))
+                self.assertGreaterEqual(now, 0.35)
+                output = ""
+            return {"returncode": 0, "stdout": output, "timed_out": False, "stdout_truncated": False}
+
+        with (
+            patch.object(deployment, "_docker", side_effect=docker) as commands,
+            patch("factory.preview.time.monotonic", side_effect=lambda: now),
+            patch("factory.preview.time.sleep", side_effect=sleep),
+        ):
+            deployment._remove_container()
+        self.assertEqual([call.args[0] for call in commands.call_args_list], ["stop", "rm", "ps", "ps", "ps", "ps"])
+        self.assertTrue(0 < budgets[-1] < budgets[0] <= 8.0)
+        self.assertEqual(deployment.cleanup_status, {"status": "removed", "stop_exit_code": 0, "remove_exit_code": 1})
+        self.assertIsNone(deployment.container_id)
+
+    def test_removal_does_not_follow_changed_identity_or_accept_an_uncertain_listing(self):
+        owned, name = "a" * 64, "dark-factory-preview-x"
+        empty = {"returncode": 0, "stdout": "", "timed_out": False, "stdout_truncated": False}
+        present = dict(empty, stdout=f"{owned} {name}\n")
+        for scenario, listings, expected in (
+            ("renamed", [dict(empty, stdout=f"{owned} renamed\n")], "failed"),
+            ("replaced", [empty, dict(empty, stdout=f"{name}\n")], "failed"),
+            ("changed ID", [dict(empty, stdout=f"{'b' * 64} {name}\n")], "failed"),
+            ("no response", [present, PreviewError("unavailable")], "unknown"),
+            ("partial", [present, dict(empty, stdout_truncated=True)], "unknown"),
+            ("timeout", [present, dict(empty, timed_out=True)], "unknown"),
+            ("nonzero", [present, dict(empty, returncode=1)], "unknown"),
+            ("missing name check", [empty, dict(empty, returncode=1)], "unknown"),
+            ("malformed", [empty, dict(empty, stdout="unexpected\n")], "unknown"),
+            ("persistent", [present] * 3, "failed"),
+            ("late", [empty, empty], "unknown"),
+        ):
+            with self.subTest(scenario=scenario):
+                deployment = PreviewDeployment(self._snapshot(), _recipe())
+                deployment.container_id, deployment.container_name = owned, name
+                now = 0.0
+                responses = iter([empty, empty, *listings])
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def docker(*args, timeout):
+                    if scenario == "late" and f"name={name}" in args:
+                        sleep(timeout)
+                    result = next(responses)
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                with (
+                    patch.object(deployment, "_docker", side_effect=docker) as commands,
+                    patch("factory.preview.time.monotonic", side_effect=lambda: now),
+                    patch("factory.preview.time.sleep", side_effect=sleep),
+                    patch("factory.preview._REMOVE_SETTLE_SECONDS", 0.5),
+                ):
+                    deployment._remove_container()
+                self.assertEqual(deployment.cleanup_status["status"], expected)
+                self.assertEqual(deployment.container_id, owned)
+                self.assertEqual([call.args[0] for call in commands.call_args_list], ["stop", "rm"] + ["ps"] * len(listings))
+                self.assertLessEqual(now, 0.5)
 
     def test_check_evidence_omits_untrusted_output_and_failure_is_not_passed(self):
         recipe = _recipe(

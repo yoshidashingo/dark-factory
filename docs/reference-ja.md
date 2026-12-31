@@ -2,7 +2,7 @@
 
 [English](reference.md) • 日本語
 
-コマンド、停止コード、`regression_paths` に書くファイル、プラグインの導入の補足、Factoryが書き込む場所、コードの場所をまとめています。使い方は[README](../README-ja.md)を参照してください。
+コマンド、停止コード、事前診断とレシピ検査のツール、`regression_paths` に書くファイル、プラグインの導入の補足、Factoryが書き込む場所、コードの場所をまとめています。使い方は[README](../README-ja.md)を参照してください。
 
 ## コマンド一覧
 
@@ -36,8 +36,8 @@
 | コード | 意味と対処 |
 | --- | --- |
 | `storage_migration_required` | 0.17.0以前の保存先がある。`factory storage migrate --repo <アプリ>` を実行する |
-| `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
-| `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
+| `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[検査する時期](#対象コミットの容量の検査)、[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
+| `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている。内容で当たったファイルは、最初に一致した行と列が `sensitive_locations` に出る。一致した文字列は出ない（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
 | `initial_commit_required` | リポジトリにコミットが1つもない。最初のコミットを作る |
 | `unborn_branch` | ほかのブランチや履歴にはコミットがあるが、現在のブランチにはない。コミットのあるブランチに切り替えるか、最初のコミットを作る |
 | `asset_publication_failed` | 主な原因は3つある。`codekb/graphs/graph.json` をステージから外したまま残した、手で変更した、`codekb/` を `.gitignore` に入れた。`.gitignore` に入れた場合は、先に外す。Factoryが作ったままの内容を残すなら、`git add codekb/graphs` のあとコミットする。残さないなら `git add codekb/graphs && git restore --staged --worktree codekb/graphs` で最後のコミットの状態に戻す。そのあと工程を再実行する |
@@ -76,6 +76,53 @@
 | `unevaluated` | レシピがないなどの理由で未評価 |
 | `unavailable` | 表示不可。理由は `reason` を参照 |
 
+## `stages.implement.diagnostic` の読み方
+
+`implement` が止まった原因のうち、次の2つは `status` の `stages.implement.diagnostic` で分かります。出るのは、最後の試行の分だけです。ほかの原因で止まったときと、レビュアーが条件のIDを示さなかったときは出ません。
+
+| `kind` | 出るとき | 読み方 |
+| --- | --- | --- |
+| `requirement_mismatch` | レビュアーが、変更案が承認済みの受け入れ条件に合わないと判定した | `targets` に、合わなかった条件のIDと要件のIDが出る。`position` は `acceptance_mapping.requirements` の何番目かを表す（1から数える）。`failed_checks` は、失敗した検査のID。空なら、不合格にしたのはレビュアーだけ |
+| `edit_rejected` | 変更案が、ファイルに当てる前の検査で拒否された | `check` に規則の名前が出る。`duplicate_full_path` で `positions` が `[1, 3]` なら、変更案の1番目と3番目が、同じファイルの全体を置き換えるか削除しようとしている |
+
+変更案の中身とパスは出ません。詳しくは[レビューの再試行](runtime-controls.md#retry-reviews)を参照してください。
+
+## 事前診断とレシピ検査のツール
+
+`factory_doctor.py`（事前診断）と `factory_recipe_check.py`（レシピ検査）は、次の場所にあります。
+
+| Factoryの入手方法 | 2本の場所 |
+| --- | --- |
+| リポジトリをclone | `scripts/` |
+| 0.17.4の配布ZIPを展開（Codex用、Claude Code用、OpenCode用） | 展開先の `scripts/`。導入したあとは `plugins/factory/scripts/` のコピーも使える |
+| GitHubのリポジトリを登録してプラグインを導入 | 入っていない。cloneしたリポジトリの `scripts/` を使う |
+
+配布ZIPには、`scripts/` のほかのツールと `examples/` は入っていません。使い方は[運用コマンド](operator-tools.md)を参照してください。
+
+レシピ検査は、合格なら `accepted` に `true`、不合格なら `false` を出し、`errors` に次の値を出します。コミットの容量は、ほかの誤りがないときだけ調べます。`recipe_too_large` か `invalid_recipe_json` のときは `missing_required_categories` も出ます。先にファイルの大きさかJSONの構文を直してください。
+
+| 値 | 意味と対処 |
+| --- | --- |
+| `invalid_path_or_recipe_location` | アプリのパスかレシピのパスが正しくない。または、レシピがアプリのリポジトリの中にあるか、シンボリックリンクである |
+| `recipe_unreadable` / `recipe_too_large` | レシピを読めない / 64 KiBを超えている |
+| `invalid_recipe_json` | JSONの構文が正しくない、または同じキーが2回ある |
+| `missing_required_categories` | `static`、`acceptance`、`red_team` のうち、`missing_categories` に出た種類の検査がない |
+| `duplicate_check_ids` | 同じIDの検査が2つ以上ある |
+| `invalid_recipe` | 項目の値が正しくない。`recipe_error` に出た項目を直す |
+| `snapshot_capacity_exceeded` | 現在のコミットが、2,000ファイルか合計16 MiBを超えた。追跡ファイルを減らしてコミットする |
+| `snapshot_capacity_unavailable` | シンボリックリンクかサブモジュールがコミットされている、またはGitの読み取りに失敗した |
+
+### 対象コミットの容量の検査
+
+レシピを指定したとき、次のコマンドは、モデルを呼び出す前に、対象コミットのファイル数と合計サイズを検査します。
+
+| コマンド | 検査するとき | 検査するコミット |
+| --- | --- | --- |
+| `factory start` | レシピを指定したとき | 新しいrunは開始時のコミット。`--run` で再開するときは、runに保存されたコミット |
+| `factory issue` | レシピと、`--through` の `preview` 以降の工程を指定したとき。`--through spec` では検査しない | runに保存されたコミット |
+
+`factory_recipe_check.py` が調べるのは、現在のコミット（`HEAD`）です。runを再開する前に使うときは、出力の `revision` が、runのコミットと同じかを確かめてください。変更案を加えたあとのファイル数とサイズは、`preview` でもう一度検査します（[詳細](runtime-controls.md#preview-snapshot-capacity)）。
+
 ## `regression_paths` に書くファイル
 
 変更リスクが `low` になる変更を除き、変更が影響するファイルを、`acceptance` の検査の `regression_paths` にすべて書きます。1つでも足りないと、runはプレビューの前で止まります。CLIのエラーには、足りないファイルの名前が出ません。`status` の `change_risk.affected_paths` で確かめてください。表示は32個までです。影響するファイルが33個から256個のときは、残りの数が `affected_paths_omitted` に正しく出ます。257個以上のときは、実際より小さい数が出ます。影響しないファイルを余分に書いても、runは止まりません。
@@ -101,7 +148,7 @@
 
 | ファイル | 起きること |
 | --- | --- |
-| シンボリックリンク（`CLAUDE.md` から `AGENTS.md` へのリンクなど）、サブモジュール | レシピを使うrunが `BranchError` で止まる |
+| シンボリックリンク（`CLAUDE.md` から `AGENTS.md` へのリンクなど）、サブモジュール | レシピを使うrunが `BranchError` で止まる。レシピ検査では `snapshot_capacity_unavailable` になる |
 | 文書以外で、バイナリ、UTF-8でないファイル（Shift_JISのCSVなど）、1 MiBを超えるファイル（大きい `package-lock.json` など） | 変更リスクが `unknown` になる |
 | 解析できないPythonファイル（構文エラーがある、先頭にBOMがある、存在しないモジュールを相対importしているなど） | 変更リスクが `unknown` になる |
 | 4,000文字を超える、文書以外のファイルが65個以上 | 変更リスクが `unknown` になる |
@@ -116,7 +163,9 @@ Claude Codeの更新コマンドは、版番号が変わったときだけプラ
 
 **ローカルのフォルダーから切り替える場合:** 先に `claude plugin marketplace remove dark-factory`（プラグインもアンインストールされます）または `codex plugin marketplace remove dark-factory` で以前の登録を削除してから、インストールのコマンドを実行します。
 
-**ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@dark-factory` だけです。
+**ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。OpenCode用のZIP（`-opencode.zip`）は導入方法が違います（[README](../README-ja.md#opencode)）。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@dark-factory` だけです。
+
+**前の版に戻す場合:** 0.17.4で変更案が拒否されたrunは、0.17.2以前の版では読み込めません。そのrunは0.17.4で終えてください（[更新するときの注意](compatibility.md#更新するときの注意)）。
 
 ## Factoryが書き込む場所
 
@@ -142,7 +191,7 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 | --- | --- |
 | [`plugins/factory/factory/`](../plugins/factory/factory) | 本体のPythonパッケージ |
 | [`plugins/factory/bin/factory`](../plugins/factory/bin/factory) | コマンドラインの入口 |
-| [`plugins/factory/skills/`](../plugins/factory/skills) | Claude CodeとCodexから使うスキル |
+| [`plugins/factory/skills/`](../plugins/factory/skills) | Claude CodeとCodexから使うスキル。OpenCode用スキルの生成元 |
 | [`scripts/`](../scripts) | 事前診断、レシピ確認、配布物の作成などの補助ツール |
 | [`tests/`](../tests) | テスト |
 | [`formal/`](../formal) | Leanのモデルと証明 |

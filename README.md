@@ -21,7 +21,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="#guides">Guides</a>
 </p>
 
-AI Dark Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code or Codex.
+AI Dark Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code, Codex or [OpenCode](#opencode).
 
 ```mermaid
 flowchart TB
@@ -75,20 +75,25 @@ It cannot start from an existing pull request or branch, or read Jira or Backlog
 
 The application must be a Git repository with at least one commit. Analysis stops if the name or content of a committed file matches the credential check ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1 and 0.17.2 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+A run that you start with a recipe can target a commit of at most **2,000 files and 16 MiB in total**. Each path counts, even when several files share the same content. The [reference](docs/reference.md#size-check-of-the-commit) says when this is checked.
+
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1, 0.17.2 and 0.17.4 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
 Clone the repository, show the stages and check your tools. These commands send nothing to a model.
 
+When the Docker CLI points at a local Docker daemon, the doctor (`factory_doctor.py`) connects to it to read its version. Run the doctor only in a dedicated, isolated environment. Skip it on a shared Mac.
+
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory
 python3 plugins/factory/bin/factory workflow
-python3 scripts/factory_doctor.py --json
+# Dedicated, isolated environment only
+python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-Next, analyze an application. Run every command in this README from the dark-factory clone, and point `--repo` at the application.
+Next, analyze an application. Run the `factory` and `scripts/` commands below from the dark-factory clone, and point `--repo` at the application.
 
 > **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
 
@@ -218,14 +223,16 @@ These steps continue development from a working prototype. The step numbers matc
 
 ### 1. Write a recipe
 
-Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json`, which tests dark-factory itself.
+Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json` from the source, which tests dark-factory itself. The release ZIPs do not contain `examples/`.
 
 For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) for which files to list, and [change risk](docs/change-risk.md) (in Japanese) for the format.
 
 ```sh
-python3 scripts/factory_recipe_check.py \
+python3 -I -S -B scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
+
+This command checks the recipe format, and the number of files and total size of the current commit (`HEAD`). It does not look at uncommitted changes. When `accepted` in the output is `false`, look up the values of `errors` in the [reference](docs/reference.md#doctor-and-recipe-check-tools).
 
 ### 2. Create the specification
 
@@ -342,6 +349,17 @@ Open the application repository and ask in plain language. Both clients run the 
 
 </details>
 
+## OpenCode
+
+**At the time of the 0.17.4 candidate review, installation, updates and skill invocation with the actual OpenCode v2.7.0 CLI remain unverified.**
+
+The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
+
+1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-0.17.4-opencode.zip` and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
+2. Add the **absolute** path to its `plugins/factory/skills` directory once to the `skills` array in your OpenCode `opencode.json` or `opencode.jsonc`. Preserve other entries. The local ZIP does not use `opencode plugin add` or `plugin update`.
+3. Restart OpenCode and check that all eight IDs point to this installation. In a trusted project, try `@factory-status` with an existing run ID. For the other skills in the table above, replace `factory:` with `@factory-`.
+4. To update, verify and extract the new release separately, replace only that array entry, restart and check the paths again. Keep the previous folder to roll back by restoring its entry.
+
 ## Features
 
 Most guides are in Japanese. **(EN)** marks those in English.
@@ -367,6 +385,7 @@ These apply only when you ask for them or run a separate command.
 
 | Feature | What it does | Details |
 | --- | --- | --- |
+| Skills for coding agents | Eight skills call the `factory` command from Claude Code, Codex and OpenCode. Model stages run through Codex CLI or Claude Code. | [Claude Code and Codex](#use-it-from-claude-code-or-codex), [OpenCode](#opencode) |
 | Model runtime | Uses Codex CLI (the default) or Claude Code. You can also change the time limits of the stages. | [Agent runtime](docs/runtime-controls.md#agent-runtime) (EN) |
 | CodeKB | Generates, reviews and saves nine documents that explain a repository. It can also detect when they drift from the code. | [Overview and drift detection](docs/features.md#codekb) (EN), [CodeKB](docs/codekb.md) |
 | Request splitting and domain knowledge | Saves evidence-backed terms and rules, and refines a request into dependent Issue proposals. It creates nothing on GitHub. | [Domain knowledge](docs/domain-workflow.md) |
@@ -378,7 +397,7 @@ These apply only when you ask for them or run a separate command.
 | Run review and improvements | Records human operations, looks back at a run and keeps improvement candidates. | [Run review and improvements](docs/run-review.md) |
 | Source and knowledge tools | Reads a pinned commit, reviews impact and records knowledge. | [Source graph and tools](docs/source-tools.md) (EN) |
 | Evidence prefetch | Learns which file to give the analyze reviewer first. It is off by default. | [Evidence prefetch](docs/evidence-learning.md) (EN) |
-| Operator commands | Shows the doctor, the run list and metrics. | [Operator commands](docs/operator-tools.md) |
+| Operator commands | Runs the doctor and the recipe check, and shows the run list and metrics. | [Operator commands](docs/operator-tools.md) |
 | Self-hosting | Makes changes to dark-factory with itself. A separate procedure covers verifying and promoting the candidate. | [Self-host operations](docs/self-hosting.md), [Self-host migration](docs/self-host-migration.md) |
 
 The [reference](docs/reference.md) lists the `factory` subcommands and the places Factory writes to.
@@ -417,6 +436,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 
 - If you started the run with `--recipe`, `--holdout-scenario`, `--agent-runtime`, `--agent-timeout` or `--self-host-grant`, give the same options again.
 - The reason is a fixed value. In `status`, find the last `blocked` entry in `stages.STAGE.history`. If `feedback_ids` or `failed_check_ids` names an ID, use `review_feedback_applied`; if neither does, use `independent_evidence_added`.
+- When `implement` stops because an acceptance criterion was not met or the proposed edits were refused, `stages.implement.diagnostic` in `status` names the criterion or the rule ([how to read it](docs/reference.md#how-to-read-stagesimplementdiagnostic)).
 - If the artifact is still the same as a blocked one, the run stops without another review. A missing or unsuitable reason also stops it.
 - A stage has three attempts per run, and a stop like the ones above still uses one.
 - The report is built from the saved run, so the same records give the same report. Read the [retry conditions](docs/runtime-controls.md#timeouts-attempts-and-progress) before rerunning it.
@@ -462,7 +482,7 @@ Open the guide for each feature from [Features](#features).
 | [Lean model boundary](docs/lean.md) | What is formalized (needs Lean 4.31.0) |
 | [Issue implementation coverage](docs/issue-coverage.md) | Index of files and tests per Issue |
 | [Compatibility results](docs/compatibility.md) | Where install and update were checked |
-| [Packaging](docs/packaging.md) (EN) | Building the distribution ZIPs |
+| [Packaging](docs/packaging.md) (EN) | Building the distribution ZIPs, and verifying and installing the OpenCode ZIP |
 | [Release versioning](docs/release-versioning.md) (EN) | Version numbers and provenance |
 
 ## License

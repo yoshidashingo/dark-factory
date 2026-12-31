@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -73,6 +74,8 @@ def write_test_zip(
     members: dict[str, tuple[bytes, str]] = {
         marketplace_path: (json.dumps(marketplace).encode(), "100644"),
         plugin_path: (json.dumps(plugin).encode(), "100644"),
+        "LICENSE": (b"Test license.\n", "100644"),
+        "plugins/factory/LICENSE": (b"Test license.\n", "100644"),
         "README.md": (english_readme, "100644"),
         "docs/business-rules.md": (b"# Business rules\n", "100644"),
         "docs/change-risk.md": (b"# Change risk\n", "100644"),
@@ -123,15 +126,23 @@ def write_test_zip(
         if include_japanese_guide:
             members["docs/japanese-only.md"] = (b"# Japanese guide\n", "100644")
     members[package_factory.CODEX_PLUGIN] = (json.dumps(runtime_plugin).encode(), "100644")
+    if target == "opencode":
+        del members[marketplace_path], members[plugin_path]
+    for script in package_factory.OPERATOR_PATHS:
+        source = b'PLUGIN_ROOT = ROOT / "plugins" / "factory"\n'
+        members[script] = (source, "100644")
+        members[f"plugins/factory/{script}"] = (b"PLUGIN_ROOT = ROOT\n", "100644")
+    skills = package_factory.OPENCODE_SKILLS if target == "opencode" else package_factory.SKILLS
+    skill_body = b"\nOpenCode: ../../bin/factory\n" if target == "opencode" else b""
+    for skill in skills:
+        members[f"plugins/factory/skills/{skill}/SKILL.md"] = (
+            f"---\nname: {skill}\ndescription: test.\n---\n".encode() + skill_body,
+            "100644",
+        )
     for name, body in (member_overrides or {}).items():
         if name not in members:
             raise AssertionError(f"test override target is not a package member: {name}")
         members[name] = (body, members[name][1])
-    for skill in package_factory.SKILLS:
-        members[f"plugins/factory/skills/{skill}/SKILL.md"] = (
-            f"---\nname: {skill}\ndescription: test.\n---\n".encode(),
-            "100644",
-        )
     for name, body in extra_members or []:
         members[name] = (body, "100644")
     for name in omit or set():
@@ -236,6 +247,254 @@ print(json.dumps({"runner_sha256": "a" * 64, "python": {"python_version": "3.14.
       "no_site": True, "dont_write_bytecode": True}}) if "identity" in sys.argv else "usage: factory")
 """
 
+_FAKE_OPENCODE = """#!%s -B
+import hashlib, json, os, sys, time
+from pathlib import Path
+bug = %r
+assert os.environ["OPENCODE_DISABLE_AUTOUPDATE"] == os.environ["OPENCODE_DISABLE_MODELS_FETCH"] == "1"
+if sys.argv[1:] == ["--version"]:
+    print("opencode v2.7.0-beta" if bug == "version" else "opencode v2.7.0")
+    sys.exit(0)
+secret = os.environ["OPENCODE_PASSWORD"]
+assert secret and os.environ["OPENCODE_SERVER_PASSWORD"] == secret
+assert not any(secret in arg for arg in sys.argv)
+fingerprint = hashlib.sha256(secret.encode()).hexdigest()
+config = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
+assert config.is_relative_to(Path.home())
+source, = json.loads(config.read_text())["skills"]
+assert Path(source).is_absolute()
+state = config.with_name("server")
+if sys.argv[1] == "serve":
+    assert sys.argv[2:5] == ["--hostname", "127.0.0.1", "--port"]
+    port = int(sys.argv[5])
+    assert 0 < port <= 65535
+    count = json.loads(state.read_text())["count"] + 1 if state.exists() else 1
+    url = "http://127.0.0.1:" + str(port)
+    with Path(__file__).with_name("servers").open("a") as log:
+        print(os.getpid(), file=log)
+    state.write_text(json.dumps(dict(pid=os.getpid(), url=url, key=fingerprint,
+                                     source=source, count=count, attempt=0)))
+    if bug == "early exit":
+        sys.exit("SECRET-CLI-OUTPUT")
+    if bug == "no readiness":
+        time.sleep(60)
+    print("server listening on " + ("http://127.0.0.1:0" if bug == "address" else url) + "/", flush=True)
+    time.sleep(60)
+    sys.exit(1)
+server = json.loads(state.read_text())
+assert sys.argv[1:] == ["api", "--server", server["url"], "GET", "/api/skill"]
+assert server["key"] == fingerprint and server["source"] == source
+os.kill(server["pid"], 0)
+server["attempt"] += 1
+state.write_text(json.dumps(server))
+if bug == "error":
+    sys.exit("SECRET-CLI-OUTPUT")
+if bug == "blocked":
+    time.sleep(60)
+if bug == "malformed":
+    print("SECRET-CLI-OUTPUT")
+    sys.exit(0)
+cache = config.with_name("cache")
+if bug == "stale" and cache.exists():
+    source = cache.read_text()
+cache.write_text(source)
+rows = []
+for path in Path(source).glob("*/SKILL.md"):
+    rows.append(dict(id=path.parent.name, name=path.parent.name, description="test.",
+                     path=str(path), content=path.read_text().split("---", 2)[2][1:]))
+if bug == "delayed" and server["attempt"] <= 2:
+    rows = rows[:0 if server["attempt"] == 1 else 7]
+if bug == "missing":
+    rows.pop()
+if bug == "whitespace":
+    rows[0]["content"] += " "
+if bug == "unknown":
+    rows.append(dict(id="factory-unknown"))
+if (bug == "rollback" and server["count"] == 3) or (bug == "restore" and server["count"] == 4):
+    rows[0]["path"] = "SECRET-CLI-OUTPUT"
+if bug == "server died":
+    import signal
+    os.kill(server["pid"], signal.SIGTERM)
+    time.sleep(0.1)
+if bug == "bad partial" and server["attempt"] == 1:
+    rows.pop()
+    rows[0]["content"] = "SECRET-CLI-OUTPUT"
+if bug == "duplicate":
+    rows.append(rows[0])
+if bug == "disabled":
+    rows[0]["autoinvoke"] = False
+if bug in ("content", "description", "path", "name"):
+    rows[0][bug] = "SECRET-CLI-OUTPUT"
+rows.append(dict(id="builtin", content="SECRET-CLI-OUTPUT"))
+if bug == "duplicate field":
+    print('{"data": [], "data": ' + json.dumps(rows) + '}')
+    sys.exit(0)
+print(json.dumps({"location": {"directory": os.getcwd()}, "data": rows}))
+"""
+
+
+class OpenCodeCleanupTests(unittest.TestCase):
+    def test_platform_and_waitid_requirements(self):
+        with mock.patch.object(smoke_module, "os") as system, mock.patch.object(smoke_module, "sys") as runtime:
+            system.name = "posix"
+            runtime.platform = "darwin"
+            for minor in (11, 12, 13, 14):
+                runtime.version_info = (3, minor)
+                self.assertEqual(smoke_module._opencode_processes_supported(), minor >= 13)
+            runtime.platform = "linux"
+            runtime.version_info = (3, 11)
+            self.assertTrue(smoke_module._opencode_processes_supported())
+            del system.WNOWAIT
+            self.assertFalse(smoke_module._opencode_processes_supported())
+
+    def test_missing_support_stops_before_version_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            with (
+                mock.patch.object(smoke_module, "_opencode_processes_supported", return_value=False),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError) as popen,
+                self.assertRaisesRegex(smoke_module.SmokeError, "waitid"),
+            ):
+                smoke_module._install_opencode("opencode", root, home, root, {}, None)
+            popen.assert_not_called()
+
+    def cleanup_scenario(
+        self, exits, signals, *, platform="darwin", timeout=False, late=False, immediate=False,
+        tick=3, expected_sleeps=None, body_failure=None,
+    ):
+        # Simulate the kernel responses without ever signalling a real group.
+        events = []
+        child = mock.Mock(pid=42)
+        child.wait.side_effect = lambda timeout: events.append("wait")
+        if timeout:
+            child.wait.side_effect = subprocess.TimeoutExpired("opencode", 2)
+        replies = iter(signals)
+
+        def send(pgid, sig):
+            self.assertEqual(pgid, child.pid)
+            self.assertEqual(sig == 0, "wait" in events)
+            events.append(sig)
+            reply = next(replies)
+            if sig == 0 and late and isinstance(reply, ProcessLookupError):
+                clock.monotonic.return_value = 3
+            if isinstance(reply, Exception):
+                raise reply
+
+        def advance(seconds):
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 0.02)
+            clock.monotonic.return_value += tick
+
+        with (
+            mock.patch.object(smoke_module, "os") as system,
+            mock.patch.object(smoke_module, "sys", platform=platform),
+            mock.patch.object(smoke_module, "signal", SIGTERM=15, SIGKILL=9),
+            mock.patch.object(smoke_module, "time") as clock,
+            mock.patch.object(subprocess, "Popen", return_value=child),
+        ):
+            system.killpg.side_effect = send
+            system.waitid.side_effect = exits
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = advance
+            try:
+                with smoke_module._opencode_process(["opencode"], {}, Path(".")):
+                    if body_failure is not None:
+                        raise body_failure
+            finally:
+                child.wait.assert_called_once_with(timeout=2)
+                child.stdout.close.assert_called_once_with()
+                if immediate:
+                    clock.sleep.assert_not_called()
+                if expected_sleeps is not None:
+                    self.assertEqual(clock.sleep.call_count, expected_sleeps)
+        return events
+
+    def test_darwin_denial_requires_exit_and_immediate_absence_after_reaping(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        self.assertEqual(self.cleanup_scenario([exited] * 3, [denied, absent]), [9, "wait", 0])
+        self.assertEqual(self.cleanup_scenario([exited] * 2, [absent, absent]), [9, "wait", 0])
+        # The server exits between waitid and TERM. KILL must still cover helpers.
+        self.assertEqual(
+            self.cleanup_scenario([None] + [exited] * 4, [denied, denied, absent]), [15, 9, "wait", 0]
+        )
+        for probe in (None, denied, OSError(errno.EIO, "unknown")):
+            with self.subTest(probe=probe), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario([exited] * 3, [denied, probe, absent], immediate=True)
+
+    def test_cleanup_rejects_real_denials_missing_ownership_and_unconfirmed_removal(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        for name, exits, signals, options in (
+            ("live TERM", [None, None, exited], [denied, None, absent], {}),
+            ("live KILL", [None] * 5, [None, denied, absent], {}),
+            ("other OS", [exited] * 3, [denied, absent], {"platform": "linux"}),
+            ("other errno", [exited] * 3, [PermissionError(errno.EACCES, "denied"), absent], {}),
+            ("lost child", [ChildProcessError()], [], {}),
+            ("lost before KILL", [exited, ChildProcessError()], [], {}),
+            ("wrong child", [mock.Mock(si_pid=43)], [], {}),
+            ("wait timeout", [exited] * 2, [None], {"timeout": True}),
+            ("persistent group", [exited] * 2, [None, None], {}),
+            ("unknown group", [exited] * 2, [None, denied], {}),
+            ("late absence", [exited] * 2, [None, absent], {"late": True}),
+        ):
+            with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario(exits, signals, **options)
+
+    def test_darwin_rechecks_only_after_delivering_kill_and_preserves_the_command_error(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        self.assertEqual(
+            self.cleanup_scenario([exited] * 2, [None, denied, absent], tick=0.02, expected_sleeps=1),
+            [9, "wait", 0, 0],
+        )
+        self.assertEqual(
+            self.cleanup_scenario([None, exited, exited], [None, None, denied, denied, absent],
+                                  tick=0.02, expected_sleeps=2),
+            [15, 9, "wait", 0, 0, 0],
+        )
+        with self.assertRaisesRegex(smoke_module.SmokeError, "command failed"):
+            self.cleanup_scenario([exited] * 2, [None, denied, absent], tick=0.02, expected_sleeps=1,
+                                  body_failure=smoke_module.SmokeError("command failed"))
+
+    def test_darwin_rechecks_share_one_deadline_and_require_timely_absence(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        for name, probes in (("denied", [denied, denied]), ("still present", [denied, None])):
+            with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario([exited] * 2, [None, *probes, absent], tick=1, expected_sleeps=2)
+        with self.assertRaises(smoke_module.SmokeError):
+            self.cleanup_scenario([exited] * 2, [None, denied, absent], tick=0.02, late=True, expected_sleeps=1)
+
+    def test_denied_group_probe_cannot_extend_other_failures(self):
+        exited = mock.Mock(si_pid=42)
+        denied = PermissionError(errno.EPERM, "denied")
+        absent = ProcessLookupError(errno.ESRCH, "gone")
+        for name, exits, signals, platform in (
+            ("other OS", [exited] * 2, [None, denied], "linux"),
+            ("other errno", [exited] * 2, [None, PermissionError(errno.EACCES, "denied")], "darwin"),
+            ("unknown", [exited] * 2, [None, OSError(errno.EIO, "unknown")], "darwin"),
+            ("KILL group absent", [exited] * 2, [absent, denied], "darwin"),
+            ("group reappeared", [exited] * 2, [absent, None], "darwin"),
+            ("KILL denied", [exited] * 3, [denied, denied], "darwin"),
+            ("TERM denied", [None] + [exited] * 3, [denied, None, denied], "darwin"),
+            ("TERM group absent", [None, exited, exited], [absent, None, denied], "darwin"),
+        ):
+            with self.subTest(name=name), self.assertRaises(smoke_module.SmokeError):
+                self.cleanup_scenario(exits, [*signals, absent], platform=platform, immediate=True)
+
+
+_requires_opencode_processes = unittest.skipUnless(
+    smoke_module._opencode_processes_supported(),
+    "OpenCode CLI needs POSIX process groups and waitid with WNOWAIT (macOS Python 3.13+)",
+)
+
 
 @unittest.skipUnless(os.name == "posix", "the fake CLI starts by its shebang line")
 class FactoryPackageUpgradeTests(unittest.TestCase):
@@ -246,6 +505,9 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         patcher = mock.patch.object(smoke_module, "_fallback_launcher_env", return_value="not part of this test")
         patcher.start()
         self.addCleanup(patcher.stop)
+        operators = mock.patch.object(smoke_module, "check_operators", return_value={"fixture": True})
+        self.operator_checks = operators.start()
+        self.addCleanup(operators.stop)
 
     def upgrade(self, target, bug="", *, old_version="0.14.11", install_only=False):
         cli = self.root / "cli"
@@ -263,17 +525,23 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             metadata_overrides={"version": old_version},
             extra_members=[("plugins/factory/factory/removed_later.py", b"OLD = True\n")],
             omit={f"plugins/factory/skills/{name}/SKILL.md" for name in ("issue-refine", "knowledge-update")}
-            | {"plugins/factory/factory/domain_knowledge.py"},
+            | {"plugins/factory/factory/domain_knowledge.py", *package_factory.OPERATOR_PATHS}
+            | {f"plugins/factory/{script}" for script in package_factory.OPERATOR_PATHS},
         )
         return smoke_module.smoke(new, target=target, codex_cli=str(cli), claude_cli=str(cli),
                                   upgrade_from=None if install_only else old)
 
     def test_update_replaces_the_old_release_for_both_targets(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             with self.subTest(target):
+                self.operator_checks.reset_mock()
                 report = self.upgrade(target)
                 self.assertEqual(report["result"], "isolated-upgrade-passed")
                 install = report["install"]
+                self.assertEqual(self.operator_checks.call_args_list, [
+                    mock.call(mock.ANY, installed=False),
+                    mock.call(Path(install["loaded_path"]), installed=True),
+                ])
                 before = install["upgrade"]["from"]
                 self.assertEqual((before["version"], before["enabled"]), ("0.14.11", True))
                 self.assertNotEqual(before["loaded_path"], install["loaded_path"])
@@ -286,7 +554,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 self.assertTrue(report["environment"]["system"])
 
     def test_failed_updates_are_detected(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             bugs = [("not updated", "version"), ("old files stay", "inventory differs"), ("disabled", "is not enabled"),
                     ("no enabled state", "no enabled state"), ("enabled is text", "no enabled state"),
                     ("enabled is null", "no enabled state"), ("two records", "2 Factory plugin records")]
@@ -296,8 +564,98 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
                     self.upgrade(target, bug)
 
+    def opencode(self, *, upgrade=False, bug=""):
+        cli = self.root / "opencode"
+        cli.write_text(_FAKE_OPENCODE % (sys.executable, bug), encoding="utf-8")
+        cli.chmod(0o755)
+        launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+        new = write_test_zip(self.root / "new.zip", target="opencode", member_overrides=launcher)
+        # Two different builds of the same version work even on the first OpenCode release.
+        old = write_test_zip(self.root / "old.zip", target="opencode",
+                             member_overrides={**launcher, "plugins/factory/factory/risk.py": b"old = 1\n"},
+                             metadata_overrides={"source_commit": "2" * 40})
+        return smoke_module.smoke(new, target="opencode", opencode_cli=str(cli), upgrade_from=old if upgrade else None)
+
+    @_requires_opencode_processes
+    def test_opencode_registers_and_switches_versioned_skill_sources(self):
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade):
+                self.operator_checks.reset_mock()
+                report = self.opencode(upgrade=upgrade)
+                self.assertNotIn("SECRET-CLI-OUTPUT", json.dumps(report))
+                self.assertEqual(report["result"], "isolated-upgrade-passed" if upgrade else "isolated-install-passed")
+                install = report["install"]
+                self.assertEqual(install["cli_visible_skills"], sorted(package_factory.OPENCODE_SKILLS))
+                self.assertEqual(install["runner_identity"]["runner_sha256"], "a" * 64)
+                loaded = Path(install["loaded_path"])
+                self.assertEqual(self.operator_checks.call_args_list, [
+                    mock.call(loaded.parents[1], installed=False), mock.call(loaded, installed=True),
+                ])
+                if upgrade:
+                    self.assertTrue(install["upgrade"]["previous_copy_remains"])
+                    self.assertTrue(install["upgrade"]["loaded_path_changed"])
+                    self.assertEqual(install["upgrade"]["from"]["source_commit"], "2" * 40)
+                    self.assertEqual(install["upgrade"]["rollback"], install["upgrade"]["from"])
+                    self.assertEqual(install["upgrade"]["to"]["loaded_path"], install["loaded_path"])
+                    self.assertEqual(install["upgrade"]["to"]["source_commit"], TEST_COMMIT)
+
+    def assert_servers_reaped(self, count):
+        pids = (self.root / "servers").read_text().splitlines()
+        self.assertEqual(len(pids), count)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+
+    @_requires_opencode_processes
+    def test_opencode_polls_one_server_per_registration_until_all_skills_match(self):
+        install = self.opencode(upgrade=True, bug="delayed")["install"]
+        upgrade = install["upgrade"]
+        for record in (upgrade["from"], upgrade["to"], upgrade["rollback"], install):
+            self.assertEqual(record["discovery_attempts"], 3)
+            self.assertEqual(record["cli_visible_skills"], sorted(package_factory.OPENCODE_SKILLS))
+        self.assert_servers_reaped(4)
+
+    @_requires_opencode_processes
+    def test_opencode_times_out_and_stops_the_server_during_startup_or_discovery(self):
+        with mock.patch.object(smoke_module, "_OPENCODE_DISCOVERY_SECONDS", 1):
+            for count, bug in enumerate(("no readiness", "blocked", "missing"), start=1):
+                with self.subTest(bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, "timed out"):
+                    self.opencode(upgrade=True, bug=bug)
+                self.assert_servers_reaped(count)
+        self.operator_checks.assert_not_called()
+
+    @_requires_opencode_processes
+    def test_opencode_rejects_wrong_version_and_incorrect_skill_registrations(self):
+        for bug in ("version", "stale", "duplicate", "disabled", "content", "description", "path",
+                    "name", "error", "whitespace", "unknown", "bad partial", "malformed", "address",
+                    "early exit", "server died", "duplicate field", "rollback", "restore"):
+            with self.subTest(bug=bug):
+                with self.assertRaises(smoke_module.SmokeError) as caught:
+                    self.opencode(upgrade=True, bug=bug)
+                self.assertNotIn("SECRET-CLI-OUTPUT", str(caught.exception))
+        self.operator_checks.assert_not_called()
+
+    def test_opencode_does_not_start_under_an_existing_project_configuration(self):
+        (self.root / "opencode.jsonc").write_text("{}", encoding="utf-8")
+        home = self.root / "home"
+        home.mkdir()
+        with (
+            mock.patch.object(smoke_module, "_run") as run,
+            mock.patch.object(smoke_module.subprocess, "Popen", side_effect=AssertionError) as popen,
+        ):
+            with self.assertRaisesRegex(smoke_module.SmokeError, "outside project configuration"):
+                smoke_module._install_opencode("opencode", self.root, home, self.root, {}, None)
+            run.assert_not_called()
+            popen.assert_not_called()
+
+    @_requires_opencode_processes
+    def test_failed_operator_check_fails_the_installation(self):
+        self.operator_checks.side_effect = [{"ok": True}, ValueError("operator failed")]
+        with self.assertRaisesRegex(smoke_module.SmokeError, "operator smoke failed"):
+            self.opencode()
+
     def test_new_installation_needs_an_explicit_enabled_state(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             for bug in ("no enabled state", "enabled is text", "enabled is null"):
                 with self.subTest(target=target, bug=bug), self.assertRaisesRegex(
                     smoke_module.SmokeError, "no enabled state in the CLI response"
@@ -306,7 +664,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             self.assertEqual(self.upgrade(target, install_only=True)["result"], "isolated-install-passed")
 
     def test_previous_package_must_be_another_intact_release(self):
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             report = self.upgrade(target, old_version=package_factory.VERSION)["install"]
             self.assertTrue(report["upgrade"]["same_version"])
             self.assertFalse(report["upgrade"]["loaded_path_changed"])
@@ -317,7 +675,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             self.upgrade("codex", "not updated", old_version=package_factory.VERSION)
         # One file differs, or none does: neither may pass as an update when nothing was replaced.
         cli = self.root / "cli"
-        for target in package_factory.TARGETS:
+        for target in package_factory.MARKETPLACE_TARGETS:
             for bug, note, message in (("not updated", b"x = 1\n", "bytes|inventory"), ("", None, "same plugin files")):
                 cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
                 launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
@@ -346,6 +704,53 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
 
 
 class FactoryPackageSmokeTests(unittest.TestCase):
+    def test_all_targets_require_both_operator_paths_and_matching_copies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for target in package_factory.TARGETS:
+                for source in package_factory.OPERATOR_PATHS:
+                    installed = f"plugins/factory/{source}"
+                    for path in (source, installed):
+                        with self.subTest(target=target, path=path):
+                            archive = write_test_zip(Path(temporary) / "test.zip", target=target, omit={path})
+                            with self.assertRaisesRegex(smoke_module.SmokeError, "missing required"):
+                                smoke_module.inspect_package(archive, target=target)
+                    archive = write_test_zip(Path(temporary) / "test.zip", target=target,
+                                             member_overrides={installed: b"PLUGIN_ROOT = ROOT.parent\n"})
+                    with self.assertRaisesRegex(smoke_module.SmokeError, "operator differs"):
+                        smoke_module.inspect_package(archive, target=target)
+
+    def test_license_is_required_in_new_packages_but_not_in_an_older_opencode_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for omitted in ("LICENSE", "plugins/factory/LICENSE"):
+                archive = write_test_zip(Path(temporary) / "test.zip", target="opencode", omit={omitted})
+                with self.assertRaisesRegex(smoke_module.SmokeError, "missing required package members"):
+                    smoke_module.inspect_package(archive, target="opencode")
+                smoke_module.inspect_previous_package(archive, target="opencode")
+
+    def test_opencode_static_layout_and_upgrade_source_are_checked_before_execution(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(smoke_module, "check_operators") as check:
+            path = Path(temporary) / "opencode.zip"
+            report = smoke_module.smoke(write_test_zip(path, target="opencode"), target="opencode", static_only=True)
+            self.assertEqual(report["skills"], list(package_factory.OPENCODE_SKILLS))
+            check.assert_not_called()
+            cases = [
+                {"extra_members": [(name, b"{}")]} for name in (
+                    package_factory.CODEX_MARKETPLACE, package_factory.CLAUDE_MARKETPLACE,
+                    package_factory.CLAUDE_PLUGIN, "plugins/factory/skills/extra.md",
+                    "plugins/factory/skills/status/SKILL.md",
+                )
+            ] + [
+                {"omit": {"plugins/factory/skills/factory-start/SKILL.md"}},
+                {"member_overrides": {"plugins/factory/skills/factory-start/SKILL.md": b"---\nname: start\n---\n"}},
+                {"member_overrides": {package_factory.CODEX_PLUGIN: b'{"name":"factory","version":"0.0.1"}'}},
+            ]
+            for case in cases:
+                with self.subTest(case=case):
+                    archive = write_test_zip(path, target="opencode", **case)
+                    for inspect in (smoke_module.inspect_package, smoke_module.inspect_previous_package):
+                        with self.assertRaises(smoke_module.SmokeError):
+                            inspect(archive, target="opencode")
+
     def test_file_modes_are_compared_only_where_they_exist(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = smoke_module.inspect_package(write_test_zip(Path(temporary) / "factory.zip"), target="codex")
@@ -474,7 +879,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("(docs/self-hosting.md)", package["contents"]["README.md"].decode("utf-8"))
             self.assertIn("(docs/self-host-migration.md)", package["contents"]["README.md"].decode("utf-8"))
 
-    def test_accepts_japanese_readme_and_its_guides_for_both_targets(self):
+    def test_accepts_japanese_readme_and_its_guides_for_all_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             for target in package_factory.TARGETS:
                 with self.subTest(target=target):
@@ -525,7 +930,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke_module.SmokeError, "README links to missing packaged guides"):
                 smoke_module.inspect_package(missing_guide, target="codex")
 
-    def test_rejects_unlinked_japanese_readme_for_both_targets(self):
+    def test_rejects_unlinked_japanese_readme_for_all_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             for target in package_factory.TARGETS:
                 with self.subTest(target=target):

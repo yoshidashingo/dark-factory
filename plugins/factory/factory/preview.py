@@ -62,6 +62,8 @@ _DOCKER_TIMEOUT = 15.0
 _STOPPED_DRAIN_SECONDS = 1.0
 # How long to look for a container whose ``docker run`` was cut short.
 _START_SETTLE_SECONDS = 10.0
+# Bound all read-only removal checks together, including any wait for --rm.
+_REMOVE_SETTLE_SECONDS = 8.0
 _IMAGE_INSPECT_FORMAT = "{{.Id}}"
 _CONTEXT_ENDPOINT_FORMAT = "{{.Endpoints.docker.Host}}"
 
@@ -1959,25 +1961,7 @@ class PreviewDeployment:
             remove_result = self._docker("rm", "--force", target, timeout=8.0)
         except PreviewError:
             pass
-        try:
-            state = self._docker(
-                "ps",
-                "--all",
-                "--filter",
-                f"name={self.container_name}",
-                "--format",
-                "{{.Names}}",
-                timeout=8.0,
-            )
-        except PreviewError:
-            state = {"returncode": None, "stdout": "", "timed_out": False}
-        returned_names = {
-            line.strip().removeprefix("/")
-            for line in state["stdout"].splitlines()
-            if line.strip()
-        }
-        listed = state["returncode"] == 0 and not state.get("timed_out") and not state.get("stdout_truncated")
-        present = self.container_name in returned_names
+        present = self._container_present_after_removal()
         # Docker prints the name of a container that it stopped or removed.
         # Its exit code is not enough: a forced removal of nothing succeeds.
         if present or any(
@@ -1985,9 +1969,9 @@ class PreviewDeployment:
             for result in (stop_result, remove_result)
         ):
             self._start_unconfirmed = False
-        if listed and not present and self._start_unconfirmed:
+        if present is False and self._start_unconfirmed:
             self.cleanup_status = {"status": "unknown", "reason": "an interrupted start may still create the container"}
-        elif listed and not present:
+        elif present is False:
             self.cleanup_status = {
                 "status": "removed",
                 "stop_exit_code": None if stop_result is None else stop_result["returncode"],
@@ -1999,6 +1983,54 @@ class PreviewDeployment:
                 "status": "failed" if present else "unknown",
                 "reason": "container still exists" if present else "Docker removal state unavailable",
             }
+
+    def _container_present_after_removal(self) -> bool | None:
+        """Return False only after complete listings confirm absence within the deadline."""
+        deadline = time.monotonic() + _REMOVE_SETTLE_SECONDS
+
+        def listing(selector: str, template: str) -> list[str] | None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                state = self._docker(
+                    "ps", "--all", "--no-trunc", "--filter", selector, "--format", template, timeout=remaining
+                )
+            except PreviewError:
+                return None
+            if (
+                state["returncode"] != 0 or state.get("timed_out") or state.get("stdout_truncated")
+                or time.monotonic() >= deadline
+            ):
+                return None
+            return state["stdout"].splitlines()
+
+        # With --rm, stop can succeed while Docker is still removing the
+        # container. Poll only the original ID with the original name. Never
+        # repeat stop/rm or follow a rename or a replacement during this wait.
+        if self.container_id is not None:
+            while True:
+                rows = listing(f"id={self.container_id}", "{{.ID}} {{.Names}}")
+                if rows is None:
+                    return None
+                if not rows:
+                    break
+                if rows != [f"{self.container_id} {self.container_name}"]:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.2:
+                    return True
+                time.sleep(0.2)
+
+        # Docker combines ID and name filters with AND. Check the name
+        # independently to detect a replacement even after the ID disappears.
+        names = listing(f"name={self.container_name}", "{{.Names}}")
+        if names is None or any(
+            self.container_name not in line or not re.fullmatch(r"/?[a-zA-Z0-9][a-zA-Z0-9_.-]*", line)
+            for line in names
+        ):
+            return None
+        return any(line.removeprefix("/") == self.container_name for line in names)
 
 
 def deployment(

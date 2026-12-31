@@ -8,12 +8,12 @@ Factoryの全体の仕組みと、コードグラフ、CodeKBを説明します�
 
 ## 全体の仕組み
 
-Factoryは、手元で動くPythonのコマンドです。Claude CodeやCodexのスキルも、同じコマンドを呼びます。
+Factoryは、手元で動くPythonのコマンドです。Claude Code、Codex、OpenCodeのスキルも、同じコマンドを呼びます。
 
 ```mermaid
 flowchart LR
   P[人] --> C[factoryコマンド]
-  S[Claude Code / Codex<br>のスキル] --> C
+  S[Claude Code / Codex / OpenCode<br>のスキル] --> C
   C --> W[工程とゲート]
   W -->|固定したコミットを読む| G[(対象リポジトリのGit)]
   W -->|作成とレビュー| M[モデルのCLI<br>Codex または Claude Code]

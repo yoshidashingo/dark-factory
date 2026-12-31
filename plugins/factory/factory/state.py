@@ -74,6 +74,15 @@ def snapshot_capacity_record(value: Any) -> dict[str, int] | None:
 
 
 DETERMINISTIC_REFUSAL_CODES = frozenset({"edit_rejected", "unknown_check_id"})
+_EDIT_REFUSAL_CHECKS = frozenset({
+    "duplicate_full_path", "mixed_edit_types", "base_blob", "original_not_unique",
+    "original_overlap", "range_invalid", "range_hash", "invalid_edit",
+    "path_policy", "edit_validation", "no_effective_edit",
+})
+_IMPLEMENT_REVIEW_CHECKS = frozenset({
+    "reviewed_proposed_edits", "self_host_path_scope", "scoped_delta_identity",
+    "business_rule_plan_binding",
+})
 MAX_FAILURE_REFERENCE_IDS = 10
 _MAX_FAILURE_REFERENCE_BYTES = 1_536
 MAX_RISK_ROLLBACK_PLAN_BYTES = 8_192
@@ -423,6 +432,190 @@ def _json_bytes(value: Any) -> bytes:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
+def _valid_edit_check(check: Any, positions: Any, count: int) -> bool:
+    if not isinstance(check, str) or check not in _EDIT_REFUSAL_CHECKS:
+        return False
+    if check != "duplicate_full_path":
+        return positions == []
+    return (
+        isinstance(positions, list) and len(positions) == 2
+        and all(type(i) is int for i in positions)
+        and 1 <= positions[0] < positions[1] <= count
+    )
+
+
+def edit_refusal_metadata(edits: Any, check: Any, positions: tuple[int, ...]) -> dict[str, Any] | None:
+    """Discard the rejected proposal. It is never a candidate for replay."""
+    if (
+        not isinstance(edits, list) or not 1 <= len(edits) <= 100
+        or not _valid_edit_check(check, list(positions), len(edits))
+    ):
+        return None
+    try:
+        digest = _digest(edits)
+    except (StateError, UnicodeError):
+        return None
+    return {"check": check, "positions": list(positions), "count": len(edits), "rejected_sha256": digest}
+
+
+def _bound_edit_refusal(
+    state: dict[str, Any], entry: dict[str, Any], metadata: Any
+) -> dict[str, Any] | None:
+    """Bind only a pre-review validation refusal to the owned implementation attempt."""
+    if (
+        entry.get("status") != "failed" or entry.get("failure_class") != "edit_rejected"
+        or "started_at_ms" not in entry
+        or any(key.startswith("candidate_") for key in entry)
+        or not isinstance(metadata, dict)
+        or type(metadata.get("count")) is not int or not 1 <= metadata["count"] <= 100
+        or not _valid_edit_check(metadata.get("check"), metadata.get("positions"), metadata["count"])
+        or not isinstance(metadata.get("rejected_sha256"), str)
+        or not _SHA256_RE.fullmatch(metadata["rejected_sha256"])
+    ):
+        return None
+    record = {key: metadata[key] for key in ("check", "positions", "count", "rejected_sha256")}
+    record["binding_sha256"] = _digest([
+        state["run_id"], state["revision"], "implement", entry["attempt"], "edit_rejected", record
+    ])
+    return record
+
+
+def public_implement_diagnostic(
+    stage: dict[str, Any], mapping: Any, checks: Any, refusal: Any
+) -> dict[str, Any] | None:
+    """Rebuild the latest diagnostic from bounded status fields, including at the CLI."""
+    attempt = stage.get("attempts")
+    history = stage.get("history")
+    if (
+        type(attempt) is not int or not 1 <= attempt <= MAX_STAGE_ATTEMPTS
+        or not isinstance(history, list) or len(history) != attempt
+        or any(
+            not isinstance(row, dict) or type(row.get("attempt")) is not int
+            or row["attempt"] != index or row.get("status") not in ("failed", "blocked", "interrupted")
+            for index, row in enumerate(history, 1)
+        )
+        or history[-1]["status"] != stage.get("status")
+    ):
+        return None
+    latest = history[-1]
+    review = stage.get("review")
+    if latest["status"] == "failed":
+        if (
+            latest.get("failure_class") != "edit_rejected" or stage.get("failure_class") != "edit_rejected"
+            or review is not None or not isinstance(refusal, dict)
+            or not _valid_edit_check(refusal.get("check"), refusal.get("positions"), 100)
+        ):
+            return None
+        return {
+            "attempt": attempt, "kind": "edit_rejected",
+            "check": refusal["check"], "positions": list(refusal["positions"]),
+        }
+
+    # A reviewer assessment is distinct from a deterministic check failure.
+    if (
+        latest["status"] != "blocked"
+        or not isinstance(mapping, dict) or mapping.get("approval") != "approved"
+        or not isinstance(mapping.get("requirements"), list)
+        or not isinstance(review, dict) or review.get("verdict") != "BLOCK"
+        or review.get("reviewer_verdict") != "BLOCK"
+        or review.get("reason_code") != "requirement_mismatch"
+        or review.get("feedback_status") != "identified"
+        or not isinstance(checks, list) or not 1 <= len(checks) <= len(_IMPLEMENT_REVIEW_CHECKS)
+        or any(
+            not isinstance(item, dict) or type(item.get("passed")) is not bool
+            or not isinstance(item.get("id"), str) or item["id"] not in _IMPLEMENT_REVIEW_CHECKS
+            for item in checks
+        )
+    ):
+        return None
+    emitted = [item["id"] for item in checks]
+    failed = [item["id"] for item in checks if not item["passed"]]
+    feedback = review.get("feedback_ids")
+    source = "both" if failed else "reviewer_only"
+    if (
+        emitted[0] != "reviewed_proposed_edits" or len(set(emitted)) != len(emitted)
+        or latest.get("emitted_check_ids") != emitted or latest.get("failed_check_ids") != failed
+        or review.get("checks_verdict") != ("BLOCK" if failed else "PASS")
+        or review.get("stop_source") != source
+        or any(latest.get(key) != review.get(key) for key in (
+            "reason_code", "feedback_ids", "feedback_status", "reviewer_verdict", "checks_verdict", "stop_source"
+        ))
+        or not isinstance(feedback, list) or not 1 <= len(feedback) <= _MAX_REVIEW_IDS
+        or any(not isinstance(item, str) or not _SPEC_CRITERION_ID_RE.fullmatch(item) for item in feedback)
+        or len(set(feedback)) != len(feedback)
+    ):
+        return None
+    rows = {}
+    for position, row in enumerate(mapping["requirements"], 1):
+        if (
+            position > 20 or not isinstance(row, dict)
+            or not isinstance(row.get("criterion_id"), str)
+            or not _SPEC_CRITERION_ID_RE.fullmatch(row["criterion_id"]) or row["criterion_id"] in rows
+            or not isinstance(row.get("requirement_id"), str)
+            or not _SPEC_REQUIREMENT_ID_RE.fullmatch(row["requirement_id"])
+        ):
+            return None
+        rows[row["criterion_id"]] = {
+            "position": position, "criterion_id": row["criterion_id"], "requirement_id": row["requirement_id"]
+        }
+    if any(identifier not in rows for identifier in feedback):
+        return None
+    return {
+        "attempt": attempt, "kind": "requirement_mismatch", "source": source,
+        "targets": [rows[identifier] for identifier in feedback], "failed_checks": failed,
+    }
+
+
+def verified_implement_diagnostic(
+    state: dict[str, Any], stage: dict[str, Any], mapping: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Require the saved attempt, proposal and review to agree before projecting status."""
+    record = state["stages"]["implement"]
+    history = record.get("history")
+    if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+        return None
+    latest = history[-1]
+    checks = state["checks"].get("implement")
+    refusal = latest.get("edit_refusal")
+    diagnostic = public_implement_diagnostic(stage, mapping, checks, refusal)
+    if diagnostic is None:
+        return None
+    if diagnostic["kind"] == "edit_rejected":
+        return diagnostic if _bound_edit_refusal(state, latest, refusal) == refusal else None
+
+    review = state["reviews"]["implement"]
+    prerequisites = latest.get("prerequisites")
+    evidence = [
+        item for item in state["evidence"]
+        if item.get("stage") == "implement" and item.get("attempt") == latest["attempt"]
+    ]
+    registry = review.get("feedback_registry")
+    if (
+        not isinstance(prerequisites, dict)
+        or any(
+            state["stages"][name]["status"] != "passed"
+            or prerequisites.get(name) != state["stages"][name].get("artifact_sha256")
+            or prerequisites.get(name) != _digest(state["stages"][name].get("artifact"))
+            for name in ("spec", "requirements")
+        )
+        or review.get("checks") != checks or _digest(review) != latest.get("review_sha256")
+        or not isinstance(latest.get("artifact_sha256"), str)
+        or not _SHA256_RE.fullmatch(latest["artifact_sha256"])
+        or review.get("reviewer_feedback_ids") != latest.get("feedback_ids")
+        or not isinstance(registry, list) or latest.get("feedback_registry") != registry
+        or any(
+            [item["provenance"] for item in registry if item["id"] == identifier] != ["approved_acceptance"]
+            for identifier in latest["feedback_ids"]
+        )
+        or len(evidence) != 1 or evidence[0].get("session_id") != review.get("session_id")
+        or evidence[0].get("items") != review.get("evidence")
+        or [item for item in review.get("evidence", []) if item.startswith("artifact_sha256:")]
+        != [f"artifact_sha256:{latest.get('artifact_sha256')}"]
+    ):
+        return None
+    return diagnostic
 
 
 def requirement_evidence_catalog_digest(evidence_ids: list[str]) -> str:
@@ -4087,6 +4280,10 @@ class Store:
                     entry["candidate_stable_sha256"] = candidate_stable
                 if edit_digest is not None:
                     entry["candidate_edit_sha256"] = edit_digest
+                if stage == "implement" and failure_class == "edit_rejected":
+                    refusal = _bound_edit_refusal(state, entry, getattr(exc, "edit_refusal", None))
+                    if refusal is not None:
+                        entry["edit_refusal"] = refusal
                 if regeneration is not None:
                     entry["regeneration"] = regeneration
                 record.pop("active_lease", None)
@@ -4800,6 +4997,14 @@ class Store:
                     allowed_history_keys.add("snapshot_capacity")
                 if "scope_diagnostic" in entry:
                     allowed_history_keys.add("scope_diagnostic")
+                if "edit_refusal" in entry:
+                    refusal = entry["edit_refusal"]
+                    if (
+                        stage != "implement" or not isinstance(refusal, dict)
+                        or _bound_edit_refusal(state, entry, refusal) != refusal
+                    ):
+                        raise StateError("Invalid implementation edit refusal")
+                    allowed_history_keys.add("edit_refusal")
                 if "lease_renewal_failures" in entry:
                     failures = entry["lease_renewal_failures"]
                     if type(failures) is not int or not 1 <= failures <= _MAX_RENEWAL_FAILURES:

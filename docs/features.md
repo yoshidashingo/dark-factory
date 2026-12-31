@@ -8,12 +8,12 @@ Run every command from the dark-factory clone, and point `--repo` at the applica
 
 ## How it works
 
-Factory is a Python command that runs on your computer. The Claude Code and Codex skills call the same command.
+Factory is a Python command that runs on your computer. The Claude Code, Codex and OpenCode skills call the same command.
 
 ```mermaid
 flowchart LR
   P[You] --> C[factory command]
-  S[Claude Code / Codex<br>skills] --> C
+  S[Claude Code / Codex / OpenCode<br>skills] --> C
   C --> W[Stages and gates]
   W -->|reads a pinned commit| G[(Application Git repository)]
   W -->|writes and reviews| M[Model CLI<br>Codex or Claude Code]

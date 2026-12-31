@@ -2,7 +2,7 @@
 
 English • [日本語](reference-ja.md)
 
-Commands, stop codes, files to list in `regression_paths`, plugin notes, the places Factory writes to and where the code is. For everyday use, see the [README](../README.md).
+Commands, stop codes, the doctor and the recipe check, files to list in `regression_paths`, plugin notes, the places Factory writes to and where the code is. For everyday use, see the [README](../README.md).
 
 ## Commands
 
@@ -36,8 +36,8 @@ These are the main codes. A command error appears in `reason_code` or `error`; a
 | Code | Meaning and action |
 | --- | --- |
 | `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
-| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
-| `sensitive_path` | The name or content of a committed file matches the credential check ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
+| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([when it is checked](#size-check-of-the-commit), [#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
+| `sensitive_path` | The name or content of a committed file matches the credential check. For a file whose content matched, `sensitive_locations` gives the line and column of the first match, never the matched text ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
 | `initial_commit_required` | The repository has no commit. Create the first one |
 | `unborn_branch` | Other branches or the history have commits, but the current branch has none. Switch to a branch that does, or create its first commit |
 | `asset_publication_failed` | There are three main causes: `codekb/graphs/graph.json` was unstaged and left there, it was edited by hand, or `codekb/` is in `.gitignore`. If it is in `.gitignore`, remove it from there first. To keep the content as Factory made it, run `git add codekb/graphs` and commit. To discard it, run `git add codekb/graphs && git restore --staged --worktree codekb/graphs`, which returns it to the last commit. Then rerun the stage |
@@ -76,6 +76,53 @@ It shows which tests cover each requirement.
 | `unevaluated` | Not evaluated, for example because there is no recipe |
 | `unavailable` | Cannot be shown; see its `reason` |
 
+## How to read `stages.implement.diagnostic`
+
+For two of the reasons that stop `implement`, `stages.implement.diagnostic` in `status` shows the cause. It covers only the latest attempt. It does not appear for other reasons, or when the reviewer did not name a criterion by its ID.
+
+| `kind` | When it appears | How to read it |
+| --- | --- | --- |
+| `requirement_mismatch` | The reviewer judged that the proposed edits do not meet the approved acceptance criteria | `targets` gives the ID of each unmet criterion and of its requirement. `position` is its place in `acceptance_mapping.requirements`, counted from 1. `failed_checks` lists the IDs of failed checks. When it is empty, only the reviewer blocked the edits |
+| `edit_rejected` | A check refused the proposed edits before they were applied to the files | `check` names the rule. For `duplicate_full_path` with `positions` of `[1, 3]`, the first and third edits both replace or delete the same whole file |
+
+It never shows the content or paths of the proposed edits. See [retry reviews](runtime-controls.md#retry-reviews).
+
+## Doctor and recipe check tools
+
+`factory_doctor.py` (the doctor) and `factory_recipe_check.py` (the recipe check) are in these places.
+
+| How you got Factory | Where the two tools are |
+| --- | --- |
+| Cloned the repository | `scripts/` |
+| Extracted a 0.17.4 release ZIP (for Codex, Claude Code or OpenCode) | `scripts/` in the extracted folder. After installation, the copies in `plugins/factory/scripts/` also work |
+| Registered the GitHub repository and installed the plugin | Not included. Use `scripts/` in a clone of the repository |
+
+The release ZIPs do not contain the other tools in `scripts/`, or `examples/`. See [operator tools](operator-tools.md) (in Japanese) for how to use them.
+
+The recipe check reports `accepted` as `true` when the recipe passes and `false` when it does not, with these values in `errors`. It measures the commit only when there is no other error. With `recipe_too_large` or `invalid_recipe_json`, it also reports `missing_required_categories`. Fix the file size or the JSON syntax first.
+
+| Value | Meaning and action |
+| --- | --- |
+| `invalid_path_or_recipe_location` | The path of the application or of the recipe is wrong, or the recipe is inside the application repository or is a symbolic link |
+| `recipe_unreadable` / `recipe_too_large` | The recipe cannot be read / is larger than 64 KiB |
+| `invalid_recipe_json` | The JSON syntax is wrong, or a key appears twice |
+| `missing_required_categories` | There is no check of a category named in `missing_categories` (`static`, `acceptance` or `red_team`) |
+| `duplicate_check_ids` | Two or more checks have the same ID |
+| `invalid_recipe` | A field has a wrong value. Fix the field named in `recipe_error` |
+| `snapshot_capacity_exceeded` | The current commit has more than 2,000 files or 16 MiB in total. Reduce the tracked files and commit |
+| `snapshot_capacity_unavailable` | A symbolic link or submodule is committed, or Git could not be read |
+
+### Size check of the commit
+
+When you give a recipe, these commands check the number of files and the total size of the target commit before any model call.
+
+| Command | When it checks | Which commit it checks |
+| --- | --- | --- |
+| `factory start` | When you give a recipe | The starting commit of a new run. With `--run`, the commit saved in the run |
+| `factory issue` | When you give a recipe and `--through` names `preview` or a later stage. `--through spec` does not check | The commit saved in the run |
+
+`factory_recipe_check.py` looks at the current commit (`HEAD`). Before you use it for a run you want to resume, confirm that `revision` in its output is the commit of the run. The number of files and the size after the proposed edits are checked again at `preview` ([details](runtime-controls.md#preview-snapshot-capacity)).
+
 ## Files to list in `regression_paths`
 
 Except for a change rated `low`, list every file that the change affects in `regression_paths` of the `acceptance` checks. If one is missing, the run stops before preview. The CLI error does not name the missing file. Look at `change_risk.affected_paths` in `status`. It shows at most 32 paths. With 33 to 256 affected files, `affected_paths_omitted` gives the number of the rest. With 257 or more, that number is too small. Listing a file that is not affected does not stop the run.
@@ -101,7 +148,7 @@ If one of these is committed, a code change does not reach preview even when `re
 
 | File | What happens |
 | --- | --- |
-| A symbolic link (such as `CLAUDE.md` pointing to `AGENTS.md`) or a submodule | A run with a recipe stops with `BranchError` |
+| A symbolic link (such as `CLAUDE.md` pointing to `AGENTS.md`) or a submodule | A run with a recipe stops with `BranchError`. The recipe check reports `snapshot_capacity_unavailable` |
 | A file other than a document that is binary, not UTF-8 (such as a Shift_JIS CSV) or larger than 1 MiB (such as a large `package-lock.json`) | The change is rated `unknown` |
 | A Python file that cannot be analyzed (for example, it has a syntax error, starts with a BOM, or uses a relative import of a missing module) | The change is rated `unknown` |
 | 65 or more files over 4,000 characters, not counting documents | The change is rated `unknown` |
@@ -116,7 +163,9 @@ Claude Code's update command replaces the plugin only when its version number ch
 
 **Switching from a local folder:** first remove the old registration with `claude plugin marketplace remove dark-factory` (this also uninstalls the plugin) or `codex plugin marketplace remove dark-factory`, then run the install commands.
 
-**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
+**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). The OpenCode ZIP (`-opencode.zip`) is installed differently ([README](../README.md#opencode)). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
+
+**Going back to an older version:** 0.17.2 and earlier cannot read a run in which 0.17.4 refused the proposed edits. Finish that run with 0.17.4 ([notes on updating](compatibility.md#更新するときの注意), in Japanese).
 
 ## What Factory writes
 
@@ -142,7 +191,7 @@ If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and
 | --- | --- |
 | [`plugins/factory/factory/`](../plugins/factory/factory) | The Python package that does the work |
 | [`plugins/factory/bin/factory`](../plugins/factory/bin/factory) | Command-line entry point |
-| [`plugins/factory/skills/`](../plugins/factory/skills) | Skills for Claude Code and Codex |
+| [`plugins/factory/skills/`](../plugins/factory/skills) | Skills for Claude Code and Codex, also used to generate the OpenCode skills |
 | [`scripts/`](../scripts) | Helper tools, such as the doctor, the recipe check and the packager |
 | [`tests/`](../tests) | Tests |
 | [`formal/`](../formal) | Lean models and proofs |
