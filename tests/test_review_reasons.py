@@ -24,6 +24,7 @@ from factory.state import (
     StateError,
     spec_acceptance_mapping_projection,
 )
+from test_workflow import stops_at_a_block
 
 
 _ISSUE = {
@@ -1692,6 +1693,7 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(callbacks, [])
             self.assertEqual(factory.store.load(run_id), before_fourth)
 
+    @stops_at_a_block
     def test_structured_spec_repair_follows_recipe_bound_attempts_through_cli(self) -> None:
         recipe, requirements, findings, feedback_ids = self._structured_spec_repair_fixture()
         self.assertIn("repair_findings", workflow._SPEC_REVIEW_SCHEMA["properties"])
@@ -1841,6 +1843,7 @@ class ReviewReasonContractTests(unittest.TestCase):
                 calls_before_fourth,
             )
 
+    @stops_at_a_block
     def test_spec_repair_preserves_review_gate_after_pass_failure_and_recipe_change(self) -> None:
         recipe, requirements, findings, feedback_ids = self._structured_spec_repair_fixture()
         self.assertIn("repair_findings", workflow._SPEC_REVIEW_SCHEMA["properties"])
@@ -1968,6 +1971,7 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(new_context["recipe_digest"], new_recipe_factory.recipe_digest)
             self.assertNotEqual(new_context["recipe_digest"], old_context["recipe_digest"])
 
+    @stops_at_a_block
     def test_spec_block_with_only_an_invalid_id_keeps_its_structured_findings(self) -> None:
         recipe, requirements, findings, _feedback_ids = self._structured_spec_repair_fixture()
         with tempfile.TemporaryDirectory() as td:
@@ -1988,6 +1992,7 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(entry["feedback_status"], "identified")
             self.assertEqual(entry["spec_repair_findings"], findings[0])
 
+    @stops_at_a_block
     def test_legacy_spec_block_without_repair_context_can_retry_normally(self) -> None:
         class LegacyFlatBlockAgent(SpecRepairAgent):
             def respond(self, stage, role, instructions, data, schema):
@@ -2383,6 +2388,7 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(stale_mapping["status"], "unavailable")
             self.assertEqual(stale_mapping["reason"], "approved_spec_mapping_invalid")
 
+    @stops_at_a_block
     def test_empty_configured_acceptance_checks_block_spec_without_bound_status_or_preview(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _repository(Path(td))

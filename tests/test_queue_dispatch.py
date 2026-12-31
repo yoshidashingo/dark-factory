@@ -122,6 +122,86 @@ class QueueDispatchTests(unittest.TestCase):
         with closing(self.store._connect()) as db:
             return db.execute("SELECT config FROM intake_dispatch WHERE queue_id=?", (queue_id,)).fetchone()[0]
 
+    def legacy(self, queue_id):
+        """Make an entry look as one saved before the auto_repair setting."""
+        config = json.loads(self.stored_config(queue_id))
+        del config["auto_repair"]
+        with closing(self.store._connect()) as db:
+            db.execute("UPDATE intake_dispatch SET config=? WHERE queue_id=?",
+                       (queue._dump(config), queue_id))
+            db.commit()
+
+    def test_214_new_entries_save_the_choice_and_old_ones_still_match(self):
+        entry = self.add(1)
+        self.assertIs(json.loads(self.stored_config(entry["queue_id"]))["auto_repair"], True)
+        opted_out = self.add(2, auto_repair=False)
+        self.assertIs(json.loads(self.stored_config(opted_out["queue_id"]))["auto_repair"], False)
+        with self.assertRaises(intake.IssueIntakeError):
+            self.add(1, auto_repair=False)
+        self.legacy(entry["queue_id"])
+        for choice in (True, False):
+            self.assertEqual(self.add(1, auto_repair=choice)["queue_id"], entry["queue_id"])
+        with self.assertRaises(intake.IssueIntakeError):
+            self.add(1, through="spec")
+        with contextlib.redirect_stdout(io.StringIO()):
+            from factory import cli
+            code = cli.main(["queue", "add", "--repo", str(self.root), "--issue", "example/repo#3",
+                             "--no-auto-repair"])
+        self.assertEqual(code, 0)
+        saved = queue.list_items(self.repo)[-1]["queue_id"]
+        self.assertIs(json.loads(self.stored_config(saved))["auto_repair"], False)
+
+    def run_entry(self, auto_repair, *, legacy=False):
+        """Run one queued entry up to requirements and return what that stage was given."""
+        from factory import cli
+
+        entry = self.add(1, auto_repair=auto_repair)
+        if legacy:
+            self.legacy(entry["queue_id"])
+        calls = []
+        passed = {"status": "passed"}
+
+        class Factory:
+            def __init__(inner):
+                inner.store = inner
+
+            def load(inner, _run_id):
+                return {"stages": {"analyze": passed, "graph": passed,
+                                   "requirements": {"status": "pending"}}}
+
+            def new_run(inner):
+                return "run"
+
+            def bind_issue(inner, *_args):
+                return None
+
+            def run_stage(inner, run_id, stage, **kwargs):
+                calls.append((stage, kwargs))
+                if stage == "requirements":
+                    raise state.AutoRepairStopped(stage, "no_progress")
+
+        claim = self.claim()
+        self.addCleanup(claim["lock"].close)
+        with patch.object(cli, "_factory", return_value=Factory()), \
+                patch.object(cli, "_triage_bound_issue", return_value={}), \
+                patch.object(cli, "_issue_triage_allows_work", return_value=True), \
+                patch.object(queue, "_identity", return_value=True), \
+                patch.object(state.Store, "operator_approval_status", return_value="not_required"):
+            queue._execute(self.repo, claim, self.store)
+        row = queue.list_items(self.repo)[0]
+        self.assertEqual((row["status"], row["reason"]), ("held", "auto_repair_no_progress"))
+        self.assertIn("review-notes", row["next_step"])
+        return calls[-1]
+
+    def test_214_a_queued_run_repairs_and_reports_a_stop(self):
+        self.assertEqual(self.run_entry(True), ("requirements", {}))
+
+    def test_214_a_queued_opt_out_is_passed_on(self):
+        self.assertEqual(self.run_entry(False), ("requirements", {"auto_repair": False}))
+
+    def test_214_an_entry_from_before_the_setting_is_not_repaired(self):
+        self.assertEqual(self.run_entry(True, legacy=True), ("requirements", {"auto_repair": False}))
+
     def test_dependencies_wait_and_no_fake_completion(self):
         self.add(1)
         self.add(2, depends_on=["example/repo#1"])

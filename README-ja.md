@@ -95,7 +95,7 @@ python3 -I -S -B scripts/factory_doctor.py --json
 
 次に、アプリを分析します。以下の `factory` と `scripts/` のコマンドは、factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
-> **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。
+> **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。レビューが不合格にした工程は[自動で直して再レビューする](docs/runtime-controls.md#automatic-repair)ため、`requirements`、`spec`、`implement` は1つの工程で最大3回まで試行し、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` を付けると `BLOCK` で止まります。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -111,7 +111,7 @@ python3 plugins/factory/bin/factory graph query \
 
 ## 空のプロジェクトから始める
 
-コードが1行もない状態から作る手順です。`README.md` だけをコミットしたリポジトリから始めます。例では、最初に `price.py` と `app.py` を作ります。
+コードが1行もない状態から作る手順です。例では、最初に `price.py` と `app.py` を作ります。
 
 1. **リポジトリを作り、`README.md` を書きます。** 書くのは、アプリの目的、使う人、最初に作る機能、まだ決めていないことの4つです。決めていないことは「未決」と書きます。
 
@@ -119,16 +119,42 @@ python3 plugins/factory/bin/factory graph query \
    git init /path/to/my-app
    ```
 
-2. **最初のコミットを作ります。** コミットが1つもないと、`start` は `initial_commit_required` で止まります。
+2. **初期ファイルを用意して、最初のコミットを作ります。** `scaffold` は、コードがまだないリポジトリに足りない初期ファイルを作ります。中身は固定のひな形で、モデルは呼びません。既存のファイルは上書きも追記もしません。
 
    ```sh
-   git -C /path/to/my-app add README.md
+   # 一覧を表示する。何も書かない
+   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci
+   # 自分の端末で実行する。中身を確認し、表示されるコードを入力すると作る
+   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci --apply
+   ```
+
+   | 指定 | 作るファイル |
+   | --- | --- |
+   | いつも | `.gitignore`、`.gitattributes`、`.editorconfig`、`README.md`、`AGENTS.md`、`CLAUDE.md` |
+   | `--manifest`（`--language python` か `node`） | `pyproject.toml` か `package.json` |
+   | `--ci`（`--language python` か `node`） | `.github/workflows/tests.yml`（テストを実行する） |
+   | `--license mit --license-holder 名前` | `LICENSE.txt` |
+
+   `--language` は `python`、`node`、`none` です。`--apply` には指定が必要です。要らないファイルは `--skip パス` で外します。`--apply` はファイルを書くだけで、ステージもコミットもしません。内容を確認し、ファイル名を指定してコミットします。
+
+   ```sh
+   git -C /path/to/my-app add README.md .gitignore .gitattributes .editorconfig AGENTS.md CLAUDE.md pyproject.toml .github/workflows/tests.yml
    git -C /path/to/my-app commit -m "Start project"
    ```
 
-   次のファイルは、Factoryに作らせると止まるか、承認が必要になります。使う場合は、人が作ってコミットします。
+   コミットが1つもないと、`start` は `initial_commit_required` で止まり、足りない初期ファイルを `starter_files` に表示します。
+
+   `scaffold` を使うときの注意は次のとおりです。
+
+   - 使えるのは、コミットがないか、コミット済みのファイルが `README.md` だけで、ほかにコードがないリポジトリです。最初のコミットに `README.md` 以外を入れたあとは使えません。`--manifest`、`--ci`、`--license` は、最初のコミットの前に指定します。
+   - Gitが無視するファイルは、コードの有無の判定に入りません。無視の設定に当たるファイルは `git add` できないので、コミットの前に `git status` で確認します。
+   - Pythonのテストは `tests/` の直下に置きます。`--ci` の手順は、下の階層のテストを見つけられません。
+   - `--ci` を付けると、Python以外を変更する場合と、コードが `importlib.import_module` などを使う場合は、変更リスクが `high` になり、人の承認が必要です。ワークフローの `permissions:` が認証の語に当たるためです。
+   - `--apply` はネイティブのWindowsでは使えません。WSLで実行します。
+
+   次のファイルは、あとからFactoryに作らせると止まるか、承認が必要になります。最初から使う場合は、`scaffold` で作るか、人が作ってコミットします。
    - `package.json`、`pyproject.toml`、テストの設定ファイル、テストのファイル（`tests/` の中、`test_*.py` など）: 変更リスクが `high` になり、独立レビュー2件の合格と人のロールバック承認が必要です（[変更リスク](docs/change-risk.md)）。
-   - `.github/`、`.claude/`、`AGENTS.md`、`CLAUDE.md`: Factoryは作れません。
+   - `.github/`、`.claude/`、`AGENTS.md`、`CLAUDE.md`: Factoryの変更案では作れません。
 
    画像、フォント、PDFなどはコミットできます。バイナリのものは中身がモデルに渡らず、書き換えや削除はできません（文字だけのPDFや `.svg` は、文章としてモデルに渡ります）。それ以外のバイナリファイル（`.so`、`.zip` など）とシンボリックリンクは、コミットしないでください。1つでもあると、コードの変更はプレビューまで進めません（[ほかに止まる原因になるファイル](docs/reference-ja.md#一覧が正しくても止まるファイル)）。
 
@@ -137,11 +163,15 @@ python3 plugins/factory/bin/factory graph query \
    - 受け入れ条件。入力と、期待する出力を組にします（例: `total(100, 3)` は `300` を返す）
    - 対象外（例: 認証、データの保存）
 
-4. **レシピを、アプリのリポジトリの外に作ります。** 書く検査と、形式を確かめるコマンドは、[1. レシピを用意する](#1-レシピを用意する)にあります。`acceptance` の検査の `regression_paths` に、手順3で決めたファイル名をすべて書きます。まだ存在しないファイルも書きます。コミット済みのファイルのうち、作るファイルを直接または間接に使うものも書きます。HTML、JavaScript、`package.json`、`.gitignore` のように、Pythonでも文書でもないファイルが1つでもある場合は、文書を除くすべてのファイルを書きます。1つでも足りないと、プレビューの前で止まります。詳しい条件は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)にあります。
+4. **レシピを、アプリのリポジトリの外に作ります。** 書く検査と、形式を確かめるコマンドは、[1. レシピを用意する](#1-レシピを用意する)にあります。`acceptance` の検査の `regression_paths` に、手順3で決めたファイル名をすべて書きます。まだ存在しないファイルも書きます。コミット済みのファイルのうち、作るファイルを直接または間接に使うものも書きます。HTMLやJavaScriptのように、Python、文書、データや設定のファイル（`.json`、`.toml`、`.yaml`、`.gitignore` など）のどれでもないファイルが1つでもある場合は、文書を除くすべてのファイルを書きます。データや設定のファイルも、変更する場合はこの扱いになります。1つでも足りないと、プレビューの前で止まります。詳しい条件は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)にあります。
 
    ```json
    "regression_paths": ["price.py", "app.py"]
    ```
+
+   `scaffold` で作ったファイルがある場合は、言語で違います。
+   - Python: `--manifest`、`--ci`、`--license` を付けていても、作ったファイルを書き足す必要はありません。
+   - Node.js（JavaScript）: 作るファイルに加えて、`.gitignore`、`.gitattributes`、`.editorconfig` と、作った場合は `package.json`、`.github/workflows/tests.yml` も書きます。`README.md`、`AGENTS.md`、`CLAUDE.md`、`LICENSE.txt` は文書なので書きません。
 
    検査のコマンド（`argv`）に、作るファイルのパスを書くと、変更リスクは `high` になります。`["python3", "price.py"]` ではなく、次のように読み込んで確かめます。
 
@@ -162,7 +192,7 @@ python3 plugins/factory/bin/factory graph query \
 
 2つ目の機能からは、手順3から6を繰り返します。runはマージしたあとのコミットから始めます。`regression_paths` には、変更するファイルを直接または間接に使う既存のファイルも書きます。範囲は、次の「プロトタイプに導入する」の手順5と同じです。
 
-この手順は、モデルの応答とDockerをテスト用の代役に置き換えて、`analyze` から `report` まで進むことを確かめました。実際のモデルとDockerでは確かめていません。
+この手順は、モデルの応答とDockerをテスト用の代役に置き換えて、`README.md` だけの状態から `analyze` から `report` まで進むことを確かめました。`scaffold` でファイルを作った状態からは、同じ代役で `preview` まで確かめました。実際のモデルとDockerでは確かめていません。
 
 ## プロトタイプに導入する
 
@@ -189,7 +219,7 @@ python3 plugins/factory/bin/factory graph query \
 4. **変更の依頼を、GitHub Issueに1件書きます。** 最初の依頼は、1つの関数か1つの画面の変更にします。変更するファイルのパス、入力と期待する出力の例、対象外を書きます。パスは、リポジトリのルートから書き、バッククォートで囲みます（例: `src/price.py`）。支払い、認証、データベースの変更は `high` になるため、最初の依頼にはしません。
 
 5. **レシピを、試作のリポジトリの外に作ります。** `regression_paths` に、変更するファイルと、それを直接または間接に使うファイルを書きます。次のどちらかに当たる試作では、文書を除くすべてのファイルを書きます。
-   - Pythonでも文書でもないファイルがある（HTML、JavaScript、JSON、`.gitignore` など）
+   - Python、文書、データや設定のファイル（`.json`、`.toml`、`.yaml`、`.gitignore` など）のどれでもないファイルがある（HTML、JavaScriptなど）
    - Pythonのコードが `eval`、`exec`、`importlib.import_module` などを呼び出す
 
    `.env.example` と、Next.jsの `[slug]` のようにパスに `[` を含むファイルは、`regression_paths` に書けません。これらを書く必要がある試作では、コードの変更がプレビューの前で止まります。文書の定義、書けないファイル、上限は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)にあります。
@@ -426,7 +456,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 | --- | --- |
 | **レビューの回答を読み切れなかった**（`guidance_code` が `review_unread`） | 再試行や `issue-release` をせず、runは止めたままにします。判定が `BLOCK` だった可能性があります。新しいrunは、この判定も未解決の指摘も引き継がないため、安全な復旧にはなりません（[詳細](docs/runtime-controls.md#retry-reviews)）。 |
 | **質問への回答を待っている** | 人が自分の端末で回答してから、同じrunを元の範囲で再開します（下記）。 |
-| **レビューが `BLOCK` になった** | 原因を直してから、条件を確認してその工程を再実行します（下記）。 |
+| **レビューが `BLOCK` になった** | `requirements`、`spec`、`implement` は[自動で直します](docs/runtime-controls.md#automatic-repair)。それが止まったら、原因を直してから、条件を確認してその工程を再実行します（下記）。 |
 | **Issueが `hold`（保留）になった** | 人が `issue-release` で解除し、そのあと改めて判定を依頼します。解除だけでは先へ進みません（[Issue受付](docs/issue-intake.md)）。 |
 | **アプリのコミットが進んだ** | runの対象は開始時のコミットのままです。新しいコミットを対象にするには、新しいrunを始めてください。 |
 
@@ -442,7 +472,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 
 ### `BLOCK` のあとに再実行する
 
-`--retry-reason` は `start` ではなく `stage` に付けます。
+[自動の修正](docs/runtime-controls.md#automatic-repair)が止まった後か、`--no-auto-repair` を付けて実行した場合の手順です。`--retry-reason` は `start` ではなく `stage` に付けます。`requirements`、`spec`、`implement` の不合格は、理由なしで再実行すると、自動で直すか、直せない理由を記録します。
 
 ```sh
 python3 plugins/factory/bin/factory stage STAGE \

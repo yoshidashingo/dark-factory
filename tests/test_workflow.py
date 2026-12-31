@@ -1,4 +1,5 @@
 import copy
+import functools
 import hashlib
 import json
 import io
@@ -141,6 +142,22 @@ def analysis_artifact(revision, *, paths=None, omitted=0):
         },
         "producer": {"kind": "deterministic_source", "operation": "analyze"},
     }
+
+
+def stops_at_a_block(test):
+    """Run a test that drives one attempt per call, as with ``--no-auto-repair``."""
+    original = Factory.run_stage
+
+    def one_attempt(factory, run_id, stage, **kwargs):
+        kwargs.setdefault("auto_repair", False)
+        return original(factory, run_id, stage, **kwargs)
+
+    @functools.wraps(test)
+    def wrapper(*args, **kwargs):
+        with patch.object(Factory, "run_stage", one_attempt):
+            return test(*args, **kwargs)
+
+    return wrapper
 
 
 class FixtureAgents:
@@ -1371,9 +1388,11 @@ class WorkflowTests(unittest.TestCase):
             )
         return json.loads(output.getvalue())["status"]
 
+    @stops_at_a_block
     def test_retry_reviewer_sees_a_blocked_requirement_that_was_only_renumbered(self):
         self._check_renumbered_requirement(scoped=False)
 
+    @stops_at_a_block
     def test_scoped_retry_reviewer_sees_a_renumbered_requirement(self):
         self._check_renumbered_requirement(scoped=True)
 
@@ -1446,6 +1465,7 @@ class WorkflowTests(unittest.TestCase):
             unknown = factory._prior_requirement_findings(run_id, state, artifact)
         self.assertEqual([item["unchanged_requirement_ids"] for item in unknown], [None])
 
+    @stops_at_a_block
     def test_other_requirements_block_keeps_its_own_guidance(self):
         class ContextAgents(FixtureAgents):
             def respond(self, stage, role, instructions, data, schema):
@@ -1591,6 +1611,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn("UNSELECTED_MIDDLE_MARKER", model_data)
                 self.assertNotEqual(worker["session_id"], reviewer["session_id"])
 
+    @stops_at_a_block
     def test_requirements_repair_evidence_uses_adopted_issue_and_attempt_bound_cli(self):
         agents = RequirementRepairAgents()
         factory = Factory(self.repo, agents, recipe())
@@ -1730,6 +1751,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(code, 0, stderr.getvalue())
         return json.loads(stdout.getvalue()), stdout.getvalue()
 
+    @stops_at_a_block
     def test_review_notes_name_the_issue_lines_the_reason_and_what_changed(self):
         self.write_issue(body="Toolbar work.\n\n" + FIFTEEN_ITEMS)
         agents = MissingItemAgents()
@@ -1817,6 +1839,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "requirements")
         return factory, run_id
 
+    @stops_at_a_block
     def test_an_overlong_quote_or_explanation_does_not_break_the_review(self):
         long_line = "Synthetic long rule " + "very " * 80 + "end."
 
@@ -1841,6 +1864,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(finding["quote"], long_line[:300])
         self.assertEqual(finding["explanation"], ("Synthetic explanation " * 60)[:500])
 
+    @stops_at_a_block
     def test_review_notes_do_not_call_findings_resolved_after_an_unusable_review(self):
         class BrokenSecondReview(MissingItemAgents):
             def respond(self, stage, role, instructions, data, schema):
@@ -1933,6 +1957,7 @@ class WorkflowTests(unittest.TestCase):
         shown = cli._terminal_safe_value({"quote": "要件\u3000一覧\u00a0表\r\n次\u009b\u202e"})
         self.assertEqual(shown, {"quote": "要件\u3000一覧\u00a0表\n次??"})
 
+    @stops_at_a_block
     def test_review_notes_output_and_status_pointers(self):
         class ControlAgents(FixtureAgents):
             def respond(self, stage, role, instructions, data, schema):
@@ -1961,6 +1986,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("factory review-notes", status_text)
 
+    @stops_at_a_block
     def test_review_notes_keep_why_a_spec_attempt_was_blocked(self):
         agents = FixtureAgents(block_once={"spec"})
         factory = Factory(self.repo, agents, recipe())
@@ -1980,6 +2006,7 @@ class WorkflowTests(unittest.TestCase):
             "needs revision", json.dumps(factory.store.load(run_id), ensure_ascii=False)
         )
 
+    @stops_at_a_block
     def test_review_notes_that_cannot_be_read_do_not_stop_a_retry(self):
         self.write_issue(body="Toolbar work.\n\n" + FIFTEEN_ITEMS)
         agents = MissingItemAgents()
@@ -2001,6 +2028,7 @@ class WorkflowTests(unittest.TestCase):
             factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
         self.assertNotIn("previous_review", agents.requirement_worker_calls[1])
 
+    @stops_at_a_block
     def test_unknown_requirement_or_evidence_anchor_keeps_independent_block_and_discards_findings(self):
         for bad_anchor in ("requirement", "evidence"):
             with self.subTest(bad_anchor=bad_anchor):
@@ -3092,6 +3120,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in worker_context], ["README.md"])
         self.assertEqual(worker_context[0]["content"], "A checkout page fixture for the workflow.\n")
 
+    @stops_at_a_block
     def test_path_mismatch_note_keeps_the_feedback_of_an_earlier_block(self):
         self.agent.block_once.add("requirements")
         run_id = self.factory.new_run()
@@ -3762,6 +3791,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(FakeDeployment.instances[0].recipe["image"], _IMAGE_ID)
             self.assertTrue(all(item.proxy_stopped for item in FakeDeployment.instances))
 
+    @stops_at_a_block
     def test_worker_retry_preserves_block_feedback_across_failure_and_changed_artifact(self):
         class FeedbackRetryAgents(FixtureAgents):
             failed_after_block = False
@@ -4406,6 +4436,7 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(agents.calls[-1]["data"]["feedback_registry"], review["feedback_registry"])
 
+    @stops_at_a_block
     def test_block_with_an_invalid_id_is_recorded_and_binds_the_retry_review(self):
         (self.repo_root / "src").mkdir()
         (self.repo_root / "src/index.html").write_text("<h1>Checkout</h1>\n", encoding="utf-8")

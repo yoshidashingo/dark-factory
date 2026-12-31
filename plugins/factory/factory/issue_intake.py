@@ -2006,7 +2006,8 @@ class IssueIntakeStore:
                         binding = db.execute(
                             "SELECT config FROM intake_dispatch WHERE queue_id=?", (row[0],)
                         ).fetchone()
-                        if binding is None or binding[0] != _dispatch_config or row[7] != max_attempts:
+                        if binding is None or row[7] != max_attempts \
+                                or not _same_dispatch_config(binding[0], _dispatch_config):
                             raise IssueIntakeError("queue entry has a different or manual binding")
                     db.commit()
                     return _queue_row(row, created=False)
@@ -2268,6 +2269,16 @@ def triage_and_record(
                 raise
     recorded["reused"] = False
     return recorded
+
+
+def _same_dispatch_config(saved: str, requested: str) -> bool:
+    """Compare queue bindings. An entry from before ``auto_repair`` matches either choice."""
+    if saved == requested:
+        return True
+    old, new = json.loads(saved), json.loads(requested)
+    if "auto_repair" not in old:
+        new.pop("auto_repair", None)
+    return old == new
 
 
 def _queue_row(row: Sequence[Any], *, created: bool) -> dict[str, Any]:

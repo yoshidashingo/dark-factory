@@ -43,6 +43,7 @@ _RUNTIME_MODULE_NAMES = (
     "retry_policy",
     "runtime_auth",
     "runtime_profile",
+    "scaffold",
     "self_host",
     "sources",
     "state",

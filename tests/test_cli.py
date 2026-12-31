@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_workflow as run_tests
+from factory.state import AutoRepairStopped
 from factory import cli, issue_intake
 from factory.agents import AgentRuntimeError
 from factory.sources import Repository
@@ -320,6 +321,73 @@ class CliTests(unittest.TestCase):
         ):
             code = cli.main(args, factory_factory=self.factory_builder)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_214_auto_repair_is_on_unless_opted_out(self):
+        commands = (
+            ["start", "--repo", "."],
+            ["stage", "spec", "--repo", ".", "--run", RUN_ID],
+            ["issue", "--repo", ".", "--run", RUN_ID, "--issue", "owner/repo#1"],
+            ["queue", "add", "--repo", ".", "--issue", "owner/repo#1"],
+        )
+        for command in commands:
+            with self.subTest(command=command[0]):
+                consent = [] if command[0] == "queue" else ["--allow-model-data"]
+                self.assertTrue(cli.build_parser().parse_args([*command, *consent]).auto_repair)
+                opted_out = [*command, *consent, "--no-auto-repair"]
+                self.assertFalse(cli.build_parser().parse_args(opted_out).auto_repair)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args([*commands[1], "--allow-model-data", "--retry-reason", "auto_repair"])
+
+    def test_214_the_opt_out_reaches_every_stage_of_stage_start_and_issue(self):
+        run_stage = self.factory.run_stage
+        given = []
+
+        def recorded(run_id, stage, **kwargs):
+            given.append((stage, kwargs))
+            return run_stage(run_id, stage)
+
+        self.factory.run_stage = recorded
+        issue = ["--issue", "example/repo#9"]
+        fixture = ["--issue-fixture", "/tmp/issue.json"]
+        for command in ("stage", "start", "issue"):
+            for option, expected in (([], {}), (["--no-auto-repair"], {"auto_repair": False})):
+                with self.subTest(command=command, option=option):
+                    if command == "stage":
+                        args = ["stage", "analyze", "--repo", ".", "--run", self.factory.new_run()]
+                    elif command == "start":
+                        args = ["start", "--repo", ".", *issue, *fixture, "--through", "requirements"]
+                    else:
+                        args = ["issue", "--repo", ".", "--run", self.factory.new_run(), *issue,
+                                "--through", "requirements"]
+                    self.factory.stages = {
+                        stage: {"status": "pending", "attempts": 0, "review": None} for stage in STAGES}
+                    del given[:]
+                    with patch("factory.cli._preflight_issue"):
+                        code, _out, stderr = self.run_cli([*args, "--allow-model-data", *option])
+                    self.assertEqual(code, 0, stderr)
+                    self.assertTrue(given)
+                    self.assertEqual([kwargs for _stage, kwargs in given], [expected] * len(given))
+
+    def test_214_a_suggested_resume_command_keeps_the_opt_out(self):
+        for auto_repair in (True, False):
+            output = io.StringIO()
+            result = {"decision": "hold", "decision_id": "e" * 32}
+            with contextlib.redirect_stdout(output):
+                cli._pause_for_issue_triage(
+                    result, SimpleNamespace(root=Path(".")), RUN_ID, self.factory, None,
+                    auto_repair=auto_repair)
+            self.assertIs("--no-auto-repair" in output.getvalue(), not auto_repair)
+
+    def test_214_an_automatic_repair_stop_shows_its_fixed_notice(self):
+        def stop(*_args, **kwargs):
+            self.assertEqual(kwargs, {})
+            raise AutoRepairStopped("analyze", "no_progress")
+
+        with patch.object(self.factory, "run_stage", side_effect=stop):
+            code, _out, stderr = self.run_cli(
+                ["stage", "analyze", "--repo", ".", "--allow-model-data"])
+        self.assertEqual(code, 1)
+        self.assertIn("stopped (no_progress)", stderr)
 
     def test_an_invalid_recipe_is_named_as_the_cause_without_its_values(self):
         recipe_path = Path(self.temporary.name) / "MARKER-recipe.json"
@@ -1785,6 +1853,93 @@ class CliTests(unittest.TestCase):
         self.assertIn("start", result.stdout)
         self.assertIn("graph", result.stdout)
 
+
+
+class StarterFileHintTests(unittest.TestCase):
+    """`start` points at `scaffold` only where the repository holds no code."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name).resolve()
+        self.template = run_tests.isolate_git_environment(self, self.base)
+        self.root = self.base / "repo"
+        self.root.mkdir()
+        self.git("init", "--initial-branch=main")
+        self.git("config", "core.hooksPath", str(self.template))
+        self.git("config", "user.email", "factory-tests@example.invalid")
+        self.git("config", "user.name", "Factory Tests")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, check=True)
+
+    def commit(self, name):
+        (self.root / name).write_text("fixture\n", encoding="utf-8")
+        self.git("add", "--", name)
+        self.git("commit", "-m", name)
+
+    def start(self, *extra):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["start", "--repo", str(self.root), *extra, "--allow-model-data"],
+                factory_factory=lambda repo, agents, recipe: Factory(repo, run_tests.FixtureAgents(), recipe),
+            )
+        return code, json.loads(stdout.getvalue() or stderr.getvalue())
+
+    def with_issue(self):
+        fixture = self.base / "issue.json"
+        fixture.write_text(json.dumps({
+            "number": 1, "title": "Show a total", "body": "Create price.py.", "state": "OPEN",
+            "url": "https://github.com/example/project/issues/1", "repository": "example/project",
+        }), encoding="utf-8")
+        return ("--issue", "example/project#1", "--issue-fixture", str(fixture), "--through", "graph")
+
+    def test_an_unborn_repository_lists_the_missing_files_and_the_command(self):
+        (self.root / ".gitignore").write_text("mine\n", encoding="utf-8")
+        code, output = self.start()
+        self.assertEqual((code, output["error"], output["reason_code"]),
+                         (1, "initial_commit_required", "initial_commit_required"))
+        self.assertEqual(output["next_action"], "Create an initial commit, then rerun factory start.")
+        self.assertEqual(output["starter_files"], {
+            "missing": [".gitattributes", ".editorconfig", "README.md", "AGENTS.md", "CLAUDE.md"],
+            "command": ["factory", "scaffold", "--repo", "<PATH>", "--language", "<python|node|none>"],
+        })
+        self.assertNotIn(str(self.root), json.dumps(output))
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), [".git", ".gitignore"])
+
+    def test_an_unborn_repository_with_code_keeps_the_old_output(self):
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        code, output = self.start()
+        self.assertEqual((code, output["error"]), (1, "initial_commit_required"))
+        self.assertNotIn("starter_files", output)
+
+    def test_a_failing_hint_leaves_the_output_as_it_was(self):
+        with patch("factory.scaffold.plan", side_effect=OSError("unreadable")):
+            code, output = self.start()
+        self.assertEqual((code, output["error"]), (1, "initial_commit_required"))
+        self.assertNotIn("starter_files", output)
+
+    def test_a_readme_only_repository_starts_and_is_told_to_start_a_new_run_after_the_commit(self):
+        self.commit("README.md")
+        for extra in ((), self.with_issue()):
+            with self.subTest(issue=bool(extra)):
+                code, output = self.start(*extra)
+                self.assertEqual((code, output["completed_through"]), (0, "graph"), output)
+                hint = output["starter_files"]
+                self.assertEqual(hint["missing"], [
+                    ".gitignore", ".gitattributes", ".editorconfig", "AGENTS.md", "CLAUDE.md"])
+                self.assertIn("commit", hint["next_action"])
+                self.assertIn("new run", hint["next_action"])
+
+    def test_a_repository_with_code_keeps_the_old_output(self):
+        self.commit("README.md")
+        self.commit("app.py")
+        for extra in ((), self.with_issue()):
+            with self.subTest(issue=bool(extra)):
+                code, output = self.start(*extra)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn("starter_files", output)
 
 
 class CommittedAssetTests(unittest.TestCase):

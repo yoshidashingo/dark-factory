@@ -33,6 +33,7 @@ from factory.state import (
     spec_repair_context,
 )
 from factory import risk
+from factory.clarification import MAX_REQUIREMENTS
 from factory.self_host import issue_digest
 
 
@@ -1774,6 +1775,11 @@ class ScopeDiagnosticSafetyTests(unittest.TestCase):
         with self.assertRaises(StateError):
             Store._record_attempt(state, "analyze", "failed", failure_class="issue_scope_incomplete",
                                   scope_diagnostic=self.diagnostic())
+
+    def test_review_notes_keep_every_item_of_the_largest_review(self):
+        # One evidence item per requirement, and an answer for each of 20 earlier IDs.
+        items = [f"item {index}" for index in range(MAX_REQUIREMENTS + 20)]
+        self.assertEqual(state_module._bounded_review_texts(items), items)
 
 
 if __name__ == "__main__":
