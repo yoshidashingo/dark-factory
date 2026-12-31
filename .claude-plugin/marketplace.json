@@ -1,18 +1,18 @@
 {
-  "name": "dark-factory",
+  "name": "factory",
   "description": "Local, review-gated software factory workflow tools.",
   "owner": {
-    "name": "Dark Factory Maintainers"
+    "name": "Factory Maintainers"
   },
   "plugins": [
     {
       "name": "factory",
       "source": "./plugins/factory",
-      "version": "0.17.4",
+      "version": "0.18.0",
       "description": "Run a local, gated software factory workflow from a target Git repository.",
       "license": "MIT",
       "author": {
-        "name": "Dark Factory Maintainers"
+        "name": "Factory Maintainers"
       }
     }
   ]

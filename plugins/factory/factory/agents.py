@@ -696,7 +696,7 @@ def _neutral_temp_dir() -> tempfile.TemporaryDirectory[str]:
             if (candidate / ".git").exists():
                 roots.append(candidate.resolve())
                 break
-        temporary = tempfile.TemporaryDirectory(prefix="dark-factory-codex-")
+        temporary = tempfile.TemporaryDirectory(prefix="factory-codex-")
         path = Path(temporary.name).resolve()
         if any(path == root or root in path.parents for root in roots):
             temporary.cleanup()
@@ -1905,14 +1905,21 @@ class ClaudeAgents(CodexAgents):
 
 
 AGENT_RUNTIMES = ("codex", "claude-code")
-AGENT_RUNTIME_VARIABLE = "DARK_FACTORY_AGENT_RUNTIME"
+# The old name is still read, so settings made before the rename keep working.
+AGENT_RUNTIME_VARIABLES = ("FACTORY_AGENT_RUNTIME", "DARK_FACTORY_AGENT_RUNTIME")
+
+
+def environment_agent_runtime() -> str | None:
+    """Return the first non-empty runtime choice of the environment."""
+
+    return next((value for name in AGENT_RUNTIME_VARIABLES if (value := os.environ.get(name))), None)
 
 
 def resolve_agent_runtime(runtime: str | None) -> str:
     """Return the operator's explicit choice, the environment's, or codex."""
 
     if runtime is None:
-        runtime = os.environ.get(AGENT_RUNTIME_VARIABLE) or "codex"
+        runtime = environment_agent_runtime() or "codex"
     if runtime not in AGENT_RUNTIMES:
         raise AgentRuntimeError("Agent runtime must be codex or claude-code")
     return runtime
@@ -1921,7 +1928,7 @@ def resolve_agent_runtime(runtime: str | None) -> str:
 def require_same_agent_runtime(runtime: str | None, state: dict[str, Any]) -> None:
     """Do not send a run that used Claude Code to the default CLI without a choice."""
 
-    if runtime is not None or os.environ.get(AGENT_RUNTIME_VARIABLE):
+    if runtime is not None or environment_agent_runtime():
         return
     if any(
         record["observed"]["executor"]["kind"] == ClaudeAgents.executor_kind

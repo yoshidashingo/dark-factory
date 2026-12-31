@@ -8556,7 +8556,7 @@ class Factory:
 
         try:
             temporary_directory = tempfile.TemporaryDirectory(
-                prefix="dark-factory-baseline-"
+                prefix="factory-baseline-"
             )
         except OSError:
             evidence["unavailable_reason"] = "snapshot_unavailable"
@@ -11553,7 +11553,7 @@ class Factory:
         implementation = state["stages"]["implement"]["artifact"]
         preview_url = preview_artifact["host_proxy"]["observed_url"]
         lines = [
-            "# Dark Factory Report",
+            "# Factory Report",
             "",
             f"- Run: {run_id}",
             f"- Pinned source commit: {state['revision']}",

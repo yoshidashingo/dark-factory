@@ -178,7 +178,7 @@ def _export_versions(repo: Repository, spec: dict[str, Any], directory: Path) ->
 def pin(repo: Repository, spec: dict[str, Any], recipe_path: Path) -> dict[str, Any]:
     recipe = _load_recipe(recipe_path, repo)
     _steps(spec, recipe)
-    with tempfile.TemporaryDirectory(prefix="dark-factory-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="factory-") as temporary:
         base, mutant, _line = _export_versions(repo, spec, Path(temporary))
         digests = _snapshot_sha256(base), _snapshot_sha256(mutant)
     try:
@@ -284,7 +284,7 @@ def compare(repo: Repository, plan: dict[str, Any], plan_sha256: str, recipe_pat
             steps = _steps(spec, {**recipe, "image": plan["image_id"]})
         except EvaluationError as exc:
             raise _Inconclusive("plan_unusable") from exc
-        with tempfile.TemporaryDirectory(prefix="dark-factory-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="factory-") as temporary:
             try:
                 base, mutant, result["mutation"]["line"] = _export_versions(repo, spec, Path(temporary))
             except EvaluationError as exc:

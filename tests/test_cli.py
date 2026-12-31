@@ -976,10 +976,10 @@ class CliTests(unittest.TestCase):
 
     def test_failed_operation_names_a_preview_container_that_was_left_behind(self):
         cause = ValueError("private detail")
-        cause.preview_leftover = {"container": "dark-factory-preview-left", "status": "failed", "extra": "x"}
+        cause.preview_leftover = {"container": "factory-preview-left", "status": "failed", "extra": "x"}
         error = RuntimeError("private detail")
         error.__cause__ = cause
-        for raised, expected in ((error, {"container": "dark-factory-preview-left", "status": "failed"}),
+        for raised, expected in ((error, {"container": "factory-preview-left", "status": "failed"}),
                                  (RuntimeError("private detail"), None)):
             with patch.object(self.factory, "export_graph", side_effect=raised):
                 code, _stdout, stderr = self.run_cli(["graph", "export", "--repo", ".", "--run", RUN_ID])
@@ -1547,7 +1547,7 @@ class CliTests(unittest.TestCase):
     def test_serve_fails_and_names_the_container_when_cleanup_failed(self):
         result = {
             "status": "cleanup_failed", "url": None, "active_while_command_ran": True, "cleanup_status": "unknown",
-            "preview_leftover": {"container": "dark-factory-preview-left", "status": "unknown", "extra": "x"},
+            "preview_leftover": {"container": "factory-preview-left", "status": "unknown", "extra": "x"},
         }
         with patch("factory.cli.load_recipe", return_value={"version": 1}), patch.object(
             self.factory, "serve", return_value=result
@@ -1558,14 +1558,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         value = json.loads(stdout)["result"]
         self.assertEqual(value["status"], "cleanup_failed")
-        self.assertEqual(value["preview_leftover"], {"container": "dark-factory-preview-left", "status": "unknown"})
+        self.assertEqual(value["preview_leftover"], {"container": "factory-preview-left", "status": "unknown"})
 
     def test_interrupt_keeps_its_exit_code_when_standard_error_is_gone(self):
         code = (
             "from unittest.mock import patch\n"
             "from factory import cli\n"
             "error = SystemExit(129)\n"
-            "error.preview_leftover = {'container': 'dark-factory-preview-left', 'status': 'unknown'}\n"
+            "error.preview_leftover = {'container': 'factory-preview-left', 'status': 'unknown'}\n"
             "with patch('factory.cli._dispatch', side_effect=error):\n"
             "    cli.main(['status', '--repo', '.', '--run', 'a' * 32])\n"
         )
@@ -1579,7 +1579,7 @@ class CliTests(unittest.TestCase):
                 os.close(writer)
                 self.assertEqual(result.returncode, 129)
                 if not closed:
-                    self.assertIn(b"dark-factory-preview-left", os.read(reader, 4096))
+                    self.assertIn(b"factory-preview-left", os.read(reader, 4096))
                     os.close(reader)
         if os.name != "nt":
             # Started without standard error, Factory reports on standard output.
@@ -1588,7 +1588,7 @@ class CliTests(unittest.TestCase):
                 stdout=subprocess.PIPE, env=environment, check=False,
             )
             self.assertEqual(result.returncode, 129)
-            self.assertIn(b"dark-factory-preview-left", result.stdout)
+            self.assertIn(b"factory-preview-left", result.stdout)
 
     def test_self_host_identity_reports_runner_and_safe_python_context(self):
         fingerprint = "a" * 64

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only local prerequisite diagnostics for Dark Factory."""
+"""Read-only local prerequisite diagnostics for Factory."""
 
 from __future__ import annotations
 
@@ -374,7 +374,7 @@ def diagnose(
         try:
             from factory.agents import _probe_codex_runtime
 
-            with tempfile.TemporaryDirectory(prefix="dark-factory-doctor-") as directory:
+            with tempfile.TemporaryDirectory(prefix="factory-doctor-") as directory:
                 codex_probe = _probe_codex_runtime(
                     str(Path(codex).resolve(strict=True)),
                     _child_env(search_path, environment),
@@ -395,7 +395,7 @@ def diagnose(
         try:
             from factory.agents import _probe_claude_runtime
 
-            with tempfile.TemporaryDirectory(prefix="dark-factory-doctor-") as directory:
+            with tempfile.TemporaryDirectory(prefix="factory-doctor-") as directory:
                 claude_probe = _probe_claude_runtime(
                     str(Path(claude).resolve(strict=True)),
                     _child_env(search_path, environment),
@@ -430,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     ready = {name: item["status"] == "available" for name, item in report["checks"].items()}
     # Model stages need only the runtime that the operator chose.
     runtimes = {"codex": ready.pop("codex"), "claude-code": ready.pop("claude_code")}
-    chosen = os.environ.get("DARK_FACTORY_AGENT_RUNTIME")
+    chosen = os.environ.get("FACTORY_AGENT_RUNTIME") or os.environ.get("DARK_FACTORY_AGENT_RUNTIME")
     runtime_ready = runtimes.get(chosen, False) if chosen else any(runtimes.values())
     return 0 if runtime_ready and all(ready.values()) else 1
 

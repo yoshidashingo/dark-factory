@@ -31,6 +31,7 @@ class PackagedOperatorTests(unittest.TestCase):
         hostile = {
             "GIT_DIR": str(self.root / "foreign.git"), "GIT_CONFIG_COUNT": "invalid",
             "DOCKER_HOST": "invalid", "DARK_FACTORY_AGENT_RUNTIME": "invalid",
+            "FACTORY_AGENT_RUNTIME": "invalid",
         }
         with patch.dict(os.environ, hostile):
             for root, installed in ((self.root, False), (self.plugin, True)):

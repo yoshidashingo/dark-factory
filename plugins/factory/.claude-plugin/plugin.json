@@ -1,9 +1,9 @@
 {
   "name": "factory",
-  "version": "0.17.4",
+  "version": "0.18.0",
   "description": "Run a local, gated software factory workflow from a target Git repository.",
   "license": "MIT",
   "author": {
-    "name": "Dark Factory Maintainers"
+    "name": "Factory Maintainers"
   }
 }

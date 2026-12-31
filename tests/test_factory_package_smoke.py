@@ -38,14 +38,15 @@ def write_test_zip(
     omit: set[str] | None = None,
     member_overrides: dict[str, bytes] | None = None,
     metadata_overrides: dict[str, object] | None = None,
+    marketplace_name: str = "factory",
 ) -> Path:
     marketplace_path = package_factory.CODEX_MARKETPLACE if target == "codex" else package_factory.CLAUDE_MARKETPLACE
     plugin_path = package_factory.CODEX_PLUGIN if target == "codex" else package_factory.CLAUDE_PLUGIN
     marketplace = (
-        {"name": "dark-factory", "plugins": [{"name": "factory", "source": {"source": "local", "path": "./plugins/factory"}}]}
+        {"name": marketplace_name, "plugins": [{"name": "factory", "source": {"source": "local", "path": "./plugins/factory"}}]}
         if target == "codex"
         else {
-            "name": "dark-factory",
+            "name": marketplace_name,
             "owner": {"name": "Test Maintainers"},
             "plugins": [{"name": "factory", "source": "./plugins/factory", "version": package_factory.VERSION}],
         }
@@ -207,20 +208,40 @@ def install():
         shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(source, target, dirs_exist_ok=True)
     data.update(version=version, path=str(target))
+def registered():
+    path = ".agents/plugins/marketplace.json" if codex else ".claude-plugin/marketplace.json"
+    return json.loads((Path(data["root"]) / path).read_text())["name"]
+def require_id(value):
+    if value != "factory@" + data["market"]:
+        sys.exit("unknown plugin " + value)
 if args == ["--version"]:
     print("fake 1.0")
 elif args[1:3] == ["marketplace", "add"]:
     data["root"] = args[3]
+    data["market"] = registered()
 elif args[1:3] == ["marketplace", "update"]:
-    pass
+    if args[3] != data["market"]:
+        sys.exit("unknown marketplace")
+elif args[1:3] == ["marketplace", "remove"]:
+    if args[3] != data["market"]:
+        sys.exit("unknown marketplace")
+    if bug != "old marketplace stays":
+        data.pop("market")
+elif args[1:3] == ["marketplace", "list"]:
+    print(data.get("market", "") + (" dark-factory" if bug == "old marketplace stays" else ""))
 elif args[1] in ("add", "install", "update"):
+    require_id(args[2])
+    data["market"] = registered()
     install()
     print(json.dumps({"installedPath": data["path"]}))
-elif args[1] == "uninstall":
+elif args[1] in ("uninstall", "remove"):
+    require_id(args[2])
+    if bug == "old record stays":
+        data["leftover"] = data["market"]
     shutil.rmtree(data["path"])
     data.pop("path")
 elif args[1] == "list":
-    row = {"id": "factory@dark-factory", "version": data["version"],
+    row = {"id": "factory@" + data["market"], "version": data["version"],
            "enabled": bug != "disabled", "installPath": data["path"]}
     if bug == "no enabled state":
         row.pop("enabled")
@@ -233,7 +254,9 @@ elif args[1] == "list":
     if not codex:
         row["readFromFolder"] = {"other folder": data["root"] + "/other", "outside folder": "/usr/lib"}.get(
             bug, data["root"] + "/plugins/factory")
-    rows = [{"id": "other@dark-factory", "version": "1.0", "enabled": True}, row]
+    rows = [{"id": "other@factory", "version": "1.0", "enabled": True}, row]
+    if "leftover" in data:
+        rows.append({**row, "id": "factory@" + data["leftover"]})
     if bug == "two records":
         rows.append({**row, "scope": "project", "enabled": False})
     print(json.dumps(rows))
@@ -509,7 +532,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         self.operator_checks = operators.start()
         self.addCleanup(operators.stop)
 
-    def upgrade(self, target, bug="", *, old_version="0.14.11", install_only=False):
+    def upgrade(self, target, bug="", *, old_version="0.14.11", old_marketplace="factory", install_only=False):
         cli = self.root / "cli"
         cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
         cli.chmod(0o755)
@@ -523,6 +546,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
             self.root / "old.zip", target=target,
             member_overrides={**launcher, **dict.fromkeys(manifests, manifest)},
             metadata_overrides={"version": old_version},
+            marketplace_name=old_marketplace,
             extra_members=[("plugins/factory/factory/removed_later.py", b"OLD = True\n")],
             omit={f"plugins/factory/skills/{name}/SKILL.md" for name in ("issue-refine", "knowledge-update")}
             | {"plugins/factory/factory/domain_knowledge.py", *package_factory.OPERATOR_PATHS}
@@ -552,6 +576,36 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
                 self.assertEqual(install["skills"], sorted(package_factory.SKILLS))
                 self.assertEqual(install["fallback"], "not_exercised")
                 self.assertTrue(report["environment"]["system"])
+
+    def test_update_reinstalls_across_the_marketplace_rename(self):
+        for target in package_factory.MARKETPLACE_TARGETS:
+            with self.subTest(target):
+                report = self.upgrade(target, old_version="0.17.4", old_marketplace="dark-factory")
+                self.assertEqual(report["result"], "isolated-upgrade-passed")
+                upgrade = report["install"]["upgrade"]
+                self.assertEqual(upgrade["marketplace"], {
+                    "name": "factory", "previous_name": "dark-factory",
+                    "registered_again": True, "observed_from_cli": True,
+                })
+                self.assertEqual(upgrade["from"]["version"], "0.17.4")
+
+    def test_a_rename_that_leaves_the_old_installation_fails(self):
+        for target in package_factory.MARKETPLACE_TARGETS:
+            for bug, message in (("old record stays", "2 Factory plugin records"),
+                                 ("old marketplace stays", "old marketplace")):
+                with self.subTest(target=target, bug=bug), self.assertRaisesRegex(smoke_module.SmokeError, message):
+                    self.upgrade(target, bug, old_version="0.17.4", old_marketplace="dark-factory")
+
+    def test_only_known_marketplace_names_are_accepted(self):
+        for target in package_factory.MARKETPLACE_TARGETS:
+            renamed = write_test_zip(self.root / "stale.zip", target=target, marketplace_name="dark-factory")
+            with self.subTest(target=target), self.assertRaisesRegex(smoke_module.SmokeError, "marketplace"):
+                smoke_module.inspect_package(renamed, target=target)
+            self.assertEqual(
+                smoke_module.inspect_previous_package(renamed, target=target)["marketplace"], "dark-factory")
+            unknown = write_test_zip(self.root / "odd.zip", target=target, marketplace_name="--help")
+            with self.subTest(target=target), self.assertRaisesRegex(smoke_module.SmokeError, "marketplace"):
+                smoke_module.inspect_previous_package(unknown, target=target)
 
     def test_failed_updates_are_detected(self):
         for target in package_factory.MARKETPLACE_TARGETS:
@@ -776,16 +830,16 @@ class FactoryPackageSmokeTests(unittest.TestCase):
     def test_reads_native_cli_install_and_enabled_shapes(self):
         codex_listing = {
             "installed": [{
-                "pluginId": "factory@dark-factory",
+                "pluginId": "factory@factory",
                 "name": "factory",
-                "marketplaceName": "dark-factory",
+                "marketplaceName": "factory",
                 "version": package_factory.VERSION,
                 "enabled": True,
             }],
             "available": [],
         }
         claude_listing = [{
-            "id": "factory@dark-factory",
+            "id": "factory@factory",
             "version": package_factory.VERSION,
             "enabled": True,
             "installPath": "/tmp/claude/factory",

@@ -35,11 +35,11 @@ def create_fixture_repository(
         english_readme += '<a href="README-ja.md">日本語版</a>\n'
     files = {
         ".agents/plugins/marketplace.json": json.dumps({
-            "name": "dark-factory",
+            "name": "factory",
             "plugins": [{"name": "factory", "source": {"source": "local", "path": "./plugins/factory"}}],
         }),
         ".claude-plugin/marketplace.json": json.dumps({
-            "name": "dark-factory",
+            "name": "factory",
             "owner": {"name": "Test Maintainers"},
             "plugins": [{"name": "factory", "source": "./plugins/factory", "version": package_factory.VERSION}],
         }),
@@ -546,7 +546,7 @@ class PackageFactoryTests(unittest.TestCase):
 
         contents = {
             package_factory.CODEX_MARKETPLACE: json.dumps({
-                "name": "dark-factory",
+                "name": "factory",
                 "plugins": [{"name": "factory", "source": {"source": "local", "path": "./plugins/factory"}}],
             }).encode(),
             package_factory.CODEX_PLUGIN: json.dumps({
@@ -554,7 +554,7 @@ class PackageFactoryTests(unittest.TestCase):
                 "name": "factory", "version": "0.11.0", "description": "old version",
             }).encode(),
             package_factory.CLAUDE_MARKETPLACE: json.dumps({
-                "name": "dark-factory", "owner": {"name": "Test"},
+                "name": "factory", "owner": {"name": "Test"},
                 "plugins": [{"name": "factory", "source": "./plugins/factory", "version": package_factory.VERSION}],
             }).encode(),
             package_factory.CLAUDE_PLUGIN: json.dumps({

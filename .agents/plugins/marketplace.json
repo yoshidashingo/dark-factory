@@ -1,7 +1,7 @@
 {
-  "name": "dark-factory",
+  "name": "factory",
   "interface": {
-    "displayName": "Dark Factory"
+    "displayName": "Factory"
   },
   "plugins": [
     {

@@ -251,7 +251,7 @@ class IssueTriageScriptTests(unittest.TestCase):
             before_head = _git(repo.root, "rev-parse", "HEAD")
             before_status = _git(repo.root, "status", "--porcelain")
             with (
-                patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": ""}),
+                patch.dict(os.environ, {"FACTORY_AGENT_RUNTIME": "", "DARK_FACTORY_AGENT_RUNTIME": ""}),
                 patch.object(agents, "CodexAgents", return_value=fixture_agents) as constructor,
                 contextlib.redirect_stdout(stdout),
             ):
@@ -339,11 +339,15 @@ class DoctorScriptTests(unittest.TestCase):
             checks.update({"codex": {"status": codex}, "claude_code": {"status": claude}})
             with self.subTest(codex=codex, claude=claude), patch.object(
                 self.module, "diagnose", return_value={"checks": checks}
-            ), patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": ""}), contextlib.redirect_stdout(io.StringIO()):
+            ), patch.dict(os.environ, {"FACTORY_AGENT_RUNTIME": "", "DARK_FACTORY_AGENT_RUNTIME": ""}), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(self.module.main([]), expected)
                 for chosen, status in (("codex", codex), ("claude-code", claude), ("other", "missing")):
-                    with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": chosen}):
-                        self.assertEqual(self.module.main([]), 0 if status == "available" else 1)
+                    for environment in (
+                        {"DARK_FACTORY_AGENT_RUNTIME": chosen},
+                        {"FACTORY_AGENT_RUNTIME": chosen, "DARK_FACTORY_AGENT_RUNTIME": "other"},
+                    ):
+                        with patch.dict(os.environ, environment):
+                            self.assertEqual(self.module.main([]), 0 if status == "available" else 1)
                 checks["docker"]["status"] = "missing"
                 self.assertEqual(self.module.main([]), 1)
 

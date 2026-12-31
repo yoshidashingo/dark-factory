@@ -77,7 +77,7 @@ class ReceiptRecoveryTests(unittest.TestCase):
         environment = {
             "HOME": str(self.root / "home"),
             "XDG_STATE_HOME": str(self.root / "state"),
-            "DARK_FACTORY_AUTH_DIR": str(self.root / "auth"),
+            "FACTORY_AUTH_DIR": str(self.root / "auth"),
         }
         for active in (
             patch.dict(os.environ, environment),

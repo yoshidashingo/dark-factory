@@ -1860,10 +1860,19 @@ class ClaudeAgentsTests(unittest.TestCase):
     def test_operator_choice_selects_the_adapter(self):
         self.assertIs(type(agents.create_agents(True)), CodexAgents)
         self.assertIs(type(agents.create_agents(True, runtime="claude-code")), ClaudeAgents)
-        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
+        new, old = "FACTORY_AGENT_RUNTIME", "DARK_FACTORY_AGENT_RUNTIME"
+        for environment, expected in (
+            ({new: "claude-code", old: ""}, ClaudeAgents),
+            ({new: "claude-code", old: "codex"}, ClaudeAgents),
+            ({new: "codex", old: "claude-code"}, CodexAgents),
+            ({new: "", old: "claude-code"}, ClaudeAgents),
+        ):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                self.assertIs(type(agents.create_agents(True)), expected)
+        with patch.dict(os.environ, {new: "", old: "claude-code"}):
             self.assertIs(type(agents.create_agents(True)), ClaudeAgents)
             self.assertIs(type(agents.create_agents(True, runtime="codex")), CodexAgents)
-        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "other"}):
+        with patch.dict(os.environ, {"FACTORY_AGENT_RUNTIME": "", "DARK_FACTORY_AGENT_RUNTIME": "other"}):
             with self.assertRaisesRegex(AgentError, "must be codex or claude-code"):
                 agents.create_agents(True)
 
@@ -1876,7 +1885,7 @@ class ClaudeAgentsTests(unittest.TestCase):
         self.assertEqual(self.respond()[0], {"answer": "ok"})
 
     def test_invalid_environment_choice_stops_only_model_commands(self):
-        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "other"}):
+        with patch.dict(os.environ, {"FACTORY_AGENT_RUNTIME": "", "DARK_FACTORY_AGENT_RUNTIME": "other"}):
             build = lambda allow: cli._factory(
                 argparse.Namespace(allow_model_data=allow), None, None, lambda _repo, chosen, _recipe: chosen
             )
@@ -1906,8 +1915,10 @@ class ClaudeAgentsTests(unittest.TestCase):
         check = agents.require_same_agent_runtime
         with self.assertRaisesRegex(agents.AgentRuntimeError, "This run used Claude Code"):
             check(None, state)
-        with patch.dict(os.environ, {"DARK_FACTORY_AGENT_RUNTIME": "claude-code"}):
-            check(None, state)
+        for name in ("FACTORY_AGENT_RUNTIME", "DARK_FACTORY_AGENT_RUNTIME"):
+            other = {"FACTORY_AGENT_RUNTIME": "", "DARK_FACTORY_AGENT_RUNTIME": ""}
+            with self.subTest(name=name), patch.dict(os.environ, {**other, name: "claude-code"}):
+                check(None, state)
         for runtime in ("codex", "claude-code"):
             check(runtime, state)
         check(None, {"stages": {"analyze": {"history": [{}]}}})

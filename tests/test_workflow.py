@@ -2825,7 +2825,7 @@ class WorkflowTests(unittest.TestCase):
                     factory.serve(run_id)
             self.assertTrue(FakeDeployment.instances[0].proxy_stopped)
 
-            leftover = {"container": "dark-factory-preview-left", "status": "failed"}
+            leftover = {"container": "factory-preview-left", "status": "failed"}
 
             def fail_cleanup(deployment, *_args):
                 deployment.cleanup_status = {"status": "failed"}

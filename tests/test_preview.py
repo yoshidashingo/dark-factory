@@ -862,7 +862,7 @@ elif kind == 'ps' and name:
                                  ({"returncode": 1}, "unknown")):
             with self.subTest(change=change):
                 preview = PreviewDeployment.__new__(PreviewDeployment)
-                preview.container_id, preview.container_name = "a" * 64, "dark-factory-preview-x"
+                preview.container_id, preview.container_name = "a" * 64, "factory-preview-x"
                 with patch.object(preview, "_docker", side_effect=[done, done, dict(done, **change), done]):
                     preview._remove_container()
                 self.assertEqual(preview.cleanup_status["status"], expected)
@@ -907,7 +907,7 @@ elif kind == 'ps' and name:
         self.assertIsNone(deployment.container_id)
 
     def test_removal_does_not_follow_changed_identity_or_accept_an_uncertain_listing(self):
-        owned, name = "a" * 64, "dark-factory-preview-x"
+        owned, name = "a" * 64, "factory-preview-x"
         empty = {"returncode": 0, "stdout": "", "timed_out": False, "stdout_truncated": False}
         present = dict(empty, stdout=f"{owned} {name}\n")
         for scenario, listings, expected in (
@@ -994,7 +994,7 @@ elif kind == 'ps' and name:
         preview.context = "default"
         preview._docker_host = "unix:///tmp/fake-docker.sock"
         preview._environment = {}
-        preview.container_name = "dark-factory-preview-" + "a" * 32
+        preview.container_name = "factory-preview-" + "a" * 32
         preview.container_id = None
         preview._proxy = None
         preview._proxy_thread = None
@@ -1022,14 +1022,14 @@ elif kind == 'ps' and name:
 class PreviewStartContainerArgvTests(unittest.TestCase):
     def _start(self, *, run_id, expires_at):
         preview = PreviewDeployment.__new__(PreviewDeployment)
-        preview.snapshot = "/dark-factory-preview-snapshot"
+        preview.snapshot = "/factory-preview-snapshot"
         preview.holdout_snapshot = None
         preview.run_id = run_id
         preview.expires_at = expires_at
         preview._start_attempted = False
         preview.container_id = None
         preview.image_id = "sha256:" + "a" * 64
-        preview.container_name = "dark-factory-preview-fixture"
+        preview.container_name = "factory-preview-fixture"
         preview.recipe = {"argv": ["python3", "-I", "/workspace/server.py"]}
         return preview
 
@@ -1039,7 +1039,7 @@ class PreviewStartContainerArgvTests(unittest.TestCase):
             "--detach",
             "--rm",
             "--pull=never",
-            "--name=dark-factory-preview-fixture",
+            "--name=factory-preview-fixture",
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
@@ -1054,7 +1054,7 @@ class PreviewStartContainerArgvTests(unittest.TestCase):
             "--log-driver=none",
             "--workdir=/workspace",
             "--mount",
-            "type=bind,src=/dark-factory-preview-snapshot,dst=/workspace,readonly,bind-propagation=rprivate",
+            "type=bind,src=/factory-preview-snapshot,dst=/workspace,readonly,bind-propagation=rprivate",
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
             "--entrypoint=python3",

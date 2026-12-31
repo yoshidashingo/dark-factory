@@ -40,6 +40,26 @@ class RuntimeAuthorizationTests(unittest.TestCase):
             create=create,
         )
 
+    def test_the_new_auth_variable_wins_and_the_old_one_still_works(self):
+        new, old = self.root_dir() / "new", self.root_dir() / "old"
+        for environment, expected in (
+            ({"FACTORY_AUTH_DIR": str(new), "DARK_FACTORY_AUTH_DIR": str(old)}, new),
+            ({"DARK_FACTORY_AUTH_DIR": str(old)}, old),
+        ):
+            with self.subTest(expected=expected.name), mock.patch.dict("os.environ", environment, clear=True):
+                self.assertEqual(runtime_auth.default_key_path(), expected / "runtime-auth.key")
+        with mock.patch.dict("os.environ", {"FACTORY_AUTH_DIR": "", "DARK_FACTORY_AUTH_DIR": str(old)}):
+            with self.assertRaisesRegex(runtime_auth.RuntimeAuthError, "not absolute"):
+                runtime_auth.default_key_path()
+
+    def test_the_default_key_stays_where_earlier_releases_wrote_it(self):
+        with mock.patch.dict("os.environ", {"HOME": str(self.root_dir())}, clear=True):
+            self.assertEqual(runtime_auth.default_key_path().parent.name, "dark-factory")
+
+    @staticmethod
+    def root_dir():
+        return Path(tempfile.gettempdir()).resolve()
+
     def test_key_is_created_outside_repo_with_private_mode_and_stable_read(self):
         self.assertIsNone(self.load_key())
         key = self.load_key(create=True)
