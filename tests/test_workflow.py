@@ -1904,7 +1904,7 @@ class WorkflowTests(unittest.TestCase):
         prepared = self._adopt_long_issue_with_selected_input(agents)
         factory, run_id = prepared["factory"], prepared["run_id"]
         with self.assertRaisesRegex(StateError, "blocked by review"):
-            factory.run_stage(run_id, "requirements")
+            factory.run_stage(run_id, "requirements", auto_repair=False)
         findings = factory.store.review_notes_report(run_id)[0]["findings"]
         self.assertEqual(
             [item["quote_status"] for item in findings], ["not_found", "verified", "verified"]
@@ -1920,7 +1920,7 @@ class WorkflowTests(unittest.TestCase):
         factory = Factory(self.repo, agents, recipe())
         run_id = self._run_to_requirements(factory)
         with self.assertRaisesRegex(StateError, "blocked by review"):
-            factory.run_stage(run_id, "requirements")
+            factory.run_stage(run_id, "requirements", auto_repair=False)
         rows = factory.store.review_notes_report(run_id)[0]["requirements"]
         state = factory.store.load(run_id)
         self.assertIsNone(state["stages"]["requirements"].get("artifact"))
@@ -1932,7 +1932,7 @@ class WorkflowTests(unittest.TestCase):
         factory = Factory(self.repo, ManyFeedbackAgents(), recipe())
         run_id = self._run_to_requirements(factory)
         with self.assertRaisesRegex(StateError, "blocked by review"):
-            factory.run_stage(run_id, "requirements")
+            factory.run_stage(run_id, "requirements", auto_repair=False)
         entry = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
         self.assertEqual(entry["reason_code"], "requirement_mismatch")
         self.assertEqual(entry["feedback_ids"], [f"REQ-{index:03d}" for index in range(1, 11)])
@@ -3619,10 +3619,10 @@ class WorkflowTests(unittest.TestCase):
         factory = Factory(self.repo, agents, recipe())
         run_id = self._run_to_requirements(factory)
         with self.assertRaisesRegex(StateError, "blocked"):
-            factory.run_stage(run_id, "requirements")
+            factory.run_stage(run_id, "requirements", auto_repair=False)
         factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
         with self.assertRaisesRegex(StateError, "blocked"):
-            factory.run_stage(run_id, "spec")
+            factory.run_stage(run_id, "spec", auto_repair=False)
         status = cli._safe_status(factory.status(run_id))
         self.assertEqual(status["stages"]["spec"]["status"], "blocked")
         attempts = factory.store.review_notes_report(run_id)
@@ -3633,6 +3633,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(attempts[0]["requirement_count"], 24)
         factory.run_stage(run_id, "spec", retry_reason="review_feedback_applied")
         self.assertEqual(factory.status(run_id)["stages"]["spec"]["status"], "passed")
+
+    def test_automatic_repair_completes_large_sets(self):
+        agents = ManyRequirementAgents(24, 40, block_once={"requirements", "spec"})
+        factory = Factory(self.repo, agents, recipe())
+        run_id = self._run_to_requirements(factory)
+        for stage in ("requirements", "spec"):
+            factory.run_stage(run_id, stage)
+            saved = factory.store.load(run_id)["stages"][stage]
+            self.assertEqual((saved["status"], saved["attempts"]), ("passed", 2))
 
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
