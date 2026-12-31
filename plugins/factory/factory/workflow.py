@@ -1156,24 +1156,34 @@ _REQUIREMENTS_REVIEW_SCHEMA = _object(
 
 
 def _issue_quote_location(
-    quote: str, issue: dict[str, Any], comments: list[Any]
+    quote: str, issue: dict[str, Any], intake_context: dict[str, Any]
 ) -> dict[str, Any] | None:
     """Find a reviewer's quote in the issue, ignoring how its spaces and lines are broken."""
     words = quote.split()
     if not words:
         return None
     pattern = re.compile(r"\s+".join(map(re.escape, words)))
-    places: list[tuple[dict[str, Any], Any]] = [
-        ({"source": "issue_title"}, issue.get("title")),
-        ({"source": "issue_body"}, issue.get("body")),
+    # Only the parts of a long body that the reviewer was given can hold its quote.
+    body = issue.get("body")
+    ranges = intake_context.get("body_included_ranges") or [{"start": 0, "end": MAX_ISSUE_CHARS}]
+    places: list[tuple[dict[str, Any], Any, int, int | None]] = [
+        ({"source": "issue_title"}, issue.get("title"), 0, None),
     ]
     places += [
-        ({"source": "issue_comment", "comment_id": item.get("id")}, item.get("body"))
-        for item in comments
+        ({"source": "issue_body"}, body, item["start"], item["end"])
+        for item in ranges
+    ]
+    places += [
+        ({"source": "issue_comment", "comment_id": item.get("id")}, item.get("body"), 0, None)
+        for item in intake_context.get("comments") or []
         if isinstance(item, dict)
     ]
-    for place, text in places:
-        match = pattern.search(text) if isinstance(text, str) else None
+    for place, text, start, end in places:
+        match = (
+            pattern.search(text, start, len(text) if end is None else end)
+            if isinstance(text, str)
+            else None
+        )
         if match is not None:
             return {
                 **place,
@@ -1190,7 +1200,7 @@ def _requirement_review_note_findings(
     artifact: dict[str, Any],
     evidence_catalog: list[dict[str, Any]],
     issue: dict[str, Any],
-    comments: list[Any],
+    intake_context: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Keep what a BLOCK said about each gap. This is for reading only and never gates."""
     evidence_ids = {item.get("id") for item in evidence_catalog if isinstance(item, dict)}
@@ -1207,7 +1217,7 @@ def _requirement_review_note_findings(
         evidence_id = finding.get("evidence_id")
         quote = finding.get("issue_quote")
         quote = quote if isinstance(quote, str) and quote.strip() else None
-        location = None if quote is None else _issue_quote_location(quote, issue, comments)
+        location = None if quote is None else _issue_quote_location(quote, issue, intake_context)
         explanation = finding.get("explanation")
         result.append(
             {
@@ -11038,7 +11048,7 @@ class Factory:
                         artifact,
                         requirement_evidence_catalog,
                         state["issue"],
-                        ((issue_binding or {}).get("intake_context") or {}).get("comments") or [],
+                        (issue_binding or {}).get("intake_context") or {},
                     )
                     if stage == "requirements" and reviewer_said
                     else []

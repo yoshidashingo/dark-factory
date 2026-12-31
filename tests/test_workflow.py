@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, delivery, issue_intake, knowledge, preview, workflow
+from factory import cli, delivery, improvements, issue_intake, knowledge, preview, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
@@ -301,6 +301,34 @@ class ManyRequirementAgents(FixtureAgents):
                     "requirement_id": f"REQ-{(index - 1) % self.requirement_count + 1:03d}",
                 }
                 for index in range(1, self.criteria_count + 1)
+            ]
+        return response, metadata
+
+
+class QuotingReviewAgents(FixtureAgents):
+    """Block the first requirements candidate with chosen quotes and reason."""
+
+    def __init__(self, quotes=(), reason="requirement_mismatch"):
+        super().__init__(block_once={"requirements"})
+        self.quotes, self.reason = quotes, reason
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "worker":
+            response["requirements"][0]["text"] = (
+                "Synthetic candidate sentence that only the blocked attempt ever held."
+            )
+        if stage == "requirements" and role == "reviewer" and response.get("verdict") == "BLOCK":
+            response["reason_code"] = self.reason
+            response["repair_findings"] = [
+                {
+                    "requirement_id": None,
+                    "evidence_id": None,
+                    "gap_kind": "missing_behavior",
+                    "issue_quote": quote,
+                    "explanation": f"Synthetic gap {index}.",
+                }
+                for index, quote in enumerate(self.quotes, start=1)
             ]
         return response, metadata
 
@@ -1716,7 +1744,7 @@ class WorkflowTests(unittest.TestCase):
         first, second = value["attempts"]
         self.assertEqual((first["stage"], first["attempt"]), ("requirements", 1))
         self.assertEqual(first["reason_code"], "requirement_mismatch")
-        self.assertEqual((first["requirement_count"], first["requirement_limit"]), (12, 12))
+        self.assertEqual((first["requirement_count"], first["requirement_limit"]), (12, 24))
         self.assertIn("SYNTHETIC_REASON_1", first["reviewer_notes"][0])
         self.assertEqual(
             [
@@ -1793,7 +1821,7 @@ class WorkflowTests(unittest.TestCase):
             def respond(self, stage, role, instructions, data, schema):
                 response, metadata = super().respond(stage, role, instructions, data, schema)
                 if stage == "requirements" and role == "reviewer" and len(self.requirement_worker_calls) == 2:
-                    response["evidence"] = ["Synthetic."] * 13
+                    response["evidence"] = ["Synthetic."] * (workflow.MAX_REQUIREMENTS + 1)
                 return response, metadata
 
         factory, run_id = self._blocked_missing_item_run(
@@ -1814,12 +1842,42 @@ class WorkflowTests(unittest.TestCase):
         gap = lambda quote: {
             "gap_kind": "missing_behavior",
             "quote": quote,
-            "location": workflow._issue_quote_location(quote, issue, []),
+            "location": workflow._issue_quote_location(quote, issue, {}),
         }
         self.assertFalse(state_module._same_gap(gap("Keep rule alpha."), gap("Keep rule beta.")))
         self.assertTrue(state_module._same_gap(gap("Keep rule alpha."), gap("rule alpha.")))
         anchorless = {"gap_kind": "missing_behavior", "quote": None, "location": None}
         self.assertFalse(state_module._same_gap(anchorless, dict(anchorless)))
+
+    def test_review_notes_locate_quotes_only_in_the_text_the_reviewer_was_given(self):
+        tail = "Acceptance: keep the final checkout confirmation visible."
+        agents = QuotingReviewAgents(("UNSELECTED_MIDDLE_MARKER", tail, "SELECTED_HEAD_MARKER"))
+        prepared = self._adopt_long_issue_with_selected_input(agents)
+        factory, run_id = prepared["factory"], prepared["run_id"]
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements")
+        findings = factory.store.review_notes_report(run_id)[0]["findings"]
+        self.assertEqual(
+            [item["quote_status"] for item in findings], ["not_found", "verified", "verified"]
+        )
+        body = prepared["body"]
+        self.assertEqual(findings[1]["location"]["char_start"], prepared["tail_start"])
+        self.assertEqual(
+            findings[1]["location"]["line_start"], body.count("\n", 0, prepared["tail_start"]) + 1
+        )
+
+    def test_private_text_guard_covers_the_candidate_kept_in_review_notes(self):
+        agents = QuotingReviewAgents(reason="other")
+        factory = Factory(self.repo, agents, recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements")
+        rows = factory.store.review_notes_report(run_id)[0]["requirements"]
+        state = factory.store.load(run_id)
+        self.assertIsNone(state["stages"]["requirements"].get("artifact"))
+        copied = "Synthetic copy: " + rows[0]["text"]
+        self.assertGreaterEqual(len(rows[0]["text"]), 40)
+        self.assertTrue(improvements._copies_private_text(factory.store, state, [copied]))
 
     def test_review_notes_keeps_japanese_spacing_and_neutralizes_controls(self):
         shown = cli._terminal_safe_value({"quote": "要件\u3000一覧\u00a0表\r\n次\u009b\u202e"})
