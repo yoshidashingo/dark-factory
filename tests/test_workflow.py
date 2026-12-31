@@ -1789,6 +1789,10 @@ class WorkflowTests(unittest.TestCase):
         anchorless = {"gap_kind": "missing_behavior", "quote": None, "location": None}
         self.assertFalse(state_module._same_gap(anchorless, dict(anchorless)))
 
+    def test_review_notes_keeps_japanese_spacing_and_neutralizes_controls(self):
+        shown = cli._terminal_safe_value({"quote": "要件\u3000一覧\u00a0表\r\n次\u009b\u202e"})
+        self.assertEqual(shown, {"quote": "要件\u3000一覧\u00a0表\n次??"})
+
     def test_review_notes_output_and_status_pointers(self):
         class ControlAgents(FixtureAgents):
             def respond(self, stage, role, instructions, data, schema):

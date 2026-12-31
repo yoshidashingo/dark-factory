@@ -11,6 +11,7 @@ import re
 import secrets
 import shlex
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
@@ -372,7 +373,12 @@ def _terminal_safe(text: str) -> str:
 def _terminal_safe_value(value: Any) -> Any:
     """Neutralize control characters in every text of a JSON value."""
     if isinstance(value, str):
-        return _terminal_safe(value)
+        # Shown as JSON to read, not as a prompt: keep full-width and no-break spaces and CRLF.
+        text = value.replace("\r\n", "\n")
+        return "".join(
+            character if unicodedata.category(character) == "Zs" else _terminal_safe(character)
+            for character in text
+        )
     if isinstance(value, dict):
         return {key: _terminal_safe_value(item) for key, item in value.items()}
     if isinstance(value, list):
