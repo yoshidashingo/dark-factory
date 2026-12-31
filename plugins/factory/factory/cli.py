@@ -239,6 +239,17 @@ _STATUS_STOP_ACTIONS = {
         "Review the pending approval for the stopped stage and obtain the user's explicit approval before continuing."
     ),
 }
+# A preview candidate is rebuilt from the approved implementation, not repaired.
+_PREVIEW_REVIEW_BLOCK_NEXT_ACTION = (
+    "Independent preview review blocked this candidate and no check failed. A rerun rebuilds the same candidate, "
+    "which is refused without a new review and still uses an attempt. Read the bounded review reason and feedback "
+    "IDs, then start a new run."
+)
+_PREVIEW_CHECK_BLOCK_NEXT_ACTION = (
+    "Preview was blocked with failed checks. Review the failed check IDs. Only if the cause was environmental and "
+    "has been fixed, rerun this stage with the retry reason environment_recovered; an unchanged result is refused "
+    "and still uses an attempt. Otherwise start a new run."
+)
 _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
     "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
     "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
@@ -2391,6 +2402,27 @@ def _has_approved_recipe_binding(status: dict[str, Any]) -> bool:
     )
 
 
+def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> str | None:
+    """Say what a rerun can still do while a preview BLOCK is in force."""
+    if safe_gate.get("reason") not in {"review_blocked", "stage_failed"}:
+        return None
+    stage = safe_stages.get("preview") if isinstance(safe_stages, dict) else None
+    history = stage.get("history") if isinstance(stage, dict) else None
+    if not isinstance(history, list) or not history:
+        return None
+    latest = history[-1]
+    # A refused rerun leaves the stage failed, with the earlier BLOCK still in force.
+    if latest.get("status") != "blocked" and latest.get("failure_class") != "blocked_artifact_replay":
+        return None
+    block = next((entry for entry in reversed(history) if entry.get("status") == "blocked"), {})
+    source = block.get("stop_source")
+    if source == "reviewer_only":
+        return _PREVIEW_REVIEW_BLOCK_NEXT_ACTION
+    if source in {"deterministic_only", "both"}:
+        return _PREVIEW_CHECK_BLOCK_NEXT_ACTION
+    return None
+
+
 def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str, Any]) -> str | None:
     reason = safe_gate.get("reason")
     if reason == "fresh_spec_approval_required":
@@ -3346,6 +3378,11 @@ def _safe_status(value: Any) -> dict[str, Any]:
                 run_id=summary.get("run_id"),
                 exhausted=attempt_disposition == "limit",
             )
+
+        if stage == "preview" and attempt_disposition == "retryable":
+            preview_action = _preview_block_next_action(safe_gate, summary.get("stages"))
+            if preview_action is not None:
+                safe_gate["next_action"] = preview_action
 
         # Expose attempt disposition and fixed failure causes only when the
         # complete, contiguous attempt history passed _attempt_history_disposition.

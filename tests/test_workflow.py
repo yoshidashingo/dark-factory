@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -3921,6 +3922,47 @@ class WorkflowTests(unittest.TestCase):
             self.git_text("for-each-ref", "--format=%(refname)", f"refs/heads/factory/{run_id}"),
             "",
         )
+
+    def test_unchanged_preview_is_refused_on_every_rerun_as_time_passes(self):
+        agent = FixtureAgents(block_once={"preview"})
+        factory = Factory(self.repo, agent, recipe())
+        run_id = factory.new_run()
+        real_time = time.time
+        elapsed = [0]
+        gates = []
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name), patch(
+            "time.time", lambda: real_time() + elapsed[0]
+        ):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
+            for stage in ("requirements", "spec", "implement"):
+                factory.run_stage(run_id, stage)
+            with patch("factory.workflow.preview.deployment", FakeDeployment):
+                for attempt, expected in enumerate(
+                    ("blocked by review", "already blocked", "already blocked"), start=1
+                ):
+                    elapsed[0] = attempt * 3_600
+                    with self.assertRaisesRegex(StateError, expected):
+                        factory.run_stage(
+                            run_id,
+                            "preview",
+                            retry_reason=None if attempt == 1 else "review_feedback_applied",
+                        )
+                    status = factory.status(run_id)
+                    shown = cli._safe_status(status)
+                    self.assertEqual(cli._safe_status(shown)["stop_gate"], shown["stop_gate"])
+                    gates.append(shown["stop_gate"])
+        self.assertEqual(
+            len([call for call in agent.calls if (call["stage"], call["role"]) == ("preview", "reviewer")]), 1
+        )
+        for gate in gates[:2]:
+            self.assertIn("start a new run", gate["next_action"])
+            self.assertIn("refused", gate["next_action"])
+            self.assertNotIn("explicitly rerun", gate["next_action"])
+        self.assertEqual([gate["attempts_remaining"] for gate in gates], [2, 1, 0])
+        self.assertIn("attempt limit", gates[2]["next_action"])
 
     def test_preview_timeout_auto_retry_removes_the_timed_out_snapshot(self):
         class TimeoutPreviewReviewOnce(FixtureAgents):

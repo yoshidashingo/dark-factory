@@ -10,7 +10,6 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -582,6 +581,17 @@ def _commit_parent_and_tree(repo: Repository, commit: str) -> tuple[str | None, 
     return (fields[1] if len(fields) == 2 else None), tree
 
 
+def _commit_timestamp(repo: Repository, commit: str) -> str:
+    """Return the committer time of a commit, in seconds since the epoch."""
+    raw = _git(repo, "cat-file", "commit", commit).stdout
+    for line in raw.split(b"\n\n", 1)[0].split(b"\n"):
+        if line.startswith(b"committer "):
+            fields = line.rsplit(b" ", 2)
+            if len(fields) == 3 and fields[1].isdigit():
+                return fields[1].decode("ascii")
+    raise BranchError("Git returned an invalid commit record")
+
+
 def _file_fingerprints(
     repo: Repository,
     entries: dict[str, tuple[str, str, str, int | None]],
@@ -710,7 +720,9 @@ def create_review_branch(
                 raise BranchError("Review branch exists with a different parent or tree")
             commit = existing
         else:
-            epoch = str(int(time.time()))
+            # Not the current time: identical content must give an identical commit,
+            # or a blocked candidate passes the replay refusal when it is rebuilt.
+            epoch = _commit_timestamp(repo, base_commit)
             identity = {
                 "GIT_AUTHOR_NAME": "Factory",
                 "GIT_AUTHOR_EMAIL": "factory@localhost",
