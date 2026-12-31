@@ -529,7 +529,7 @@ def _is_media_blob(path: str, blob: bytes) -> bool:
         return False
     if b"PK\x05\x06" in blob[-65_557:]:
         return False
-    if len(blob) > MAX_BLOB_BYTES or b"\0" in blob:
+    if b"\0" in blob:
         return True
     try:
         blob.decode("utf-8", "strict")
@@ -555,6 +555,7 @@ def unread_media(analysis: Any) -> dict[str, Any] | None:
         if isinstance(item, dict)
         and item.get("reason") == MEDIA_ASSET_REASON
         and isinstance(item.get("path"), str)
+        and not _contains_obvious_secret(item["path"])
     )[:MAX_UNREAD_MEDIA_PATHS]
     return {"count": count, "paths": paths, "paths_truncated": count > len(paths)}
 

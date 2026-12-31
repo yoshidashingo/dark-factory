@@ -81,6 +81,20 @@ class MediaRepositoryTests(unittest.TestCase):
             limited = sources.analyze(self.repo, self.repo.revision)
         self.assertEqual(limited["summary"]["omissions"], {"blob_size_limit": 1})
 
+    def test_large_readable_text_behind_a_media_signature_is_not_media(self) -> None:
+        script = b"GIF89a=1\nimport app\n" + b"#" * sources.MAX_BLOB_BYTES
+        self.commit({"tool.gif": script})
+
+        self.assertEqual(self.reasons(), {"tool.gif": "blob_size_limit"})
+
+    def test_secret_shaped_names_are_not_listed(self) -> None:
+        name = "gh" + "p_" + "A" * 36 + ".png"
+        self.commit({name: PNG})
+
+        self.assertEqual(
+            sources.unread_media(self.analysis), {"count": 1, "paths": [], "paths_truncated": True}
+        )
+
     def test_name_alone_or_archive_content_is_not_media(self) -> None:
         self.commit({
             "fake.png": b"\x7fELF\0\0",
