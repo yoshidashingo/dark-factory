@@ -248,6 +248,35 @@ class SourcesTests(unittest.TestCase):
         self.assertNotIn("excerpt", by_omitted_path["private-config.py"])
         self.assertGreaterEqual(result["summary"]["omitted_files"], 4)
 
+    def test_secret_locations_use_pinned_first_match_without_changing_analysis(self):
+        quoted = "to" + "ken: 'replacement'"
+        header = "-----BEGIN " + "PRIVATE KEY-----"
+        shaped = "ghp_" + "A" * 31
+        placeholder = "to" + "ken: 'placeholder'"
+        self.assertFalse(sources._contains_obvious_secret(placeholder))
+        self.write("a.js", placeholder + "\r\n日本🙂 {\"token\" :\r\n  'replacement'}\r\n" + header)
+        self.write("b.txt", "x" * (sources.MAX_EXCERPT_CHARS + 1) + "\n" + shaped + "\n" + quoted)
+        self.write("c.txt", " \t" + header)
+        self.write("d.txt", "\n" + quoted)
+        self.write("e.pem", shaped)
+        self.write("f.txt", placeholder)
+        self.commit_all()
+        self.write("a.js", "changed in working copy")
+        paths, locations = [], {}
+        analysis = analyze(self.repo, "HEAD", sensitive_paths=paths, sensitive_locations=locations)
+        self.assertEqual(analysis, analyze(self.repo, "HEAD"))
+        self.assertEqual(paths, [
+            (name, "obvious_secret_content") for name in ("a.js", "b.txt", "c.txt", "d.txt")
+        ] + [("e.pem", "sensitive_name")])
+        self.assertEqual(locations, {
+            "a.js": (2, 6, "quoted_credential"),
+            "b.txt": (2, 1, "recognizable_token"),
+            "c.txt": (1, 3, "private_key_header"),
+            "d.txt": (2, 1, "quoted_credential"),
+        })
+        for text in (shaped, header, "replacement", "quoted_credential", "sensitive_locations"):
+            self.assertNotIn(text, json.dumps(analysis))
+
     def test_graph_has_resolvable_import_documentation_and_test_edges(self):
         self.write("README.md", "# Project\n\n[guide](docs/guide.md)\n")
         self.write("docs/guide.md", "See [app](../src/pkg/app.py).\n")
