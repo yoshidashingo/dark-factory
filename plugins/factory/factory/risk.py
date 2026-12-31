@@ -1314,6 +1314,7 @@ def _pinned_base_adjacency(
         directories = path.split("/")[:-1]
         above = ["".join(part + "/" for part in directories[:depth]) for depth in range(len(directories) + 1)]
         names: set[str] = set()
+        packages: set[str] = set()  # Linked by path: a root package has no name.
         for fact in imports or ():
             module = fact.get("module")
             if fact.get("kind") == "import":
@@ -1321,6 +1322,9 @@ def _pinned_base_adjacency(
                 continue
             members = [name for name in fact.get("names", []) if name != "*"]
             level = fact.get("level", 0)
+            if 0 < level <= len(above):
+                below = roots.get(above[-level], {})
+                packages.update(*(below.get(init, ()) for init in ("__init__.py", "__init__.pyi")))
             base = sources._relative_import_base(path, module, level, files)
             found = [base, *(f"{base}.{name}" for name in members)] if base else []
             names.update(found)
@@ -1331,7 +1335,8 @@ def _pinned_base_adjacency(
             # A path has at most 32 components, so longer prefixes match nothing.
             parts = name.split(".")[:33]
             names.update(".".join(parts[:end]) for end in range(1, len(parts)))
-        for target in sorted({target for name in names for root in above for target in resolve(root, name)}):
+        targets = packages.union(*(resolve(root, name) for name in names for root in above))
+        for target in sorted(targets):
             if target == path:
                 continue
             edge_count += 1

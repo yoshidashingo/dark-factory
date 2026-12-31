@@ -1056,6 +1056,21 @@ class ChangeRiskTests(unittest.TestCase):
             }, "services/api/app/util.py", "services/api/tool.py"),
             ("uppercase suffix", {"scripts/gen.PY": "", "scripts/use.py": "import gen\n"},
              "scripts/gen.PY", "scripts/use.py"),
+            ("root package attribute", {
+                "__init__.py": "value = 1\n", "caller.py": "from . import value\n",
+            }, "__init__.py", "caller.py"),
+            ("src package attribute", {
+                "src/__init__.py": "value = 1\n", "src/caller.py": "from . import value\n",
+            }, "src/__init__.py", "src/caller.py"),
+            ("parent level attribute", {
+                "__init__.py": "value = 1\n", "pkg/caller.py": "from .. import value\n",
+            }, "__init__.py", "pkg/caller.py"),
+            ("star", {
+                "__init__.py": "value = 1\n", "caller.py": "from . import *\n",
+            }, "__init__.py", "caller.py"),
+            ("uppercase package", {
+                "src/__init__.PYI": "value: int\n", "src/caller.py": "from . import value\n",
+            }, "src/__init__.PYI", "src/caller.py"),
         ):
             root = name.replace(" ", "_")
             with self.subTest(name):
@@ -1065,7 +1080,8 @@ class ChangeRiskTests(unittest.TestCase):
                 self.git("add", "--", *files)
                 self.git("commit", "-m", f"add {root}")
                 self.refresh()
-                renamed = removed.rsplit("/", 1)[0] + "/renamed.py"
+                renamed = removed.rpartition("/")[0] + "/renamed.py"
+                renamed = renamed.lstrip("/")
                 for edits in (
                     [{"path": removed, "content": None}],
                     [{"path": removed, "content": None}, {"path": renamed, "content": ""}],
