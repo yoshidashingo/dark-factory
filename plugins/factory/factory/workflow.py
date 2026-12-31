@@ -5413,12 +5413,16 @@ class Factory:
                     latest_state = self.store.load(run_id)
                 except StateError:
                     latest_state = {}
-                terminal = (
-                    latest_state.get("stages", {}).get(stage, {}).get("status")
+                record = (
+                    latest_state.get("stages", {}).get(stage, {})
                     if isinstance(latest_state, dict)
-                    else None
+                    else {}
                 )
-                if terminal != "blocked":
+                # A BLOCK stays in force after a later failure or interrupt, and a commit
+                # that an earlier release dated with its own clock cannot be rebuilt.
+                if record.get("status") != "blocked" and not any(
+                    entry.get("status") == "blocked" for entry in record.get("history", [])
+                ):
                     self._delete_candidate_ref(run_id, candidate_commit)
             raise
         finally:

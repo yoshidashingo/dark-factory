@@ -3918,9 +3918,10 @@ class WorkflowTests(unittest.TestCase):
             [item["status"] for item in state["stages"]["preview"]["history"]],
             ["blocked", "failed"],
         )
+        # The BLOCK is still in force, so the reviewed commit is kept.
         self.assertEqual(
             self.git_text("for-each-ref", "--format=%(refname)", f"refs/heads/factory/{run_id}"),
-            "",
+            f"refs/heads/factory/{run_id}",
         )
 
     def test_unchanged_preview_is_refused_on_every_rerun_as_time_passes(self):
@@ -3964,7 +3965,46 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([gate["attempts_remaining"] for gate in gates], [2, 1, 0])
         self.assertIn("attempt limit", gates[2]["next_action"])
 
-    def test_preview_timeout_auto_retry_removes_the_timed_out_snapshot(self):
+    def test_block_of_a_time_dated_commit_survives_a_later_failure_or_interrupt(self):
+        # Earlier releases dated the review commit with the current time, so it cannot be rebuilt.
+        class Interrupted(FakeDeployment):
+            def start_proxy(self, _port=0):
+                raise KeyboardInterrupt
+
+        for label, deployment, error in (
+            ("replay refusal", FakeDeployment, StateError),
+            ("interrupt", Interrupted, KeyboardInterrupt),
+        ):
+            with self.subTest(label):
+                agent = FixtureAgents(block_once={"preview"})
+                factory = Factory(self.repo, agent, recipe())
+                run_id = factory.new_run()
+                ref = f"refs/heads/factory/{run_id}"
+                with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+                    factory.run_stage(run_id, "analyze")
+                    factory.run_stage(run_id, "graph")
+                    factory.bind_issue(run_id, "example/project#7", self.fixture)
+                    self.triage_bound_issue(factory, run_id)
+                    for stage in ("requirements", "spec", "implement"):
+                        factory.run_stage(run_id, stage)
+                    with patch("factory.workflow.preview.deployment", FakeDeployment), patch(
+                        "factory.branch._commit_timestamp", return_value="1000000000"
+                    ):
+                        with self.assertRaisesRegex(StateError, "blocked by review"):
+                            factory.run_stage(run_id, "preview")
+                    blocked_commit = self.git_text("rev-parse", ref)
+                    with patch("factory.workflow.preview.deployment", deployment):
+                        with self.assertRaises(error):
+                            factory.run_stage(run_id, "preview", retry_reason="review_feedback_applied")
+                    self.assertEqual(self.git_text("rev-parse", ref), blocked_commit)
+                    with patch("factory.workflow.preview.deployment", FakeDeployment):
+                        with self.assertRaisesRegex(StateError, "already blocked"):
+                            factory.run_stage(run_id, "preview", retry_reason="review_feedback_applied")
+                self.assertEqual(
+                    len([c for c in agent.calls if (c["stage"], c["role"]) == ("preview", "reviewer")]), 1
+                )
+
+
         class TimeoutPreviewReviewOnce(FixtureAgents):
             def __init__(inner_self):
                 super().__init__()

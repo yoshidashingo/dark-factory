@@ -1493,7 +1493,34 @@ class CliTests(unittest.TestCase):
         self.assertIn("do not retry this stage in the current run", limited["stop_gate"]["next_action"])
         self.assertNotIn("--run", limited["stop_gate"]["next_action"])
 
-    def test_status_distinguishes_evidence_timeout_and_interruption_with_remaining_attempts(self):
+    def test_status_keeps_preview_block_guidance_after_a_later_failure_or_interrupt(self):
+        later = (
+            ("failed", {"failure_class": "model_timeout"}),
+            ("failed", {"failure_class": "preview_start_failed"}),
+            ("interrupted", {"interruption_reason": "keyboard_interrupt"}),
+        )
+        sources = (("reviewer_only", "BLOCK", "PASS", "no check failed"),
+                   ("deterministic_only", "PASS", "BLOCK", "environment_recovered"))
+        for source, reviewer, checks, expected in sources:
+            for status, extra in later:
+                with self.subTest(source=source, status=status, **extra):
+                    shown = cli._safe_status({
+                        "stages": {"preview": {"status": status, "attempts": 2, "history": [
+                            {"attempt": 1, "status": "blocked", "reviewer_verdict": reviewer,
+                             "checks_verdict": checks, "stop_source": source},
+                            {"attempt": 2, "status": status, **extra},
+                        ]}},
+                    })
+                    action = shown["stop_gate"]["next_action"]
+                    self.assertIn(expected, action)
+                    self.assertIn("start a new run", action.lower())
+                    self.assertNotIn("correct the cause, then", action)
+                    self.assertEqual(
+                        "confirm the prior process has stopped" in action.lower(), status == "interrupted"
+                    )
+                    self.assertEqual(cli._safe_status(shown)["stop_gate"], shown["stop_gate"])
+
+
         mismatch = cli._safe_status(
             {
                 "run_id": RUN_ID,
