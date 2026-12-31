@@ -4,7 +4,7 @@
 
 Factoryの全体の仕組みと、コードグラフ、CodeKBを説明します。使い方は[README](../README-ja.md)、この作りにした理由は[大原則](principles-ja.md)を参照してください。
 
-コマンドはすべてdark-factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
+コマンドはすべてfactoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
 ## 全体の仕組み
 
@@ -59,7 +59,7 @@ flowchart LR
 
 **限界**
 
-- Python以外のコードは、ファイルが点になるだけで、依存の線はありません（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。
+- Python以外のコードは、ファイルが点になるだけで、依存の線はありません（[#134](https://github.com/yoshidashingo/factory/issues/134)）。
 - Pythonの定義と参照は、4,000文字以下のファイルからだけ取ります。`import` はそれより大きいファイルからも読みます。
 - 上限は2,000ファイル、1ファイル1 MiB、合計16 MiB、線20,000本です。バイナリ、UTF-8でないテキスト、シンボリックリンク、サブモジュールは除きます。認証情報の検査に当たるファイルがあると、グラフを作る前に `analyze` で止まります。
 - 動的な呼び出しは解決できません。
@@ -129,7 +129,7 @@ python3 plugins/factory/bin/factory codekb save \
 - `stale` の文書はrunに渡らないので、古い内容が工程に混ざることはありません。
 - **自動で作り直すことはできません。** 作り直しにはモデルへの送信の同意と時間、保存には人の端末操作が必要で、差分だけの更新もありません。
 
-このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。コミットのたびではなく、リリースの前に作り直してください。Dark Factoryにhookは同梱していないので、対象のアプリにコピーして使います。dark-factoryのcloneの場所は `DARK_FACTORY` で指定します（指定しなければ `$HOME/dark-factory`）。cloneが見つからない場合は何も表示しません。FactoryにはPython 3.12か3.14が必要です（`python3` が古い場合は、導入済みの `python3.14` か `python3.12` で起動し直します）。状態を確認できないと `CodeKB: check_failed` と表示します。
+このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。コミットのたびではなく、リリースの前に作り直してください。Factoryにhookは同梱していないので、対象のアプリにコピーして使います。Factoryのcloneの場所は `FACTORY`（以前の名前の `DARK_FACTORY` も可）で指定します。どちらもなければ、`$HOME/factory`、`$HOME/dark-factory` の順に探します。Factoryの起動ファイルがない場所は飛ばします。以前の設定例を使っている場合は、まとめてコピーし直してください。cloneが見つからない場合は何も表示しません。FactoryにはPython 3.12か3.14が必要です（`python3` が古い場合は、導入済みの `python3.14` か `python3.12` で起動し直します）。状態を確認できないと `CodeKB: check_failed` と表示します。
 
 <details>
 <summary>1. 共通のスクリプト（下の3つが使います）</summary>
@@ -139,7 +139,10 @@ python3 plugins/factory/bin/factory codekb save \
 ```sh
 #!/bin/sh
 # scripts/codekb-status.sh: CodeKBの確認が必要なときだけ1行表示する。失敗させない。
-factory="${DARK_FACTORY:-$HOME/dark-factory}/plugins/factory/bin/factory"
+for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
+  factory="$root/plugins/factory/bin/factory"
+  [ -n "$root" ] && [ -f "$factory" ] && break
+done
 [ -f "$factory" ] || exit 0
 python3 "$factory" codekb status --repo "${1:-.}" 2>/dev/null | python3 -c '
 import json, sys
@@ -216,7 +219,7 @@ if message:
 <details>
 <summary>4. GitHub Actions（プルリクエストに警告）</summary>
 
-モデルは呼ばず、認証情報も使いません。確認に失敗しても、チェックは失敗にしません。ソースを変えるプルリクエストには、ほぼ毎回警告が出ます。Dark Factoryの版はタグで固定しています。
+モデルは呼ばず、認証情報も使いません。確認に失敗しても、チェックは失敗にしません。ソースを変えるプルリクエストには、ほぼ毎回警告が出ます。Factoryの版はタグで固定しています。
 
 ```yaml
 # .github/workflows/codekb-status.yml
@@ -233,10 +236,10 @@ jobs:
       - name: Warn when the CodeKB needs attention
         continue-on-error: true
         run: |
-          git clone --depth 1 --branch v0.17.1 \
-            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory" ||
+          git clone --depth 1 --branch v0.18.0 \
+            https://github.com/yoshidashingo/factory.git "$RUNNER_TEMP/factory" ||
             { echo "::warning::CodeKB: check_failed"; exit 0; }
-          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)" ||
+          message="$(FACTORY="$RUNNER_TEMP/factory" sh scripts/codekb-status.sh .)" ||
             message="CodeKB: check_failed"
           if [ -n "$message" ]; then echo "::warning::$message"; fi
 ```

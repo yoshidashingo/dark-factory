@@ -4,7 +4,7 @@ English • [日本語](features-ja.md)
 
 This page explains how Factory works overall, the code graph and CodeKB. For everyday use, see the [README](../README.md). For the reasons behind the design, see the [design principles](principles.md).
 
-Run every command from the dark-factory clone, and point `--repo` at the application.
+Run every command from the factory clone, and point `--repo` at the application.
 
 ## How it works
 
@@ -59,7 +59,7 @@ Each edge records the commit, file and line.
 
 **Limits**
 
-- Code in other languages appears as file nodes only, with no dependency edges ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)).
+- Code in other languages appears as file nodes only, with no dependency edges ([#134](https://github.com/yoshidashingo/factory/issues/134)).
 - Python definitions and references come only from files of 4,000 characters or fewer. `import` lines are read from larger files too.
 - The limits are 2,000 files, 1 MiB per file, 16 MiB in total and 20,000 edges. Binary files, text that is not UTF-8, symbolic links and submodules are left out. If a file matches the credential check, the run stops at `analyze` before it builds the graph.
 - Dynamic calls are not resolved.
@@ -129,7 +129,7 @@ See [CodeKB](codekb.md) (in Japanese).
 - A run does not receive `stale` documents, so outdated text does not reach a stage.
 - **It cannot be regenerated automatically.** Regenerating needs model-data consent and time, saving needs a person at a terminal, and there is no incremental update.
 
-The examples below therefore **only warn**; they do not block commits or merges. Regenerate before a release, not at every commit. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed. Factory needs Python 3.12 or 3.14 (an older `python3` restarts with an installed `python3.14` or `python3.12`); when the state cannot be checked, the script prints `CodeKB: check_failed`.
+The examples below therefore **only warn**; they do not block commits or merges. Regenerate before a release, not at every commit. Factory ships no hooks, so copy these into your application. Point `FACTORY` (or the older `DARK_FACTORY`) at your Factory clone. Without either, the script looks in `$HOME/factory`, then `$HOME/dark-factory`. It skips a place that has no Factory launcher. If you copied an earlier version of these examples, copy them again together. If no clone is found, nothing is printed. Factory needs Python 3.12 or 3.14 (an older `python3` restarts with an installed `python3.14` or `python3.12`); when the state cannot be checked, the script prints `CodeKB: check_failed`.
 
 <details>
 <summary>1. Shared script (used by the other three)</summary>
@@ -139,7 +139,10 @@ Save it as `scripts/codekb-status.sh` in your application.
 ```sh
 #!/bin/sh
 # scripts/codekb-status.sh: prints one line only when the CodeKB needs attention. Never fails.
-factory="${DARK_FACTORY:-$HOME/dark-factory}/plugins/factory/bin/factory"
+for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
+  factory="$root/plugins/factory/bin/factory"
+  [ -n "$root" ] && [ -f "$factory" ] && break
+done
 [ -f "$factory" ] || exit 0
 python3 "$factory" codekb status --repo "${1:-.}" 2>/dev/null | python3 -c '
 import json, sys
@@ -216,7 +219,7 @@ Then add this to `.claude/settings.json`. If the file or a `PostToolUse` list al
 <details>
 <summary>4. GitHub Actions (warn on pull requests)</summary>
 
-It calls no model and uses no credentials. A failed check never fails the pull request check. Expect a warning on almost every pull request that changes source. The Dark Factory version is pinned by tag.
+It calls no model and uses no credentials. A failed check never fails the pull request check. Expect a warning on almost every pull request that changes source. The Factory version is pinned by tag.
 
 ```yaml
 # .github/workflows/codekb-status.yml
@@ -233,10 +236,10 @@ jobs:
       - name: Warn when the CodeKB needs attention
         continue-on-error: true
         run: |
-          git clone --depth 1 --branch v0.17.1 \
-            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory" ||
+          git clone --depth 1 --branch v0.18.0 \
+            https://github.com/yoshidashingo/factory.git "$RUNNER_TEMP/factory" ||
             { echo "::warning::CodeKB: check_failed"; exit 0; }
-          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)" ||
+          message="$(FACTORY="$RUNNER_TEMP/factory" sh scripts/codekb-status.sh .)" ||
             message="CodeKB: check_failed"
           if [ -n "$message" ]; then echo "::warning::$message"; fi
 ```

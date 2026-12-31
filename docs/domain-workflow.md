@@ -4,7 +4,7 @@
 
 ## 合成例
 
-以下は対象リポジトリのパスを `APP` に設定した例です。Git のコミットが必要です。コマンドは dark-factory のルートから実行します。
+以下は対象リポジトリのパスを `APP` に設定した例です。Git のコミットが必要です。コマンドは factory のルートから実行します。
 
 ```sh
 FACTORY=plugins/factory/bin/factory

@@ -1,4 +1,4 @@
-<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>すでにプロトタイプで作ったアプリへの AI Dark Factory 導入ガイド</title><style>:root{--ink:#193348;--muted:#526878;--accent:#086b73;--line:#d8e3e8;--paper:#fff;--wash:#eef6f6}
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>すでにプロトタイプで作ったアプリへの Factory 導入ガイド</title><style>:root{--ink:#193348;--muted:#526878;--accent:#086b73;--line:#d8e3e8;--paper:#fff;--wash:#eef6f6}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:#edf2f4;color:var(--ink);font-family:system-ui,-apple-system,"Hiragino Sans","Yu Gothic",Meiryo,sans-serif;font-size:16px;line-height:1.8}
@@ -24,7 +24,7 @@ table{border-collapse:collapse;width:100%;font-size:.9em}
 th,td{border:1px solid var(--line);padding:.55em .7em;text-align:left;vertical-align:top}
 th{background:#dcefee;color:#12494c}tr:nth-child(even){background:#f5f8f9}
 @media(max-width:650px){main{padding:12px 10px 30px}article,nav{padding:16px;border-radius:8px}body{font-size:15px}.hero{padding:24px!important}table{min-width:560px}}
-@page{size:A4;margin:19mm 15mm 19mm;@top-left{content:"すでにプロトタイプで作ったアプリへの AI Dark Factory 導入ガイド";font-size:8pt;color:#526878}@bottom-right{content:counter(page) " / " counter(pages);font-size:9pt;color:#526878}}
+@page{size:A4;margin:19mm 15mm 19mm;@top-left{content:"すでにプロトタイプで作ったアプリへの Factory 導入ガイド";font-size:8pt;color:#526878}@bottom-right{content:counter(page) " / " counter(pages);font-size:9pt;color:#526878}}
 @media print{
  html,body{background:white;font-size:9.8pt;line-height:1.52;color:#193348}
  header.hero{background:white;color:#193348;padding:0 0 5mm;border-bottom:2pt solid #086b73}
@@ -45,21 +45,21 @@ th{background:#dcefee;color:#12494c}tr:nth-child(even){background:#f5f8f9}
 body{overflow-wrap:anywhere}pre{overflow-wrap:normal}
 </style></head><body><main><article>
 <h1
-id="すでにプロトタイプで作ったアプリへの-ai-dark-factory-導入ガイド">すでにプロトタイプで作ったアプリへの
-AI Dark Factory 導入ガイド</h1>
-<p>AIとの対話で作った試作（バイブコーディングの成果物）に、AI Dark
-Factory を入れて、 次の変更をレビューできる形で受け取るまでの手順です。
+id="すでにプロトタイプで作ったアプリへの-factory-導入ガイド">すでにプロトタイプで作ったアプリへの
+Factory 導入ガイド</h1>
+<p>AIとの対話で作った試作（バイブコーディングの成果物）に、Factory
+ を入れて、 次の変更をレビューできる形で受け取るまでの手順です。
 2つの小さなアプリで実際に試した結果を載せています。</p>
 <blockquote>
-<p><strong>版について。</strong> このガイドは 0.17.4 向けです。実行結果は、0.17.0
+<p><strong>版について。</strong> このガイドは 0.18.0 向けです。実行結果は、0.17.0
 の公開前に <code>main</code> の
-<code>e74d7cd</code>（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2、0.17.4
+<code>e74d7cd</code>（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2、0.17.4、0.18.0
 では再確認していません。ファイルの保存先の記述は 0.17.1
 に合わせて書き換えたもので、実行して確かめてはいません。 その後 <a
-href="https://github.com/yoshidashingo/dark-factory/pull/142">#142</a>
+href="https://github.com/yoshidashingo/factory/pull/142">#142</a>
 がマージされた <code>main</code>（<code>382a96a</code>）では、
 モデルを使う工程を再実行していません。 公開後は
-<code>git clone --branch v0.17.4</code> で版を固定してください。</p>
+<code>git clone --branch v0.18.0</code> で版を固定してください。</p>
 </blockquote>
 <h2 id="結論どこまで進んだか">結論：どこまで進んだか</h2>
 <table>
@@ -161,14 +161,14 @@ Code を使わないでください。</strong> 管理された hook は Factory
 の呼び出しにも適用され、送信内容が hook に渡るおそれがあります。 Factory
 は呼び出しの前に、その hook を検知することも防ぐこともできません。
 このガイドの Claude Code の例を実行する前に確認してください（<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-controls.md#agent-runtime">モデルの実行環境</a>）。</p>
+href="https://github.com/yoshidashingo/factory/blob/main/docs/runtime-controls.md#agent-runtime">モデルの実行環境</a>）。</p>
 </blockquote>
-<p>作業用のフォルダーを作り、その中に dark-factory を clone
+<p>作業用のフォルダーを作り、その中に factory を clone
 します。以降のコマンドはこの <code>trial</code> で実行します。</p>
 <pre class="sh"><code>mkdir trial
 cd trial
-git clone https://github.com/yoshidashingo/dark-factory.git
-F=&quot;$PWD/dark-factory/plugins/factory/bin/factory&quot;
+git clone https://github.com/yoshidashingo/factory.git
+F=&quot;$PWD/factory/plugins/factory/bin/factory&quot;
 python3 &quot;$F&quot; workflow</code></pre>
 <p>以降は Claude Code で実行する例です。Codex CLI を使う場合は
 <code>--agent-runtime claude-code</code> を外します。</p>
@@ -267,7 +267,7 @@ git -C hrms commit -m &quot;Record prototype&quot;</code></pre>
 <p>漫画の試作も同じ手順で
 <code>game.js</code>、<code>index.html</code>、<code>README.md</code>
 をコミットします。 認証情報らしい記述があると分析は止まります（<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-controls.md#files-that-stop-source-analysis">対処方法</a>）。</p>
+href="https://github.com/yoshidashingo/factory/blob/main/docs/runtime-controls.md#files-that-stop-source-analysis">対処方法</a>）。</p>
 <h2 id="2-試作が何をするかを書く">2. 試作が何をするかを書く</h2>
 <p>バイブコーディングの試作は、意図がコードにしか残っていないことがあります。README
 に
@@ -275,7 +275,7 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-contr
 「総合評価は人が決める」がこれにあたります。
 まだ決まっていないことは、決まったように書かず「未決」と書いてください。
 コードが1行もない場合は、この手順ではなく、<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/README-ja.md#空のプロジェクトから始める">READMEの「空のプロジェクトから始める」</a>の手順を使います。</p>
+href="https://github.com/yoshidashingo/factory/blob/main/README-ja.md#空のプロジェクトから始める">READMEの「空のプロジェクトから始める」</a>の手順を使います。</p>
 <h2 id="3-分析してソースグラフを作る">3. 分析してソースグラフを作る</h2>
 <pre class="sh"><code>python3 &quot;$F&quot; start --repo &quot;$PWD/hrms&quot; --through graph \
   --agent-runtime claude-code --allow-model-data</code></pre>
@@ -290,7 +290,7 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/README-ja.md#空�
 など版5に対応していない版で扱うと、必ず停止するとは限りません。
 操作によって、拒否する、情報が欠けたまま成功する、版を確かめずに処理を続ける、のいずれかになります。
 版を戻す前に<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/compatibility.md#ソースグラフの版54000文字を超えるpythonファイルのimport">互換性の説明</a>を確認してください。</p>
+href="https://github.com/yoshidashingo/factory/blob/main/docs/compatibility.md#ソースグラフの版54000文字を超えるpythonファイルのimport">互換性の説明</a>を確認してください。</p>
 <pre class="sh"><code>RUN=出力のrun_id
 python3 &quot;$F&quot; graph query --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; progress</code></pre>
 <h2 id="4-変更の依頼を1件書く">4. 変更の依頼を1件書く</h2>
@@ -487,7 +487,7 @@ HRMS
 直下に保存し、イメージを取得してから検査します。</p>
 <pre class="sh"><code>docker pull python:3.11-slim
 docker pull node:22-slim
-python3 dark-factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-recipe.json</code></pre>
+python3 factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-recipe.json</code></pre>
 <h2 id="6-仕様を作って確認する">6. 仕様を作って確認する</h2>
 <p>手順3の run
 に依頼を結び付け、仕様まで進めます。レシピはここで指定します。</p>
@@ -505,7 +505,7 @@ python3 dark-factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-r
 プレビューの前で止まり、レシピを直して新しい run
 を始める必要があります。</p>
 <p>質問で止まった場合は<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/clarification.md">要件の確認と再開</a>に従い、人が回答します。</p>
+href="https://github.com/yoshidashingo/factory/blob/main/docs/clarification.md">要件の確認と再開</a>に従い、人が回答します。</p>
 <h2 id="7-実装する">7. 実装する</h2>
 <pre class="sh"><code>python3 &quot;$F&quot; start --repo &quot;$PWD/hrms&quot; --run &quot;$RUN&quot; \
   --recipe &quot;$PWD/hrms-recipe.json&quot; --through implement \
@@ -525,7 +525,7 @@ id="漫画の試作はここで止まりました">漫画の試作は、ここ�
 <code>argv</code> が、変更する <code>game.js</code>
 を名指ししているためです。 <strong>検査が名指しするファイルを変更すると
 <code>high</code> になります</strong>（<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.md">変更リスク</a>）。
+href="https://github.com/yoshidashingo/factory/blob/main/docs/change-risk.md">変更リスク</a>）。
 <code>conservative_runtime_scope</code> は、Python
 以外のコードがあり影響範囲を広く取ったことを示します。
 ほかの理由コードは <code>business_logic_change</code> と
@@ -535,7 +535,7 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.m
 ロールバック計画を確認し、表示されたコードを入力します。
 <code>rollback-plan.txt</code>
 は人が書きます。戻す対象と操作、戻したあとに確かめること、失敗時の連絡と停止の手順を
-書いてください（<a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/change-risk.md">変更リスク</a>）。</p>
+書いてください（<a href="https://github.com/yoshidashingo/factory/blob/main/docs/change-risk.md">変更リスク</a>）。</p>
 <pre class="sh"><code>cat rollback-plan.txt | python3 &quot;$F&quot; approval approve --repo &quot;$PWD/mangaka&quot; \
   --run &quot;$MANGA_RUN&quot; --stage implement --recipe &quot;$PWD/mangaka-recipe.json&quot; --rollback-plan -</code></pre>
 <p>今回はこの承認を行っていないため、漫画の試作の手順8以降は未実行です。</p>
@@ -634,16 +634,16 @@ git -C hrms diff --cached</code></pre>
 <li>検査の <code>argv</code> が変更対象のファイルを名指しすると
 <code>high</code> になる。検査の書き方を決める前に知っておく。</li>
 <li>止まったら <code>status</code> の <code>next_action</code>
-を先に読む（<a href="https://github.com/yoshidashingo/dark-factory/blob/main/README-ja.md#runが止まったら">README
+を先に読む（<a href="https://github.com/yoshidashingo/factory/blob/main/README-ja.md#runが止まったら">README
 の「runが止まったら」</a>）。</li>
 </ol>
 <h2 id="関連する資料">関連する資料</h2>
 <ul>
-<li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/entry-points.md">依頼の始め方と、扱わない範囲</a></li>
-<li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/verification.md">今回の実行記録</a></li>
-<li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/field-master-lab">0.14.11 向けの旧演習</a>（<a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/field-master-lab.zip">ZIP</a>）。この版向けには確かめていません。</li>
-<li>このガイドの <a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/guide.html">HTML</a> 版と <a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/guide.pdf">PDF</a> 版。PDF版は 0.17.0 の時点の内容で、その後の変更は入っていません。</li>
+<li><a href="https://github.com/yoshidashingo/factory/blob/main/docs/entry-points.md">依頼の始め方と、扱わない範囲</a></li>
+<li><a href="https://github.com/yoshidashingo/factory/blob/main/docs/prototype-to-production/verification.md">今回の実行記録</a></li>
+<li><a href="https://github.com/yoshidashingo/factory/blob/main/docs/prototype-to-production/field-master-lab">0.14.11 向けの旧演習</a>（<a
+href="https://github.com/yoshidashingo/factory/blob/main/docs/prototype-to-production/field-master-lab.zip">ZIP</a>）。この版向けには確かめていません。</li>
+<li>このガイドの <a href="https://github.com/yoshidashingo/factory/blob/main/docs/prototype-to-production/guide.html">HTML</a> 版と <a
+href="https://github.com/yoshidashingo/factory/blob/main/docs/prototype-to-production/guide.pdf">PDF</a> 版。PDF版は HTML版と同じ 0.18.0 の時点の内容です。</li>
 </ul>
 </article></main></body></html>

@@ -36,13 +36,13 @@ These are the main codes. A command error appears in `reason_code` or `error`; a
 | Code | Meaning and action |
 | --- | --- |
 | `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
-| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([when it is checked](#size-check-of-the-commit), [#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
+| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([when it is checked](#size-check-of-the-commit), [#164](https://github.com/yoshidashingo/factory/issues/164)) |
 | `sensitive_path` | The name or content of a committed file matches the credential check. For a file whose content matched, `sensitive_locations` in the command's error gives the line and column of the first match, never the matched text ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
 | `initial_commit_required` | The repository has no commit. Create the first one |
 | `unborn_branch` | Other branches or the history have commits, but the current branch has none. Switch to a branch that does, or create its first commit |
 | `asset_publication_failed` | There are three main causes: `codekb/graphs/graph.json` was unstaged and left there, it was edited by hand, or `codekb/` is in `.gitignore`. If it is in `.gitignore`, remove it from there first. To keep the content as Factory made it, run `git add codekb/graphs` and commit. To discard it, run `git add codekb/graphs && git restore --staged --worktree codekb/graphs`, which returns it to the last commit. Then rerun the stage |
 | `unsupported_platform` | Not macOS, Linux or WSL |
-| `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/dark-factory/issues/155)) |
+| `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/factory/issues/155)) |
 | `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it. A new `start` reports `reason_code` `run_not_created` with `next_action` `correct_recipe_then_retry_start` |
 | `issue_scope_incomplete` | The files declared by the Issue could not all be supplied. Fix the declaration or split the Issue |
 | `review_blocked` / `spec_review_blocked` | A review failed. Fix the cause, then [rerun the stage](../README.md#rerun-a-stage-after-a-block) |
@@ -94,7 +94,7 @@ It never shows the content or paths of the proposed edits. See [retry reviews](r
 | How you got Factory | Where the two tools are |
 | --- | --- |
 | Cloned the repository | `scripts/` |
-| Extracted a 0.17.4 release ZIP (for Codex, Claude Code or OpenCode) | `scripts/` in the extracted folder. After installation, the copies in `plugins/factory/scripts/` also work |
+| Extracted a release ZIP of 0.17.4 or later (for Codex, Claude Code or OpenCode) | `scripts/` in the extracted folder. After installation, the copies in `plugins/factory/scripts/` also work |
 | Registered the GitHub repository and installed the plugin | Not included. Use `scripts/` in a clone of the repository |
 
 The release ZIPs do not contain the other tools in `scripts/`, or `examples/`. See [operator tools](operator-tools.md) (in Japanese) for how to use them.
@@ -159,11 +159,11 @@ Approval cannot move `unknown` forward. `change_risk.omissions` in `status` give
 
 The install and update commands are in the [README](../README.md#use-it-from-claude-code-or-codex).
 
-Claude Code's update command replaces the plugin only when its version number changes. To get newer changes from `main` under the same version number, run `claude plugin marketplace update dark-factory` first, then `claude plugin uninstall factory@dark-factory --scope user`, then the `claude plugin install` command again.
+Claude Code's update command replaces the plugin only when its version number changes. To get newer changes from `main` under the same version number, run `claude plugin marketplace update factory` first, then `claude plugin uninstall factory@factory --scope user`, then the `claude plugin install` command again.
 
-**Switching from a local folder:** first remove the old registration with `claude plugin marketplace remove dark-factory` (this also uninstalls the plugin) or `codex plugin marketplace remove dark-factory`, then run the install commands.
+**Switching from a local folder:** first remove the old registration with `claude plugin marketplace remove factory` (this also uninstalls the plugin) or `codex plugin marketplace remove factory` (a registration made by 0.17.x or earlier is named `dark-factory`), then run the install commands.
 
-**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). The OpenCode ZIP (`-opencode.zip`) is installed differently ([README](../README.md#opencode)). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
+**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). The OpenCode ZIP (`-opencode.zip`) is installed differently ([README](../README.md#opencode)). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@factory`.
 
 **Going back to an older version:** 0.17.2 and earlier cannot read a run in which 0.17.4 refused the proposed edits and recorded `failure_class` `edit_rejected`. Finish that run with 0.17.4 ([notes on updating](compatibility.md#更新するときの注意), in Japanese).
 

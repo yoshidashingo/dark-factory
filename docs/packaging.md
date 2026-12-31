@@ -10,13 +10,13 @@ The package command requires `--source-commit` with the full SHA of the clean wo
 SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.17.4-codex.zip
+  --output dist/factory-0.18.0-codex.zip
 python3 scripts/package_factory.py --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.17.4-claude-code.zip
+  --output dist/factory-0.18.0-claude-code.zip
 python3 scripts/package_factory.py --target opencode \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.17.4-opencode.zip
+  --output dist/factory-0.18.0-opencode.zip
 ```
 
 For each ZIP, the packager writes a detached file named `<zip-name>.provenance.json`. It lists the target, version, source commit, ZIP SHA-256, and each member's path, Git mode, size, and SHA-256. This metadata is an integrity record, not a digital signature.
@@ -31,7 +31,7 @@ The report records the operating system, architecture, Python and Git versions u
 
 The `opencode` target uses the [local skills configuration](https://opencode.ai/docs/skills/) of OpenCode v2.7.0. It ships Skills and the Factory CLI. There is no JavaScript plugin or marketplace registration. Neither `opencode plugin add` nor `opencode plugin update` applies to this ZIP. Factory model stages still use Codex CLI or Claude Code. These instructions describe the target version. Record actual CLI results separately.
 
-1. Obtain the ZIP and its adjacent `.provenance.json` from a trusted release. Compare the target (`opencode`), version (`0.17.4`), full source commit and ZIP SHA-256 with independently trusted values. Stop on any mismatch or missing value. From a trusted source checkout, set `SOURCE_COMMIT` to the approved full commit and run the archive check before extracting.
+1. Obtain the ZIP and its adjacent `.provenance.json` from a trusted release. Compare the target (`opencode`), version (`0.18.0`), full source commit and ZIP SHA-256 with independently trusted values. Stop on any mismatch or missing value. From a trusted source checkout, set `SOURCE_COMMIT` to the approved full commit and run the archive check before extracting.
 
    ```sh
    ZIP=/path/to/factory-opencode.zip
@@ -43,7 +43,7 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
 2. After verification, extract into a new, empty directory in a private location outside any project or automatic skill search path. Keep the whole tree together. Use Python 3.12 or 3.14.
 
    ```sh
-   DIR="$(mktemp -d "$HOME/factory-0.17.4-opencode.XXXXXXXX")" &&
+   DIR="$(mktemp -d "$HOME/factory-0.18.0-opencode.XXXXXXXX")" &&
      unzip -q "$ZIP" -d "$DIR" &&
      python3 -I -S -B "$DIR/plugins/factory/bin/factory" --help &&
      python3 -I -S -B "$DIR/plugins/factory/bin/factory" self-host identity &&
@@ -55,7 +55,7 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
 3. Back up the active OpenCode configuration. In `opencode.json` or `opencode.jsonc`, add the absolute path printed above once to the `skills` array. Merge this example into the existing configuration, preserving other settings and skill sources. Replace the example path with the real one.
 
    ```json
-   {"skills": ["/absolute/path/to/factory-0.17.4-opencode.XXXXXXXX/plugins/factory/skills"]}
+   {"skills": ["/absolute/path/to/factory-0.18.0-opencode.XXXXXXXX/plugins/factory/skills"]}
    ```
 
 4. Restart OpenCode v2.7.0 in a trusted project. Discovery can still be running at the first request. Query the same authenticated loopback server each time. A standalone command starts a fresh instance on each attempt. In two private terminals in the same project, set both `OPENCODE_PASSWORD` and `OPENCODE_SERVER_PASSWORD` to the same fresh, random value through the environment. Keep credentials out of command arguments and logs. In the first terminal, run `opencode serve --hostname 127.0.0.1 --port 41980` with an unused port. Confirm that the server itself reports the expected loopback URL. Stop if startup fails or the address differs. In the second terminal, run the commands below with that port. The raw response contains skill bodies.
@@ -89,11 +89,13 @@ For Codex and Claude Code, `--upgrade-from` installs an older build first, repla
 
 ```sh
 python3 scripts/factory_package_smoke.py --target codex \
-  --zip dist/factory-0.17.4-codex.zip \
+  --zip dist/factory-0.18.0-codex.zip \
   --upgrade-from dist/factory-0.14.11-codex.zip
 ```
 
 The report's `install.upgrade.from` holds the version, source commit, enabled state and loaded path before the update; `install` holds them after it. The check fails if the CLI lists the old version or more than one Factory record, if a file of the old version remains in the loaded plugin, if a file differs from the new ZIP, or if the plugin is not enabled. `previous_copy_remains` says whether the CLI kept an unused copy of the old version. The check finds skills; it does not run them with a model.
+
+A release of 0.17.x or earlier registers the marketplace as `dark-factory`. For such a ZIP the check follows the reinstall steps in the [README](../README.md) (remove the old plugin and marketplace, add the new one, install `factory@factory`) and fails if the old record or marketplace remains. The package under test must use the name `factory`.
 
 The older ZIP may also be another build of the same version, for example an earlier candidate. Its plugin files must differ from the new ones, because the check could not otherwise tell whether the update did anything. Codex replaces the files when `plugin add` runs again. With Claude Code and a local marketplace, `plugin update` succeeds with "already at the latest version", says that it reads the plugin from the marketplace folder, and leaves the old files in the installed copy. So the check records the output in `update_command_output` with `update_command_replaced_files: false` and goes on with `plugin uninstall` and `plugin install`, which bring the installed copy into line. Do the same by hand when you replace a build without a new version number. Marketplaces on GitHub were not tested, nor which copy a session loads. Claude Code may read a plugin of a local marketplace directly from its folder (`readFromFolder`), so both that folder and the installed copy are compared with the ZIP.
 

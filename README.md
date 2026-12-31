@@ -1,4 +1,4 @@
-<h1 align="center">AI Dark Factory</h1>
+<h1 align="center">Factory</h1>
 
 <p align="center">
 An AI software factory that turns a GitHub issue into a local review branch and a verification report.
@@ -21,7 +21,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="#guides">Guides</a>
 </p>
 
-AI Dark Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code, Codex or [OpenCode](#opencode).
+Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code, Codex or [OpenCode](#opencode).
 
 ```mermaid
 flowchart TB
@@ -86,14 +86,14 @@ Clone the repository, show the stages and check your tools. These commands send 
 When the Docker CLI points at a local Docker daemon, the doctor (`factory_doctor.py`) connects to it to read its version. Run the doctor only in a dedicated, isolated environment. Skip it on a shared Mac.
 
 ```sh
-git clone https://github.com/yoshidashingo/dark-factory.git
-cd dark-factory
+git clone https://github.com/yoshidashingo/factory.git
+cd factory
 python3 plugins/factory/bin/factory workflow
 # Dedicated, isolated environment only
 python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-Next, analyze an application. Run the `factory` and `scripts/` commands below from the dark-factory clone, and point `--repo` at the application.
+Next, analyze an application. Run the `factory` and `scripts/` commands below from the factory clone, and point `--repo` at the application.
 
 > **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
 
@@ -223,7 +223,7 @@ These steps continue development from a working prototype. The step numbers matc
 
 ### 1. Write a recipe
 
-Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json` from the source, which tests dark-factory itself. The release ZIPs do not contain `examples/`.
+Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json` from the source, which tests Factory itself. The release ZIPs do not contain `examples/`.
 
 For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) for which files to list, and [change risk](docs/change-risk.md) (in Japanese) for the format.
 
@@ -300,15 +300,15 @@ Register the GitHub repository with the client you use. After the version number
 Install:
 
 ```sh
-claude plugin marketplace add https://github.com/yoshidashingo/dark-factory.git --scope user
-claude plugin install factory@dark-factory --scope user --yes
+claude plugin marketplace add https://github.com/yoshidashingo/factory.git --scope user
+claude plugin install factory@factory --scope user --yes
 ```
 
 Update:
 
 ```sh
-claude plugin marketplace update dark-factory
-claude plugin update factory@dark-factory --scope user
+claude plugin marketplace update factory
+claude plugin update factory@factory --scope user
 ```
 
 **Codex**
@@ -316,15 +316,31 @@ claude plugin update factory@dark-factory --scope user
 Install:
 
 ```sh
-codex plugin marketplace add https://github.com/yoshidashingo/dark-factory.git
-codex plugin add factory@dark-factory
+codex plugin marketplace add https://github.com/yoshidashingo/factory.git
+codex plugin add factory@factory
 ```
 
 Update:
 
 ```sh
-codex plugin marketplace upgrade dark-factory
-codex plugin add factory@dark-factory
+codex plugin marketplace upgrade factory
+codex plugin add factory@factory
+```
+
+**If you installed 0.17.x or earlier:** the marketplace was renamed from `dark-factory` to `factory` in 0.18.0, so the update commands above do not move an old installation. Remove it once and install again, for each client you use. Runs, approvals and keys stay as they are.
+
+```sh
+claude plugin uninstall factory@dark-factory --scope user
+claude plugin marketplace remove dark-factory
+claude plugin marketplace add https://github.com/yoshidashingo/factory.git --scope user
+claude plugin install factory@factory --scope user --yes
+```
+
+```sh
+codex plugin remove factory@dark-factory
+codex plugin marketplace remove dark-factory
+codex plugin marketplace add https://github.com/yoshidashingo/factory.git
+codex plugin add factory@factory
 ```
 
 Restart running sessions after installing or updating.
@@ -355,7 +371,7 @@ With the actual OpenCode v2.7.0 CLI, a new installation of 0.17.4, an update and
 
 The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
 
-1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-opencode.zip` from the [release](https://github.com/yoshidashingo/dark-factory/releases) and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
+1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-opencode.zip` from the [release](https://github.com/yoshidashingo/factory/releases) and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
 2. Add the **absolute** path to its `plugins/factory/skills` directory once to the `skills` array in your OpenCode `opencode.json` or `opencode.jsonc`. Preserve other entries. The local ZIP does not use `opencode plugin add` or `plugin update`.
 3. Restart OpenCode and check that all eight IDs point to this installation. In a trusted project, try `@factory-status` with an existing run ID. For the other skills in the table above, replace `factory:` with `@factory-`.
 4. To update, verify and extract the new release separately, replace only that array entry, restart and check the paths again. Keep the previous folder to roll back by restoring its entry.
@@ -398,7 +414,7 @@ These apply only when you ask for them or run a separate command.
 | Source and knowledge tools | Reads a pinned commit, reviews impact and records knowledge. | [Source graph and tools](docs/source-tools.md) (EN) |
 | Evidence prefetch | Learns which file to give the analyze reviewer first. It is off by default. | [Evidence prefetch](docs/evidence-learning.md) (EN) |
 | Operator commands | Runs the doctor and the recipe check, and shows the run list and metrics. | [Operator commands](docs/operator-tools.md) |
-| Self-hosting | Makes changes to dark-factory with itself. A separate procedure covers verifying and promoting the candidate. | [Self-host operations](docs/self-hosting.md), [Self-host migration](docs/self-host-migration.md) |
+| Self-hosting | Makes changes to Factory with itself. A separate procedure covers verifying and promoting the candidate. | [Self-host operations](docs/self-hosting.md), [Self-host migration](docs/self-host-migration.md) |
 
 The [reference](docs/reference.md) lists the `factory` subcommands and the places Factory writes to.
 
@@ -487,4 +503,4 @@ Open the guide for each feature from [Features](#features).
 
 ## License
 
-AI Dark Factory is released under the [MIT License](LICENSE).
+Factory is released under the [MIT License](LICENSE).
