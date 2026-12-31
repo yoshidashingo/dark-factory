@@ -2359,7 +2359,6 @@ class RejectedBlockTests(unittest.TestCase):
             "feedback_ids": ["windows_paths"],
         }
         return {
-            "eleven_ids": {**base, "feedback_ids": ["windows_paths", *(f"x{i}" for i in range(10))]},
             "thirteen_evidence_items": {**base, "evidence": [self.MARKER] * (workflow.MAX_REQUIREMENTS + 1)},
             "long_evidence": {**base, "evidence": [self.MARKER + "x" * 500]},
             "secret_evidence": {**base, "evidence": [f"{self.MARKER} {self.SECRET}"]},

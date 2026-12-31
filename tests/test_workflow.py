@@ -333,6 +333,31 @@ class QuotingReviewAgents(FixtureAgents):
         return response, metadata
 
 
+class ManyFeedbackAgents(ManyRequirementAgents):
+    """A requirements reviewer that names more candidate IDs than a review keeps."""
+
+    def __init__(self, verdict="BLOCK", named=12):
+        super().__init__(12, 12, block_once={"requirements"} if verdict == "BLOCK" else None)
+        self.verdict, self.named = verdict, named
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "reviewer" and response["verdict"] == self.verdict:
+            response["feedback_ids"] = [f"REQ-{index:03d}" for index in range(1, self.named + 1)]
+            if self.verdict == "BLOCK":
+                response["repair_findings"] = [
+                    {
+                        "requirement_id": requirement_id,
+                        "evidence_id": None,
+                        "gap_kind": "incorrect_behavior",
+                        "issue_quote": None,
+                        "explanation": f"Synthetic gap at {requirement_id}.",
+                    }
+                    for requirement_id in ("REQ-001", "REQ-011", "REQ-012")
+                ]
+        return response, metadata
+
+
 class GraphReviewSequenceAgents(FixtureAgents):
     """Use fixed synthetic graph reviewer outputs while retaining local call logs."""
 
@@ -1878,6 +1903,31 @@ class WorkflowTests(unittest.TestCase):
         copied = "Synthetic copy: " + rows[0]["text"]
         self.assertGreaterEqual(len(rows[0]["text"]), 40)
         self.assertTrue(improvements._copies_private_text(factory.store, state, [copied]))
+
+    def test_a_block_naming_more_ids_than_are_kept_keeps_its_findings(self):
+        factory = Factory(self.repo, ManyFeedbackAgents(), recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements")
+        entry = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        self.assertEqual(entry["reason_code"], "requirement_mismatch")
+        self.assertEqual(entry["feedback_ids"], [f"REQ-{index:03d}" for index in range(1, 11)])
+        # IDs past the kept ten are removed from the rows, and equal rows are kept once.
+        self.assertEqual(
+            [row["requirement_id"] for row in entry["requirement_repair"]["findings"]],
+            ["REQ-001", None],
+        )
+        notes = factory.store.review_notes_report(run_id)[0]
+        self.assertTrue(notes["available"])
+        self.assertEqual(len(notes["findings"]), 3)
+
+    def test_a_pass_naming_more_ids_than_are_kept_is_still_refused(self):
+        factory = Factory(self.repo, ManyFeedbackAgents("PASS"), recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "failed"):
+            factory.run_stage(run_id, "requirements")
+        stage = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(stage["status"], "failed")
 
     def test_review_notes_keeps_japanese_spacing_and_neutralizes_controls(self):
         shown = cli._terminal_safe_value({"quote": "要件\u3000一覧\u00a0表\r\n次\u009b\u202e"})

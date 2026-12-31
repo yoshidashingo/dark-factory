@@ -93,6 +93,7 @@ MAX_SOURCE_CONTEXT_JSON_BYTES = 256_000
 MAX_ADDED_CODE_SELECTION_BYTES = MAX_SOURCE_CONTEXT_JSON_BYTES * 3 // 4
 MAX_RETRY_EVIDENCE_CANDIDATES = 32
 MAX_PRIOR_BLOCK_FEEDBACK_IDS = 20
+MAX_REVIEW_FEEDBACK_IDS = 10
 MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES = 48_000
 EVIDENCE_RETRY_AUDIT_PREFIX = "evidence_retry_audit_json:"
 LEARNED_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
@@ -1051,10 +1052,11 @@ _REVIEW_SCHEMA = _object(
         },
         "feedback_ids": {
             # No length limit here: a response that fails the schema is lost as a whole,
-            # and a BLOCK must be recorded even when it names an invalid ID.
-            **_array({"type": "string"}, 10),
+            # and a BLOCK must be recorded even when it names an invalid ID or too many.
+            "type": "array",
+            "items": {"type": "string"},
             "description": (
-                "Use exact current feedback_registry IDs only. PASS requires an empty list; "
+                "Use at most 10 exact current feedback_registry IDs only. PASS requires an empty list; "
                 "an empty list alone is never evidence for PASS."
             ),
         },
@@ -1310,13 +1312,18 @@ def _validated_requirement_repair_findings(
     findings = normalized.get("findings")
     if not isinstance(findings, list):
         return []
-    if any(
-        item.get("requirement_id") is not None
-        and item.get("requirement_id") not in candidate_ids
-        for item in findings
-    ):
-        return []
-    return findings
+    # An ID that names no single candidate row discards every row. A real row that
+    # was not kept in feedback_ids loses only its ID.
+    anchored: list[dict[str, Any]] = []
+    for item in findings:
+        identifier = item.get("requirement_id")
+        if identifier is not None and counts.get(identifier) != 1:
+            return []
+        if identifier not in candidate_ids:
+            item = {**item, "requirement_id": None}
+        if item not in anchored:
+            anchored.append(item)
+    return anchored
 
 
 def _validated_spec_repair_findings(
@@ -6782,6 +6789,21 @@ class Factory:
                     raise AgentResponseContractError(
                         f"{stage} {role} response failed strict schema validation"
                     )
+                if role == "reviewer" and len(response.get("feedback_ids", [])) > MAX_REVIEW_FEEDBACK_IDS:
+                    if response.get("verdict") != "BLOCK":
+                        raise AgentResponseContractError(
+                            f"{stage} {role} response failed strict schema validation"
+                        )
+                    # A BLOCK stays a BLOCK. An over-long evidence request retrieves nothing.
+                    requests_files = (
+                        stage == "analyze" and response.get("reason_code") == "insufficient_context"
+                    )
+                    response = {
+                        **response,
+                        "feedback_ids": (
+                            [] if requests_files else response["feedback_ids"][:MAX_REVIEW_FEEDBACK_IDS]
+                        ),
+                    }
                 _assert_no_obvious_secret(response, f"{stage} {role} response")
                 if role == "reviewer":
                     try:
