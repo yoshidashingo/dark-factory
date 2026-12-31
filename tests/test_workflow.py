@@ -2694,6 +2694,20 @@ class WorkflowTests(unittest.TestCase):
             [[call["instructions"], call["data"]] for call in self.agent.calls]
         ))
 
+    def test_spec_worker_is_told_to_observe_every_behavior_a_requirement_states(self):
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        for stage in ("requirements", "spec"):
+            self.factory.run_stage(run_id, stage)
+
+        worker = next(call for call in self.agent.calls if (call["stage"], call["role"]) == ("spec", "worker"))
+        self.assertIn(
+            "must together observe every outcome and behavior its text states", worker["instructions"]
+        )
+        self.assertIn("using more criteria when needed", worker["instructions"])
+
     def test_graph_export_requires_approved_chain_and_preserves_digest_approved_legacy_shape(self):
         (self.repo_root / "app.py").write_text("import lib\n", encoding="utf-8")
         (self.repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
