@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -2722,6 +2723,20 @@ class WorkflowTests(unittest.TestCase):
             [[call["instructions"], call["data"]] for call in self.agent.calls]
         ))
 
+    def test_spec_worker_is_told_to_observe_every_behavior_a_requirement_states(self):
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        for stage in ("requirements", "spec"):
+            self.factory.run_stage(run_id, stage)
+
+        worker = next(call for call in self.agent.calls if (call["stage"], call["role"]) == ("spec", "worker"))
+        self.assertIn(
+            "must together observe every outcome and behavior its text states", worker["instructions"]
+        )
+        self.assertIn("using more criteria when needed", worker["instructions"])
+
     def test_graph_export_requires_approved_chain_and_preserves_digest_approved_legacy_shape(self):
         (self.repo_root / "app.py").write_text("import lib\n", encoding="utf-8")
         (self.repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -3912,15 +3927,115 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
                     factory.run_stage(run_id, "preview")
         self.assertFalse(list(parent.glob("snapshot-*")))
+        reviewer = next(call for call in agent.calls if (call["stage"], call["role"]) == ("preview", "reviewer"))
+        self.assertNotIn("snapshot_manifest", reviewer["data"]["artifact"])
+        self.assertIn("list of exported files (snapshot_manifest) is intentionally not shown", reviewer["instructions"])
+        self.assertIn("not by itself a reason to BLOCK", reviewer["instructions"])
+        self.assertIn("so no other path changed", reviewer["instructions"])
+        self.assertEqual(
+            reviewer["data"]["host_checks"],
+            [
+                {"id": identifier, "passed": True}
+                for identifier in (
+                    "branch_parent", "snapshot_manifest", "preview_health",
+                    "operator_scenario", "acceptance_plan_binding",
+                )
+            ],
+        )
+        self.assertFalse(any(
+            "host_checks" in call["data"] for call in agent.calls
+            if (call["stage"], call["role"]) != ("preview", "reviewer")
+        ))
         state = factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["preview"]["history"]],
             ["blocked", "failed"],
         )
+        # The BLOCK is still in force, so the reviewed commit is kept.
         self.assertEqual(
             self.git_text("for-each-ref", "--format=%(refname)", f"refs/heads/factory/{run_id}"),
-            "",
+            f"refs/heads/factory/{run_id}",
         )
+
+    def test_unchanged_preview_is_refused_on_every_rerun_as_time_passes(self):
+        agent = FixtureAgents(block_once={"preview"})
+        factory = Factory(self.repo, agent, recipe())
+        run_id = factory.new_run()
+        real_time = time.time
+        elapsed = [0]
+        gates = []
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name), patch(
+            "time.time", lambda: real_time() + elapsed[0]
+        ):
+            factory.run_stage(run_id, "analyze")
+            factory.run_stage(run_id, "graph")
+            factory.bind_issue(run_id, "example/project#7", self.fixture)
+            self.triage_bound_issue(factory, run_id)
+            for stage in ("requirements", "spec", "implement"):
+                factory.run_stage(run_id, stage)
+            with patch("factory.workflow.preview.deployment", FakeDeployment):
+                for attempt, expected in enumerate(
+                    ("blocked by review", "already blocked", "already blocked"), start=1
+                ):
+                    elapsed[0] = attempt * 3_600
+                    with self.assertRaisesRegex(StateError, expected):
+                        factory.run_stage(
+                            run_id,
+                            "preview",
+                            retry_reason=None if attempt == 1 else "review_feedback_applied",
+                        )
+                    status = factory.status(run_id)
+                    shown = cli._safe_status(status)
+                    self.assertEqual(cli._safe_status(shown)["stop_gate"], shown["stop_gate"])
+                    gates.append(shown["stop_gate"])
+        self.assertEqual(
+            len([call for call in agent.calls if (call["stage"], call["role"]) == ("preview", "reviewer")]), 1
+        )
+        for gate in gates[:2]:
+            self.assertIn("start a new run", gate["next_action"])
+            self.assertIn("refused", gate["next_action"])
+            self.assertNotIn("explicitly rerun", gate["next_action"])
+        self.assertEqual([gate["attempts_remaining"] for gate in gates], [2, 1, 0])
+        self.assertIn("attempt limit", gates[2]["next_action"])
+
+    def test_block_of_a_time_dated_commit_survives_a_later_failure_or_interrupt(self):
+        # Earlier releases dated the review commit with the current time, so it cannot be rebuilt.
+        class Interrupted(FakeDeployment):
+            def start_proxy(self, _port=0):
+                raise KeyboardInterrupt
+
+        for label, deployment, error in (
+            ("replay refusal", FakeDeployment, StateError),
+            ("interrupt", Interrupted, KeyboardInterrupt),
+        ):
+            with self.subTest(label):
+                agent = FixtureAgents(block_once={"preview"})
+                factory = Factory(self.repo, agent, recipe())
+                run_id = factory.new_run()
+                ref = f"refs/heads/factory/{run_id}"
+                with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+                    factory.run_stage(run_id, "analyze")
+                    factory.run_stage(run_id, "graph")
+                    factory.bind_issue(run_id, "example/project#7", self.fixture)
+                    self.triage_bound_issue(factory, run_id)
+                    for stage in ("requirements", "spec", "implement"):
+                        factory.run_stage(run_id, stage)
+                    with patch("factory.workflow.preview.deployment", FakeDeployment), patch(
+                        "factory.branch._commit_timestamp", return_value="1000000000"
+                    ):
+                        with self.assertRaisesRegex(StateError, "blocked by review"):
+                            factory.run_stage(run_id, "preview")
+                    blocked_commit = self.git_text("rev-parse", ref)
+                    with patch("factory.workflow.preview.deployment", deployment):
+                        with self.assertRaises(error):
+                            factory.run_stage(run_id, "preview", retry_reason="review_feedback_applied")
+                    self.assertEqual(self.git_text("rev-parse", ref), blocked_commit)
+                    with patch("factory.workflow.preview.deployment", FakeDeployment):
+                        with self.assertRaisesRegex(StateError, "already blocked"):
+                            factory.run_stage(run_id, "preview", retry_reason="review_feedback_applied")
+                self.assertEqual(
+                    len([c for c in agent.calls if (c["stage"], c["role"]) == ("preview", "reviewer")]), 1
+                )
 
     def test_preview_timeout_auto_retry_removes_the_timed_out_snapshot(self):
         class TimeoutPreviewReviewOnce(FixtureAgents):

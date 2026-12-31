@@ -239,6 +239,17 @@ _STATUS_STOP_ACTIONS = {
         "Review the pending approval for the stopped stage and obtain the user's explicit approval before continuing."
     ),
 }
+# A preview candidate is rebuilt from the approved implementation, not repaired.
+_PREVIEW_REVIEW_BLOCK_NEXT_ACTION = (
+    "Independent preview review blocked this candidate and no check failed. A rerun rebuilds the same candidate, "
+    "which is refused without a new review and still uses an attempt. Read the bounded review reason and feedback "
+    "IDs, then start a new run."
+)
+_PREVIEW_CHECK_BLOCK_NEXT_ACTION = (
+    "Preview was blocked with failed checks. Review the failed check IDs. Only if the cause was environmental and "
+    "has been fixed, rerun this stage with the retry reason environment_recovered; an unchanged result is refused "
+    "and still uses an attempt. Otherwise start a new run."
+)
 _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
     "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
     "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
@@ -2391,6 +2402,32 @@ def _has_approved_recipe_binding(status: dict[str, Any]) -> bool:
     )
 
 
+def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> str | None:
+    """Say what a rerun can still do while a preview BLOCK is in force."""
+    # A stale specification approval has its own recovery, which comes before any rerun.
+    if safe_gate.get("reason") == "fresh_spec_approval_required":
+        return None
+    stage = safe_stages.get("preview") if isinstance(safe_stages, dict) else None
+    history = stage.get("history") if isinstance(stage, dict) else None
+    if not isinstance(history, list) or not history:
+        return None
+    # A live owner is still working, so there is nothing to say about a rerun yet.
+    if safe_gate.get("status") == "running" and safe_gate.get("reason") != "stage_lease_expired":
+        return None
+    # A later failure, interrupt or lost owner leaves the earlier BLOCK in force.
+    block = next((entry for entry in reversed(history) if entry.get("status") == "blocked"), {})
+    source = block.get("stop_source")
+    if source == "reviewer_only":
+        action = _PREVIEW_REVIEW_BLOCK_NEXT_ACTION
+    elif source in {"deterministic_only", "both"}:
+        action = _PREVIEW_CHECK_BLOCK_NEXT_ACTION
+    else:
+        return None
+    if safe_gate.get("status") in {"interrupted", "running"}:
+        action = f"{_INTERRUPTED_PROCESS_GUIDANCE} {action}"
+    return action
+
+
 def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str, Any]) -> str | None:
     reason = safe_gate.get("reason")
     if reason == "fresh_spec_approval_required":
@@ -3421,6 +3458,16 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             f"{cause_action} {safe_gate['attempts_remaining']} attempts remain in this run."
                         )
                     safe_gate["next_action"] = cause_action
+        # Last, so that the cause of a later attempt cannot suggest a plain rerun.
+        lease_expired_with_attempts_left = (
+            safe_gate.get("reason") == "stage_lease_expired"
+            and isinstance(summary.get("stages"), dict)
+            and len((summary["stages"].get("preview") or {}).get("history") or []) < MAX_STAGE_ATTEMPTS
+        )
+        if stage == "preview" and (attempt_disposition == "retryable" or lease_expired_with_attempts_left):
+            preview_action = _preview_block_next_action(safe_gate, summary.get("stages"))
+            if preview_action is not None:
+                safe_gate["next_action"] = preview_action
     # No stage of this run starts again, whatever a later attempt or another stage shows.
     if (
         isinstance(safe_gate, dict)

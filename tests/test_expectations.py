@@ -705,6 +705,40 @@ class IndependentExpectationTests(ExpectationCase):
                 check = self.shown_status(factory, run_id)["checks"][0]
                 self.assertEqual(check["state"], "insufficient")
 
+    def test_preview_with_a_failed_check_is_reviewed_again_only_after_its_result_changes(self):
+        class Silent(test_conditions.LocalDeployment):
+            def run_holdout_checks(self, checks):
+                results = super().run_holdout_checks(checks)
+                for item in results:
+                    item.pop("independent_expectation")
+                return results
+
+        factory, run_id = self.approved_run()
+
+        def reviews():
+            return len([
+                call for call in factory.agents.calls
+                if (call["stage"], call["role"]) == ("preview", "reviewer")
+            ])
+
+        real_time = time.time
+        with patch("factory.workflow.preview.deployment", Silent):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "preview")
+            shown = cli._safe_status(factory.status(run_id))
+            action = shown["stop_gate"]["next_action"]
+            self.assertIn("environment_recovered", action)
+            self.assertIn("unchanged result is refused", action)
+            self.assertEqual(cli._safe_status(shown)["stop_gate"], shown["stop_gate"])
+            self.assertEqual(reviews(), 1)
+            with patch("time.time", lambda: real_time() + 3_600):
+                with self.assertRaisesRegex(StateError, "already blocked"):
+                    factory.run_stage(run_id, "preview", retry_reason="environment_recovered")
+            self.assertEqual(reviews(), 1)
+        with patch("time.time", lambda: real_time() + 7_200):
+            factory.run_stage(run_id, "preview", retry_reason="environment_recovered")
+        self.assertEqual(reviews(), 2)
+
     def test_unknown_requirement_stops_the_specification(self):
         record = expectation(requirement_id="REQ-404")
         factory = self.factory_for(scenario=self.write_scenario(scenario_value(record)))

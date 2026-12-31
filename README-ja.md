@@ -484,6 +484,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 - 理由は固定の値から選びます。`status` の `stages.STAGE.history` で最後の `blocked` を見て、`feedback_ids` か `failed_check_ids` にIDがあれば `review_feedback_applied`、どちらもなければ `independent_evidence_added` を使います。
 - `implement` が、受け入れ条件との不一致か、`stop_gate.failure_class` が `edit_rejected` の拒否で止まったときは、`status` の `stages.implement.diagnostic` で、合わなかった条件か、拒否した規則を確認します（[読み方](docs/reference-ja.md#stagesimplementdiagnostic-の読み方)）。
 - 成果物が `BLOCK` されたものと同じままなら、再レビューされずに止まります。理由の指定がない、または合わない場合も止まります。
+- `preview` は、承認済みの実装から同じ候補を作り直します。レビュアーだけが不合格にした場合は、再実行せずに新しいrunを始めてください。検査が失敗した場合は、原因が環境にあって直したときに限り、`--retry-reason environment_recovered` で再実行します（[詳細](docs/runtime-controls.md#timeouts-attempts-and-progress)）。
 - 1つの工程を試せるのは、1回のrunで3回までです。上のように止まった場合も1回に数えます。
 - レポートは保存済みの記録から作るため、記録が同じなら内容も同じです。再実行の前に[再試行の条件](docs/runtime-controls.md#timeouts-attempts-and-progress)を確認してください。
 - 次のレビュアーが、以前の `BLOCK` と、IDが記録された指摘をすべて解消済みと判定するまで、先へ進めません。[IDが記録されない指摘](docs/runtime-controls.md#retry-reviews)もあります。
