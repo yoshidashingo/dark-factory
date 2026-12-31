@@ -33,7 +33,7 @@
 - コードの変更中は関連する静的検査とテストを実行する。テストの追加は動作が変わるときと不具合を直すときに限り、可能なら修正前に失敗する回帰テストを用意する。共通処理、永続化、互換性、権限、承認条件、リスク判定、検証範囲の変更では、既存データと利用側への影響も確認する。
 - Factory が対応する Python は 3.12 と 3.14 のみとする。3.11 と 3.13 では全テストを実行しない。
 - 開発中は静的検査と、変更に関連するテストを実行する。
-- コードを変更する PR の全テストは、主要な修正が収束した後、PR を出す前に Python 3.12 で原則1回実行する。`scripts/factory_verify.py` は PATH にある 3.14 でも実行するため、3.12 だけの全テストには `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory:tests python3.12 -W error::ResourceWarning -m unittest discover -s tests -p 'test_*.py' -v` を使う。並列実行してもよい。
+- コードを変更する PR の全テストは、主要な修正が収束した後、PR を出す前に Python 3.12 で原則1回実行する。`scripts/factory_verify.py` は PATH にある 3.14 でも実行するため、3.12 だけの全テストには `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugins/factory:tests python3.12 -W error::ResourceWarning -m unittest discover -s tests -p 'test_*.py' -v` を使う。並列実行してもよい。`scripts/factory_verify.py --jobs N` はテストファイルごとに並列で実行できるが、この場合も PATH にある 3.14 の全テストを実行する。
 - リリース時には次をすべて確認する: Python 3.12 と 3.14 の全テスト、Lean、Docker、ZIP の静的検査と再現性確認、実際の CLI での導入、短い Mac 確認（15分）、リリース候補の独立レビュー。PR ごとには要求しないが、変更が直接触れる項目は関連する確認として実行する。フェーズごとの独立レビューとプラグイン同期の確認は、各節のとおり行う。
 - リリース候補は `main` を取り込んでから作る。候補が変わった場合は、影響する確認だけを再実行する。
 - 同一条件で有効な結果は再利用できる。全テスト後の追加差分が軽微な文言修正だけなら再実行しない。局所的なコード修正なら、影響を限定できる根拠を記録し、関連する検査とテストを再実行する。前提が崩れた場合、影響が不明な場合、既存の結果では必要な保証が得られない場合は、その段階の全テストを再実行する。

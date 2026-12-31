@@ -129,7 +129,7 @@ python3 plugins/factory/bin/factory codekb save \
 - `stale` の文書はrunに渡らないので、古い内容が工程に混ざることはありません。
 - **自動で作り直すことはできません。** 作り直しにはモデルへの送信の同意と時間、保存には人の端末操作が必要で、差分だけの更新もありません。
 
-このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。コミットのたびではなく、リリースの前に作り直してください。Dark Factoryにhookは同梱していないので、対象のアプリにコピーして使います。dark-factoryのcloneの場所は `DARK_FACTORY` で指定します（指定しなければ `$HOME/dark-factory`）。cloneが見つからない場合は何も表示しません。`python3` は3.11以降が必要で、状態を確認できないと `CodeKB: check_failed` と表示します。
+このため、下の設定例は**警告だけ**を出し、コミットやマージは止めません。コミットのたびではなく、リリースの前に作り直してください。Dark Factoryにhookは同梱していないので、対象のアプリにコピーして使います。dark-factoryのcloneの場所は `DARK_FACTORY` で指定します（指定しなければ `$HOME/dark-factory`）。cloneが見つからない場合は何も表示しません。FactoryにはPython 3.12か3.14が必要です（`python3` が古い場合は、導入済みの `python3.14` か `python3.12` で起動し直します）。状態を確認できないと `CodeKB: check_failed` と表示します。
 
 <details>
 <summary>1. 共通のスクリプト（下の3つが使います）</summary>
