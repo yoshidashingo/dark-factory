@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterator
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources, storage
 from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
+from .clarification import MAX_CRITERIA, MAX_REQUIREMENTS
 
 
 STAGES = (
@@ -134,9 +135,9 @@ REQUIREMENT_REPAIR_GAP_KINDS = frozenset(
         "ambiguous_requirement",
     }
 )
-MAX_REQUIREMENT_REPAIR_FINDINGS = 10
+MAX_REQUIREMENT_REPAIR_FINDINGS = MAX_REQUIREMENTS
 MAX_REQUIREMENT_EVIDENCE_IDS = 128
-MAX_REQUIREMENT_EVIDENCE_ROWS = 12
+MAX_REQUIREMENT_EVIDENCE_ROWS = MAX_REQUIREMENTS
 MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES = 4_096
 _REQUIREMENT_REPAIR_HISTORY_FIELD = "requirement_repair"
 _REQUIREMENT_EVIDENCE_TABLE = "requirement_candidate_evidence"
@@ -160,7 +161,7 @@ SPEC_REPAIR_GAP_KINDS = (
     "requirement_link_mismatch",
     "check_observation_mismatch",
 )
-MAX_SPEC_REPAIR_FINDINGS = 32
+MAX_SPEC_REPAIR_FINDINGS = MAX_REQUIREMENTS + MAX_CRITERIA
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 _EVIDENCE_ID_RE = re.compile(r"ev-[0-9a-f]{56}\Z")
@@ -185,7 +186,7 @@ _STAGE_LEASE_SECONDS = 180
 _STAGE_HEARTBEAT_SECONDS = 30
 _MAX_RENEWAL_FAILURES = 10_000
 _MAX_REVIEW_IDS = 10
-# Current maximum is 133: 100 configured checks, 20 acceptance criteria,
+# Current maximum is 153: 100 configured checks, 40 acceptance criteria,
 # 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
 # round-number headroom while preserving every emitted check identifier.
 MAX_REVIEW_CHECK_IDS = 256
@@ -576,7 +577,7 @@ def public_implement_diagnostic(
     rows = {}
     for position, row in enumerate(mapping["requirements"], 1):
         if (
-            position > 20 or not isinstance(row, dict)
+            position > MAX_CRITERIA or not isinstance(row, dict)
             or not isinstance(row.get("criterion_id"), str)
             or not _SPEC_CRITERION_ID_RE.fullmatch(row["criterion_id"]) or row["criterion_id"] in rows
             or not isinstance(row.get("requirement_id"), str)
@@ -1131,9 +1132,9 @@ def spec_acceptance_mapping_projection(
     recipe_digest = spec_artifact.get("recipe_digest")
     if (
         not isinstance(raw_requirements, list)
-        or not 1 <= len(raw_requirements) <= 12
+        or not 1 <= len(raw_requirements) <= MAX_REQUIREMENTS
         or not isinstance(raw_criteria, list)
-        or not 1 <= len(raw_criteria) <= 20
+        or not 1 <= len(raw_criteria) <= MAX_CRITERIA
         or not isinstance(raw_checks, list)
         or len(raw_checks) > 100
         or not isinstance(mapping_status, str)
@@ -1262,7 +1263,7 @@ def _spec_repair_projection_rows(
         or len(checks) != len(set(checks))
         or checks != sorted(checks)
         or not isinstance(rows, list)
-        or not 1 <= len(rows) <= 20
+        or not 1 <= len(rows) <= MAX_CRITERIA
     ):
         return None
     available_checks = set(checks)
@@ -1716,11 +1717,11 @@ def _validate_blocked_spec_mapping_projection(
     raw_rows = value.get("requirements")
     if (
         not isinstance(raw_requirements, list)
-        or not 1 <= len(raw_requirements) <= 12
+        or not 1 <= len(raw_requirements) <= MAX_REQUIREMENTS
         or not isinstance(raw_checks, list)
         or len(raw_checks) > 100
         or not isinstance(raw_rows, list)
-        or not 1 <= len(raw_rows) <= 20
+        or not 1 <= len(raw_rows) <= MAX_CRITERIA
     ):
         raise StateError("Blocked specification mapping projection is unbounded")
     requirement_ids: list[str] = []

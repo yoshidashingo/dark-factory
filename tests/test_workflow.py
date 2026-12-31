@@ -273,6 +273,38 @@ class FixtureAgents:
         raise AssertionError(f"Unexpected worker stage: {stage}")
 
 
+class ManyRequirementAgents(FixtureAgents):
+    """Return a synthetic requirement set and criteria set of a chosen size."""
+
+    def __init__(self, requirements=24, criteria=40, *, block_once=None):
+        super().__init__(block_once=block_once)
+        self.requirement_count = requirements
+        self.criteria_count = criteria
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if role == "worker" and stage in {"requirements", "spec"}:
+            # A blocked candidate cannot be submitted again unchanged.
+            response["summary"] += f" Candidate {metadata['session_id']}."
+        if role == "worker" and stage == "requirements":
+            base = response["requirements"][0]
+            response["requirements"] = [
+                {**base, "id": f"REQ-{index:03d}", "text": f"Synthetic numbered item {index}."}
+                for index in range(1, self.requirement_count + 1)
+            ]
+        if role == "worker" and stage == "spec":
+            base = response["criteria"][0]
+            response["criteria"] = [
+                {
+                    **base,
+                    "id": f"AC-{index:03d}",
+                    "requirement_id": f"REQ-{(index - 1) % self.requirement_count + 1:03d}",
+                }
+                for index in range(1, self.criteria_count + 1)
+            ]
+        return response, metadata
+
+
 class GraphReviewSequenceAgents(FixtureAgents):
     """Use fixed synthetic graph reviewer outputs while retaining local call logs."""
 
@@ -3399,6 +3431,71 @@ class WorkflowTests(unittest.TestCase):
         self.factory.approve_stage(run_id, "report")
         self.assertEqual(json.loads(asset.read_text())["through"], "report")
         self.assertIn("codekb/issues/issue-7.json", self.git_text("diff", "--cached", "--name-only").splitlines())
+
+    def _run_to_requirements(self, factory):
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        return run_id
+
+    def test_full_run_carries_the_largest_requirement_and_criteria_sets(self):
+        agents = ManyRequirementAgents(workflow.MAX_REQUIREMENTS, workflow.MAX_CRITERIA)
+        factory = Factory(self.repo, agents, recipe())
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            run_id = self._run_to_requirements(factory)
+            for stage in STAGES[2:]:
+                factory.run_stage(run_id, stage)
+        state = factory.store.load(run_id)
+        self.assertEqual(
+            {stage: state["stages"][stage]["status"] for stage in STAGES},
+            {stage: "passed" for stage in STAGES},
+        )
+        self.assertEqual(len(state["stages"]["requirements"]["artifact"]["requirements"]), 24)
+        self.assertEqual(len(state["stages"]["spec"]["artifact"]["criteria"]), 40)
+        status = cli._safe_status(factory.status(run_id))
+        self.assertEqual(status["stages"]["report"]["status"], "passed")
+        self.assertIsNotNone(status.get("acceptance_mapping"))
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        asset = json.loads((self.repo_root / factory.materialize_issue(run_id)).read_text())
+        self.assertEqual(len(asset["requirements"]), 24)
+        worker = next(
+            call for call in agents.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        self.assertIn("every numbered item", worker["instructions"])
+        self.assertIn("at most 24 requirements", " ".join(worker["instructions"].split()))
+
+    def test_one_requirement_or_criterion_over_the_limit_is_refused(self):
+        for requirements, criteria, stage in ((25, 25, "requirements"), (24, 41, "spec")):
+            with self.subTest(stage=stage):
+                factory = Factory(self.repo, ManyRequirementAgents(requirements, criteria), recipe())
+                run_id = self._run_to_requirements(factory)
+                if stage == "spec":
+                    factory.run_stage(run_id, "requirements")
+                with self.assertRaisesRegex(StateError, "schema"):
+                    factory.run_stage(run_id, stage)
+
+    def test_blocked_large_sets_keep_their_repair_data(self):
+        agents = ManyRequirementAgents(24, 40, block_once={"requirements", "spec"})
+        factory = Factory(self.repo, agents, recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "blocked"):
+            factory.run_stage(run_id, "requirements")
+        factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+        with self.assertRaisesRegex(StateError, "blocked"):
+            factory.run_stage(run_id, "spec")
+        status = cli._safe_status(factory.status(run_id))
+        self.assertEqual(status["stages"]["spec"]["status"], "blocked")
+        attempts = factory.store.review_notes_report(run_id)
+        self.assertEqual(
+            [(item["stage"], item["available"]) for item in attempts],
+            [("requirements", True), ("spec", True)],
+        )
+        self.assertEqual(attempts[0]["requirement_count"], 24)
+        factory.run_stage(run_id, "spec", retry_reason="review_feedback_applied")
+        self.assertEqual(factory.status(run_id)["stages"]["spec"]["status"], "passed")
 
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()

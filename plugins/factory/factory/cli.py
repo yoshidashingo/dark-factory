@@ -52,6 +52,7 @@ from .runtime_profile import (
     project_call_records,
 )
 from .sources import Repository
+from .clarification import MAX_CRITERIA, MAX_REQUIREMENTS
 from .state import (
     FAILURE_CLASS_CODES,
     snapshot_capacity_record,
@@ -1440,11 +1441,11 @@ def _safe_acceptance_mapping(value: Any) -> dict[str, Any] | None:
         not isinstance(check_ids, list)
         or len(check_ids) > 100
         or not isinstance(rows, list)
-        or not 1 <= len(rows) <= 20
+        or not 1 <= len(rows) <= MAX_CRITERIA
         or not isinstance(unmapped_requirements, list)
-        or len(unmapped_requirements) > 12
+        or len(unmapped_requirements) > MAX_REQUIREMENTS
         or not isinstance(unmapped_criteria, list)
-        or len(unmapped_criteria) > 20
+        or len(unmapped_criteria) > MAX_CRITERIA
     ):
         return None
     if any(
@@ -1763,7 +1764,7 @@ def _safe_spec_diagnostics(value: dict[str, Any], safe_gate: Any) -> dict[str, A
     mapping = raw.get("acceptance_test_mapping")
     if (
         not isinstance(missing_ids, list)
-        or len(missing_ids) > 12
+        or len(missing_ids) > MAX_REQUIREMENTS
         or any(
             not isinstance(identifier, str)
             or not _SPEC_DIAGNOSTIC_REQUIREMENT_ID_RE.fullmatch(identifier)
