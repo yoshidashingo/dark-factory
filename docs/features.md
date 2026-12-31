@@ -28,8 +28,8 @@ The stages run in this order. All eight need a pass from a reviewer (a model) ot
 | --- | --- | --- | --- | --- |
 | `analyze` | Program | The pinned commit | File excerpts and path checks | No file whose name or content matches the credential check |
 | `graph` | Program | `analyze` result | Source graph | |
-| `requirements` | Model | Issue, analysis, graph | Requirements (`REQ-001` and so on), or a question | A bound Issue with an `adopt` decision |
-| `spec` | Model | Requirements, the recipe's checks | Specification and acceptance criteria | |
+| `requirements` | Model | Issue, analysis, graph | Requirements (`REQ-001` and so on), or a question (at most 24 requirements) | A bound Issue with an `adopt` decision |
+| `spec` | Model | Requirements, the recipe's checks | Specification and acceptance criteria (at most 40 criteria) | |
 | `implement` | Model | Requirements, spec, source | Proposed edits and a change-risk assessment | The same recipe as for `spec` |
 | `preview` | Program | Edits, recipe | Review branch and a start-up check in Docker | A recipe; a person's rollback approval for high risk. `unknown` risk stops here even with approval |
 | `verify` | Program | Preview, recipe | Check results | Every configured check passes |
@@ -236,7 +236,7 @@ jobs:
       - name: Warn when the CodeKB needs attention
         continue-on-error: true
         run: |
-          git clone --depth 1 --branch v0.18.1 \
+          git clone --depth 1 --branch v0.19.0 \
             https://github.com/yoshidashingo/factory.git "$RUNNER_TEMP/factory" ||
             { echo "::warning::CodeKB: check_failed"; exit 0; }
           message="$(FACTORY="$RUNNER_TEMP/factory" sh scripts/codekb-status.sh .)" ||
