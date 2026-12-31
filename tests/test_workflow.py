@@ -2723,6 +2723,20 @@ class WorkflowTests(unittest.TestCase):
             [[call["instructions"], call["data"]] for call in self.agent.calls]
         ))
 
+    def test_spec_worker_is_told_to_observe_every_behavior_a_requirement_states(self):
+        run_id = self.factory.new_run()
+        self.run_before_issue(run_id)
+        self.factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(self.factory, run_id)
+        for stage in ("requirements", "spec"):
+            self.factory.run_stage(run_id, stage)
+
+        worker = next(call for call in self.agent.calls if (call["stage"], call["role"]) == ("spec", "worker"))
+        self.assertIn(
+            "must together observe every outcome and behavior its text states", worker["instructions"]
+        )
+        self.assertIn("using more criteria when needed", worker["instructions"])
+
     def test_graph_export_requires_approved_chain_and_preserves_digest_approved_legacy_shape(self):
         (self.repo_root / "app.py").write_text("import lib\n", encoding="utf-8")
         (self.repo_root / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -3913,6 +3927,25 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
                     factory.run_stage(run_id, "preview")
         self.assertFalse(list(parent.glob("snapshot-*")))
+        reviewer = next(call for call in agent.calls if (call["stage"], call["role"]) == ("preview", "reviewer"))
+        self.assertNotIn("snapshot_manifest", reviewer["data"]["artifact"])
+        self.assertIn("list of exported files (snapshot_manifest) is intentionally not shown", reviewer["instructions"])
+        self.assertIn("not by itself a reason to BLOCK", reviewer["instructions"])
+        self.assertIn("so no other path changed", reviewer["instructions"])
+        self.assertEqual(
+            reviewer["data"]["host_checks"],
+            [
+                {"id": identifier, "passed": True}
+                for identifier in (
+                    "branch_parent", "snapshot_manifest", "preview_health",
+                    "operator_scenario", "acceptance_plan_binding",
+                )
+            ],
+        )
+        self.assertFalse(any(
+            "host_checks" in call["data"] for call in agent.calls
+            if (call["stage"], call["role"]) != ("preview", "reviewer")
+        ))
         state = factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["preview"]["history"]],
