@@ -825,7 +825,7 @@ def assess_change_risk(
             omissions,
             include_all_runtime=has_unparsed_runtime,
         )
-        _has_analysis_coverage_gap(analysis, omissions)
+        _has_analysis_coverage_gap(analysis, omissions, changed_paths)
         candidate_adjacency, candidate_paths = _prospective_adjacency(
             analysis, overlay, omissions, expanded_contents=expanded_contents,
             size_limited=size_limited,
@@ -856,7 +856,7 @@ def assess_change_risk(
             )
             expanded_contents.update(additional_expanded)
             pinned_contents.update(additional_contents)
-            _has_analysis_coverage_gap(analysis, omissions)
+            _has_analysis_coverage_gap(analysis, omissions, changed_paths)
         if initial_investigation_reasons and not omissions and not size_limited:
             reasons.add("analysis_investigation_resolved")
         reasons.update(reason for reason in omissions if reason in _REASONS)
@@ -972,7 +972,7 @@ def _normalize_edits(edits: Any) -> list[dict[str, Any]]:
 
 
 def _has_analysis_coverage_gap(
-    analysis: dict[str, Any], omissions: dict[str, set[str]]
+    analysis: dict[str, Any], omissions: dict[str, set[str]], changed_paths: list[str]
 ) -> bool:
     summary = analysis.get("summary")
     if not isinstance(summary, dict):
@@ -995,6 +995,15 @@ def _has_analysis_coverage_gap(
         if not isinstance(path, str) or not _valid_path(path):
             has_gap = True
             unknown_count += 1
+        elif (
+            item.get("reason") == sources.MEDIA_ASSET_REASON
+            and sources.is_media_path(path)
+            and path not in changed_paths
+        ):
+            # An unchanged media file cannot depend on the edit. One that the
+            # edit replaces or deletes was never shown to the model, so it
+            # still counts as a gap.
+            continue
         elif _is_potential_runtime_source(path):
             has_gap = True
             _add_omission(omissions, "analysis_coverage_incomplete", path)
