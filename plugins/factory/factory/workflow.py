@@ -7628,6 +7628,10 @@ class Factory:
             "Write concrete Given/When/Then acceptance criteria with stable AC-NNN IDs. "
             "coverage_checklist lists every approved ID in order and its requirements.items index; use that "
             "item's text. Give each requirement one concrete, observable criterion before adding examples. "
+            "The criteria linked to a requirement must together observe every outcome and behavior its text "
+            "states. For a compound requirement, such as one that keeps several existing behaviors, state the "
+            "observable result of each in a Then clause, using more criteria when needed; a general statement "
+            "that existing behavior is unchanged does not cover them. "
             "Its Given/When/Then must express the requirement, not placeholder, generic filler, or a copied prior "
             "attempt. A reserved_criterion_id is already supplied and satisfies that requirement. "
             "Link each candidate criterion to its exact requirement and, when configured acceptance checks exist, "
@@ -10716,6 +10720,31 @@ class Factory:
                 "approved analysis. A non-null content value is the complete pinned UTF-8 file; null content "
                 "with omission_reason is metadata only, with no prefix, and that file's contents are unseen. "
                 "Do not infer behavior from omitted source contents."
+            )
+        elif stage == "preview":
+            # IDs and results only: a check row can also carry text and private scenario evidence.
+            data["host_checks"] = [
+                {"id": item["id"], "passed": item["passed"]} for item in deterministic_checks
+            ]
+            review_scope = (
+                "Review scope: artifact is a summary. The list of exported files (snapshot_manifest) is "
+                "intentionally not shown; snapshot_file_count and snapshot_digest are its count and digest. "
+                "host_checks gives the ID and result of each check the host itself computed for this preview; "
+                "a failed check blocks the stage whatever your verdict is. A passed check is the host's result "
+                "for what that check covers and nothing more. branch_parent checks only that artifact.revision "
+                "is this run's pinned revision and artifact.branch is this run's review branch. Separately, "
+                "before exporting the snapshot, the host required that branch to point at artifact.commit, with "
+                "the pinned revision as its parent and artifact.tree as its tree, and required that tree to be "
+                "the pinned revision's tree with exactly the approved implementation's edits and deletions "
+                "applied, so no other path changed. snapshot_manifest checks only that the recorded file list "
+                "hashes to snapshot_digest; it does not compare that list with the commit again. preview_health "
+                "checks only that the preview was recorded healthy and its loopback proxy bind was checked. "
+                "operator_scenario checks that the operator scenario is the one the specification pinned and "
+                "that its checks passed; when none was pinned it passes with nothing run, so it is then no "
+                "evidence of behavior. acceptance_plan_binding checks only that the preview is bound to the "
+                "approved requirement-to-check plan; it does not run those acceptance checks. The absence of "
+                "the file list or of the data behind a passed check is not by itself a reason to BLOCK. A failed "
+                "check, or a contradiction between the artifact and its prerequisites, is still a reason to BLOCK."
             )
         if stage == "requirements":
             review_scope += (
