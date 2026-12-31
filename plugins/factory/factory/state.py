@@ -3063,7 +3063,7 @@ class Store:
     def _read_implement_rejection(
         db: sqlite3.Connection, state: dict[str, Any], entry: dict[str, Any]
     ) -> dict[str, Any] | None:
-        """Return the record of one blocked attempt, or None when it has none that matches."""
+        """Return the record of one blocked attempt, or None when it has none."""
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
             (_IMPLEMENT_REJECTION_TABLE,),
@@ -3077,7 +3077,7 @@ class Store:
             return None
         record = json.loads(row[0])
         if not isinstance(record, dict):
-            return None
+            raise StateError("Saved implement rejection does not match its attempt")
         body = {key: value for key, value in record.items() if key != "record_sha256"}
         bound = {
             "run_id": state.get("run_id"),
@@ -3092,7 +3092,7 @@ class Store:
             or not isinstance(body.get("findings"), list)
             or not isinstance(body.get("edits"), list)
         ):
-            return None
+            raise StateError("Saved implement rejection does not match its attempt")
         return record
 
     def implement_rejection(self, run_id: str, attempt: int) -> dict[str, Any] | None:

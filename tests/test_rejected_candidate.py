@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import unittest
 from contextlib import closing
+from unittest.mock import patch
 
-from factory import cli, improvements, workflow
+from factory import cli, improvements, state, workflow
 from factory.state import StateError
 
 import test_worker_refusal as refusal
@@ -212,12 +214,77 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
                 self.assertEqual(self.implement(factory, run_id)["status"], "passed")
 
 
+    def test_gate_only_block_hands_over_the_candidate_without_findings(self):
+        factory, run_id = self.factory(
+            [
+                self.spec_response(),
+                self.edit_response(content=f"{_CANDIDATE}\n"),
+                self.edit_response(),
+            ]
+        )
+        factory.agents = _BlockingAgents(factory.agents.workers, [_PASS, _PASS])
+        factory.run_stage(run_id, "spec")
+        failed = [{"id": "gate-187", "passed": False, "detail": "fixture"}]
+        with patch.object(factory, "_stage_checks", return_value=failed):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "implement")
+        self.retry(factory, run_id)
+        rejected = self.rejected(factory)
+        self.assertEqual(rejected["failed_check_ids"], ["gate-187"])
+        self.assertNotIn("reviewer_findings", rejected)
+        self.assertIn(_CANDIDATE, rejected["candidate"][0]["diff"])
+
+
+class RejectedCandidateViewTests(unittest.TestCase):
+    """What the next worker is shown of each rejected file."""
+
+    def view(self, path, content, *, pinned=None, new=()):
+        sources = [] if pinned is None else [{"path": path, "content": pinned}]
+        [item] = workflow._rejected_candidate(
+            [{"path": path, "content": content}], sources, set(new)
+        )
+        return item
+
+    def test_unseen_pinned_content_is_never_sent(self):
+        item = self.view("unlisted.txt", "UNSEEN_PINNED_LINE\nchanged\n")
+        self.assertEqual(item, {"path": "unlisted.txt", "omission_reason": "content_not_supplied"})
+        omitted = workflow._rejected_candidate(
+            [{"path": "big.py", "content": "UNSEEN\n"}], [{"path": "big.py", "content": None}], set()
+        )
+        self.assertNotIn("UNSEEN", json.dumps(omitted))
+
+    def test_new_and_deleted_files(self):
+        self.assertEqual(self.view("new.py", "x\n", new=["new.py"])["content"], "x\n")
+        self.assertEqual(self.view("old.py", None), {"path": "old.py", "deleted": True})
+
+    def test_diff_keeps_cr_and_form_feed_and_marks_a_missing_newline(self):
+        item = self.view("a.py", "a\r\n\x0c\nc\n", pinned="a\r\n\x0c\nb\n")
+        self.assertIn(" a\r\n \x0c\n-b\n+c\n", item["diff"])
+        self.assertNotIn("No newline", item["diff"])
+        self.assertIn("No newline", self.view("a.py", "c", pinned="b\n")["diff"])
+
+    def test_large_file_is_not_compared(self):
+        pinned = "".join(f"{number % 150}\n" for number in range(10_000))
+        content = "".join(f"{number * 7 % 150}\n" for number in range(10_000))
+        with patch.object(workflow.difflib, "unified_diff", side_effect=AssertionError):
+            item = self.view("large.py", content, pinned=pinned)
+        self.assertEqual(item["content"], content)
+
+    def test_credential_like_text_is_dropped(self):
+        secret = 'password = "' + "hunter2-" + 'not-a-placeholder"\n'
+        item = self.view("new.py", secret, new=["new.py"])
+        self.assertEqual(item, {"path": "new.py", "omission_reason": "credential_like_text"})
+        record = state._implement_rejection_record(
+            run_id="0" * 32, revision="0" * 40, attempt=1, artifact_sha256="0" * 64,
+            review_sha256="0" * 64, artifact={}, findings=[secret, "kept"],
+        )
+        self.assertEqual(record["findings"], ["kept"])
+
+
 # The inherited refusal tests already run in their own module.
 for _name in [name for name in vars(refusal.WorkerRefusalTests) if name.startswith("test_")]:
     setattr(RejectedCandidateTests, _name, None)
 
 
 if __name__ == "__main__":
-    import unittest
-
     unittest.main()
