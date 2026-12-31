@@ -111,7 +111,8 @@ class RecipeCheckScriptTests(unittest.TestCase):
              "--repo", str(self.repo.root), "--recipe", str(self.recipe_path)],
             capture_output=True, text=True,
         )
-        self.assertEqual((done.returncode, done.stderr), (1, ""))
+        errors = [line for line in done.stderr.splitlines() if not line.startswith("factory: warning: Python ")]
+        self.assertEqual((done.returncode, errors), (1, []))
         result = json.loads(done.stdout)
         self.assertFalse(result["accepted"])
         # CPython 3.14 parses this depth, so the recipe is rejected for what it lacks instead.
@@ -183,7 +184,8 @@ class RecipeCheckScriptTests(unittest.TestCase):
              "--repo", str(self.repo.root), "--recipe", str(self.recipe_path)],
             capture_output=True, text=True, timeout=30,
         )
-        self.assertEqual((result.returncode, result.stderr), (1, ""))
+        errors = [line for line in result.stderr.splitlines() if not line.startswith("factory: warning: Python ")]
+        self.assertEqual((result.returncode, errors), (1, []))
         self.assertEqual(json.loads(result.stdout)["errors"], ["snapshot_capacity_unavailable"])
         self.assertNotIn("MARKER", result.stdout)
 
@@ -403,10 +405,7 @@ class DoctorScriptTests(unittest.TestCase):
             )
         self.assertEqual(
             report["checks"]["python"],
-            {
-                "status": "available" if self.module.sys.version_info >= (3, 11) else "unsupported",
-                "version": ".".join(map(str, self.module.sys.version_info[:3])),
-            },
+            self.module._python_check(tuple(self.module.sys.version_info[:3])),
         )
         self.assertEqual(report["checks"]["git"], {"status": "available", "version": "2.50.1"})
         self.assertEqual(report["checks"]["gh"], {"status": "available", "version": "2.82.1"})

@@ -192,6 +192,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    # The isolated launcher rejects extra files in the installed Factory package.
+    # The isolated launcher and scoped self-host refuse extra files in the plugin.
     sys.dont_write_bytecode = True
+    sys.path.insert(0, str(PLUGIN_ROOT))  # the packager rewrites it for installed copies
+    from factory import check_python
+
+    check_python()
     raise SystemExit(main())

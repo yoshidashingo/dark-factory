@@ -23,7 +23,7 @@ For each ZIP, the packager writes a detached file named `<zip-name>.provenance.j
 
 `scripts/factory_package_smoke.py` validates provenance and all archive members before extraction. It rejects unsafe, duplicate, case-fold-colliding, or Unicode-normalization-colliding paths, Windows-reserved names, invalid characters, trailing spaces or periods, missing manifests, target or version mismatches, and changed ZIP or member bytes. Use `--static-only` to stop after archive checks.
 
-The full smoke check uses temporary home and config directories. It checks the marketplace installation and enabled state through the Codex or Claude Code CLI, or registers the extracted skill directory with OpenCode and checks the loaded IDs, paths, descriptions and bodies. It compares installed plugin bytes and modes with the ZIP, checks the loaded path and eight skills, then invokes both `factory --help` and `factory self-host identity`. The identity result must have a valid runner fingerprint and confirm isolated Python 3.11 or newer. The smoke run exercises launcher fallback when an older system Python is available, and otherwise records `fallback: not_exercised` with the reason.
+The full smoke check uses temporary home and config directories. It checks the marketplace installation and enabled state through the Codex or Claude Code CLI, or registers the extracted skill directory with OpenCode and checks the loaded IDs, paths, descriptions and bodies. It compares installed plugin bytes and modes with the ZIP, checks the loaded path and eight skills, then invokes both `factory --help` and `factory self-host identity`. The identity result must have a valid runner fingerprint and confirm isolated Python 3.12 or newer (Factory supports 3.12 and 3.14 only). The smoke run exercises launcher fallback when an older system Python is available, and otherwise records `fallback: not_exercised` with the reason.
 
 The report records the operating system, architecture, Python and Git versions under `environment`. A result covers only that platform. On Windows, file modes do not exist and are not compared (`installed_modes_verified: false`), and the launcher is started with the current Python. This Windows path has been tested only with substitutes, not on a Windows computer.
 
@@ -40,7 +40,7 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
      --zip "$ZIP" --source-commit "$SOURCE_COMMIT" --static-only
    ```
 
-2. After verification, extract into a new, empty directory in a private location outside any project or automatic skill search path. Keep the whole tree together. Use Python 3.11 or newer.
+2. After verification, extract into a new, empty directory in a private location outside any project or automatic skill search path. Keep the whole tree together. Use Python 3.12 or 3.14.
 
    ```sh
    DIR="$(mktemp -d "$HOME/factory-0.17.4-opencode.XXXXXXXX")" &&
@@ -75,7 +75,7 @@ To update, verify the new release and extract to a separate versioned directory.
 
 For a full smoke check use `--target opencode --opencode-cli /path/to/opencode` with the same ZIP and commit arguments, omitting `--static-only`. Run in an isolated POSIX environment outside project configuration, without credentials or user data. Block external network access and automatic updates before starting the CLI. Allow private loopback for the skill API. Temporary profiles alone cannot enforce these restrictions. If isolation is unavailable, record the real CLI check as untested.
 
-The full OpenCode smoke check requires Python's `os` module to provide `killpg`, `waitid`, `WNOWAIT`, `P_PID`, `WEXITED`, `WNOHANG` and `CLD_EXITED`. On macOS use Python 3.13 or newer with all these features. On macOS with Python 3.11 or 3.12 the check refuses to launch OpenCode and the test suite skips the five tests that start a mock OpenCode CLI. Report these skips separately from passes. The static ZIP check and the Factory launcher retain their Python 3.11 minimum.
+The full OpenCode smoke check requires Python's `os` module to provide `killpg`, `waitid`, `WNOWAIT`, `P_PID`, `WEXITED`, `WNOHANG` and `CLD_EXITED`. On macOS use Python 3.14 with all these features. On macOS with Python 3.12 the check refuses to launch OpenCode and the test suite skips the five tests that start a mock OpenCode CLI. Report these skips separately from passes. The static ZIP check and the Factory launcher also run on Python 3.12.
 
 Cleanup reaps the process group leader and then probes the group using signal zero. Only `ESRCH` within two seconds confirms removal. If `SIGKILL` succeeded and any earlier `SIGTERM` also succeeded, the check can wait for helpers to disappear. On macOS only, it can also retry a probe that returns `EPERM` during this same interval.
 

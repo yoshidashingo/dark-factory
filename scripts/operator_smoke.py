@@ -98,11 +98,24 @@ def _probe(script: Path, args: list[str], cwd: Path, env: dict[str, str],
         [sys.executable, "-I", "-S", str(script), *args],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
     )
+    # An unsupported Python warns first; any other diagnostic still fails.
+    stderr = b"".join(line for line in result.stderr.splitlines(keepends=True)
+                      if not line.startswith(b"factory: warning: Python "))
     # Require the exact wire format, including no duplicate keys, extra fields,
     # stderr diagnostics or echoed recipe values. Never forward child output.
     output = json.dumps(expected, sort_keys=True, separators=(",", ":")) + os.linesep
-    if result.returncode != code or result.stderr or result.stdout != output.encode("ascii"):
+    if result.returncode != code or stderr or result.stdout != output.encode("ascii"):
         raise ValueError("Unexpected operator response")
+
+
+def _expected_python() -> dict[str, str]:
+    """What the packaged doctor reports for this interpreter."""
+    version = sys.version_info[:3]
+    result = {"status": "available", "version": ".".join(map(str, version))}
+    if version[:2] not in ((3, 12), (3, 14)):
+        result["status"] = "unsupported" if version[:2] < (3, 12) else "unverified"
+        result["detail"] = "Factory supports Python 3.12 and 3.14 only; run it with python3.14 or python3.12."
+    return result
 
 
 def check_operators(root: Path, *, installed: bool) -> dict[str, object]:
@@ -121,7 +134,7 @@ def check_operators(root: Path, *, installed: bool) -> dict[str, object]:
             env = _environment(home, tools)
             doctor = scripts / "factory_doctor.py"
             missing = {
-                "python": {"status": "available", "version": ".".join(map(str, sys.version_info[:3]))},
+                "python": _expected_python(),
                 **{tool: {"status": "missing"} for tool in ("git", "gh", "codex", "claude_code")},
                 "docker": {"status": "missing", "client_status": "missing", "daemon_status": "not_checked"},
             }
@@ -188,3 +201,12 @@ def check_operators(root: Path, *, installed: bool) -> dict[str, object]:
         "doctor_missing_tools": True, "doctor_claude_stub": True,
         "recipe_snapshot": True, "recipe_redaction": True,
     }
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # scoped self-host refuses __pycache__
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "factory"))
+    from factory import check_python
+
+    check_python()
+    raise SystemExit("operator_smoke.py is run by factory_package_smoke.py")

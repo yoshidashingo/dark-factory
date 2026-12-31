@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORTED_PYTHON = ("3.11", "3.12", "3.13", "3.14")
+SUPPORTED_PYTHON = ("3.12", "3.14")
 _PYTHON_VERSION_RE = re.compile(r"Python (3\.\d+)\b")
 _TEST_COUNT_RE = re.compile(r"Ran (\d+) tests? in ([0-9.]+)s")
 _SKIPPED_COUNT_RE = re.compile(r"\bskipped=(\d+)")
@@ -510,7 +510,7 @@ def run_contract(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--require-matrix", action="store_true", help="fail if any Python 3.11-3.14 interpreter is unavailable")
+    parser.add_argument("--require-matrix", action="store_true", help="fail if the Python 3.12 or 3.14 interpreter is unavailable")
     parser.add_argument("--require-lean", action="store_true", help="fail if pinned Lean and matching Lake 4.31.0 are unavailable")
     parser.add_argument("--docker", action="store_true", help="opt in to local Docker integration tests")
     parser.add_argument("--jobs", type=int, default=1, help="run up to N test modules at once in each acceptance check (default: 1)")
@@ -528,4 +528,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # scoped self-host refuses __pycache__
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "factory"))
+    from factory import check_python
+
+    check_python()
     raise SystemExit(main())

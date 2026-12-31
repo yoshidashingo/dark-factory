@@ -492,7 +492,7 @@ class OpenCodeCleanupTests(unittest.TestCase):
 
 _requires_opencode_processes = unittest.skipUnless(
     smoke_module._opencode_processes_supported(),
-    "OpenCode CLI needs POSIX process groups and waitid with WNOWAIT (macOS Python 3.13+)",
+    "OpenCode CLI needs POSIX process groups and waitid with WNOWAIT (macOS Python 3.14)",
 )
 
 
