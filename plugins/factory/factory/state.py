@@ -200,10 +200,13 @@ _STAGE_LEASE_SECONDS = 180
 _STAGE_HEARTBEAT_SECONDS = 30
 _MAX_RENEWAL_FAILURES = 10_000
 _MAX_REVIEW_IDS = retry_policy.SAVED_ID_LIMIT
-# Current maximum is 153: 100 configured checks, 40 acceptance criteria,
-# 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
-# round-number headroom while preserving every emitted check identifier.
-MAX_REVIEW_CHECK_IDS = 256
+# Current maximum is 264 (verify): 100 configured checks, 98 regression reruns,
+# 40 acceptance criteria, 10 business rules, 8 scoped checks, 3 categories and
+# 5 identity checks. Keep headroom so every emitted check identifier is saved.
+MAX_REVIEW_CHECK_IDS = 320
+# The reviewer's ID list is cut to this size. It stays at 256: the cut is part of a
+# saved graph recheck, and older versions refuse a longer list.
+MAX_FEEDBACK_REGISTRY_IDS = 256
 _REVIEW_FEEDBACK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _REVIEW_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
 _REVIEW_HISTORY_FIELDS = frozenset(
@@ -2072,7 +2075,7 @@ def _bounded_check_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) 
 
 
 def _feedback_registry_record(value: Any, stage: str) -> list[dict[str, str]]:
-    if not isinstance(value, list) or len(value) > MAX_REVIEW_CHECK_IDS:
+    if not isinstance(value, list) or len(value) > MAX_FEEDBACK_REGISTRY_IDS:
         raise StateError(f"Feedback registry is invalid for stage {stage}")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()

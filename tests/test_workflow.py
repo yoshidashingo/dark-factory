@@ -4444,7 +4444,7 @@ class WorkflowTests(unittest.TestCase):
         graph = workflow.sources.build_graph(
             workflow.sources.analyze(self.repo, self.repo.revision)
         )
-        self.assertGreater(len(graph["edges"]), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertGreater(len(graph["edges"]), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         return graph
 
     def test_feedback_registry_under_the_cap_matches_the_older_bytes(self):
@@ -4459,11 +4459,11 @@ class WorkflowTests(unittest.TestCase):
             workflow._canonical_digest(registry),
             "56b94af2fdea56166c91812da07fb6fee174cc9739b11cec22fdea2006344116",
         )
-        full = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 31)
-        self.assertEqual(len(self._graph_registry(full)), workflow.MAX_REVIEW_CHECK_IDS)
+        full = self._registry_graph(workflow.MAX_FEEDBACK_REGISTRY_IDS - 31)
+        self.assertEqual(len(self._graph_registry(full)), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         self.assertEqual(self._graph_registry(full), self._graph_registry(full, older=True))
-        over = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 30)
-        self.assertEqual(len(self._graph_registry(over)), workflow.MAX_REVIEW_CHECK_IDS)
+        over = self._registry_graph(workflow.MAX_FEEDBACK_REGISTRY_IDS - 30)
+        self.assertEqual(len(self._graph_registry(over)), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         self.assertNotEqual(self._graph_registry(over), self._graph_registry(over, older=True))
 
     def test_feedback_registry_over_the_cap_keeps_checks_requirements_and_shown_graph_ids(self):
@@ -4479,7 +4479,7 @@ class WorkflowTests(unittest.TestCase):
         checks = [{"id": "graph_revision"}, {"id": "test:unit"}]
         registry = self._graph_registry(graph, state=state, checks=checks)
         self.assertEqual(state_module._feedback_registry_record(registry, "graph"), registry)
-        self.assertEqual(len(registry), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertEqual(len(registry), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         ids = {item["id"] for item in registry}
         summary = workflow._review_summary("graph", graph)
         self.assertTrue(summary["edges"]["items"])

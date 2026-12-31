@@ -1781,6 +1781,18 @@ class ScopeDiagnosticSafetyTests(unittest.TestCase):
         items = [f"item {index}" for index in range(MAX_REQUIREMENTS + 20)]
         self.assertEqual(state_module._bounded_review_texts(items), items)
 
+    def test_attempt_record_keeps_every_check_of_the_largest_verification(self):
+        # 3 category, 40 coverage, 100 configured, 4 identity and 1 regression binding rows,
+        # 98 regression reruns (a recipe also needs a static and a red_team check),
+        # 10 business rules and 8 scoped identity rows.
+        identifiers = [f"check-{index}" for index in range(3 + 40 + 100 + 4 + 1 + 98 + 10 + 8)]
+        record = state_module._review_attempt_record({
+            "verdict": "PASS", "reviewer_verdict": "PASS", "checks_verdict": "PASS",
+            "stop_source": "none", "reason_code": "none", "reviewer_feedback_ids": [],
+            "checks": [{"id": identifier, "passed": True} for identifier in identifiers],
+        }, "verify")
+        self.assertEqual(record["emitted_check_ids"], identifiers)
+
 
 if __name__ == "__main__":
     unittest.main()

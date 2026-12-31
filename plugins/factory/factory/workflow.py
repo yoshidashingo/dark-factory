@@ -41,7 +41,7 @@ from .state import (
     DETERMINISTIC_REFUSAL_CODES,
     FAILURE_CLASS_CODES,
     MAX_STAGE_ATTEMPTS,
-    MAX_REVIEW_CHECK_IDS,
+    MAX_FEEDBACK_REGISTRY_IDS,
     STAGES,
     MAX_SPEC_REPAIR_FINDINGS,
     MAX_REQUIREMENT_REPAIR_FINDINGS,
@@ -787,7 +787,7 @@ def _review_feedback_registry(
                 add(item.get("id"), "pinned_graph", check_id=True)
 
     ordered = sorted(entries)
-    if graph_summary is not None and len(ordered) > MAX_REVIEW_CHECK_IDS:
+    if graph_summary is not None and len(ordered) > MAX_FEEDBACK_REGISTRY_IDS:
         shown = {
             item.get("id")
             for name in ("nodes", "edges", "node_inventory")
@@ -804,8 +804,8 @@ def _review_feedback_registry(
             return 2 if identifier in node_ids else 3
 
         # The state store accepts only a sorted registry, so sort the kept IDs again.
-        ordered = sorted(sorted(ordered, key=rank)[:MAX_REVIEW_CHECK_IDS])
-    return [{"id": identifier, "provenance": provenance} for identifier, provenance in ordered[:MAX_REVIEW_CHECK_IDS]]
+        ordered = sorted(sorted(ordered, key=rank)[:MAX_FEEDBACK_REGISTRY_IDS])
+    return [{"id": identifier, "provenance": provenance} for identifier, provenance in ordered[:MAX_FEEDBACK_REGISTRY_IDS]]
 
 
 def _normalize_feedback_ids(
