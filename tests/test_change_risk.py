@@ -581,7 +581,7 @@ class ChangeRiskTests(unittest.TestCase):
             "edit_digest": _digest(edits),
             "recipe_digest": self.recipe_digest,
         }
-        self.assertEqual((report["schema_version"], report["band"]), (3, "medium"))
+        self.assertEqual((report["schema_version"], report["band"]), (4, "medium"))
         self.assertTrue(risk.validate_change_risk(report, **arguments))
         high = dict(report, band="high", reasons=sorted([*report["reasons"], "database_signal"]))
         self.assertTrue(risk.validate_change_risk(high, **arguments))
@@ -592,7 +592,7 @@ class ChangeRiskTests(unittest.TestCase):
                     self.assertFalse(risk.validate_change_risk(older, **arguments))
                     self.assertIsNone(risk.change_risk_digest(older))
                     self.assertTrue(risk.judged_by_older_rules(older))
-        for version in (0, 4, True, "3"):
+        for version in (0, 5, True, "4"):
             self.assertFalse(
                 risk.validate_change_risk(dict(report, schema_version=version), **arguments)
             )
@@ -1004,6 +1004,127 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(report["band"], "unknown")
         self.assertIn("src/payments.py", self._omitted_paths(report, "prospective_parse_incomplete"))
         self.assertLessEqual(set(unbounded["affected_paths"]), set(report["affected_paths"]))
+
+    def test_149_removed_module_keeps_a_caller_that_the_graph_has_no_edge_for(self) -> None:
+        padding = "# padding line for the excerpt boundary\n" * 120
+        self.write("pkg/__init__.py", "")
+        self.write("pkg/lib.py", "def value():\n    return 1\n")
+        self.write("consumer.py", padding + "from pkg import lib\n\nrefund = lib.value()\n")
+        self.write("pkg/caller.py", padding + "from . import lib\n")
+        self.git("add", "--", "pkg", "consumer.py")
+        self.git("commit", "-m", "add callers that import past the excerpt")
+        removed = {"path": "pkg/lib.py", "content": None}
+        renamed = {"path": "pkg/lib2.py", "content": "def value():\n    return 1\n"}
+        for case in ("excerpt-only graph", "import fact bound"):
+            limit = 0 if case == "import fact bound" else sources.MAX_IMPORT_FACTS_PER_FILE
+            with patch.object(sources, "MAX_IMPORT_FACTS_PER_FILE", limit):
+                self.refresh()
+            if case == "excerpt-only graph":
+                # What an older version's analyze and graph stages saved.
+                for entry in self.analysis["files"]:
+                    entry.pop("python_imports", None)
+                self.graph = sources.build_graph(self.analysis)
+                self.graph["producer"] = {"kind": "deterministic_source", "operation": "build_graph"}
+            self.assertNotIn("file:consumer.py", [edge["source"] for edge in self.graph["edges"]])
+            saved = _digest(self.graph), _digest(self.analysis)
+            for edits in ([removed], [removed, renamed]):
+                with self.subTest(case=case, edits=len(edits)):
+                    report = self.assess(edits, repo=self.repo)
+                    self.assertLessEqual(
+                        {"consumer.py", "pkg/caller.py"}, set(report["affected_paths"])
+                    )
+                    # The caller's refund code is found only if it is affected.
+                    self.assertEqual(report["band"], "high")
+            self.assertEqual((_digest(self.graph), _digest(self.analysis)), saved)
+
+    def test_149_removed_target_keeps_importers_under_wider_base_resolution(self) -> None:
+        for name, files, removed, caller in (
+            ("ambiguous name", {"a.py": "", "src/a.py": "", "use.py": "import a\n"},
+             "src/a.py", "use.py"),
+            ("parent package", {
+                "pkg/__init__.py": "from pkg import helper\n", "pkg/helper.py": "",
+                "pkg/sub.py": "", "use.py": "import pkg.sub\n",
+            }, "pkg/helper.py", "use.py"),
+            ("src root package", {
+                "src/__init__.py": "", "src/lib.py": "", "src/caller.py": "from . import lib\n",
+            }, "src/lib.py", "src/caller.py"),
+            ("script sibling", {"scripts/helper.py": "", "scripts/run.py": "import helper\n"},
+             "scripts/helper.py", "scripts/run.py"),
+            ("monorepo", {
+                "services/api/app/__init__.py": "", "services/api/app/util.py": "",
+                "services/api/tool.py": "from app.util import value\n",
+            }, "services/api/app/util.py", "services/api/tool.py"),
+            ("uppercase suffix", {"scripts/gen.PY": "", "scripts/use.py": "import gen\n"},
+             "scripts/gen.PY", "scripts/use.py"),
+        ):
+            root = name.replace(" ", "_")
+            with self.subTest(name):
+                self.setUp()
+                for path, content in files.items():
+                    self.write(path, content)
+                self.git("add", "--", *files)
+                self.git("commit", "-m", f"add {root}")
+                self.refresh()
+                renamed = removed.rsplit("/", 1)[0] + "/renamed.py"
+                for edits in (
+                    [{"path": removed, "content": None}],
+                    [{"path": removed, "content": None}, {"path": renamed, "content": ""}],
+                ):
+                    report = self.assess(edits, repo=self.repo)
+                    self.assertIn(caller, report["affected_paths"], len(edits))
+                    self.assertNotIn("module_resolution_ambiguous", report["reasons"])
+
+    def test_149_wider_base_resolution_does_not_reach_the_candidate_side(self) -> None:
+        self.write("one/helper.py", "")
+        self.write("two/helper.py", "")
+        self.write("one/run.py", "import helper\n")
+        self.git("add", "--", "one", "two")
+        self.git("commit", "-m", "add scripts with the same module name")
+        self.refresh()
+        report = self.assess([{"path": "one/helper.py", "content": "VALUE = 1\n"}], repo=self.repo)
+        self.assertEqual((report["band"], report["omissions"]), ("medium", []))
+        self.assertIn("one/run.py", report["affected_paths"])
+
+    def test_149_edge_limit_on_the_base_imports_is_unknown(self) -> None:
+        self.write("one.py", "")
+        self.write("two.py", "")
+        self.write("consumer.py", "import one\nimport two\nimport two\nfrom two import x\n")
+        self.git("add", "--", "one.py", "two.py", "consumer.py")
+        self.git("commit", "-m", "add two imports")
+        self.refresh()
+        edits = [{"path": "one.py", "content": None}]
+        # Silence the candidate side, so only the base read can reach the limit.
+        # With the fixture test's import, the base has three distinct edges.
+        with patch.object(risk, "_prospective_adjacency", return_value=({}, set())):
+            with patch.object(risk, "MAX_GRAPH_EDGES", 3):
+                self.assertEqual(self.assess(edits, repo=self.repo)["band"], "medium")
+            with patch.object(risk, "MAX_GRAPH_EDGES", 2):
+                report = self.assess(edits, repo=self.repo)
+        self.assertEqual(report["band"], "unknown")
+        self.assertIn("analysis_coverage_incomplete", report["reasons"])
+
+    def test_149_version_three_report_is_outdated_only_for_python_edits(self) -> None:
+        self._add_plain_module_with_test()
+        edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
+        report = self.assess(edits, repo=self.repo)
+        arguments = {
+            "base_revision": self.revision,
+            "graph_digest": _digest(self.graph),
+            "edit_digest": _digest(edits),
+            "recipe_digest": self.recipe_digest,
+        }
+        high = dict(report, band="high", reasons=sorted([*report["reasons"], "database_signal"]))
+        for saved in (report, high):
+            for path, outdated in (("src/arith.py", True), ("src/arith.PYI", True), ("src/arith.js", False)):
+                older = dict(saved, schema_version=3, changed_paths=[path])
+                with self.subTest(band=saved["band"], path=path):
+                    self.assertEqual(risk.validate_change_risk(older, **arguments), not outdated)
+                    self.assertEqual(risk.judged_by_older_rules(older), outdated)
+        for changed in (None, 1, "src/arith.py", [1], [["a"]], [None, "a.py"]):
+            with self.subTest(changed=changed):
+                older = dict(report, schema_version=3, changed_paths=changed)
+                self.assertFalse(risk.judged_by_older_rules(older))
+                self.assertFalse(risk.validate_change_risk(older, **arguments))
 
     def test_truncated_python_dependency_tail_triggers_sensitive_signal(self) -> None:
         self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")

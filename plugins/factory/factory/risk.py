@@ -2,9 +2,10 @@
 
 The assessment consumes the reviewed base graph and a bounded candidate-file
 overlay. It never imports or executes repository source. Python dependency
-edges are rebuilt from pinned analysis excerpts plus complete changed-file
-text. Since other runtime languages are not parsed, every pinned non-document
-file is conservatively treated as a possible dependent of a runtime edit.
+edges are rebuilt, before and after the change, from pinned analysis excerpts,
+pinned full text of truncated files and complete changed-file text. Since other
+runtime languages are not parsed, every pinned non-document file is
+conservatively treated as a possible dependent of a runtime edit.
 """
 
 from __future__ import annotations
@@ -79,7 +80,7 @@ _STATIC_METADATA_NAMES = frozenset(
 )
 # Bump whenever a rule change can raise the band of an already saved report,
 # unless validation can recognize the affected reports by their changed paths.
-REPORT_SCHEMA_VERSION = 3
+REPORT_SCHEMA_VERSION = 4
 _SENSITIVE_SIGNALS = {
     "payment_or_refund_signal": re.compile(
         r"(?i)(?<![a-z0-9])(?:payments?|refund(?:s|ed|ing|able)?|billing|billable|"
@@ -367,9 +368,19 @@ def _band_may_have_risen(report: dict[str, Any]) -> bool:
 
     Version 2 added sensitive signals. Version 3 reads imports past the excerpt
     limit, parser bounds and mixed-case suffixes, which can widen the affected
-    set, raise "medium" to "high", or leave either unresolved.
+    set, raise "medium" to "high", or leave either unresolved. Version 4 reads
+    more base-side imports, which matters only to a change of Python files.
     """
-    return report.get("schema_version") in (1, 2) and report.get("band") in ("medium", "high")
+    if report.get("band") not in ("medium", "high"):
+        return False
+    if report.get("schema_version") in (1, 2):
+        return True
+    changed = report.get("changed_paths")
+    return (
+        report.get("schema_version") == 3
+        and _ordered_paths(changed, MAX_CHANGED_PATHS)
+        and any(sources.is_python_path(path) for path in changed)
+    )
 
 
 def judged_by_older_rules(report: Any) -> bool:
@@ -495,7 +506,7 @@ def validate_change_risk(
         return False
     if (
         type(report.get("schema_version")) is not int
-        or report["schema_version"] not in {1, 2, REPORT_SCHEMA_VERSION}
+        or report["schema_version"] not in {1, 2, 3, REPORT_SCHEMA_VERSION}
         or not isinstance(report.get("band"), str)
         or report.get("band") not in _BANDS
         or report.get("base_revision") != base_revision
@@ -828,13 +839,12 @@ def assess_change_risk(
             analysis, overlay, omissions, expanded_contents=expanded_contents,
             size_limited=size_limited,
         )
-        if _mixed_case_modules({item["path"]: item for item in analysis["files"]}):
-            # The graph has no edges for these files, so read the base side too.
-            prior_adjacency, _ = _prospective_adjacency(
-                analysis, {}, {}, expanded_contents=pinned_contents
-            )
-            for target, dependents in prior_adjacency.items():
-                base_adjacency.setdefault(target, set()).update(dependents)
+        # The graph can lack base imports, and a deleted or renamed target no
+        # longer resolves in the candidate, so read the base side as well.
+        for target, dependents in _pinned_base_adjacency(
+            analysis, pinned_contents, omissions
+        ).items():
+            base_adjacency.setdefault(target, set()).update(dependents)
         dynamic_imports = not has_unparsed_runtime and _has_dynamic_imports(
             analysis, overlay, pinned_contents, size_limited
         )
@@ -1255,6 +1265,81 @@ def _prospective_adjacency(
             break
 
     return adjacency, all_paths
+
+
+def _pinned_base_adjacency(
+    analysis: dict[str, Any],
+    pinned_contents: dict[str, str],
+    omissions: dict[str, set[str]],
+) -> dict[str, set[str]]:
+    """Read the base imports from the pinned contents, resolving them widely.
+
+    Every directory above an importer may be its import root, every file of a
+    name is linked, and so are the parent packages that an import runs. This
+    only adds dependents, so it is never used for the candidate side.
+    """
+    files = {item["path"]: item for item in analysis["files"]}
+    python_paths = sorted(path for path in files if sources.is_python_path(path))
+    # Import root -> path below it, with a lowercase suffix -> repository paths.
+    roots: dict[str, dict[str, list[str]]] = {}
+    for path in python_paths:
+        stem, dot, suffix = path.rpartition(".")
+        parts = (stem + dot + suffix.lower()).split("/")
+        for depth in range(len(parts)):
+            below = roots.setdefault("".join(part + "/" for part in parts[:depth]), {})
+            below.setdefault("/".join(parts[depth:]), []).append(path)
+    indexes: dict[str, dict[str, set[str]]] = {}
+
+    def resolve(root: str, name: str) -> set[str]:
+        if root not in indexes:
+            below = roots.get(root, {})
+            indexes[root] = {
+                module: {path for item in items for path in below[item]}
+                for module, items in sources._module_index(dict.fromkeys(below)).items()
+            }
+        return indexes[root].get(name, set())
+
+    adjacency: dict[str, set[str]] = {}
+    edge_count = 0
+    for path in python_paths:
+        entry = files[path]
+        text = pinned_contents.get(path, entry.get("excerpt"))
+        if not isinstance(text, str) or (
+            path not in pinned_contents and entry.get("excerpt_truncated", False) is not False
+        ):
+            _add_omission(omissions, "analysis_coverage_incomplete", path)
+            continue
+        # A file that cannot be parsed is reported or covered by the caller.
+        imports, _omission = sources._extract_imports(text, path)
+        directories = path.split("/")[:-1]
+        above = ["".join(part + "/" for part in directories[:depth]) for depth in range(len(directories) + 1)]
+        names: set[str] = set()
+        for fact in imports or ():
+            module = fact.get("module")
+            if fact.get("kind") == "import":
+                names.add(module)
+                continue
+            members = [name for name in fact.get("names", []) if name != "*"]
+            level = fact.get("level", 0)
+            base = sources._relative_import_base(path, module, level, files)
+            found = [base, *(f"{base}.{name}" for name in members)] if base else []
+            names.update(found)
+            if level and not any(resolve(root, name) for root in above for name in found):
+                # The package of a relative import is unknown: take what it names.
+                names.update([module, *(f"{module}.{name}" for name in members)] if module else members)
+        for name in list(names):
+            # A path has at most 32 components, so longer prefixes match nothing.
+            parts = name.split(".")[:33]
+            names.update(".".join(parts[:end]) for end in range(1, len(parts)))
+        for target in sorted({target for name in names for root in above for target in resolve(root, name)}):
+            if target == path:
+                continue
+            edge_count += 1
+            if edge_count > MAX_GRAPH_EDGES:
+                _add_omission(omissions, "analysis_coverage_incomplete", path)
+                return adjacency
+            adjacency.setdefault(target, set()).add(path)
+    return adjacency
 
 
 def _mixed_case_modules(files: dict[str, Any]) -> dict[str, set[str]]:
