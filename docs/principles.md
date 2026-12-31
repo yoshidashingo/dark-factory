@@ -199,7 +199,7 @@ It does not repeat a stage until it passes. A stage has at most three attempts p
 
 - **Source**: execution that can resume comes from [Temporal](https://docs.temporal.io/durable-execution) (#17, #18, #21, #23). Stopping after one or two rounds of CI fixes and handing over to a person comes from [Stripe's Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) (#21). Keeping parallel runs apart comes from [Cursor](https://prod.cursor.com/changelog/3-0) and SWE-agent (#43).
 - **In the code**: [`state.py`](../plugins/factory/factory/state.py), [`retry_policy.py`](../plugins/factory/factory/retry_policy.py), [Retry conditions](runtime-controls.md#timeouts-attempts-and-progress).
-- **Limits**: when implementation is retried after a review blocked it, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)). When the proposal was refused by the checks in chapter 9, the model is not told what was refused.
+- **Limits**: when implementation is retried after a review blocked it, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)). When the proposal was refused by the checks in chapter 9, the model is not told what was refused or by which rule.
 
 ## Part 4. Check separately from the author
 

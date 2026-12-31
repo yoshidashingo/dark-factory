@@ -199,7 +199,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 - **出どころ**: 途中から再開できる実行は[Temporal](https://docs.temporal.io/durable-execution)（#17、#18、#21、#23）。CIでの直しを1、2回で打ち切り、人に渡す考え方は[StripeのMinions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2)（#21）。並行するrunを混ぜない方法は[Cursor](https://prod.cursor.com/changelog/3-0)とSWE-agent（#43）。
 - **実装**: [`state.py`](../plugins/factory/factory/state.py)、[`retry_policy.py`](../plugins/factory/factory/retry_policy.py)、[再試行の条件](runtime-controls.md#timeouts-attempts-and-progress)。
-- **限界**: レビューで不合格になった実装を再試行するとき、モデルに渡るのは、試行の番号、理由コード、指摘と失敗した検査のID、レビューのダイジェストです。指摘の本文と、不合格になった変更案は渡りません（[#187](https://github.com/yoshidashingo/dark-factory/issues/187)）。変更案が第9章の検査で拒否されたときは、どこが拒否されたかは渡りません。
+- **限界**: レビューで不合格になった実装を再試行するとき、モデルに渡るのは、試行の番号、理由コード、指摘と失敗した検査のID、レビューのダイジェストです。指摘の本文と、不合格になった変更案は渡りません（[#187](https://github.com/yoshidashingo/dark-factory/issues/187)）。変更案が第9章の検査で拒否されたときは、何が、どの規則で拒否されたかは渡りません。
 
 ## 第4部 作った側とは別に確かめる
 

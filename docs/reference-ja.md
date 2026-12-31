@@ -83,7 +83,7 @@
 | `kind` | 出るとき | 読み方 |
 | --- | --- | --- |
 | `requirement_mismatch` | レビュアーが、変更案が承認済みの受け入れ条件に合わないと判定した | `targets` に、合わなかった条件のIDと要件のIDが出る。`position` は `acceptance_mapping.requirements` の何番目かを表す（1から数える）。`failed_checks` は、失敗した検査のID。空なら、不合格にしたのはレビュアーだけ |
-| `edit_rejected` | 変更案が、ファイルに当てる前の検査で拒否され、`stop_gate.failure_class` が `edit_rejected` になった。`.github/` や `CLAUDE.md` のように変更できないパス（`control_path`）、`.env` のような認証情報のパス（`sensitive_path`）、認証情報の形式に一致する内容（`unknown`）で拒否されたときは出ない | `check` に規則の名前が出る。`duplicate_full_path` で `positions` が `[1, 3]` なら、変更案の1番目と3番目が、同じファイルの全体を置き換えるか削除しようとしている |
+| `edit_rejected` | 変更案が、ファイルに当てる前の検査で拒否され、`stop_gate.failure_class` が `edit_rejected` になった。`.github/` や `CLAUDE.md` のように変更できないパス（`control_path`）、`.env` のような認証情報のパス（`sensitive_path`）、認証情報の形式に一致する内容（`unknown` か `sensitive_path`）で拒否されたときは出ない | `check` に規則の名前が出る。`duplicate_full_path` で `positions` が `[1, 3]` なら、変更案の1番目と3番目が、同じファイルの全体を置き換えるか削除しようとしている |
 
 変更案の中身とパスは出ません。詳しくは[レビューの再試行](runtime-controls.md#retry-reviews)を参照してください。
 

@@ -83,7 +83,7 @@ For two of the reasons that stop `implement`, `stages.implement.diagnostic` in `
 | `kind` | When it appears | How to read it |
 | --- | --- | --- |
 | `requirement_mismatch` | The reviewer judged that the proposed edits do not meet the approved acceptance criteria | `targets` gives the ID of each unmet criterion and of its requirement. `position` is its place in `acceptance_mapping.requirements`, counted from 1. `failed_checks` lists the IDs of failed checks. When it is empty, only the reviewer blocked the edits |
-| `edit_rejected` | A check refused the proposed edits before they were applied to the files, and `stop_gate.failure_class` is `edit_rejected`. It does not appear when the refusal was for a path that Factory cannot change, such as `.github/` or `CLAUDE.md` (`control_path`), a credential path such as `.env` (`sensitive_path`), or content that matches a credential format (`unknown`) | `check` names the rule. For `duplicate_full_path` with `positions` of `[1, 3]`, the first and third edits both replace or delete the same whole file |
+| `edit_rejected` | A check refused the proposed edits before they were applied to the files, and `stop_gate.failure_class` is `edit_rejected`. It does not appear when the refusal was for a path that Factory cannot change, such as `.github/` or `CLAUDE.md` (`control_path`), a credential path such as `.env` (`sensitive_path`), or content that matches a credential format (`unknown` or `sensitive_path`) | `check` names the rule. For `duplicate_full_path` with `positions` of `[1, 3]`, the first and third edits both replace or delete the same whole file |
 
 It never shows the content or paths of the proposed edits. See [retry reviews](runtime-controls.md#retry-reviews).
 
