@@ -49,7 +49,9 @@ def _json_bytes(value: Any) -> bytes:
 
 def default_key_path() -> Path:
     """Return the current user's local configuration key path."""
-    configured_dir = os.environ.get("DARK_FACTORY_AUTH_DIR")
+    configured_dir = os.environ.get("FACTORY_AUTH_DIR")
+    if configured_dir is None:  # the name before the rename
+        configured_dir = os.environ.get("DARK_FACTORY_AUTH_DIR")
     if configured_dir is not None:
         base = Path(configured_dir)
         if not base.is_absolute():

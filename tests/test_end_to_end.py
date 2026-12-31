@@ -333,7 +333,7 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         with (
             patch("factory.workflow.tempfile.gettempdir", return_value=str(scratch)),
             patch("factory.workflow.preview.deployment", side_effect=track_deployment),
-            patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.auth_dir)}),
+            patch.dict(os.environ, {"FACTORY_AUTH_DIR": str(self.auth_dir)}),
         ):
             code, result, stderr = self.run_cli(
                 [
@@ -375,7 +375,7 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         self.assertTrue((self.repo_root / graph_path).is_file())
         self.assertEqual((self.repo_root / "index.html").read_bytes(), self.initial_page)
 
-        with patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.auth_dir)}):
+        with patch.dict(os.environ, {"FACTORY_AUTH_DIR": str(self.auth_dir)}):
             status_code, status_result, status_stderr = self.run_cli(
                 ["status", "--repo", str(self.repo_root), "--run", run_id],
                 self.factory_builder,
@@ -527,7 +527,7 @@ class DockerFactoryEndToEndTests(unittest.TestCase):
         report_path = Path(status["report_path"])
         report = report_path.read_text(encoding="utf-8")
         self.assertTrue(report_path.is_file())
-        self.assertIn("# Dark Factory Report", report)
+        self.assertIn("# Factory Report", report)
         self.assertIn("Issue source: fixture (read-only)", report)
         self.assertIn(review_commit, report)
         self.assertIn("visible-message", report)
@@ -969,7 +969,7 @@ class QueueAcceptanceAgents:
 def queue_acceptance_dispatch_process(repo, auth, barrier, results):
     with (
         patch("factory.cli.create_agents", return_value=QueueAcceptanceAgents()),
-        patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": auth}),
+        patch.dict(os.environ, {"FACTORY_AUTH_DIR": auth}),
     ):
         barrier.wait(timeout=20)
         out, err = io.StringIO(), io.StringIO()
@@ -997,7 +997,7 @@ class QueueAcceptanceTests(unittest.TestCase):
         p = patch("factory.cli.create_agents", return_value=self.agents)
         p.start()
         self.addCleanup(p.stop)
-        p = patch.dict(os.environ, {"DARK_FACTORY_AUTH_DIR": str(self.root / "auth")})
+        p = patch.dict(os.environ, {"FACTORY_AUTH_DIR": str(self.root / "auth")})
         p.start()
         self.addCleanup(p.stop)
         p = patch("factory.workflow._default_snapshot_root", return_value=self.root / "snapshots")

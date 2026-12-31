@@ -201,6 +201,20 @@ class BranchTests(unittest.TestCase):
         self.assertEqual(os.stat(exported / "app.py").st_mode & 0o777, 0o644)
         self.assertEqual(os.stat(exported).st_mode & 0o777, 0o755)
 
+    def test_review_commit_uses_the_new_name_and_an_older_review_branch_stays_valid(self):
+        edits = [{"path": "app.py", "content": "value = 'renamed'\n"}]
+        result = create_review_branch(self.repo, self.base, "b" * 32, edits)
+        self.assertEqual(
+            self.git_text("log", "-1", "--format=%an <%ae> %cn %s", result["branch"]),
+            f"Factory <factory@localhost> Factory {'Factory review ' + 'b' * 32}",
+        )
+        # A branch that an earlier release committed under the old name is used as it is.
+        tree = self.git_text("rev-parse", f"{result['branch']}^{{tree}}")
+        older = self.git_text("commit-tree", tree, "-p", self.base, "-m", "Dark Factory review " + "b" * 32)
+        self.git("update-ref", f"refs/heads/{result['branch']}", older)
+        again = create_review_branch(self.repo, self.base, "b" * 32, edits)
+        self.assertEqual(self.git_text("rev-parse", again["branch"]), older)
+
     def test_validate_rejects_unsafe_paths_control_paths_modes_and_case_collisions(self):
         bad_paths = (
             "../escape.py",

@@ -216,8 +216,8 @@ class MutationCheckTests(Fixture):
         self.docker = self.root / "docker-state"
         (self.docker / "containers").mkdir(parents=True)
         (self.docker / "image").write_text("sha256:" + "a" * 64)
-        (self.docker / "containers" / "dark-factory-preview-foreign").write_text(
-            json.dumps({"name": "dark-factory-preview-foreign", "id": "f" * 64}))
+        (self.docker / "containers" / "factory-preview-foreign").write_text(
+            json.dumps({"name": "factory-preview-foreign", "id": "f" * 64}))
         script = self.docker / "docker"
         script.write_text(f"#!{sys.executable}\n{FAKE_DOCKER}", encoding="utf-8")
         script.chmod(0o755)
@@ -233,7 +233,7 @@ class MutationCheckTests(Fixture):
         return [row[1:] for row in rows if row[0] == kind]
 
     def only_the_foreign_container_remains(self):
-        self.assertEqual([p.name for p in (self.docker / "containers").iterdir()], ["dark-factory-preview-foreign"])
+        self.assertEqual([p.name for p in (self.docker / "containers").iterdir()], ["factory-preview-foreign"])
 
     def test_strong_checks_detect_the_changed_boundary(self):
         result, report = self.compare(self.spec())

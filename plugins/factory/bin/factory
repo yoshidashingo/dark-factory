@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I -S -B
-"""Portable launcher for dark-factory and its isolated self-host runner."""
+"""Portable launcher for Factory and its isolated self-host runner."""
 
 from __future__ import annotations
 
@@ -178,7 +178,7 @@ def _reexec_with_supported_interpreter(
 def _too_old() -> str:
     found = ".".join(map(str, sys.version_info[:3]))
     return (
-        f"dark-factory supports Python 3.12 and 3.14 only; this is Python {found}. "
+        f"Factory supports Python 3.12 and 3.14 only; this is Python {found}. "
         "Run it again with python3.14 or python3.12 (install one first if neither is present)."
     )
 
@@ -393,7 +393,7 @@ def main() -> int:
         found = ".".join(map(str, sys.version_info[:3]))
         print(
             f"factory: warning: Python {found} is not supported or verified; "
-            "dark-factory supports Python 3.12 and 3.14 only.",
+            "Factory supports Python 3.12 and 3.14 only.",
             file=sys.stderr,
         )
     if _trusted_flags():

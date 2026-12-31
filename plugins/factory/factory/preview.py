@@ -863,7 +863,7 @@ def _outer_interrupts(handler: Any) -> codekb_draft.Interrupts | None:
     return owner if isinstance(owner, codekb_draft.Interrupts) else None
 
 
-_TERMINATION: ContextVar[_DeferredTermination | None] = ContextVar("dark_factory_preview_termination", default=None)
+_TERMINATION: ContextVar[_DeferredTermination | None] = ContextVar("factory_preview_termination", default=None)
 
 
 def exit_if_terminated() -> None:
@@ -940,7 +940,7 @@ def _bounded_process(
                 except OSError:
                     pass
 
-        input_thread = threading.Thread(target=send_input, name="dark-factory-preview-input", daemon=True)
+        input_thread = threading.Thread(target=send_input, name="factory-preview-input", daemon=True)
     deadline = started + timeout
     timed_out = False
     stopped = False
@@ -1154,7 +1154,7 @@ class _LoopbackProxy(http.server.ThreadingHTTPServer):
 
 class _ProxyHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DarkFactoryPreview"
+    server_version = "FactoryPreview"
     sys_version = ""
 
     def log_message(self, _format: str, *_args: Any) -> None:
@@ -1379,7 +1379,7 @@ class PreviewDeployment:
 
     def _new_container_name(self) -> str:
         owner_suffix = f"-{self.run_id}" if self.run_id is not None else ""
-        return f"dark-factory-preview{owner_suffix}-{uuid.uuid4().hex}"
+        return f"factory-preview{owner_suffix}-{uuid.uuid4().hex}"
 
     def _note_leftover(self, error: BaseException) -> None:
         """Let the CLI name a container that may still exist, whatever error it reports."""
@@ -1854,7 +1854,7 @@ class PreviewDeployment:
         except OSError as exc:
             raise PreviewError("local preview proxy could not bind its loopback port") from exc
         server.deployment = self  # type: ignore[attr-defined]
-        thread = threading.Thread(target=server.serve_forever, name="dark-factory-preview-proxy", daemon=True)
+        thread = threading.Thread(target=server.serve_forever, name="factory-preview-proxy", daemon=True)
         self._proxy = server
         self._proxy_thread = thread
         try:

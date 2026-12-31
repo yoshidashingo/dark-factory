@@ -1,6 +1,6 @@
-# dark-factory の self-hosting 運用
+# Factory の self-hosting 運用
 
-このガイドは、dark-factory が自分自身の変更候補を作るローカル運用を説明します。候補は開始時に固定したコミットから作る review branch に記録します。対象 checkout の branch、HEAD、index、作業ツリーは変更しません。branch の作成だけで検証や昇格が完了したとは判断しません。
+このガイドは、Factory が自分自身の変更候補を作るローカル運用を説明します。候補は開始時に固定したコミットから作る review branch に記録します。対象 checkout の branch、HEAD、index、作業ツリーは変更しません。branch の作成だけで検証や昇格が完了したとは判断しません。
 
 ## 実行前に固定するもの
 
@@ -18,7 +18,7 @@ runner と grant、recipe は対象 repository と Git common directory の外�
 Python 3.12 か 3.14 を使ってください。通常の unscoped command は `python3 plugins/factory/bin/factory ...` の形で起動できます。直接実行する `plugins/factory/bin/factory ...` は shebang で `-I -S -B` を指定します。`python3` から scoped operation や `self-host` command を実行する場合も、Python 起動時に同じ flag を指定してください。実行開始前に隔離 flag がない場合、runner は拒否します。
 
 ```sh
-python3 -I -S -B /path/to/dark-factory/plugins/factory/bin/factory self-host identity
+python3 -I -S -B /path/to/factory/plugins/factory/bin/factory self-host identity
 ```
 
 隔離 runner は site 初期化と環境由来の import path を使わず、fingerprint 済みの source bytes から Factory module を読み込みます。`self-host identity` は active runner fingerprint と、秘密 path を出さない Python version/isolation 要約を返します。
@@ -48,7 +48,7 @@ runner は実行器・base・issue・recipe・image と grant path を照合し�
 
 ```sh
 python3 -I -S -B plugins/factory/bin/factory start \
-  --repo /absolute/path/to/dark-factory \
+  --repo /absolute/path/to/factory \
   --issue "owner/repository#123" \
   --self-host-grant /absolute/path/outside/repository/grant.json \
   --recipe /absolute/path/outside/repository/preview-recipe.json \
@@ -59,7 +59,7 @@ python3 -I -S -B plugins/factory/bin/factory start \
 
 ```sh
 python3 -I -S -B plugins/factory/bin/factory status \
-  --repo /absolute/path/to/dark-factory \
+  --repo /absolute/path/to/factory \
   --run RUN_ID \
   --self-host-grant /absolute/path/outside/repository/grant.json
 ```
@@ -74,7 +74,7 @@ python3 -I -S -B plugins/factory/bin/factory status \
 
 ```sh
 python3 -I -S -B plugins/factory/bin/factory serve \
-  --repo /absolute/path/to/dark-factory \
+  --repo /absolute/path/to/factory \
   --run RUN_ID \
   --self-host-grant /absolute/path/outside/repository/grant.json \
   --recipe /absolute/path/outside/repository/preview-recipe.json

@@ -110,7 +110,7 @@ class RuntimeControlTests(unittest.TestCase):
             deployment.image_id = "sha256:" + "a" * 64
             deployment.run_id = "b" * 32
             deployment.expires_at = 1_900_000_000
-            deployment.container_name = f"dark-factory-preview-{deployment.run_id}-" + "c" * 32
+            deployment.container_name = f"factory-preview-{deployment.run_id}-" + "c" * 32
             deployment.container_id = None
             deployment._start_attempted = False
             docker_result = {

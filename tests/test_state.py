@@ -1196,7 +1196,7 @@ class StoreTests(unittest.TestCase):
             deployment._closed, deployment._start_attempted = False, True
             deployment._proxy = deployment._proxy_thread = None
             deployment.context, deployment._docker_host, deployment._environment = "local", "unix:///unused", {}
-            deployment.container_id, deployment.container_name = "a" * 64, "dark-factory-preview-left"
+            deployment.container_id, deployment.container_name = "a" * 64, "factory-preview-left"
             with patch.object(deployment, "_docker", side_effect=preview.PreviewError("no answer")):
                 try:
                     raise preview.PreviewStoppedError("synthetic stop", started=True)
@@ -1208,7 +1208,7 @@ class StoreTests(unittest.TestCase):
             self.store.run_stage(self.run_id, "analyze", produce, lambda _a, _s: review_for("analyze"))
         self.assertEqual(
             cli._preview_leftover(caught.exception),
-            {"container": "dark-factory-preview-left", "status": "unknown"},
+            {"container": "factory-preview-left", "status": "unknown"},
         )
 
     def test_attempt_that_lost_ownership_during_review_cannot_save(self):

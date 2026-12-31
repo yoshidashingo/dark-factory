@@ -674,7 +674,7 @@ def _add_agent_runtime(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--agent-runtime",
         choices=AGENT_RUNTIMES,
-        help="CLI that runs model-backed stages (default: DARK_FACTORY_AGENT_RUNTIME, then codex)",
+        help="CLI that runs model-backed stages (default: FACTORY_AGENT_RUNTIME, then codex)",
     )
 
 

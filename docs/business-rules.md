@@ -2,7 +2,7 @@
 
 この機能は、レビュー済みの fact と rule を、GitHub Issue に紐づく型付き predicate として明示承認し、固定した preview 内で検査します。Issue・system・revision が一致する binding だけを解決します。グローバルな rule や実アプリ向けの binding は作成・有効化しません。
 
-Python 3.12 か 3.14 を使い、dark-factory の checkout ルートから実行します。対象 repository の origin は `--issue-url` の owner/repository と一致する必要があります。
+Python 3.12 か 3.14 を使い、factory の checkout ルートから実行します。対象 repository の origin は `--issue-url` の owner/repository と一致する必要があります。
 
 ## 承認する
 

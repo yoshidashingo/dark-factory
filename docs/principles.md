@@ -2,7 +2,7 @@
 
 English • [日本語](principles-ja.md)
 
-This document explains why Dark Factory is built the way it is. For how to use it, see the [README](../README.md). For how it works and what it can do, see [How it works and main features](features.md).
+This document explains why Factory is built the way it is. For how to use it, see the [README](../README.md). For how it works and what it can do, see [How it works and main features](features.md).
 
 One idea runs through all of it.
 
@@ -59,7 +59,7 @@ A **software factory** takes in requests, has agents implement and verify them, 
 - [Sonar](https://www.sonarsource.com/resources/library/what-is-an-agentic-software-factory/) includes people who set the acceptance criteria and the approval policy.
 - [Hassan et al.](https://arxiv.org/html/2611.21623v1) stress that a conventional program enforces the conditions between stages and that people stay responsible.
 
-Dark Factory does not take the StrongDM form. People write the result they want in the Issue and the checks that confirm it in the recipe. The model writes the acceptance conditions in the specification, and a separate session reviews them. Fixed rules in Factory decide which changes need approval, and a person can add stages that need approval. Sonar also allows a low-risk change to be merged without a person's approval. In Dark Factory, a person always decides whether to merge the result. The stages advance without anyone watching, but a person answers questions about requirements, releases a hold, approves a high-risk change and merges the result. Stopping when a condition is not met comes before finishing unattended. [Software factory definition](software-factory-definition.md) (in Japanese) compares the three.
+Factory does not take the StrongDM form. People write the result they want in the Issue and the checks that confirm it in the recipe. The model writes the acceptance conditions in the specification, and a separate session reviews them. Fixed rules in Factory decide which changes need approval, and a person can add stages that need approval. Sonar also allows a low-risk change to be merged without a person's approval. In Factory, a person always decides whether to merge the result. The stages advance without anyone watching, but a person answers questions about requirements, releases a hold, approves a high-risk change and merges the result. Stopping when a condition is not met comes before finishing unattended. [Software factory definition](software-factory-definition.md) (in Japanese) compares the three.
 
 The first concept (2026-12-09) had two pillars: a knowledge graph that can be traced to the code and documents behind it, and Lean for a limited set of properties that need strict proof. The other ideas come from published products, papers and standards and from defects found during development.
 
@@ -81,7 +81,7 @@ When a request arrives, Factory first decides `adopt`, `hold` or `reject`. It go
 
 - **Source**: the [Renovate Dependency Dashboard](https://docs.renovatebot.com/key-concepts/dashboard/), which does not start an update until it is approved (#3, #17). The [Jules](https://jules.google/docs/changelog/) changelog is also cited (#3). The form for acceptance conditions and out-of-scope items comes from [GitHub Issue Forms](https://docs.github.com/en/communities/using-templates-to-encourage-useful-issues-and-pull-requests/syntax-for-issue-forms) (#33).
 - **In the code**: [`issue_intake.py`](../plugins/factory/factory/issue_intake.py), [Issue intake](issue-intake.md). The decision is checked at the start of both requirements and implementation.
-- **Limits**: no source code is given at this point. In one case the reviewer could not confirm what the agent assumed about existing code, and the run stopped ([#163](https://github.com/yoshidashingo/dark-factory/issues/163)).
+- **Limits**: no source code is given at this point. In one case the reviewer could not confirm what the agent assumed about existing code, and the run stopped ([#163](https://github.com/yoshidashingo/factory/issues/163)).
 
 ### 2. When something is unclear, ask one question at a time instead of guessing
 
@@ -133,7 +133,7 @@ A stage gives the model at most 8 files and 256,000 bytes in total. Files are ch
   - Finding the affected files by following dependencies backwards comes from [Bazel](https://bazel.build/query/language) (#12).
   - Separating extracted from inferred edges, wiki links and the JSON export come from [Graphify](https://github.com/Graphify-Labs/graphify) (#49, #50, #51).
 - **In the code**: [`sources.py`](../plugins/factory/factory/sources.py), [`knowledge.py`](../plugins/factory/factory/knowledge.py), [Code graph](features.md#code-graph), [Source graph and tools](source-tools.md).
-- **Limits**: the model that writes the requirements or the change is not given a list of the files outside the chosen 8. Code dependencies are traced for Python only ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)). Calls decided at run time are not traced.
+- **Limits**: the model that writes the requirements or the change is not given a list of the files outside the chosen 8. Code dependencies are traced for Python only ([#134](https://github.com/yoshidashingo/factory/issues/134)). Calls decided at run time are not traced.
 
 ### 6. Keep a description of the whole repository
 
@@ -175,7 +175,7 @@ Python code holds the order of the eight stages (analysis, graph, requirements, 
 - **Source**: StrongDM's [Attractor](https://github.com/strongdm/attractor/blob/main/attractor-spec.md), which defines and runs stages as a graph (#45). [Stripe's Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2), which combine fixed steps with agent work. [Hassan et al.](https://arxiv.org/html/2611.21623v1), who enforce the stages with a conventional program.
 - **What we changed**: users cannot rewrite the order of the stages either. If they could, they could make a procedure without verification.
 - **In the code**: [`workflow.py`](../plugins/factory/factory/workflow.py), [`state.py`](../plugins/factory/factory/state.py). `factory workflow` prints the definition.
-- **Limits**: the conditions to continue and to stop are in several places in the code. They cannot be read from one definition ([#135](https://github.com/yoshidashingo/dark-factory/issues/135)).
+- **Limits**: the conditions to continue and to stop are in several places in the code. They cannot be read from one definition ([#135](https://github.com/yoshidashingo/factory/issues/135)).
 
 ### 9. Give the model no tools or permissions, and accept only a proposed change
 
@@ -199,7 +199,7 @@ It does not repeat a stage until it passes. A stage has at most three attempts p
 
 - **Source**: execution that can resume comes from [Temporal](https://docs.temporal.io/durable-execution) (#17, #18, #21, #23). Stopping after one or two rounds of CI fixes and handing over to a person comes from [Stripe's Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) (#21). Keeping parallel runs apart comes from [Cursor](https://prod.cursor.com/changelog/3-0) and SWE-agent (#43).
 - **In the code**: [`state.py`](../plugins/factory/factory/state.py), [`retry_policy.py`](../plugins/factory/factory/retry_policy.py), [Retry conditions](runtime-controls.md#timeouts-attempts-and-progress).
-- **Limits**: when implementation is retried after a review blocked it, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)). When the proposal was refused by the checks in chapter 9, the model is not told what was refused or by which rule.
+- **Limits**: when implementation is retried after a review blocked it, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/factory/issues/187)). When the proposal was refused by the checks in chapter 9, the model is not told what was refused or by which rule.
 
 ## Part 4. Check separately from the author
 
@@ -217,7 +217,7 @@ In all eight stages, a reviewer in a session separate from the author's gives th
 
 - **Source**: our own decision (#58, #76). Development of this repository also requires a review by a Red Team that is separate from the author. Anthropic's [The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) describes the same separation of duties: the agent that wrote the code has no way to approve it. Confirming that earlier findings are cleared was added when we reviewed Factory from the viewpoint of that document (#94).
 - **In the code**: [`workflow.py`](../plugins/factory/factory/workflow.py), [Rules for repeated reviews](runtime-controls.md#retry-reviews).
-- **Limits**: the author and the reviewer are separate sessions, but they use the same model setting of the same runtime. We have not measured whether using the same model increases what the review misses ([#124](https://github.com/yoshidashingo/dark-factory/issues/124)).
+- **Limits**: the author and the reviewer are separate sessions, but they use the same model setting of the same runtime. We have not measured whether using the same model increases what the review misses ([#124](https://github.com/yoshidashingo/factory/issues/124)).
 
 ### 12. Fix checks and expected results before implementation, outside the proposed change
 
@@ -283,7 +283,7 @@ Tests and check configuration are `high` so that a model cannot pass by weakenin
 
 - **Source**: Anthropic's [The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) (an agent fixing code must not be able to weaken the check on that code) and [AI-DLC](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle) from AWS (critical decisions are left to people). From the viewpoint of these two, we reviewed human approval and the handling of changes that weaken a check (#94).
 - **In the code**: [`risk.py`](../plugins/factory/factory/risk.py), [Change risk](change-risk.md).
-- **Limits**: if there is a file that is neither Python nor a document (configuration and data files on the list in [`risk.py`](../plugins/factory/factory/risk.py), such as `.json`, `.toml`, `.yaml` and `.gitignore`, count only when the change adds or edits them; `Dockerfile` and `.python-version` are not on the list, so they count as soon as they are committed), or Python code that calls `eval`, `exec`, `importlib.import_module` or a similar function ([what is detected](change-risk.md#動的importの検出範囲), in Japanese), dependencies cannot be followed, so every file except documents counts as affected. Binary media files such as images, fonts and PDF load no code, so they are not counted as affected and their contents are not sent to a model ([conditions](reference.md#files-the-model-does-not-read-images-fonts-pdf-and-so-on)). If even one other binary file is committed, a code change is rated `unknown`. Changes to payments, authentication and databases are recognized by a fixed list of words and paths. Without another reason for `high`, code written with a name outside the list becomes `medium`. When a module is deleted or renamed, a caller without an edge in the source graph is not counted as affected ([#149](https://github.com/yoshidashingo/dark-factory/issues/149)). A change to only `tsconfig.json`, `eslint.config.js`, `ruff.toml` or `mypy.ini` is also `medium` ([#188](https://github.com/yoshidashingo/dark-factory/issues/188)).
+- **Limits**: if there is a file that is neither Python nor a document (configuration and data files on the list in [`risk.py`](../plugins/factory/factory/risk.py), such as `.json`, `.toml`, `.yaml` and `.gitignore`, count only when the change adds or edits them; `Dockerfile` and `.python-version` are not on the list, so they count as soon as they are committed), or Python code that calls `eval`, `exec`, `importlib.import_module` or a similar function ([what is detected](change-risk.md#動的importの検出範囲), in Japanese), dependencies cannot be followed, so every file except documents counts as affected. Binary media files such as images, fonts and PDF load no code, so they are not counted as affected and their contents are not sent to a model ([conditions](reference.md#files-the-model-does-not-read-images-fonts-pdf-and-so-on)). If even one other binary file is committed, a code change is rated `unknown`. Changes to payments, authentication and databases are recognized by a fixed list of words and paths. Without another reason for `high`, code written with a name outside the list becomes `medium`. When a module is deleted or renamed, a caller without an edge in the source graph is not counted as affected ([#149](https://github.com/yoshidashingo/factory/issues/149)). A change to only `tsconfig.json`, `eslint.config.js`, `ruff.toml` or `mypy.ini` is also `medium` ([#188](https://github.com/yoshidashingo/factory/issues/188)).
 
 ### 17. A person approves in their own terminal, bound to the content
 
@@ -346,7 +346,7 @@ Models and settings are compared with fixed problems. When no difference appears
 
 - **Source**: [SWE-bench](https://www.swebench.com/), which compares with fixed tasks, and [a report that examined defects in those tasks](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/) (#30). Stripe's evaluation (#30, #40) and OpenAI's [skill evaluation](https://developers.openai.com/blog/eval-skills) (#42). The metrics that [DORA](https://dora.dev/guides/dora-metrics/) defines are about deployment to production. Factory counts only local runs, so it does not call its numbers DORA metrics (#25).
 - **In the code**: [Evaluation corpus](evaluation.md), [Verification scope](verification.md), [Evidence per condition](acceptance-evidence.md).
-- **Limits**: the current evaluation problems cannot show how the choice of model affects the review ([#124](https://github.com/yoshidashingo/dark-factory/issues/124)).
+- **Limits**: the current evaluation problems cannot show how the choice of model affects the review ([#124](https://github.com/yoshidashingo/factory/issues/124)).
 
 ### 22. Keep lessons as candidates, and never turn them into rules automatically
 
@@ -358,7 +358,7 @@ Approvals, answers to questions and retries with a reason are recorded in the ru
 
 ### 23. When changing Factory itself, use a separate, pinned runner
 
-Dark Factory can also make changes to itself. The version being changed does not decide its own pass. A pinned version outside the target repository runs the stages. The files that may change are granted by exact path, at most 12 at a time. Code that runs the stages and the tests that verify it cannot be in the same grant.
+Factory can also make changes to itself. The version being changed does not decide its own pass. A pinned version outside the target repository runs the stages. The files that may change are granted by exact path, at most 12 at a time. Code that runs the stages and the tests that verify it cannot be in the same grant.
 
 - **Source**: the [Go bootstrap](https://go.dev/doc/install/source), which builds the next version with the previous one (#2, #5). Independent review findings (#73, #74, #75) narrowed what can be granted.
 - **In the code**: [`self_host.py`](../plugins/factory/factory/self_host.py), [Self-host operations](self-hosting.md).
@@ -440,10 +440,10 @@ The Issues also link to the following material as grounds. We could not identify
 
 These are not principles yet. When one is adopted and implemented, it moves to the main text.
 
-- Put the conditions to continue and to stop in one place ([#135](https://github.com/yoshidashingo/dark-factory/issues/135))
-- After a block, fix it automatically within a limit ([#136](https://github.com/yoshidashingo/dark-factory/issues/136))
-- How much human approval to decide in advance for unattended runs ([#139](https://github.com/yoshidashingo/dark-factory/issues/139), [#180](https://github.com/yoshidashingo/dark-factory/issues/180))
-- Separate findings by whether running them reproduced the problem ([#143](https://github.com/yoshidashingo/dark-factory/issues/143))
-- After two blocks in the same stage, check the shared assumption ([#144](https://github.com/yoshidashingo/dark-factory/issues/144))
-- Keep evidence for each operation on a screen ([#176](https://github.com/yoshidashingo/dark-factory/issues/176))
-- Find "bad tests" in reviews ([#191](https://github.com/yoshidashingo/dark-factory/issues/191)) and add property tests ([#192](https://github.com/yoshidashingo/dark-factory/issues/192))
+- Put the conditions to continue and to stop in one place ([#135](https://github.com/yoshidashingo/factory/issues/135))
+- After a block, fix it automatically within a limit ([#136](https://github.com/yoshidashingo/factory/issues/136))
+- How much human approval to decide in advance for unattended runs ([#139](https://github.com/yoshidashingo/factory/issues/139), [#180](https://github.com/yoshidashingo/factory/issues/180))
+- Separate findings by whether running them reproduced the problem ([#143](https://github.com/yoshidashingo/factory/issues/143))
+- After two blocks in the same stage, check the shared assumption ([#144](https://github.com/yoshidashingo/factory/issues/144))
+- Keep evidence for each operation on a screen ([#176](https://github.com/yoshidashingo/factory/issues/176))
+- Find "bad tests" in reviews ([#191](https://github.com/yoshidashingo/factory/issues/191)) and add property tests ([#192](https://github.com/yoshidashingo/factory/issues/192))

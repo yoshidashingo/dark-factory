@@ -638,7 +638,7 @@ def create_review_branch(
         _validate_scoped_edits(repo, base_commit, edits, normalized, base_entries, self_host)
     branch = f"factory/{run_id}"
     ref = _branch_ref(repo, branch)
-    index_dir = Path(tempfile.mkdtemp(prefix="dark-factory-index-"))
+    index_dir = Path(tempfile.mkdtemp(prefix="factory-index-"))
     index_file = index_dir / "index"
     try:
         _git(repo, "read-tree", base_commit, index_file=index_file)
@@ -712,10 +712,10 @@ def create_review_branch(
         else:
             epoch = str(int(time.time()))
             identity = {
-                "GIT_AUTHOR_NAME": "Dark Factory",
-                "GIT_AUTHOR_EMAIL": "dark-factory@localhost",
-                "GIT_COMMITTER_NAME": "Dark Factory",
-                "GIT_COMMITTER_EMAIL": "dark-factory@localhost",
+                "GIT_AUTHOR_NAME": "Factory",
+                "GIT_AUTHOR_EMAIL": "factory@localhost",
+                "GIT_COMMITTER_NAME": "Factory",
+                "GIT_COMMITTER_EMAIL": "factory@localhost",
                 "GIT_AUTHOR_DATE": f"@{epoch} +0000",
                 "GIT_COMMITTER_DATE": f"@{epoch} +0000",
             }
@@ -727,7 +727,7 @@ def create_review_branch(
                     "-p",
                     base_commit,
                     "-m",
-                    f"Dark Factory review {run_id}",
+                    f"Factory review {run_id}",
                     env_overrides=identity,
                 ),
                 "review commit identifier",

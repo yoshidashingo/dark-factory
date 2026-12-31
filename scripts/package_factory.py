@@ -21,7 +21,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.17.4"
+VERSION = "0.18.0"
 MARKETPLACE_TARGETS = ("codex", "claude-code")
 TARGETS = (*MARKETPLACE_TARGETS, "opencode")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve", "issue-refine", "knowledge-update")
@@ -454,8 +454,8 @@ def _validate_manifests(contents: dict[str, bytes]) -> None:
     claude_marketplace = _json_object(contents, CLAUDE_MARKETPLACE)
     claude_manifest = _json_object(contents, CLAUDE_PLUGIN)
 
-    if codex_marketplace.get("name") != "dark-factory":
-        raise PackageError("Codex marketplace name must be dark-factory")
+    if codex_marketplace.get("name") != "factory":
+        raise PackageError("Codex marketplace name must be factory")
     codex_plugins = codex_marketplace.get("plugins")
     if not isinstance(codex_plugins, list) or len(codex_plugins) != 1 or not isinstance(codex_plugins[0], dict):
         raise PackageError("Codex marketplace must expose exactly one Factory plugin")
@@ -477,8 +477,8 @@ def _validate_manifests(contents: dict[str, bytes]) -> None:
     ):
         raise PackageError("Codex plugin manifest identity or version is invalid")
 
-    if claude_marketplace.get("name") != "dark-factory":
-        raise PackageError("Claude marketplace name must be dark-factory")
+    if claude_marketplace.get("name") != "factory":
+        raise PackageError("Claude marketplace name must be factory")
     owner = claude_marketplace.get("owner")
     claude_plugins = claude_marketplace.get("plugins")
     if (

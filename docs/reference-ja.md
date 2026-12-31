@@ -36,13 +36,13 @@
 | コード | 意味と対処 |
 | --- | --- |
 | `storage_migration_required` | 0.17.0以前の保存先がある。`factory storage migrate --repo <アプリ>` を実行する |
-| `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[検査する時期](#対象コミットの容量の検査)、[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
+| `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[検査する時期](#対象コミットの容量の検査)、[#164](https://github.com/yoshidashingo/factory/issues/164)） |
 | `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている。内容で当たったファイルは、最初に一致した行と列が、コマンドのエラーの `sensitive_locations` に出る。一致した文字列は出ない（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
 | `initial_commit_required` | リポジトリにコミットが1つもない。最初のコミットを作る |
 | `unborn_branch` | ほかのブランチや履歴にはコミットがあるが、現在のブランチにはない。コミットのあるブランチに切り替えるか、最初のコミットを作る |
 | `asset_publication_failed` | 主な原因は3つある。`codekb/graphs/graph.json` をステージから外したまま残した、手で変更した、`codekb/` を `.gitignore` に入れた。`.gitignore` に入れた場合は、先に外す。Factoryが作ったままの内容を残すなら、`git add codekb/graphs` のあとコミットする。残さないなら `git add codekb/graphs && git restore --staged --worktree codekb/graphs` で最後のコミットの状態に戻す。そのあと工程を再実行する |
 | `unsupported_platform` | macOS、Linux、WSL以外で実行した |
-| `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/dark-factory/issues/155)） |
+| `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/factory/issues/155)） |
 | `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す。新しい `start` では `reason_code` が `run_not_created`、`next_action` が `correct_recipe_then_retry_start` になる |
 | `issue_scope_incomplete` | Issueで宣言した範囲のファイルを渡しきれない。宣言を直すか、Issueを分ける |
 | `review_blocked` / `spec_review_blocked` | レビューが不合格。原因を直してから[工程を再実行](../README-ja.md#block-のあとに再実行する)する |
@@ -94,7 +94,7 @@
 | Factoryの入手方法 | 2本の場所 |
 | --- | --- |
 | リポジトリをclone | `scripts/` |
-| 0.17.4の配布ZIPを展開（Codex用、Claude Code用、OpenCode用） | 展開先の `scripts/`。導入したあとは `plugins/factory/scripts/` のコピーも使える |
+| 0.17.4以降の配布ZIPを展開（Codex用、Claude Code用、OpenCode用） | 展開先の `scripts/`。導入したあとは `plugins/factory/scripts/` のコピーも使える |
 | GitHubのリポジトリを登録してプラグインを導入 | 入っていない。cloneしたリポジトリの `scripts/` を使う |
 
 配布ZIPには、`scripts/` のほかのツールと `examples/` は入っていません。使い方は[運用コマンド](operator-tools.md)を参照してください。
@@ -171,11 +171,11 @@
 
 インストールと更新のコマンドは[README](../README-ja.md#claude-codeやcodexから使う)にあります。
 
-Claude Codeの更新コマンドは、版番号が変わったときだけプラグインを入れ替えます。版番号が同じまま `main` に入った変更を取り込むには、まず `claude plugin marketplace update dark-factory` を実行し、次に `claude plugin uninstall factory@dark-factory --scope user` を実行してから、`claude plugin install` のコマンドをもう一度実行します。
+Claude Codeの更新コマンドは、版番号が変わったときだけプラグインを入れ替えます。版番号が同じまま `main` に入った変更を取り込むには、まず `claude plugin marketplace update factory` を実行し、次に `claude plugin uninstall factory@factory --scope user` を実行してから、`claude plugin install` のコマンドをもう一度実行します。
 
-**ローカルのフォルダーから切り替える場合:** 先に `claude plugin marketplace remove dark-factory`（プラグインもアンインストールされます）または `codex plugin marketplace remove dark-factory` で以前の登録を削除してから、インストールのコマンドを実行します。
+**ローカルのフォルダーから切り替える場合:** 先に `claude plugin marketplace remove factory`（プラグインもアンインストールされます）または `codex plugin marketplace remove factory` で以前の登録を削除してから（0.17.x以前で登録した場合の名前は `dark-factory` です）、インストールのコマンドを実行します。
 
-**ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。OpenCode用のZIP（`-opencode.zip`）は導入方法が違います（[README](../README-ja.md#opencode)）。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@dark-factory` だけです。
+**ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。OpenCode用のZIP（`-opencode.zip`）は導入方法が違います（[README](../README-ja.md#opencode)）。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@factory` だけです。
 
 **前の版に戻す場合:** 0.17.4で変更案が拒否され、`failure_class` に `edit_rejected` が記録されたrunは、0.17.2以前の版では読み込めません。そのrunは0.17.4で終えてください（[更新するときの注意](compatibility.md#更新するときの注意)）。
 

@@ -2,7 +2,7 @@
 
 [English](principles.md) • 日本語
 
-Dark Factoryがなぜこの作りなのかを説明します。使い方は[README](../README-ja.md)、仕組みと機能は[仕組みと主な機能](features-ja.md)を参照してください。
+Factoryがなぜこの作りなのかを説明します。使い方は[README](../README-ja.md)、仕組みと機能は[仕組みと主な機能](features-ja.md)を参照してください。
 
 全体を貫く考えは1つです。
 
@@ -59,7 +59,7 @@ Dark Factoryがなぜこの作りなのかを説明します。使い方は[READ
 - [Sonar](https://www.sonarsource.com/resources/library/what-is-an-agentic-software-factory/)は、受け入れ基準と承認方針を人が決める運用を含めています。
 - [Hassanらの論文](https://arxiv.org/html/2611.21623v1)は、工程を進める条件を通常のプログラムで強制し、人が責任を持ち続けることを重視しています。
 
-Dark Factoryは、StrongDMの形を採りません。求める結果はIssueに、確かめる検査はレシピに、人が書きます。仕様の受け入れ条件はモデルが書き、別のセッションがレビューします。承認が必要な変更はFactoryの固定の規則で決まり、人は、承認が必要な工程を追加できます。Sonarは、リスクの低い変更なら人の承認なしで取り込む運用も認めていますが、Dark Factoryでは、結果を取り込むかどうかを必ず人が決めます。工程は人が見ていなくても進みますが、要件の質問への回答、保留の解除、高リスクの変更の承認、結果の取り込みは、人が行います。無人で最後まで進むことより、条件を満たさないときに止まることを優先します。3つの定義の比較は[ソフトウェアファクトリーの定義](software-factory-definition.md)にあります。
+Factoryは、StrongDMの形を採りません。求める結果はIssueに、確かめる検査はレシピに、人が書きます。仕様の受け入れ条件はモデルが書き、別のセッションがレビューします。承認が必要な変更はFactoryの固定の規則で決まり、人は、承認が必要な工程を追加できます。Sonarは、リスクの低い変更なら人の承認なしで取り込む運用も認めていますが、Factoryでは、結果を取り込むかどうかを必ず人が決めます。工程は人が見ていなくても進みますが、要件の質問への回答、保留の解除、高リスクの変更の承認、結果の取り込みは、人が行います。無人で最後まで進むことより、条件を満たさないときに止まることを優先します。3つの定義の比較は[ソフトウェアファクトリーの定義](software-factory-definition.md)にあります。
 
 最初の構想（2026-12-09）には、2つの柱がありました。根拠となるコードや文書をたどれるナレッジグラフと、厳密に確かめる性質を絞ったLeanの利用です。ほかの考え方は、公開されている製品、論文、標準と、開発中に見つけた不具合から取り入れました。
 
@@ -81,7 +81,7 @@ Dark Factoryは、StrongDMの形を採りません。求める結果はIssueに�
 
 - **出どころ**: 承認するまで更新を始めない[RenovateのDependency Dashboard](https://docs.renovatebot.com/key-concepts/dashboard/)（#3、#17）。[Jules](https://jules.google/docs/changelog/)の変更履歴も根拠に挙げています（#3）。受け入れ条件と対象外を入力するフォームは[GitHub Issue Forms](https://docs.github.com/en/communities/using-templates-to-encourage-useful-issues-and-pull-requests/syntax-for-issue-forms)（#33）。
 - **実装**: [`issue_intake.py`](../plugins/factory/factory/issue_intake.py)、[Issue受付](issue-intake.md)。要件と実装の両方の入口で判定を確かめます。
-- **限界**: 判定の段階では、ソースを渡しません。担当が既存のコードについて書いた前提をレビュアーが確かめられず、止まった例があります（[#163](https://github.com/yoshidashingo/dark-factory/issues/163)）。
+- **限界**: 判定の段階では、ソースを渡しません。担当が既存のコードについて書いた前提をレビュアーが確かめられず、止まった例があります（[#163](https://github.com/yoshidashingo/factory/issues/163)）。
 
 ### 2. あいまいなら推測せず、一問ずつ問い詰める
 
@@ -133,7 +133,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
   - 逆向きの依存から影響範囲を出す方法は[Bazel](https://bazel.build/query/language)（#12）。
   - 抽出と推定の区別、Wikiリンク、JSONでの書き出しは[Graphify](https://github.com/Graphify-Labs/graphify)（#49、#50、#51）。
 - **実装**: [`sources.py`](../plugins/factory/factory/sources.py)、[`knowledge.py`](../plugins/factory/factory/knowledge.py)、[コードグラフ](features-ja.md#コードグラフ)、[ソースグラフとツール](source-tools.md)。
-- **限界**: 要件や変更案を書くモデルには、8ファイルに選ばれなかったファイルの一覧を渡しません。コードの依存を追えるのはPythonだけです（[#134](https://github.com/yoshidashingo/dark-factory/issues/134)）。実行時に決まる呼び出しは追えません。
+- **限界**: 要件や変更案を書くモデルには、8ファイルに選ばれなかったファイルの一覧を渡しません。コードの依存を追えるのはPythonだけです（[#134](https://github.com/yoshidashingo/factory/issues/134)）。実行時に決まる呼び出しは追えません。
 
 ### 6. リポジトリ全体の説明書を持つ
 
@@ -175,7 +175,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 - **出どころ**: 工程をグラフとして定義して動かすStrongDMの[Attractor](https://github.com/strongdm/attractor/blob/main/attractor-spec.md)（#45）。決まった手順とエージェントの作業を組み合わせる[StripeのMinions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2)。工程の進行を通常のプログラムで強制する[Hassanらの論文](https://arxiv.org/html/2611.21623v1)。
 - **変えた点**: 工程の順番は、利用者も書き換えられません。書き換えられると、検証を抜いた手順を作れるためです。
 - **実装**: [`workflow.py`](../plugins/factory/factory/workflow.py)、[`state.py`](../plugins/factory/factory/state.py)。`factory workflow` で定義を表示できます。
-- **限界**: 進む条件と止まる条件は、コードの複数の場所に分かれています。1か所の定義からは読み取れません（[#135](https://github.com/yoshidashingo/dark-factory/issues/135)）。
+- **限界**: 進む条件と止まる条件は、コードの複数の場所に分かれています。1か所の定義からは読み取れません（[#135](https://github.com/yoshidashingo/factory/issues/135)）。
 
 ### 9. 道具と権限を渡さず、変更案だけを受け取る
 
@@ -199,7 +199,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 - **出どころ**: 途中から再開できる実行は[Temporal](https://docs.temporal.io/durable-execution)（#17、#18、#21、#23）。CIでの直しを1、2回で打ち切り、人に渡す考え方は[StripeのMinions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2)（#21）。並行するrunを混ぜない方法は[Cursor](https://prod.cursor.com/changelog/3-0)とSWE-agent（#43）。
 - **実装**: [`state.py`](../plugins/factory/factory/state.py)、[`retry_policy.py`](../plugins/factory/factory/retry_policy.py)、[再試行の条件](runtime-controls.md#timeouts-attempts-and-progress)。
-- **限界**: レビューで不合格になった実装を再試行するとき、モデルに渡るのは、試行の番号、理由コード、指摘と失敗した検査のID、レビューのダイジェストです。指摘の本文と、不合格になった変更案は渡りません（[#187](https://github.com/yoshidashingo/dark-factory/issues/187)）。変更案が第9章の検査で拒否されたときは、何が、どの規則で拒否されたかは渡りません。
+- **限界**: レビューで不合格になった実装を再試行するとき、モデルに渡るのは、試行の番号、理由コード、指摘と失敗した検査のID、レビューのダイジェストです。指摘の本文と、不合格になった変更案は渡りません（[#187](https://github.com/yoshidashingo/factory/issues/187)）。変更案が第9章の検査で拒否されたときは、何が、どの規則で拒否されたかは渡りません。
 
 ## 第4部 作った側とは別に確かめる
 
@@ -217,7 +217,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 - **出どころ**: 独自の判断（#58、#76）。このリポジトリの開発でも、作業者とは別の反証役（Red Team）のレビューを必須にしています。Anthropicの[The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook)は、コードを書いたエージェントには自分のコードを承認する手段がない、という職務の分離を書いています。以前の指摘の解消確認は、この資料の観点で見直したときに加えました（#94）。
 - **実装**: [`workflow.py`](../plugins/factory/factory/workflow.py)、[再レビューの規則](runtime-controls.md#retry-reviews)。
-- **限界**: 作成者とレビュアーは、別のセッションですが、同じ実行環境の同じモデル設定を使います。同じモデルどうしだと見落としが増えるかどうかは、まだ測っていません（[#124](https://github.com/yoshidashingo/dark-factory/issues/124)）。
+- **限界**: 作成者とレビュアーは、別のセッションですが、同じ実行環境の同じモデル設定を使います。同じモデルどうしだと見落としが増えるかどうかは、まだ測っていません（[#124](https://github.com/yoshidashingo/factory/issues/124)）。
 
 ### 12. 検査と期待値は実装の前に決め、変更案の外に置く
 
@@ -283,7 +283,7 @@ Git、SQLite、Dockerの動作は、Leanのモデルに入っていません。�
 
 - **出どころ**: Anthropicの[The AI-Native SDLC Playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook)（コードを直すエージェントが、そのコードの検査を弱められてはならない）と、AWSの[AI-DLC](https://aws.amazon.com/blogs/devops/ai-driven-development-life-cycle)（重要な判断は人に委ねる）。この2つの資料の観点で、人の承認と、検査を弱める変更の扱いを見直しました（#94）。
 - **実装**: [`risk.py`](../plugins/factory/factory/risk.py)、[変更リスク](change-risk.md)。
-- **限界**: Pythonでも文書でもないファイル（`.json`、`.toml`、`.yaml`、`.gitignore` など、[`risk.py`](../plugins/factory/factory/risk.py) の一覧にある設定とデータは、変更案が追加か編集をするときだけ。`Dockerfile` や `.python-version` は一覧にないので、コミットされているだけで当てはまる）か、Pythonの `eval`、`exec`、`importlib.import_module` などの呼び出し（[検出範囲](change-risk.md#動的importの検出範囲)）があると、依存をたどれないため、文書以外の全ファイルを影響範囲に入れます。バイナリの画像、フォント、PDFなどのメディアファイルは、コードを読み込まないので影響範囲に入れず、中身もモデルに渡しません（[条件](reference-ja.md#読めないファイル画像フォントpdfなど)）。それ以外のバイナリファイルが1つでもコミットされていると、コードの変更は `unknown` になります。支払い、認証、データベースの変更は、決めた語とパスに一致するかで判定します。ほかに `high` の理由がなければ、一覧にない名前で書かれた処理は `medium` になります。モジュールを削除または改名したとき、ソースグラフに線がない呼び出し元は影響範囲に入りません（[#149](https://github.com/yoshidashingo/dark-factory/issues/149)）。`tsconfig.json`、`eslint.config.js`、`ruff.toml`、`mypy.ini` だけの変更も `medium` です（[#188](https://github.com/yoshidashingo/dark-factory/issues/188)）。
+- **限界**: Pythonでも文書でもないファイル（`.json`、`.toml`、`.yaml`、`.gitignore` など、[`risk.py`](../plugins/factory/factory/risk.py) の一覧にある設定とデータは、変更案が追加か編集をするときだけ。`Dockerfile` や `.python-version` は一覧にないので、コミットされているだけで当てはまる）か、Pythonの `eval`、`exec`、`importlib.import_module` などの呼び出し（[検出範囲](change-risk.md#動的importの検出範囲)）があると、依存をたどれないため、文書以外の全ファイルを影響範囲に入れます。バイナリの画像、フォント、PDFなどのメディアファイルは、コードを読み込まないので影響範囲に入れず、中身もモデルに渡しません（[条件](reference-ja.md#読めないファイル画像フォントpdfなど)）。それ以外のバイナリファイルが1つでもコミットされていると、コードの変更は `unknown` になります。支払い、認証、データベースの変更は、決めた語とパスに一致するかで判定します。ほかに `high` の理由がなければ、一覧にない名前で書かれた処理は `medium` になります。モジュールを削除または改名したとき、ソースグラフに線がない呼び出し元は影響範囲に入りません（[#149](https://github.com/yoshidashingo/factory/issues/149)）。`tsconfig.json`、`eslint.config.js`、`ruff.toml`、`mypy.ini` だけの変更も `medium` です（[#188](https://github.com/yoshidashingo/factory/issues/188)）。
 
 ### 17. 人の承認は本人の端末で、対象の内容に結び付ける
 
@@ -346,7 +346,7 @@ GitHubから読むのは、指定したIssueと、選んだコメントだけで
 
 - **出どころ**: 固定した課題で比べる[SWE-bench](https://www.swebench.com/)と、[その問題自体の欠陥を調べた報告](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/)（#30）。Stripeの評価（#30、#40）、OpenAIの[スキルの評価](https://developers.openai.com/blog/eval-skills)（#42）。[DORA](https://dora.dev/guides/dora-metrics/)が定義する指標は、本番への配備を対象にしています。Factoryが集計するのは手元のrunだけなので、DORAの指標とは呼びません（#25）。
 - **実装**: [評価用コーパス](evaluation.md)、[検証範囲](verification.md)、[条件ごとの確認状況](acceptance-evidence.md)。
-- **限界**: 今の評価用の問題では、モデルの構成によるレビューの差を示せません（[#124](https://github.com/yoshidashingo/dark-factory/issues/124)）。
+- **限界**: 今の評価用の問題では、モデルの構成によるレビューの差を示せません（[#124](https://github.com/yoshidashingo/factory/issues/124)）。
 
 ### 22. 学びは候補にとどめ、自動でルールにしない
 
@@ -358,7 +358,7 @@ GitHubから読むのは、指定したIssueと、選んだコメントだけで
 
 ### 23. 自分を直すときは、固定した別の実行器を使う
 
-Dark Factoryは、自分自身の変更にも使えます。そのとき、変更中の版に自分の合否を決めさせません。対象のリポジトリの外にある、固定した版で動かします。変えてよいファイルは、1回に12個まで、正確なパスで許可します。工程を実行するコードと、それを検証するテストを、同じ許可に入れることはできません。
+Factoryは、自分自身の変更にも使えます。そのとき、変更中の版に自分の合否を決めさせません。対象のリポジトリの外にある、固定した版で動かします。変えてよいファイルは、1回に12個まで、正確なパスで許可します。工程を実行するコードと、それを検証するテストを、同じ許可に入れることはできません。
 
 - **出どころ**: 前の版で次の版を作る[Goのブートストラップ](https://go.dev/doc/install/source)（#2、#5）。許可の範囲は、独立レビューの指摘（#73、#74、#75）で狭めました。
 - **実装**: [`self_host.py`](../plugins/factory/factory/self_host.py)、[自己ホスト運用](self-hosting.md)。
@@ -440,10 +440,10 @@ Dark Factoryは、自分自身の変更にも使えます。そのとき、変�
 
 次のものは、まだ原則ではありません。採用が決まり、実装されたら本文に加えます。
 
-- 進む条件と止まる条件を1か所にまとめる（[#135](https://github.com/yoshidashingo/dark-factory/issues/135)）
-- 不合格のあと、上限の範囲で自動的に直す（[#136](https://github.com/yoshidashingo/dark-factory/issues/136)）
-- 無人で動かすとき、人の承認をどこまで先に決めておくか（[#139](https://github.com/yoshidashingo/dark-factory/issues/139)、[#180](https://github.com/yoshidashingo/dark-factory/issues/180)）
-- 指摘を、実行して再現できたかどうかで分ける（[#143](https://github.com/yoshidashingo/dark-factory/issues/143)）
-- 同じ工程で2回不合格になったら、共通の前提を確かめる（[#144](https://github.com/yoshidashingo/dark-factory/issues/144)）
-- 画面の操作ごとに証拠を残す（[#176](https://github.com/yoshidashingo/dark-factory/issues/176)）
-- 「悪いテスト」をレビューで見つける（[#191](https://github.com/yoshidashingo/dark-factory/issues/191)）、性質テストを足す（[#192](https://github.com/yoshidashingo/dark-factory/issues/192)）
+- 進む条件と止まる条件を1か所にまとめる（[#135](https://github.com/yoshidashingo/factory/issues/135)）
+- 不合格のあと、上限の範囲で自動的に直す（[#136](https://github.com/yoshidashingo/factory/issues/136)）
+- 無人で動かすとき、人の承認をどこまで先に決めておくか（[#139](https://github.com/yoshidashingo/factory/issues/139)、[#180](https://github.com/yoshidashingo/factory/issues/180)）
+- 指摘を、実行して再現できたかどうかで分ける（[#143](https://github.com/yoshidashingo/factory/issues/143)）
+- 同じ工程で2回不合格になったら、共通の前提を確かめる（[#144](https://github.com/yoshidashingo/factory/issues/144)）
+- 画面の操作ごとに証拠を残す（[#176](https://github.com/yoshidashingo/factory/issues/176)）
+- 「悪いテスト」をレビューで見つける（[#191](https://github.com/yoshidashingo/factory/issues/191)）、性質テストを足す（[#192](https://github.com/yoshidashingo/factory/issues/192)）

@@ -76,6 +76,11 @@ except ImportError:  # pragma: no cover - exercised by the command-line entry po
     )
 
 
+MARKETPLACE = "factory"
+# Releases up to 0.17 registered the marketplace under the second name.
+KNOWN_MARKETPLACES = (MARKETPLACE, "dark-factory")
+
+
 class SmokeError(ValueError):
     """Raised when a ZIP or isolated CLI install does not pass smoke checks."""
 
@@ -227,7 +232,7 @@ def _validate_archive_manifests(contents: dict[str, bytes], target: str, version
             raise SmokeError("Codex target must not include Claude Code manifests")
         source = entry.get("source")
         if (
-            marketplace.get("name") != "dark-factory"
+            marketplace.get("name") != MARKETPLACE
             or not isinstance(source, dict)
             or source.get("source") != "local"
             or source.get("path") != "./plugins/factory"
@@ -238,7 +243,7 @@ def _validate_archive_manifests(contents: dict[str, bytes], target: str, version
             raise SmokeError("Claude Code target must not include the Codex marketplace")
         owner = marketplace.get("owner")
         if (
-            marketplace.get("name") != "dark-factory"
+            marketplace.get("name") != MARKETPLACE
             or not isinstance(owner, dict)
             or not isinstance(owner.get("name"), str)
             or entry.get("source") != "./plugins/factory"
@@ -313,6 +318,18 @@ def _packaged_skills(contents: dict[str, bytes]) -> set[str]:
     return {match.group(1) for name in contents if (match := pattern.fullmatch(name))}
 
 
+def _previous_marketplace(contents: dict[str, bytes], target: str) -> str:
+    """Read the older package's marketplace name; it becomes a CLI argument, so only known names pass."""
+    path = CODEX_MARKETPLACE if target == "codex" else CLAUDE_MARKETPLACE
+    try:
+        name = json.loads(contents[path].decode("utf-8"))["name"]
+    except (KeyError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SmokeError("The previous package is missing a valid marketplace manifest") from exc
+    if name not in KNOWN_MARKETPLACES:
+        raise SmokeError("The previous package has an unknown marketplace name")
+    return name
+
+
 def inspect_previous_package(zip_path: Path, *, target: str) -> dict[str, Any]:
     """Inspect an older release, which has other required files than this version."""
     metadata, members, contents = _read_archive(zip_path, target=target, previous=True)
@@ -322,7 +339,8 @@ def inspect_previous_package(zip_path: Path, *, target: str) -> dict[str, Any]:
     if not _packaged_skills(contents):
         raise SmokeError("The previous package has no Factory skills")
     return {"version": metadata["version"], "source_commit": metadata["source_commit"],
-            "zip_sha256": metadata["zip_sha256"], "members": members, "contents": contents}
+            "zip_sha256": metadata["zip_sha256"], "members": members, "contents": contents,
+            "marketplace": _previous_marketplace(contents, target)}
 
 
 def inspect_package(
@@ -625,19 +643,24 @@ def _walk_json(value: Any):
             yield from _walk_json(child)
 
 
-def _factory_plugin_record(listing: Any) -> dict[str, Any] | None:
-    """Return the only Factory record; with several, none of them says what is loaded."""
-    records = []
+def _factory_plugin_record(listing: Any, expected: str | None = None) -> dict[str, Any] | None:
+    """Return the only Factory record under any known marketplace name; with several, none says what is loaded."""
+    records, names = [], []
     for value in _walk_json(listing):
         plugin_id = value.get("pluginId") or value.get("id")
         name = value.get("name")
         marketplace = value.get("marketplaceName") or value.get("marketplace")
-        if plugin_id == "factory@dark-factory" or (
-            name == "factory" and marketplace == "dark-factory"
-        ):
+        found = next((
+            known for known in KNOWN_MARKETPLACES
+            if plugin_id == f"factory@{known}" or (name == "factory" and marketplace == known)
+        ), None)
+        if found:
             records.append(value)
+            names.append(found)
     if len(records) > 1:
         raise SmokeError(f"The native CLI lists {len(records)} Factory plugin records; expected one")
+    if records and expected is not None and names[0] != expected:
+        raise SmokeError(f"The native CLI lists Factory under {names[0]}; expected {expected}")
     return records[0] if records else None
 
 
@@ -843,7 +866,7 @@ def _installed_state(
     listing: Any, install_path: Path | None, config_root: Path, target: str, package: dict[str, Any]
 ) -> dict[str, Any]:
     """Confirm the older release is what the CLI has loaded before the update."""
-    record = _factory_plugin_record(listing)
+    record = _factory_plugin_record(listing, package["marketplace"])
     if record is None or record.get("version") != package["version"]:
         raise SmokeError("Native CLI did not list the previous Factory version")
     enabled = _require_enabled("Previous Factory version", listing, json.dumps(record))
@@ -855,6 +878,7 @@ def _installed_state(
         "version": package["version"],
         "source_commit": package["source_commit"],
         "zip_sha256": package["zip_sha256"],
+        "marketplace": package["marketplace"],
         "enabled": enabled,
         "loaded_path": str(loaded),
         "installed_file_count": verify_loaded_payload(package, loaded),
@@ -889,13 +913,31 @@ def _plugin_members(package: dict[str, Any]) -> set[tuple[str, str, Any]]:
     }
 
 
+def _reinstall_marketplace(
+    binary: str, remove_plugin: list[str], package: dict[str, Any], previous: dict[str, Any],
+    marketplace_root: Path, env: dict[str, str], workdir: Path,
+) -> None:
+    """Follow the published steps for a renamed marketplace: remove the old one, then add the new one."""
+    old = previous["marketplace"]
+    _run([binary, "plugin", *remove_plugin], env, workdir)
+    _run([binary, "plugin", "marketplace", "remove", old], env, workdir)
+    _replace_marketplace(package, marketplace_root)
+    _run([binary, "plugin", "marketplace", "add", str(marketplace_root),
+          *(["--scope", "user"] if "CLAUDE_CONFIG_DIR" in env else [])], env, workdir)
+    listed = _run([binary, "plugin", "marketplace", "list"], env, workdir).stdout
+    if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(old)}(?![A-Za-z0-9_.-])", listed):
+        raise SmokeError(f"The native CLI still lists the old marketplace {old}")
+
+
 def _upgrade_record(before: dict[str, Any], loaded: Path) -> dict[str, Any]:
     old_path = Path(before["loaded_path"])
+    renamed = before["marketplace"] != MARKETPLACE
     return {
         "from": before,
         "same_version": before["version"] == VERSION,
-        # This tool registers it once and replaces its files; the CLI is not asked to confirm that.
-        "marketplace": {"name": "dark-factory", "registered_again": False, "observed_from_cli": False},
+        # With the same name, this tool registers it once and replaces its files without asking the CLI.
+        "marketplace": {"name": MARKETPLACE, "previous_name": before["marketplace"],
+                        "registered_again": renamed, "observed_from_cli": renamed},
         # A copy the CLI keeps is harmless while it is not the loaded path.
         "previous_copy_remains": old_path != loaded and old_path.exists(),
         "loaded_path_changed": old_path != loaded,
@@ -916,20 +958,24 @@ def _install_codex(
     add_market = _run([binary, "plugin", "marketplace", "add", str(marketplace_root)], env, workdir)
     before = None
     if previous is not None:
+        old_id = f"factory@{previous['marketplace']}"
         old_record = _json_from_result(
-            _run([binary, "plugin", "add", "factory@dark-factory", "--json"], env, workdir)
+            _run([binary, "plugin", "add", old_id, "--json"], env, workdir)
         )
         old_listing = _json_from_result(
             _run([binary, "plugin", "list", "--available", "--json"], env, workdir)
         )
         old_path = _reported_install_path(old_record) if isinstance(old_record, dict) else None
         before = _installed_state(old_listing, old_path, codex_home, "codex", previous)
-        _replace_marketplace(package, marketplace_root)
-    add_plugin = _run([binary, "plugin", "add", "factory@dark-factory", "--json"], env, workdir)
+        if previous["marketplace"] == MARKETPLACE:
+            _replace_marketplace(package, marketplace_root)
+        else:
+            _reinstall_marketplace(binary, ["remove", old_id], package, previous, marketplace_root, env, workdir)
+    add_plugin = _run([binary, "plugin", "add", f"factory@{MARKETPLACE}", "--json"], env, workdir)
     list_result = _run([binary, "plugin", "list", "--available", "--json"], env, workdir)
     listing = _json_from_result(list_result)
     install_record = _json_from_result(add_plugin)
-    plugin_record = _factory_plugin_record(listing)
+    plugin_record = _factory_plugin_record(listing, MARKETPLACE)
     if not isinstance(install_record, dict) or plugin_record is None:
         raise SmokeError("Codex CLI did not return the installed Factory record")
     if plugin_record.get("version") != VERSION:
@@ -980,8 +1026,9 @@ def _install_claude(
         env,
         workdir,
     )
+    old_id = f"factory@{previous['marketplace'] if previous else MARKETPLACE}"
     add_plugin = _run(
-        [binary, "plugin", "install", "factory@dark-factory", "--scope", "user", "--yes", "--json"],
+        [binary, "plugin", "install", old_id, "--scope", "user", "--yes", "--json"],
         env,
         workdir,
     )
@@ -989,31 +1036,37 @@ def _install_claude(
     if previous is not None:
         old_listing = _json_from_result(_run([binary, "plugin", "list", "--json"], env, workdir))
         before = _installed_state(old_listing, None, config_root, "claude-code", previous)
-        _replace_marketplace(package, marketplace_root)
-        _run([binary, "plugin", "marketplace", "update", "dark-factory"], env, workdir)
-        add_plugin = _run(
-            [binary, "plugin", "update", "factory@dark-factory", "--scope", "user"], env, workdir
-        )
-        before["update_command_output"] = add_plugin.stdout.strip()[-2000:].replace(
-            str(home.parent.resolve()), "<temporary>").replace(str(home.parent), "<temporary>")
-        before["update_command_replaced_files"] = _payload_matches(package, Path(before["loaded_path"]).parent)
-        if previous["version"] == package["version"]:
-            # Observed: with an unchanged version the update leaves the installed copy as it was.
-            _run([binary, "plugin", "uninstall", "factory@dark-factory", "--scope", "user", "--yes"], env, workdir)
+        if previous["marketplace"] != MARKETPLACE:
+            _reinstall_marketplace(
+                binary, ["uninstall", old_id, "--scope", "user", "--yes"], package, previous,
+                marketplace_root, env, workdir)
             add_plugin = _run(
-                [binary, "plugin", "install", "factory@dark-factory", "--scope", "user", "--yes", "--json"],
-                env, workdir,
-            )
+                [binary, "plugin", "install", f"factory@{MARKETPLACE}", "--scope", "user", "--yes", "--json"],
+                env, workdir)
+        else:
+            _replace_marketplace(package, marketplace_root)
+            _run([binary, "plugin", "marketplace", "update", MARKETPLACE], env, workdir)
+            add_plugin = _run([binary, "plugin", "update", old_id, "--scope", "user"], env, workdir)
+            before["update_command_output"] = add_plugin.stdout.strip()[-2000:].replace(
+                str(home.parent.resolve()), "<temporary>").replace(str(home.parent), "<temporary>")
+            before["update_command_replaced_files"] = _payload_matches(package, Path(before["loaded_path"]).parent)
+            if previous["version"] == package["version"]:
+                # Observed: with an unchanged version the update leaves the installed copy as it was.
+                _run([binary, "plugin", "uninstall", old_id, "--scope", "user", "--yes"], env, workdir)
+                add_plugin = _run(
+                    [binary, "plugin", "install", old_id, "--scope", "user", "--yes", "--json"],
+                    env, workdir,
+                )
     list_result = _run([binary, "plugin", "list", "--json"], env, workdir)
     listing = _json_from_result(list_result)
-    plugin_record = _factory_plugin_record(listing)
+    plugin_record = _factory_plugin_record(listing, MARKETPLACE)
     if plugin_record is None or plugin_record.get("version") != VERSION:
         raise SmokeError("Claude Code CLI did not list the expected Factory version")
     loaded = _find_installed_plugin(config_root, "claude-code")
     _assert_installed_path(_reported_install_path(plugin_record), loaded)
     enabled = _require_enabled("Claude Code", listing, list_result.stdout)
     source_folder = _verify_source_folder(plugin_record, package, env)
-    details = _run([binary, "plugin", "details", "factory@dark-factory"], env, workdir)
+    details = _run([binary, "plugin", "details", f"factory@{MARKETPLACE}"], env, workdir)
     visible = _listed_skills(details.stdout)
     if visible != sorted(SKILLS):
         raise SmokeError(

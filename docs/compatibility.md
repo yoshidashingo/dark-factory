@@ -36,9 +36,27 @@
 
 0.15.0の検証環境は、Linuxのコンテナだけでした。0.16.0、0.17.0、0.17.1、0.17.2の全テストと、実際のCLIでの導入と更新の結果は、この文書にまだ記録していないので、表では未確認としています。0.16.0について記録したのは、[0.15.0へ戻すときの動き](#0160から0150へ戻すとき)だけです。WSLは、どの版でも確認していません。WSLはLinuxと同じ経路で動く想定ですが、端末での本人確認、ファイルロック、一時ファイルの後始末は、WSLで確かめるまで動作確認済みとは扱いません。[対応環境](runtime-controls.md#platforms)も参照してください。
 
+## 0.18.0の名前の変更
+
+0.18.0で、リポジトリ、マーケットプレイス、表示の名前を `factory` / `Factory` に変えました。プラグイン名、CLI、ZIPの名前は変わりません。
+
+| 対象 | 0.17.x以前 | 0.18.0以降 |
+|---|---|---|
+| リポジトリ | `yoshidashingo/dark-factory` | `yoshidashingo/factory` |
+| プラグインの指定 | `factory@dark-factory` | `factory@factory` |
+| 環境変数 | `DARK_FACTORY_AGENT_RUNTIME`、`DARK_FACTORY_AUTH_DIR` | `FACTORY_AGENT_RUNTIME`、`FACTORY_AUTH_DIR`。以前の名前も読み、両方あるときは新しい名前を使う |
+| previewのコンテナ名 | `dark-factory-preview-…` | `factory-preview-…` |
+
+- 保存先（`~/.config/dark-factory/`、snapshot、Gitディレクトリと `codekb/` の中）と、記録の種類名は変えていません。名前の変更は、以前の版のrun、承認、previewの記録に影響しません。ただし0.18.0では判定規則も変わるため、変更リスクの版 `1`〜`3` のreportが `medium` か `high` のrunは、previewや配信に進めず、発行済みのreceiptの検証も失敗します。新しいrunを始めてください（[変更リスク](change-risk.md)）。
+- 導入済みのClaude CodeとCodexは、[READMEの手順](../README-ja.md)で一度削除してから入れ直します。プラグインの置き場所が変わるので、その場所を直接指すhookは直してください。OpenCodeは、新しいZIPを展開して登録先を差し替えます。
+- ローカルのフォルダーで登録した旧登録は、Claude Code 2.1.358で更新コマンドを実行すると、`factory@dark-factory` という名前のまま0.18.0に更新されました（Linux x86_64、隔離した設定フォルダー）。GitHubのURLで登録した場合と、Codexでの動きは確かめていません。
+- 入れ直しの手順は、Claude Code 2.1.358で0.17.4の配布ZIPから確かめました（Linux x86_64）。Codexの手順は、実際のCLIでは確かめていません。
+- 0.17.x以前に戻すときは、`factory` の登録を削除してから、その版の配布ZIPを展開したフォルダーを登録し、`factory@dark-factory` を入れます。以前の版は `FACTORY_` で始まる環境変数を読みません。
+- このリポジトリ自身を対象にした実行中のrunがある場合は、終わるまでoriginのURLとcloneのフォルダー名を変えないでください。
+
 ## 0.17.4で確かめたこと
 
-対象は、公開した `v0.17.4` と同じコミット `a5638b9d6dcc41a916ac076e4823e7a18eb5aafa` です。確かめた日は、Linuxが2026-12-30、macOSが2026-12-30から31日の間です（日本時間）。結果は[#196](https://github.com/yoshidashingo/dark-factory/pull/196)と[リリースノート](https://github.com/yoshidashingo/dark-factory/releases/tag/v0.17.4)にも記録しています。
+対象は、公開した `v0.17.4` と同じコミット `a5638b9d6dcc41a916ac076e4823e7a18eb5aafa` です。確かめた日は、Linuxが2026-12-30、macOSが2026-12-30から31日の間です（日本時間）。結果は[#196](https://github.com/yoshidashingo/factory/pull/196)と[リリースノート](https://github.com/yoshidashingo/factory/releases/tag/v0.17.4)にも記録しています。
 
 | 環境 | 確かめたこと | 結果 |
 |---|---|---|
@@ -55,7 +73,7 @@ OpenCodeの更新元は、公開前の0.17.4のビルドです。0.17.4より前
 次のことは、0.17.4では確かめていません。
 
 - 実際のモデルを使う工程。OpenCode、Claude Code、Codexからのスキルの呼び出しも含みます
-- 0.17.4より前の版に戻したときの動き。[リリースノート](https://github.com/yoshidashingo/dark-factory/releases/tag/v0.17.4)の「0.17.4より前の版へ戻す場合の制限」は、コードを読んで確認したものです
+- 0.17.4より前の版に戻したときの動き。[リリースノート](https://github.com/yoshidashingo/factory/releases/tag/v0.17.4)の「0.17.4より前の版へ戻す場合の制限」は、コードを読んで確認したものです
 - LinuxでのClaude CodeとCodexの実際のCLIでの導入と更新
 - macOSでの実際のDockerとLean
 - Windows、WSL
@@ -71,7 +89,7 @@ OpenCodeの更新元は、公開前の0.17.4のビルドです。0.17.4より前
 | Codex向けZIPのSHA-256 | `8fe8c3690824a1d84ee56b24b398ffa8334bbc38299539ba9d722f2e85b881eb` |
 | Claude Code向けZIPのSHA-256 | `c258f6ec6ccd59d70c21e75419b5323c54fb0401fc5ef13c9bb943b5e06c5ad8` |
 
-この候補より後の変更と、公開した版での再確認は、[Releases](https://github.com/yoshidashingo/dark-factory/releases)の該当ページに記録します。
+この候補より後の変更と、公開した版での再確認は、[Releases](https://github.com/yoshidashingo/factory/releases)の該当ページに記録します。
 
 ### 導入と更新
 
@@ -310,6 +328,6 @@ macOSまたはWSLで確かめるときは、同じコミットから作った配
 2. 日本語と空白を含むパスのGitリポジトリで、`start`、`status`、`graph query` を実行する。
 3. 端末で `approval approve` を実行し、確認コードが表示されることと、誤ったコードでは承認されないことを確かめる。
 4. プレビューの起動後に止める。
-   - `preview` または `verify` の工程を実行し、別の端末の `docker ps` に `dark-factory-preview-` で始まるコンテナが表示されるまで待つ。表示される前に止めた場合は、この確認をしたことにならないので、やり直す。
+   - `preview` または `verify` の工程を実行し、別の端末の `docker ps` に `factory-preview-` で始まるコンテナが表示されるまで待つ。表示される前に止めた場合は、この確認をしたことにならないので、やり直す。
    - 表示されている間にCtrl-Cで止め、同じ名前のコンテナが `docker ps --all` から消えたことを確かめる。停止時に `preview_leftover` が表示された場合は、数秒待ってからもう一度確かめる。
    - 同じrunを再開できることを確かめる。

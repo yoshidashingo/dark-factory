@@ -69,7 +69,7 @@ def _parser() -> argparse.ArgumentParser:
     triage.add_argument(
         "--agent-runtime",
         choices=("codex", "claude-code"),
-        help="CLI that runs the triage (default: DARK_FACTORY_AGENT_RUNTIME, then codex)",
+        help="CLI that runs the triage (default: FACTORY_AGENT_RUNTIME, then codex)",
     )
 
     release = commands.add_parser("release-hold", help="record an operator release before fresh independent triage")

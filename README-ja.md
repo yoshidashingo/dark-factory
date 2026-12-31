@@ -1,4 +1,4 @@
-<h1 align="center">AI Dark Factory</h1>
+<h1 align="center">Factory</h1>
 
 <p align="center">
 GitHub Issueからローカルのレビュー用ブランチと検証レポートを作るAIソフトウェアファクトリーです。
@@ -21,7 +21,7 @@ GitHub Issueからローカルのレビュー用ブランチと検証レポー�
 <a href="#ガイド">ガイド</a>
 </p>
 
-AI Dark Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude Code、Codex、[OpenCode](#opencode)からも使えます。
+Factoryは、Issueをもとに要件、仕様、実装、検証を順に進めます。検査、独立したAIレビュー、人の承認のうち必要なものが揃わなければ、その工程で止まります。AIに変更案を作らせつつ、根拠を確かめてから採用したい場合に向いています。コマンドラインのほか、Claude Code、Codex、[OpenCode](#opencode)からも使えます。
 
 ```mermaid
 flowchart TB
@@ -86,14 +86,14 @@ macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.1
 事前診断（`factory_doctor.py`）は、Docker CLIの接続先がローカルのDockerデーモンのとき、デーモンに接続して版を確かめます。専用の隔離環境でのみ実行し、共有Macでは省いてください。
 
 ```sh
-git clone https://github.com/yoshidashingo/dark-factory.git
-cd dark-factory
+git clone https://github.com/yoshidashingo/factory.git
+cd factory
 python3 plugins/factory/bin/factory workflow
 # 専用の隔離環境でのみ実行
 python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-次に、アプリを分析します。以下の `factory` と `scripts/` のコマンドは、dark-factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
+次に、アプリを分析します。以下の `factory` と `scripts/` のコマンドは、factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
 > **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。
 
@@ -223,7 +223,7 @@ python3 plugins/factory/bin/factory graph query \
 
 ### 1. レシピを用意する
 
-アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。ソースにある `examples/cli-preview-recipe.json` はdark-factory自身をテストする例なので、対象のアプリに合わせて書き換えてください。配布ZIPには `examples/` は入っていません。
+アプリのリポジトリの外に置きます。`static`、`acceptance`、`red_team` の検査が必要です。ソースにある `examples/cli-preview-recipe.json` はFactory自身をテストする例なので、対象のアプリに合わせて書き換えてください。配布ZIPには `examples/` は入っていません。
 
 通常の文書だけの変更を除き、`acceptance` の検査には、影響するすべてのファイルを `regression_paths` に正確なパスで列挙します（ワイルドカードは使えません）。変更したコードに依存するファイルも含みます。不足があるとプレビューの前で止まり、レシピを直して新しいrunを始める必要があります。次のコマンドではこの不足を検出できません。書くファイルの決め方は[`regression_paths` に書くファイル](docs/reference-ja.md#regression_paths-に書くファイル)、書式は[変更リスク](docs/change-risk.md)を参照してください。
 
@@ -300,15 +300,15 @@ python3 plugins/factory/bin/factory serve \
 インストール:
 
 ```sh
-claude plugin marketplace add https://github.com/yoshidashingo/dark-factory.git --scope user
-claude plugin install factory@dark-factory --scope user --yes
+claude plugin marketplace add https://github.com/yoshidashingo/factory.git --scope user
+claude plugin install factory@factory --scope user --yes
 ```
 
 更新:
 
 ```sh
-claude plugin marketplace update dark-factory
-claude plugin update factory@dark-factory --scope user
+claude plugin marketplace update factory
+claude plugin update factory@factory --scope user
 ```
 
 **Codex**
@@ -316,15 +316,31 @@ claude plugin update factory@dark-factory --scope user
 インストール:
 
 ```sh
-codex plugin marketplace add https://github.com/yoshidashingo/dark-factory.git
-codex plugin add factory@dark-factory
+codex plugin marketplace add https://github.com/yoshidashingo/factory.git
+codex plugin add factory@factory
 ```
 
 更新:
 
 ```sh
-codex plugin marketplace upgrade dark-factory
-codex plugin add factory@dark-factory
+codex plugin marketplace upgrade factory
+codex plugin add factory@factory
+```
+
+**0.17.x以前を導入している場合:** 0.18.0でマーケットプレイス名を `dark-factory` から `factory` に変えたため、上の更新コマンドでは移れません。使っているクライアントごとに、一度削除してから入れ直してください。保存したデータと鍵の場所は変わりません。ただし、0.17.xで変更リスクが `medium` か `high` と判定されたrunは、previewや配信に進めないため、新しいrunを始めてください（[変更リスク](docs/change-risk.md)）。
+
+```sh
+claude plugin uninstall factory@dark-factory --scope user
+claude plugin marketplace remove dark-factory
+claude plugin marketplace add https://github.com/yoshidashingo/factory.git --scope user
+claude plugin install factory@factory --scope user --yes
+```
+
+```sh
+codex plugin remove factory@dark-factory
+codex plugin marketplace remove dark-factory
+codex plugin marketplace add https://github.com/yoshidashingo/factory.git
+codex plugin add factory@factory
 ```
 
 インストールや更新のあとは、実行中のセッションを再起動してください。
@@ -355,7 +371,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 
 [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)向けに、8つの[ローカルスキル](https://opencode.ai/docs/skills/)とFactory CLIを配布します。モデルを使う工程の実行先はCodex CLIまたはClaude Codeです。`.agents/skills` や `.claude/skills` にある互換スキルをOpenCodeが見つけただけでは、この版のFactoryを導入したことにはなりません。
 
-1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、[リリース](https://github.com/yoshidashingo/dark-factory/releases)にある `factory-opencode.zip` と付属のprovenanceを、信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。
+1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、[リリース](https://github.com/yoshidashingo/factory/releases)にある `factory-opencode.zip` と付属のprovenanceを、信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。
 2. OpenCodeの `opencode.json` または `opencode.jsonc` の `skills` 配列に、展開先の `plugins/factory/skills` の**絶対パス**を1件だけ追加します。既存の設定を残してください。ローカルZIPには `opencode plugin add` や `plugin update` は使いません。
 3. OpenCodeを再起動し、8つのIDがこの導入先を指すことを確認します。信頼できるプロジェクトで、既存のrun IDを指定して `@factory-status` に状態確認を依頼できます。上の表のほかのスキルも `factory:` を `@factory-` に置き換えて呼べます。
 4. 更新時は新版を確認して別のディレクトリに展開し、該当する設定1件だけを差し替えます。再起動後に読込先を再確認してください。旧版のフォルダーを残しておけば、設定を戻して切り戻せます。
@@ -398,7 +414,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 | ソースと知識のツール | 固定したコミットを読み取り、影響を確認し、知識を記録します。 | [ソースグラフとツール](docs/source-tools.md)（英語） |
 | 根拠情報の事前取得 | 分析レビューに先に渡すファイルを学習します。既定では無効です。 | [根拠情報の事前取得](docs/evidence-learning.md)（英語） |
 | 運用コマンド | 事前診断、レシピの検査、runの一覧、メトリクスを表示します。 | [運用コマンド](docs/operator-tools.md) |
-| 自己ホスト | dark-factory自身の変更候補を作ります。独立検証して昇格する手順もあります。 | [自己ホスト運用](docs/self-hosting.md)、[自己ホスト移行](docs/self-host-migration.md) |
+| 自己ホスト | Factory自身の変更候補を作ります。独立検証して昇格する手順もあります。 | [自己ホスト運用](docs/self-hosting.md)、[自己ホスト移行](docs/self-host-migration.md) |
 
 `factory` のサブコマンドと、Factoryが書き込む場所は[リファレンス](docs/reference-ja.md)にあります。
 
@@ -470,7 +486,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 | ガイド | 内容 |
 | --- | --- |
 | [依頼の始め方](docs/entry-points.md) | 依頼の種類ごとの入口と、扱わない範囲 |
-| [AI Dark Factory導入ガイド](docs/prototype-to-production/README.md) | [プロトタイプに導入する](#プロトタイプに導入する)手順の詳細。試作2件のコードと実行結果 |
+| [Factory導入ガイド](docs/prototype-to-production/README.md) | [プロトタイプに導入する](#プロトタイプに導入する)手順の詳細。試作2件のコードと実行結果 |
 
 ### 検証と配布
 
@@ -487,4 +503,4 @@ python3 plugins/factory/bin/factory stage STAGE \
 
 ## ライセンス
 
-AI Dark Factoryは[MITライセンス](LICENSE)で公開しています。
+Factoryは[MITライセンス](LICENSE)で公開しています。

@@ -1,15 +1,15 @@
-# すでにプロトタイプで作ったアプリへの AI Dark Factory 導入ガイド
+# すでにプロトタイプで作ったアプリへの Factory 導入ガイド
 
-AIとの対話で作った試作（バイブコーディングの成果物）に、AI Dark Factory を入れて、
+AIとの対話で作った試作（バイブコーディングの成果物）に、Factory を入れて、
 次の変更をレビューできる形で受け取るまでの手順です。
 2つの小さなアプリで実際に試した結果を載せています。
 
-> **版について。** このガイドは 0.17.4 向けです。実行結果は、0.17.0 の公開前に
-> `main` の `e74d7cd`（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2、0.17.4 では再確認していません。
+> **版について。** このガイドは 0.18.0 向けです。実行結果は、0.17.0 の公開前に
+> `main` の `e74d7cd`（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2、0.17.4、0.18.0 では再確認していません。
 > ファイルの保存先の記述は 0.17.1 に合わせて書き換えたもので、実行して確かめてはいません。
-> その後 [#142](https://github.com/yoshidashingo/dark-factory/pull/142) がマージされた `main`（`382a96a`）では、
+> その後 [#142](https://github.com/yoshidashingo/factory/pull/142) がマージされた `main`（`382a96a`）では、
 > モデルを使う工程を再実行していません。
-> 公開後は `git clone --branch v0.17.4` で版を固定してください。
+> 公開後は `git clone --branch v0.18.0` で版を固定してください。
 
 ## 結論：どこまで進んだか
 
@@ -50,13 +50,13 @@ Codex CLI、macOS、WSL、Python 3.14 以降では、この手順を確かめて
 > Factory は呼び出しの前に、その hook を検知することも防ぐこともできません。
 > このガイドの Claude Code の例を実行する前に確認してください（[モデルの実行環境](../runtime-controls.md#agent-runtime)）。
 
-作業用のフォルダーを作り、その中に dark-factory を clone します。以降のコマンドはこの `trial` で実行します。
+作業用のフォルダーを作り、その中に factory を clone します。以降のコマンドはこの `trial` で実行します。
 
 ```sh
 mkdir trial
 cd trial
-git clone https://github.com/yoshidashingo/dark-factory.git
-F="$PWD/dark-factory/plugins/factory/bin/factory"
+git clone https://github.com/yoshidashingo/factory.git
+F="$PWD/factory/plugins/factory/bin/factory"
 python3 "$F" workflow
 ```
 
@@ -384,7 +384,7 @@ python3 "$F" graph query --repo "$PWD/hrms" --run "$RUN" progress
 ```sh
 docker pull python:3.11-slim
 docker pull node:22-slim
-python3 dark-factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-recipe.json
+python3 factory/scripts/factory_recipe_check.py --repo hrms --recipe hrms-recipe.json
 ```
 
 ## 6. 仕様を作って確認する
@@ -539,4 +539,4 @@ Factory は push、Pull Request の作成、デプロイをしません。本番
 - [依頼の始め方と、扱わない範囲](../entry-points.md)
 - [今回の実行記録](verification.md)
 - [0.14.11 向けの旧演習](field-master-lab/)（[ZIP](field-master-lab.zip)）。この版向けには確かめていません。
-- このガイドの [HTML](guide.html) 版と [PDF](guide.pdf) 版。PDF版は 0.17.0 の時点の内容で、その後の変更は入っていません。
+- このガイドの [HTML](guide.html) 版と [PDF](guide.pdf) 版。PDF版は HTML版と同じ 0.18.0 の時点の内容です。
