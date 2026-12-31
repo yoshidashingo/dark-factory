@@ -29,7 +29,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          # The last version is python3, which runs the verification. 3.11 is only
+          # there for the tests that check an unsupported interpreter is rejected.
+          python-version: |
+            3.11
+            3.12
+      - name: Let the launcher trust the interpreters the tests use
+        # It refuses a world-writable interpreter, which a hosted tool cache can hold.
+        run: |
+          for name in python3.11 python3.12; do
+            path="$(command -v "$name")"
+            sudo chmod o-w "$(readlink -f "$path")"
+          done
       - name: Run the verification contract
         shell: bash
         run: |
@@ -58,8 +69,16 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
+          # 3.11 is only for the rejection tests; the last version is python3.
           python-version: |
+            3.11
             3.12
             3.14
+      - name: Let the launcher trust the interpreters the tests use
+        run: |
+          for name in python3.11 python3.12 python3.14; do
+            path="$(command -v "$name")"
+            sudo chmod o-w "$(readlink -f "$path")"
+          done
       - name: Run the verification contract
         run: python3 scripts/factory_verify.py --require-matrix --jobs 4
