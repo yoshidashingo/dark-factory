@@ -236,7 +236,7 @@ jobs:
       - name: Warn when the CodeKB needs attention
         continue-on-error: true
         run: |
-          git clone --depth 1 --branch v0.18.0 \
+          git clone --depth 1 --branch v0.18.1 \
             https://github.com/yoshidashingo/factory.git "$RUNNER_TEMP/factory" ||
             { echo "::warning::CodeKB: check_failed"; exit 0; }
           message="$(FACTORY="$RUNNER_TEMP/factory" sh scripts/codekb-status.sh .)" ||
