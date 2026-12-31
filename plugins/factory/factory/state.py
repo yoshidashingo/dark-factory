@@ -43,6 +43,8 @@ RETRY_REASON_CODES = frozenset(
 AUTO_REPAIR_REASON = "auto_repair"
 _SAVED_REASON_CODES = RETRY_REASON_CODES | {AUTO_REPAIR_REASON}
 _AUTO_REPAIR_TABLE = "auto_repair_decisions"
+# Every failed check ID of a BLOCK whose list in the history is cut off. Older versions ignore it.
+_BLOCKED_CHECKS_TABLE = "blocked_failed_checks"
 _AUTO_REPAIR_STOPS = {
     "attempts_exhausted": "the attempt limit was reached",
     "interrupted": "an attempt was interrupted",
@@ -4439,9 +4441,52 @@ class Store:
                 (stage, history[-1].get("started_at_ms")),
             ).fetchone()
             continued_from = row[0] if row is not None else None
+        blocked = [item for item in history if item.get("status") == "blocked"]
         return retry_policy.auto_repair_decision(
             record, max_attempts=MAX_STAGE_ATTEMPTS, last_review=state["reviews"].get(stage),
-            deliverable=deliverable, continued_from=continued_from)
+            deliverable=deliverable, continued_from=continued_from,
+            previous_failed=self._read_blocked_checks(db, stage, blocked[-2]) if len(blocked) > 1 else None)
+
+    @staticmethod
+    def _save_blocked_checks(
+        db: sqlite3.Connection, stage: str, entry: dict[str, Any], checks: list[dict[str, Any]],
+    ) -> None:
+        """Keep the failed check IDs that the history cannot hold. IDs only, never reviewer text."""
+        failed = list(dict.fromkeys(item["id"] for item in checks if item["passed"] is False))
+        if len(failed) <= len(entry["failed_check_ids"]):
+            return
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {_BLOCKED_CHECKS_TABLE} "
+            "(stage TEXT NOT NULL, attempt INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (stage, attempt))")
+        db.execute(
+            f"INSERT OR REPLACE INTO {_BLOCKED_CHECKS_TABLE} VALUES (?, ?, ?)",
+            (stage, entry["attempt"], _json_text(failed, sort_keys=False)))
+
+    @staticmethod
+    def _read_blocked_checks(db: sqlite3.Connection, stage: str, entry: dict[str, Any]) -> set[str] | None:
+        """Return every failed check ID of a BLOCK, or None when only the history list is known."""
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_BLOCKED_CHECKS_TABLE,)
+        ).fetchone() is None:
+            return None
+        row = db.execute(
+            f"SELECT payload FROM {_BLOCKED_CHECKS_TABLE} WHERE stage = ? AND attempt = ?",
+            (stage, entry.get("attempt")),
+        ).fetchone()
+        try:
+            failed = json.loads(row[0]) if row is not None else None
+        except (TypeError, ValueError):
+            return None
+        saved = entry.get("failed_check_ids")
+        # A record that does not extend the history list belongs to another attempt.
+        if (
+            not isinstance(failed, list)
+            or not isinstance(saved, list)
+            or not all(isinstance(item, str) for item in failed)
+            or failed[:len(saved)] != saved
+        ):
+            return None
+        return set(failed)
 
     @staticmethod
     def _has_auto_repair_table(db: sqlite3.Connection) -> bool:
@@ -5010,6 +5055,8 @@ class Store:
                         "(stage, attempt, payload) VALUES (?, ?, ?)",
                         (stage, entry["attempt"], _json_text(notes_record, sort_keys=True)),
                     )
+                if blocked and review_attempt is not None:
+                    self._save_blocked_checks(db, stage, entry, review_state["checks"])
                 if runtime_records:
                     entry["runtime"] = runtime_records
                 record.pop("active_lease", None)
