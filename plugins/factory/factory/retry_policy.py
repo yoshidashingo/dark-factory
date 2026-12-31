@@ -83,12 +83,15 @@ def _strings(entry: Any, key: str) -> set[str]:
     return {item for item in value if isinstance(item, str)} if isinstance(value, list) else set()
 
 
-def resolved_findings(prev_entry: Any, last_entry: Any, last_review: Any) -> int:
+def resolved_findings(
+    prev_entry: Any, last_entry: Any, last_review: Any, prev_failed: set[str] | None = None,
+) -> int:
     """Count what the last attempt resolved: findings the reviewer cleared and checks that now pass.
 
     A check that the last attempt did not run is not resolved. ``last_review`` is the last attempt's
     saved review, which lists every check. Without that list, a full list of failed IDs may be cut
-    off, so no check counts.
+    off, so no check counts. ``prev_failed`` is every check that the earlier attempt failed, when
+    its saved list was cut off; without it only the saved IDs can count.
     """
     resolution = last_review.get("prior_block_resolution") if isinstance(last_review, dict) else None
     feedback = resolution.get("feedback") if isinstance(resolution, dict) else None
@@ -106,7 +109,9 @@ def resolved_findings(prev_entry: Any, last_entry: Any, last_review: Any) -> int
         passed = _strings(last_entry, "emitted_check_ids") - failed
     else:
         passed = set()
-    return cleared + len(_strings(prev_entry, "failed_check_ids") & passed)
+    if prev_failed is None:
+        prev_failed = _strings(prev_entry, "failed_check_ids")
+    return cleared + len(prev_failed & passed)
 
 
 def auto_repair_decision(
@@ -116,13 +121,15 @@ def auto_repair_decision(
     last_review: Any,
     deliverable: bool,
     continued_from: int | None,
+    previous_failed: set[str] | None = None,
 ) -> tuple[str, str] | None:
     """Decide whether to make another attempt after a BLOCK.
 
     None leaves the normal behaviour. The decision only picks the next action;
     it never changes a verdict. ``record`` is the persisted stage record,
     ``continued_from`` the BLOCK attempt that the latest attempt was an automatic
-    repair of. Malformed input stops.
+    repair of. ``previous_failed`` is passed to ``resolved_findings`` for the BLOCK before the latest.
+    Malformed input stops.
     """
     malformed = ("stop", "not_repairable")
     if not isinstance(record, dict):
@@ -160,7 +167,7 @@ def auto_repair_decision(
     if (
         len(blocked) >= 2
         and latest.get("reason_code") == blocked[-2].get("reason_code")
-        and resolved_findings(blocked[-2], latest, last_review) == 0
+        and resolved_findings(blocked[-2], latest, last_review, previous_failed) == 0
     ):
         return "stop", "no_progress"
     return "continue", "blocked"

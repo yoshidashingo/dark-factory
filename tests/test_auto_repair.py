@@ -189,6 +189,37 @@ class AutoRepairTests(unittest.TestCase):
         self.assertEqual(self.record(factory, run_id, "spec")["attempts"], 2)
         self.assertIn(("spec", 2, "stop", "no_progress"), self.rows(factory, run_id))
 
+    def test_214_a_repair_of_a_failure_cut_off_the_saved_list_is_progress(self):
+        class Twelve(Agents):
+            covered = [[1], [1, 12], range(1, 13)]
+
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if role == "worker" and stage == "requirements":
+                    first = response["requirements"][0]
+                    response["requirements"] = [{**first, "id": f"REQ-{n:03d}"} for n in range(1, 13)]
+                elif role == "worker" and stage == "spec":
+                    first = response["criteria"][0]
+                    response["criteria"] = [
+                        {**first, "id": f"AC-{n:03d}", "requirement_id": f"REQ-{n:03d}"}
+                        for n in self.covered[self.workers - 1]]
+                return response, metadata
+
+        agents = Twelve("spec")
+        factory = Factory(self.repo, agents, base.recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        factory.triage_issue_intake(run_id)
+        factory.run_stage(run_id, "requirements")
+
+        self.repair(factory, run_id, "spec")
+
+        record = self.record(factory, run_id, "spec")
+        self.assertEqual((record["status"], record["attempts"]), ("passed", 3))
+        self.assertEqual(len(record["history"][0]["failed_check_ids"]), 10)
+
     def test_same_artifact_stops(self):
         for stage in _STAGES:
             with self.subTest(stage=stage):
