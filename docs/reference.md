@@ -37,7 +37,7 @@ These are the main codes. A command error appears in `reason_code` or `error`; a
 | --- | --- |
 | `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
 | `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([when it is checked](#size-check-of-the-commit), [#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
-| `sensitive_path` | The name or content of a committed file matches the credential check. For a file whose content matched, `sensitive_locations` gives the line and column of the first match, never the matched text ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
+| `sensitive_path` | The name or content of a committed file matches the credential check. For a file whose content matched, `sensitive_locations` in the command's error gives the line and column of the first match, never the matched text ([what to do](runtime-controls.md#files-that-stop-source-analysis)) |
 | `initial_commit_required` | The repository has no commit. Create the first one |
 | `unborn_branch` | Other branches or the history have commits, but the current branch has none. Switch to a branch that does, or create its first commit |
 | `asset_publication_failed` | There are three main causes: `codekb/graphs/graph.json` was unstaged and left there, it was edited by hand, or `codekb/` is in `.gitignore`. If it is in `.gitignore`, remove it from there first. To keep the content as Factory made it, run `git add codekb/graphs` and commit. To discard it, run `git add codekb/graphs && git restore --staged --worktree codekb/graphs`, which returns it to the last commit. Then rerun the stage |
@@ -83,7 +83,7 @@ For two of the reasons that stop `implement`, `stages.implement.diagnostic` in `
 | `kind` | When it appears | How to read it |
 | --- | --- | --- |
 | `requirement_mismatch` | The reviewer judged that the proposed edits do not meet the approved acceptance criteria | `targets` gives the ID of each unmet criterion and of its requirement. `position` is its place in `acceptance_mapping.requirements`, counted from 1. `failed_checks` lists the IDs of failed checks. When it is empty, only the reviewer blocked the edits |
-| `edit_rejected` | A check refused the proposed edits before they were applied to the files | `check` names the rule. For `duplicate_full_path` with `positions` of `[1, 3]`, the first and third edits both replace or delete the same whole file |
+| `edit_rejected` | A check refused the proposed edits before they were applied to the files, and `stop_gate.failure_class` is `edit_rejected`. It does not appear when the refusal was for a path that Factory cannot change, such as `.github/` or `CLAUDE.md` (`control_path`), a credential path such as `.env` (`sensitive_path`), or content that matches a credential format (`unknown`) | `check` names the rule. For `duplicate_full_path` with `positions` of `[1, 3]`, the first and third edits both replace or delete the same whole file |
 
 It never shows the content or paths of the proposed edits. See [retry reviews](runtime-controls.md#retry-reviews).
 
@@ -103,7 +103,7 @@ The recipe check reports `accepted` as `true` when the recipe passes and `false`
 
 | Value | Meaning and action |
 | --- | --- |
-| `invalid_path_or_recipe_location` | The path of the application or of the recipe is wrong, or the recipe is inside the application repository or is a symbolic link |
+| `invalid_path_or_recipe_location` | The path of the application or of the recipe is wrong, the application repository has no commit, or the recipe is inside the application repository or is a symbolic link |
 | `recipe_unreadable` / `recipe_too_large` | The recipe cannot be read / is larger than 64 KiB |
 | `invalid_recipe_json` | The JSON syntax is wrong, or a key appears twice |
 | `missing_required_categories` | There is no check of a category named in `missing_categories` (`static`, `acceptance` or `red_team`) |
@@ -165,7 +165,7 @@ Claude Code's update command replaces the plugin only when its version number ch
 
 **Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). The OpenCode ZIP (`-opencode.zip`) is installed differently ([README](../README.md#opencode)). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
 
-**Going back to an older version:** 0.17.2 and earlier cannot read a run in which 0.17.4 refused the proposed edits. Finish that run with 0.17.4 ([notes on updating](compatibility.md#更新するときの注意), in Japanese).
+**Going back to an older version:** 0.17.2 and earlier cannot read a run in which 0.17.4 refused the proposed edits and recorded `failure_class` `edit_rejected`. Finish that run with 0.17.4 ([notes on updating](compatibility.md#更新するときの注意), in Japanese).
 
 ## What Factory writes
 

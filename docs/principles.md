@@ -199,7 +199,7 @@ It does not repeat a stage until it passes. A stage has at most three attempts p
 
 - **Source**: execution that can resume comes from [Temporal](https://docs.temporal.io/durable-execution) (#17, #18, #21, #23). Stopping after one or two rounds of CI fixes and handing over to a person comes from [Stripe's Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) (#21). Keeping parallel runs apart comes from [Cursor](https://prod.cursor.com/changelog/3-0) and SWE-agent (#43).
 - **In the code**: [`state.py`](../plugins/factory/factory/state.py), [`retry_policy.py`](../plugins/factory/factory/retry_policy.py), [Retry conditions](runtime-controls.md#timeouts-attempts-and-progress).
-- **Limits**: when implementation is retried, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)).
+- **Limits**: when implementation is retried after a review blocked it, the model receives the attempt number, the reason code, the IDs of findings and failed checks, and the digest of the review. It receives neither the text of the finding nor the rejected change ([#187](https://github.com/yoshidashingo/dark-factory/issues/187)). When the proposal was refused by the checks in chapter 9, the model is not told what was refused.
 
 ## Part 4. Check separately from the author
 
@@ -332,7 +332,7 @@ Factory hands over a change as a local branch and a report. It does not push, op
 
 ### 20. Hand over evidence that can be checked later
 
-A receipt can be exported from a run that passed verification. It ties together the original commit, the changed commit, the recipe, the Docker image, the check results and the review records. If any of them changes, the comparison fails. Factory's own distribution ZIPs have the same content when built from the same commit.
+A receipt can be exported from a run that passed verification. It ties together the original commit, the changed commit, the recipe, the Docker image, the check results and the review records. If any of them changes, the comparison fails. Factory's own distribution ZIPs have the same content when built for the same target from the same commit.
 
 - **Source**: [SLSA](https://slsa.dev/spec/v1.2/build-track-basics), which records where an artifact came from, and [GitHub artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) (#26, #35, #37).
 - **In the code**: [`delivery.py`](../plugins/factory/factory/delivery.py), [Delivery records](delivery.md), [Packaging](packaging.md).

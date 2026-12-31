@@ -37,7 +37,7 @@
 | --- | --- |
 | `storage_migration_required` | 0.17.0以前の保存先がある。`factory storage migrate --repo <アプリ>` を実行する |
 | `snapshot_capacity_exceeded` | 追跡ファイルが2,000個か16 MiBを超えた。減らしてから新しいrunを始める（[検査する時期](#対象コミットの容量の検査)、[#164](https://github.com/yoshidashingo/dark-factory/issues/164)） |
-| `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている。内容で当たったファイルは、最初に一致した行と列が `sensitive_locations` に出る。一致した文字列は出ない（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
+| `sensitive_path` | 名前か内容が認証情報の検査に当たるファイルがコミットされている。内容で当たったファイルは、最初に一致した行と列が、コマンドのエラーの `sensitive_locations` に出る。一致した文字列は出ない（[対処方法](runtime-controls.md#files-that-stop-source-analysis)） |
 | `initial_commit_required` | リポジトリにコミットが1つもない。最初のコミットを作る |
 | `unborn_branch` | ほかのブランチや履歴にはコミットがあるが、現在のブランチにはない。コミットのあるブランチに切り替えるか、最初のコミットを作る |
 | `asset_publication_failed` | 主な原因は3つある。`codekb/graphs/graph.json` をステージから外したまま残した、手で変更した、`codekb/` を `.gitignore` に入れた。`.gitignore` に入れた場合は、先に外す。Factoryが作ったままの内容を残すなら、`git add codekb/graphs` のあとコミットする。残さないなら `git add codekb/graphs && git restore --staged --worktree codekb/graphs` で最後のコミットの状態に戻す。そのあと工程を再実行する |
@@ -83,7 +83,7 @@
 | `kind` | 出るとき | 読み方 |
 | --- | --- | --- |
 | `requirement_mismatch` | レビュアーが、変更案が承認済みの受け入れ条件に合わないと判定した | `targets` に、合わなかった条件のIDと要件のIDが出る。`position` は `acceptance_mapping.requirements` の何番目かを表す（1から数える）。`failed_checks` は、失敗した検査のID。空なら、不合格にしたのはレビュアーだけ |
-| `edit_rejected` | 変更案が、ファイルに当てる前の検査で拒否された | `check` に規則の名前が出る。`duplicate_full_path` で `positions` が `[1, 3]` なら、変更案の1番目と3番目が、同じファイルの全体を置き換えるか削除しようとしている |
+| `edit_rejected` | 変更案が、ファイルに当てる前の検査で拒否され、`stop_gate.failure_class` が `edit_rejected` になった。`.github/` や `CLAUDE.md` のように変更できないパス（`control_path`）、`.env` のような認証情報のパス（`sensitive_path`）、認証情報の形式に一致する内容（`unknown`）で拒否されたときは出ない | `check` に規則の名前が出る。`duplicate_full_path` で `positions` が `[1, 3]` なら、変更案の1番目と3番目が、同じファイルの全体を置き換えるか削除しようとしている |
 
 変更案の中身とパスは出ません。詳しくは[レビューの再試行](runtime-controls.md#retry-reviews)を参照してください。
 
@@ -103,7 +103,7 @@
 
 | 値 | 意味と対処 |
 | --- | --- |
-| `invalid_path_or_recipe_location` | アプリのパスかレシピのパスが正しくない。または、レシピがアプリのリポジトリの中にあるか、シンボリックリンクである |
+| `invalid_path_or_recipe_location` | 次のどれか。アプリのパスかレシピのパスが正しくない、アプリのリポジトリにコミットが1つもない、レシピがアプリのリポジトリの中にある、レシピがシンボリックリンクである |
 | `recipe_unreadable` / `recipe_too_large` | レシピを読めない / 64 KiBを超えている |
 | `invalid_recipe_json` | JSONの構文が正しくない、または同じキーが2回ある |
 | `missing_required_categories` | `static`、`acceptance`、`red_team` のうち、`missing_categories` に出た種類の検査がない |
@@ -165,7 +165,7 @@ Claude Codeの更新コマンドは、版番号が変わったときだけプラ
 
 **ローカルのcloneや、展開したリリースZIPを使う場合:** そのフォルダーで、URLの代わりに `"$PWD"` を指定してインストールすることもできます。ZIPは、使うクライアント用のもの（`-claude-code.zip` または `-codex.zip`）を選びます。OpenCode用のZIP（`-opencode.zip`）は導入方法が違います（[README](../README-ja.md#opencode)）。更新するときは、先にフォルダーを新しくしてから（`git pull`、または中身を新しいZIPのものに置き換える）、更新コマンドを実行します。Codexで実行するのは `codex plugin add factory@dark-factory` だけです。
 
-**前の版に戻す場合:** 0.17.4で変更案が拒否されたrunは、0.17.2以前の版では読み込めません。そのrunは0.17.4で終えてください（[更新するときの注意](compatibility.md#更新するときの注意)）。
+**前の版に戻す場合:** 0.17.4で変更案が拒否され、`failure_class` に `edit_rejected` が記録されたrunは、0.17.2以前の版では読み込めません。そのrunは0.17.4で終えてください（[更新するときの注意](compatibility.md#更新するときの注意)）。
 
 ## Factoryが書き込む場所
 
