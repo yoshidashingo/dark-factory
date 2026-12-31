@@ -126,6 +126,13 @@ MAX_REQUIREMENT_EVIDENCE_ROWS = 12
 MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES = 4_096
 _REQUIREMENT_REPAIR_HISTORY_FIELD = "requirement_repair"
 _REQUIREMENT_EVIDENCE_TABLE = "requirement_candidate_evidence"
+# What an implement BLOCK rejected, kept only for the next implementation attempt.
+_IMPLEMENT_REJECTION_TABLE = "implement_rejected_candidate"
+# The review's own items and its answers about earlier findings.
+MAX_IMPLEMENT_FINDINGS = 32
+MAX_IMPLEMENT_FINDING_BYTES = 2_000
+MAX_IMPLEMENT_CANDIDATE_FILES = 12
+MAX_IMPLEMENT_CANDIDATE_BYTES = 256_000
 SPEC_REPAIR_GAP_KINDS = (
     "missing_scenario",
     "precondition_mismatch",
@@ -844,6 +851,51 @@ def _requirement_candidate_rows(artifact: Any) -> list[dict[str, str]]:
         rows.append({"requirement_id": identifier, "text": text_value})
         total_bytes += len(encoded)
     return rows
+
+
+def _implement_rejection_record(
+    *,
+    run_id: str,
+    revision: str,
+    attempt: int,
+    artifact_sha256: str,
+    review_sha256: str,
+    artifact: Any,
+    findings: Any,
+) -> dict[str, Any]:
+    """Bound and screen the rejected candidate and the reviewer's findings about it."""
+    texts: list[str] = []
+    for item in findings if isinstance(findings, list) else []:
+        if len(texts) == MAX_IMPLEMENT_FINDINGS or not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            size = len(item.encode("utf-8", "strict"))
+        except UnicodeEncodeError:
+            continue
+        if size <= MAX_IMPLEMENT_FINDING_BYTES and not sources._contains_obvious_secret(item):
+            texts.append(item)
+    edits: list[dict[str, Any]] = []
+    raw = artifact.get("edits") if isinstance(artifact, dict) else None
+    total_bytes = 0
+    for item in raw if isinstance(raw, list) else []:
+        path = item.get("path") if isinstance(item, dict) else None
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(path, str) or not (content is None or isinstance(content, str)):
+            continue
+        total_bytes += len((content or "").encode("utf-8", "replace"))
+        if len(edits) == MAX_IMPLEMENT_CANDIDATE_FILES or total_bytes > MAX_IMPLEMENT_CANDIDATE_BYTES:
+            break
+        edits.append({"path": path, "content": content})
+    record = {
+        "run_id": run_id,
+        "revision": revision,
+        "attempt": attempt,
+        "artifact_sha256": artifact_sha256,
+        "review_sha256": review_sha256,
+        "findings": texts,
+        "edits": edits,
+    }
+    return {**record, "record_sha256": _digest(record)}
 
 
 def _validated_requirement_candidate_rows(value: Any) -> list[dict[str, str]]:
@@ -3007,6 +3059,68 @@ class Store:
             state, entry, context, record
         )
 
+    @staticmethod
+    def _read_implement_rejection(
+        db: sqlite3.Connection, state: dict[str, Any], entry: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Return the record of one blocked attempt, or None when it has none that matches."""
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_IMPLEMENT_REJECTION_TABLE,),
+        ).fetchone() is None:
+            return None
+        row = db.execute(
+            f"SELECT payload FROM {_IMPLEMENT_REJECTION_TABLE} WHERE attempt = ?",
+            (entry.get("attempt"),),
+        ).fetchone()
+        if row is None:
+            return None
+        record = json.loads(row[0])
+        if not isinstance(record, dict):
+            return None
+        body = {key: value for key, value in record.items() if key != "record_sha256"}
+        bound = {
+            "run_id": state.get("run_id"),
+            "revision": state.get("revision"),
+            "attempt": entry.get("attempt"),
+            "artifact_sha256": entry.get("artifact_sha256"),
+            "review_sha256": entry.get("review_sha256"),
+        }
+        if (
+            record.get("record_sha256") != _digest(body)
+            or any(body.get(key) != value for key, value in bound.items())
+            or not isinstance(body.get("findings"), list)
+            or not isinstance(body.get("edits"), list)
+        ):
+            return None
+        return record
+
+    def implement_rejection(self, run_id: str, attempt: int) -> dict[str, Any] | None:
+        """Read what one blocked implement attempt rejected.
+
+        This is help for the next worker, not gate evidence, so a record that is
+        missing, changed or unreadable is left out instead of stopping the retry.
+        """
+        try:
+            self._assert_private_run_storage(run_id)
+            with closing(self._connect(run_id, read_only=True)) as db:
+                db.execute("BEGIN")
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                history = state["stages"]["implement"].get("history", [])
+                entry = next(
+                    (
+                        item for item in history
+                        if item.get("attempt") == attempt and item.get("status") == "blocked"
+                    ),
+                    None,
+                )
+                if entry is None:
+                    return None
+                return self._read_implement_rejection(db, state, entry)
+        except (OSError, StateError, sqlite3.Error, TypeError, ValueError, RecursionError):
+            return None
+
     def require_operator_approval(self, run_id: str, stage: str) -> dict[str, Any]:
         """Require an explicit operator action before this passed stage is consumed."""
         if stage not in STAGES:
@@ -3755,6 +3869,8 @@ class Store:
                         if graph_context_token is not None:
                             _GRAPH_RECHECK_CONTEXT.reset(graph_context_token)
                     review_state = self._review(review_value, artifact)
+                    # Reviewer text never enters the run state, which status and reports read.
+                    findings = review_state.pop("implement_findings", None)
                     repair_projection = None
                     if stage == "spec" and "spec_repair_findings" in review_state:
                         requirements_stage = callback_state.get("stages", {}).get("requirements", {})
@@ -3873,6 +3989,7 @@ class Store:
                 evidence_record,
                 regeneration,
                 review_note(None),
+                implement_findings=findings,
             )
             unsaved.attempt = None
             self._emit_event(
@@ -4340,6 +4457,7 @@ class Store:
         evidence_record: dict[str, Any],
         regeneration: dict[str, Any] | None,
         review_note: str | None = None,
+        implement_findings: Any = None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -4471,6 +4589,25 @@ class Store:
                                     _json_text(binding, sort_keys=True),
                                 ),
                             )
+                if stage == "implement" and blocked:
+                    rejection = _implement_rejection_record(
+                        run_id=run_id,
+                        revision=state["revision"],
+                        attempt=entry["attempt"],
+                        artifact_sha256=entry["artifact_sha256"],
+                        review_sha256=entry["review_sha256"],
+                        artifact=artifact,
+                        findings=implement_findings,
+                    )
+                    db.execute(
+                        f"CREATE TABLE IF NOT EXISTS {_IMPLEMENT_REJECTION_TABLE} ("
+                        "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        f"INSERT OR REPLACE INTO {_IMPLEMENT_REJECTION_TABLE} "
+                        "(attempt, payload) VALUES (?, ?)",
+                        (entry["attempt"], _json_text(rejection, sort_keys=True)),
+                    )
                 if runtime_records:
                     entry["runtime"] = runtime_records
                 record.pop("active_lease", None)

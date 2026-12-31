@@ -89,6 +89,15 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
                     except unreadable:
                         if not partial:
                             raise
+            for entry in state["stages"]["implement"]["history"]:
+                if entry.get("status") == "blocked":
+                    try:
+                        rejection = store._read_implement_rejection(db, state, entry)
+                        # Not the rejected code, which repeats unchanged lines of the repository.
+                        candidates.extend(_prose(rejection["findings"] if rejection else []))
+                    except unreadable:
+                        if not partial:
+                            raise
     except unreadable as exc:
         if not partial:
             raise ImprovementError("private_text_cannot_be_checked") from exc
