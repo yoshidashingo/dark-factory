@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterator
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources, storage
 from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
+from .retry_policy import FAILED_AFTER_BLOCK, INTERRUPTED_AFTER_BLOCK, REVIEW_UNREAD, ended_after_block
 
 
 STAGES = (
@@ -37,6 +38,19 @@ MAX_STAGE_ATTEMPTS = 3
 RETRY_REASON_CODES = frozenset(
     {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
 )
+# Set by the automatic repair loop only. Kept out of the codes an operator can give.
+AUTO_REPAIR_REASON = "auto_repair"
+_SAVED_REASON_CODES = RETRY_REASON_CODES | {AUTO_REPAIR_REASON}
+_AUTO_REPAIR_TABLE = "auto_repair_decisions"
+_AUTO_REPAIR_STOPS = {
+    "attempts_exhausted": "the attempt limit was reached",
+    "interrupted": "an attempt was interrupted",
+    "same_artifact": "the repair produced an artifact that was already blocked",
+    "review_unreadable": "the review findings cannot be given to the worker",
+    "nothing_to_repair": "the review left nothing to repair",
+    "no_progress": "no finding was resolved",
+    "not_repairable": "an attempt failed in a way that repair cannot fix",
+}
 
 FAILURE_CLASS_CODES = frozenset(
     {
@@ -313,6 +327,18 @@ class RetryReasonRequiredError(StateError):
 
 _LOCAL_STAGE_LOCKS: dict[Path, threading.Lock] = {}
 _LOCAL_STAGE_LOCKS_GUARD = threading.Lock()
+
+
+class AutoRepairStopped(StateError):
+    """Raised when automatic repair of a stage stops. No attempt is consumed by this."""
+
+    def __init__(self, stage: str, code: str):
+        super().__init__(
+            f"Automatic repair of {stage} stopped ({code}): {_AUTO_REPAIR_STOPS[code]}. "
+            "Revisit the premise (issue, earlier stages); read `factory review-notes`.")
+        self.code = code
+        # The CLI may show this text. It has no run data beyond the stage name.
+        self.notice = str(self)
 
 
 class _RunFileLock:
@@ -1864,28 +1890,11 @@ def _nonempty_text(value: Any, label: str) -> str:
     return value
 
 
-# 0.15.0 reads any message here, so an old version can still open the run.
-INTERRUPTED_AFTER_BLOCK = "Stage execution was interrupted after a review said BLOCK"
-FAILED_AFTER_BLOCK = "The attempt failed after a review said BLOCK"
-REVIEW_UNREAD = "The answer of a review could not be read in full, so its verdict is unknown"
-
-
 def review_unread(entry: Any) -> bool:
     return (
         isinstance(entry, dict)
         and isinstance(entry.get("cause"), dict)
         and str(entry["cause"].get("message")).endswith(REVIEW_UNREAD)
-    )
-
-
-def ended_after_block(entry: Any) -> bool:
-    """Whether a review said BLOCK in an attempt that ended without its reason and IDs."""
-    return (
-        isinstance(entry, dict)
-        and entry.get("status") in {"failed", "interrupted"}
-        and isinstance(entry.get("cause"), dict)
-        and str(entry["cause"].get("message")).removesuffix(f". {REVIEW_UNREAD}").endswith(
-            (INTERRUPTED_AFTER_BLOCK, FAILED_AFTER_BLOCK))
     )
 
 
@@ -3929,6 +3938,7 @@ class Store:
         runtime_provider: Callable[[], list[dict[str, Any]]] | None = None,
         event_sink: Callable[[dict[str, Any]], Any] | None = None,
         retry_reason: str | None = None,
+        auto_deliverable_sha256: str | None = None,
         stage_retry: _StageRetry | None = None,
         codekb_use: dict[str, str] | None = None,
         review_note: Callable[[BaseException | None], str | None] = lambda _exc: None,
@@ -3946,7 +3956,7 @@ class Store:
             raise StateError("runtime_provider must be callable")
         if event_sink is not None and not callable(event_sink):
             raise StateError("event_sink must be callable")
-        if retry_reason is not None and retry_reason not in RETRY_REASON_CODES:
+        if retry_reason is not None and retry_reason not in _SAVED_REASON_CODES:
             raise StateError("retry_reason must use a fixed operator reason code")
         if stage_retry is not None:
             if type(stage_retry) is not _StageRetry:
@@ -4011,6 +4021,21 @@ class Store:
                     if stage_state["status"] == "running":
                         self._mark_interrupted(state, stage, "orphaned_process")
 
+                    repaired_attempt = None
+                    if retry_reason == AUTO_REPAIR_REASON:
+                        blocked = self._latest_block_entry(stage_state)
+                        decision = self._auto_repair_decision(
+                            db, state, stage,
+                            deliverable=blocked is not None
+                            and auto_deliverable_sha256 == blocked.get("review_sha256"),
+                        )
+                        if decision is None or decision[0] != "continue":
+                            if stage_state["status"] == "interrupted":
+                                self._write_state(db, state)
+                                db.commit()
+                            raise StateError(f"Automatic repair of stage {stage} is not allowed")
+                        repaired_attempt = blocked["attempt"]
+
                     if stage_state["attempts"] >= MAX_STAGE_ATTEMPTS:
                         if stage_state["status"] == "interrupted":
                             self._write_state(db, state)
@@ -4040,6 +4065,11 @@ class Store:
                         codekb_use,
                     )
                     self._write_state(db, state)
+                    if repaired_attempt is not None:
+                        # With the attempt, so that neither is saved without the other.
+                        self._save_auto_repair(
+                            db, stage, repaired_attempt,
+                            state["stages"][stage]["history"][-1]["started_at_ms"], "continue", decision[1])
                     db.commit()
                     unsaved.attempt = attempt
                 except Exception:
@@ -4055,7 +4085,7 @@ class Store:
                 edit_digest: str | None = None
                 regeneration: dict[str, Any] | None = None
                 try:
-                    if retry_reason is not None:
+                    if retry_reason not in (None, AUTO_REPAIR_REASON):
                         # Before any model call, and where an interrupt still ends the attempt.
                         interventions.note_retry(self, state, stage, retry_reason)
                     artifact = self._artifact(produce(_copy_json(callback_state)))
@@ -4386,6 +4416,95 @@ class Store:
             }
         )
         return attempt
+
+    @staticmethod
+    def _latest_block_entry(record: dict[str, Any]) -> dict[str, Any] | None:
+        return next(
+            (item for item in reversed(record.get("history", [])) if item.get("status") == "blocked"), None)
+
+    def _auto_repair_decision(
+        self, db: sqlite3.Connection, state: dict[str, Any], stage: str, *, deliverable: bool
+    ) -> tuple[str, str] | None:
+        record = state["stages"][stage]
+        history = record.get("history", [])
+        continued_from = None
+        if history and self._has_auto_repair_table(db):
+            row = db.execute(
+                f"SELECT blocked_attempt FROM {_AUTO_REPAIR_TABLE} "
+                "WHERE stage = ? AND next_started_at_ms = ? AND decision = 'continue'",
+                (stage, history[-1].get("started_at_ms")),
+            ).fetchone()
+            continued_from = row[0] if row is not None else None
+        return retry_policy.auto_repair_decision(
+            record, max_attempts=MAX_STAGE_ATTEMPTS, last_review=state["reviews"].get(stage),
+            deliverable=deliverable, continued_from=continued_from)
+
+    @staticmethod
+    def _has_auto_repair_table(db: sqlite3.Connection) -> bool:
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_AUTO_REPAIR_TABLE,)
+        ).fetchone() is not None
+
+    @staticmethod
+    def _save_auto_repair(
+        db: sqlite3.Connection, stage: str, blocked_attempt: int, next_started_at_ms: int,
+        decision: str, code: str,
+    ) -> None:
+        """Record a decision. Fixed codes only, never reviewer text."""
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {_AUTO_REPAIR_TABLE} (stage TEXT NOT NULL, "
+            "blocked_attempt INTEGER NOT NULL, next_started_at_ms INTEGER NOT NULL, decision TEXT NOT NULL, "
+            "code TEXT NOT NULL, PRIMARY KEY (stage, blocked_attempt, next_started_at_ms))")
+        db.execute(
+            f"INSERT OR REPLACE INTO {_AUTO_REPAIR_TABLE} VALUES (?, ?, ?, ?, ?)",
+            (stage, blocked_attempt, next_started_at_ms, decision, code))
+
+    def resolve_auto_repair(
+        self,
+        run_id: str,
+        stage: str,
+        *,
+        deliverable: bool,
+        deliverable_review_sha256: str | None,
+        self_host: dict[str, Any] | None = None,
+    ) -> tuple[str, str] | None:
+        """Decide on the saved attempts while owning the stage, and record a stop."""
+        with _RunFileLock(self.run_dir(run_id) / "stage.lock"):
+            with closing(self._connect(run_id)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    state = self._read_state(db, run_id)
+                    self._validate_state(state, run_id)
+                    self._check_self_host_scope(state, self_host)
+                    record = state["stages"][stage]
+                    if record["status"] == "passed":
+                        return None
+                    refuse_unread_stages(state)
+                    if record["status"] == "running":
+                        self._mark_interrupted(state, stage, "orphaned_process")
+                        self._write_state(db, state)
+                    blocked = self._latest_block_entry(record)
+                    decision = self._auto_repair_decision(
+                        db, state, stage,
+                        deliverable=deliverable and blocked is not None
+                        and deliverable_review_sha256 == blocked.get("review_sha256"),
+                    )
+                    if decision is not None and decision[0] == "stop" and blocked is not None:
+                        self._save_auto_repair(db, stage, blocked["attempt"], 0, *decision)
+                    db.commit()
+                    return decision
+                except Exception:
+                    if db.in_transaction:
+                        db.rollback()
+                    raise
+
+    def auto_repair_attempts(self, run_id: str) -> set[tuple[str, int]]:
+        """Return the stage and start time of every attempt that automatic repair began."""
+        with closing(self._connect(run_id, read_only=True)) as db:
+            if not self._has_auto_repair_table(db):
+                return set()
+            return set(db.execute(
+                f"SELECT stage, next_started_at_ms FROM {_AUTO_REPAIR_TABLE} WHERE decision = 'continue'"))
 
     @staticmethod
     def _latest_block_feedback(state: dict[str, Any], stage: str) -> dict[str, Any] | None:
@@ -5901,7 +6020,7 @@ class Store:
             or current_stable != value.get("artifact_stable_sha256")
             or (prior_stable is not None and prior_stable == current_stable)
             or (prior_stable is None and value.get("prior_artifact_sha256") == current_digest)
-            or value.get("reason_code") not in RETRY_REASON_CODES
+            or value.get("reason_code") not in _SAVED_REASON_CODES
         ):
             raise StateError(f"Artifact regeneration identity is invalid for stage {stage}")
 

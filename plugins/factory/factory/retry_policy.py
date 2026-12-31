@@ -7,6 +7,22 @@ from typing import Any
 
 _RETRYABLE_FAILURE_CLASSES = frozenset({"model_timeout"})
 
+# 0.15.0 reads any message here, so an old version can still open the run.
+INTERRUPTED_AFTER_BLOCK = "Stage execution was interrupted after a review said BLOCK"
+FAILED_AFTER_BLOCK = "The attempt failed after a review said BLOCK"
+REVIEW_UNREAD = "The answer of a review could not be read in full, so its verdict is unknown"
+
+
+def ended_after_block(entry: Any) -> bool:
+    """Whether a review said BLOCK in an attempt that ended without its reason and IDs."""
+    return (
+        isinstance(entry, dict)
+        and entry.get("status") in {"failed", "interrupted"}
+        and isinstance(entry.get("cause"), dict)
+        and str(entry["cause"].get("message")).removesuffix(f". {REVIEW_UNREAD}").endswith(
+            (INTERRUPTED_AFTER_BLOCK, FAILED_AFTER_BLOCK))
+    )
+
 
 def should_retry_transient(
     state: Any,
@@ -57,3 +73,79 @@ def should_retry_transient(
         and isinstance(failure_class, str)
         and failure_class in _RETRYABLE_FAILURE_CLASSES
     )
+
+
+def _strings(entry: Any, key: str) -> set[str]:
+    value = entry.get(key) if isinstance(entry, dict) else None
+    return {item for item in value if isinstance(item, str)} if isinstance(value, list) else set()
+
+
+def resolved_findings(prev_entry: Any, last_entry: Any, last_review: Any) -> int:
+    """Count what the last attempt resolved: findings the reviewer cleared and checks that now pass.
+
+    A check that the last attempt did not run is not resolved.
+    """
+    resolution = last_review.get("prior_block_resolution") if isinstance(last_review, dict) else None
+    feedback = resolution.get("feedback") if isinstance(resolution, dict) else None
+    cleared = sum(
+        isinstance(item, dict) and item.get("disposition") == "cleared"
+        for item in (feedback if isinstance(feedback, list) else [])
+    )
+    fixed = _strings(prev_entry, "failed_check_ids") & _strings(last_entry, "emitted_check_ids")
+    return cleared + len(fixed - _strings(last_entry, "failed_check_ids"))
+
+
+def auto_repair_decision(
+    record: Any,
+    *,
+    max_attempts: int,
+    last_review: Any,
+    deliverable: bool,
+    continued_from: int | None,
+) -> tuple[str, str] | None:
+    """Decide whether to make another attempt after a BLOCK.
+
+    None leaves the normal behaviour. The decision only picks the next action;
+    it never changes a verdict. ``record`` is the persisted stage record,
+    ``continued_from`` the BLOCK attempt that the latest attempt was an automatic
+    repair of. Malformed input stops.
+    """
+    malformed = ("stop", "not_repairable")
+    if not isinstance(record, dict):
+        return malformed
+    attempts, history = record.get("attempts"), record.get("history", [])
+    if (
+        type(attempts) is not int
+        or not isinstance(history, list)
+        or len(history) != attempts
+        or not all(isinstance(item, dict) for item in history)
+    ):
+        return malformed
+    if record.get("status") == "running":
+        return None
+    blocked = [item for item in history if item.get("status") == "blocked"]
+    if not blocked or record.get("status") == "passed":
+        return None
+    if attempts >= max_attempts:
+        return "stop", "attempts_exhausted"
+    latest = history[-1]
+    if latest.get("status") != "blocked":
+        if latest.get("status") == "interrupted":
+            return "stop", "interrupted"
+        if latest.get("failure_class") == "blocked_artifact_replay":
+            return "stop", "same_artifact"
+        if ended_after_block(latest):
+            return "stop", "review_unreadable"
+        if latest.get("failure_class") == "model_timeout" and continued_from == blocked[-1].get("attempt"):
+            return "continue", "timeout"
+        return malformed
+    if not deliverable:
+        unread = latest.get("reviewer_verdict") == "BLOCK"
+        return "stop", "review_unreadable" if unread else "nothing_to_repair"
+    if (
+        len(blocked) >= 2
+        and latest.get("reason_code") == blocked[-2].get("reason_code")
+        and resolved_findings(blocked[-2], latest, last_review) == 0
+    ):
+        return "stop", "no_progress"
+    return "continue", "blocked"

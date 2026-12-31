@@ -19,6 +19,7 @@ from factory import cli, workflow
 from factory.sources import Repository
 from factory.workflow import Factory
 from test_workflow import FixtureAgents, recipe
+from test_workflow import stops_at_a_block
 
 
 # Legacy expressions are a bounded-input oracle only. Never use them for issue bodies.
@@ -191,6 +192,7 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         ))
         self.assertEqual([item["path"] for item in call["data"]["source_files"]][:len(required)], required)
 
+    @stops_at_a_block
     def test_implement_prompts_do_not_expect_execution_results(self):
         factory, agents, run_id = self.prepare(self.files(1), "Update `docs/knowledge/`.")
         agents.block_once = {"implement"}
@@ -228,6 +230,7 @@ class IssueScopeWorkflowTests(unittest.TestCase):
             if call["stage"] != "implement":
                 self.assertNotIn("is not by itself a reason to BLOCK", call["instructions"])
 
+    @stops_at_a_block
     def test_implement_prompts_promise_no_later_check_without_configured_checks(self):
         factory, agents, run_id = self.prepare(self.files(1), "Update `docs/knowledge/`.")
         factory.recipe = factory.recipe_digest = None

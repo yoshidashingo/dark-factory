@@ -16,6 +16,7 @@ from factory.agents import AgentResponseContractError
 from factory.sources import Repository
 from factory.state import StateError
 from factory.workflow import AgentError, Factory, WorkflowError, build_clarification_binding
+from test_workflow import stops_at_a_block
 
 
 
@@ -1093,6 +1094,7 @@ class ClarificationCLITests(unittest.TestCase):
         self.assertNotEqual(requirement_workers[0]["session_id"], requirement_workers[1]["session_id"])
         self.assertNotEqual(requirement_workers[1]["session_id"], ordinary_review["session_id"])
 
+    @stops_at_a_block
     def test_pause_restores_prior_block_checks_reviews_and_attempt_history(self):
         agents = ClarificationAgents(block_requirements_once=True)
         factory = Factory(self.repo, agents, recipe=_recipe())

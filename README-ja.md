@@ -95,7 +95,7 @@ python3 -I -S -B scripts/factory_doctor.py --json
 
 次に、アプリを分析します。以下の `factory` と `scripts/` のコマンドは、factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
-> **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。
+> **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。レビューが不合格にした工程は[自動で直して再レビューする](docs/runtime-controls.md#automatic-repair)ため、`requirements`、`spec`、`implement` は1つの工程で最大3回データを送ります。`--no-auto-repair` を付けると `BLOCK` で止まります。
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -426,7 +426,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 | --- | --- |
 | **レビューの回答を読み切れなかった**（`guidance_code` が `review_unread`） | 再試行や `issue-release` をせず、runは止めたままにします。判定が `BLOCK` だった可能性があります。新しいrunは、この判定も未解決の指摘も引き継がないため、安全な復旧にはなりません（[詳細](docs/runtime-controls.md#retry-reviews)）。 |
 | **質問への回答を待っている** | 人が自分の端末で回答してから、同じrunを元の範囲で再開します（下記）。 |
-| **レビューが `BLOCK` になった** | 原因を直してから、条件を確認してその工程を再実行します（下記）。 |
+| **レビューが `BLOCK` になった** | `requirements`、`spec`、`implement` は[自動で直します](docs/runtime-controls.md#automatic-repair)。それが止まったら、原因を直してから、条件を確認してその工程を再実行します（下記）。 |
 | **Issueが `hold`（保留）になった** | 人が `issue-release` で解除し、そのあと改めて判定を依頼します。解除だけでは先へ進みません（[Issue受付](docs/issue-intake.md)）。 |
 | **アプリのコミットが進んだ** | runの対象は開始時のコミットのままです。新しいコミットを対象にするには、新しいrunを始めてください。 |
 
@@ -442,7 +442,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 
 ### `BLOCK` のあとに再実行する
 
-`--retry-reason` は `start` ではなく `stage` に付けます。
+[自動の修正](docs/runtime-controls.md#automatic-repair)が止まった後か、`--no-auto-repair` を付けて実行した場合の手順です。`--retry-reason` は `start` ではなく `stage` に付けます。`requirements`、`spec`、`implement` の不合格は、理由なしで再実行すると、自動で直すか、直せない理由を記録します。
 
 ```sh
 python3 plugins/factory/bin/factory stage STAGE \

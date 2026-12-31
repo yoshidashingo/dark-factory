@@ -12,6 +12,7 @@ from factory import cli, improvements, state, workflow
 from factory.state import StateError
 
 import test_worker_refusal as refusal
+from test_workflow import stops_at_a_block
 
 
 _FINDING = "REQ-001 is unmet: FINDING_CANARY_187 keeps no boundary line."
@@ -97,6 +98,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
     def rejected(self, factory, position=-1):
         return self.calls(factory, "worker")[position]["data"].get("rejected_attempt")
 
+    @stops_at_a_block
     def test_retry_worker_receives_findings_and_rejected_diff_and_reviewer_does_not(self):
         factory, run_id = self.blocked_run(
             [
@@ -124,6 +126,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         for hidden in ("FINDING_CANARY_187", _CANDIDATE, "rejected_attempt"):
             self.assertNotIn(hidden, shown)
 
+    @stops_at_a_block
     def test_stored_text_stays_out_of_state_and_status(self):
         factory, run_id = self.blocked_run(
             [self.edit_response(content=f"{_CANDIDATE}\n")], [_block()]
@@ -136,11 +139,13 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
             self.assertNotIn("FINDING_CANARY_187", serialized)
             self.assertNotIn(_CANDIDATE, serialized)
 
+    @stops_at_a_block
     def test_improvement_text_may_not_copy_the_saved_findings(self):
         factory, run_id = self.blocked_run([self.edit_response()], [_block()])
         state = factory.store.load(run_id)
         self.assertTrue(improvements._copies_private_text(factory.store, state, [_FINDING]))
 
+    @stops_at_a_block
     def test_copy_check_refuses_when_saved_findings_were_changed(self):
         factory, run_id = self.blocked_run([self.edit_response()], [_block()])
         database = factory.store.run_dir(run_id) / "state.sqlite3"
@@ -152,6 +157,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         with self.assertRaises(improvements.ImprovementError):
             improvements._copies_private_text(factory.store, factory.store.load(run_id), [_FINDING])
 
+    @stops_at_a_block
     def test_findings_survive_a_refused_attempt_and_include_unresolved_answers(self):
         factory, run_id = self.blocked_run(
             [
@@ -190,6 +196,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertIn(_CANDIDATE, rejected["candidate"][0]["diff"])
         self.assertNotIn("DROPPED_CANARY_187", json.dumps(rejected))
 
+    @stops_at_a_block
     def test_oversized_candidate_file_is_named_but_not_sent(self):
         large = "x" * workflow.MAX_REJECTED_CANDIDATE_BYTES + "\n"
         factory, run_id = self.blocked_run(
@@ -203,6 +210,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         )
         self.assertEqual(rejected["reviewer_findings"], [_FINDING])
 
+    @stops_at_a_block
     def test_missing_or_changed_record_is_left_out_and_does_not_stop_the_retry(self):
         for statement in (
             "DROP TABLE implement_rejected_candidate",
@@ -225,6 +233,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
                 self.assertEqual(self.implement(factory, run_id)["status"], "passed")
 
 
+    @stops_at_a_block
     def test_gate_only_block_hands_over_the_candidate_without_findings(self):
         factory, run_id = self.factory(
             [

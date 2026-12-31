@@ -31,6 +31,7 @@ from factory.issue_intake import IssueIntakeStore
 from factory.sources import Repository
 from factory.state import BlockedArtifactReplayError, StateError, _stable_artifact_digest
 from factory.workflow import Factory, build_clarification_binding
+from test_workflow import stops_at_a_block
 
 WRITTEN = len(codekb._LAYOUT)  # Factory makes the ninth document
 LONGER = {("codekb", "worker"): 7200, ("codekb", "reviewer"): 7200}
@@ -3644,6 +3645,7 @@ class WorkflowReferenceTests(unittest.TestCase):
             (self.root / "kept-codekb").rename(self.repo.root / codekb.DIRECTORY)
             self.git("add", codekb.DIRECTORY)
 
+    @stops_at_a_block
     def test_other_reference_material_does_not_reopen_a_blocked_artifact(self):
         for blocked in ("requirements", "spec"):
             for before, change, uses in (
@@ -3722,6 +3724,7 @@ class WorkflowReferenceTests(unittest.TestCase):
         self.assertEqual(calls[1]["data"]["codekb_reference"], calls[0]["data"]["codekb_reference"])
         self.assertIn(codekb_draft.REFERENCE_RULES, calls[1]["instructions"])
 
+    @stops_at_a_block
     def test_a_pause_for_a_question_keeps_the_use_record(self):
         def answer():
             state = factory.store.load(run_id)
@@ -3943,6 +3946,7 @@ class CodexInterimBlockTests(unittest.TestCase):
                 self.assertEqual(factory.store.load(run_id)["stages"][stage]["status"], "passed")
                 self.assertEqual(len(self.told), 1)
 
+    @stops_at_a_block
     def test_a_stage_records_the_block_when_the_final_answer_fails(self):
         endings = {**CODEX_ENDINGS, "text that cannot be saved": lambda answer: {
             "final": {**answer, "evidence": [CREDENTIAL_TEXT]}}}

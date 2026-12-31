@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_workflow as run_tests
+from factory.state import AutoRepairStopped
 from factory import cli, issue_intake
 from factory.agents import AgentRuntimeError
 from factory.sources import Repository
@@ -320,6 +321,73 @@ class CliTests(unittest.TestCase):
         ):
             code = cli.main(args, factory_factory=self.factory_builder)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_214_auto_repair_is_on_unless_opted_out(self):
+        commands = (
+            ["start", "--repo", "."],
+            ["stage", "spec", "--repo", ".", "--run", RUN_ID],
+            ["issue", "--repo", ".", "--run", RUN_ID, "--issue", "owner/repo#1"],
+            ["queue", "add", "--repo", ".", "--issue", "owner/repo#1"],
+        )
+        for command in commands:
+            with self.subTest(command=command[0]):
+                consent = [] if command[0] == "queue" else ["--allow-model-data"]
+                self.assertTrue(cli.build_parser().parse_args([*command, *consent]).auto_repair)
+                opted_out = [*command, *consent, "--no-auto-repair"]
+                self.assertFalse(cli.build_parser().parse_args(opted_out).auto_repair)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args([*commands[1], "--retry-reason", "auto_repair"])
+
+    def test_214_the_opt_out_reaches_every_stage_of_stage_start_and_issue(self):
+        run_stage = self.factory.run_stage
+        given = []
+
+        def recorded(run_id, stage, **kwargs):
+            given.append((stage, kwargs))
+            return run_stage(run_id, stage)
+
+        self.factory.run_stage = recorded
+        issue = ["--issue", "example/repo#9"]
+        fixture = ["--issue-fixture", "/tmp/issue.json"]
+        for command in ("stage", "start", "issue"):
+            for option, expected in (([], {}), (["--no-auto-repair"], {"auto_repair": False})):
+                with self.subTest(command=command, option=option):
+                    if command == "stage":
+                        args = ["stage", "analyze", "--repo", ".", "--run", self.factory.new_run()]
+                    elif command == "start":
+                        args = ["start", "--repo", ".", *issue, *fixture, "--through", "requirements"]
+                    else:
+                        args = ["issue", "--repo", ".", "--run", self.factory.new_run(), *issue,
+                                "--through", "requirements"]
+                    self.factory.stages = {
+                        stage: {"status": "pending", "attempts": 0, "review": None} for stage in STAGES}
+                    del given[:]
+                    with patch("factory.cli._preflight_issue"):
+                        code, _out, stderr = self.run_cli([*args, "--allow-model-data", *option])
+                    self.assertEqual(code, 0, stderr)
+                    self.assertTrue(given)
+                    self.assertEqual([kwargs for _stage, kwargs in given], [expected] * len(given))
+
+    def test_214_a_suggested_resume_command_keeps_the_opt_out(self):
+        for auto_repair in (True, False):
+            output = io.StringIO()
+            result = {"decision": "hold", "decision_id": "e" * 32}
+            with contextlib.redirect_stdout(output):
+                cli._pause_for_issue_triage(
+                    result, SimpleNamespace(root=Path(".")), RUN_ID, self.factory, None,
+                    auto_repair=auto_repair)
+            self.assertIs("--no-auto-repair" in output.getvalue(), not auto_repair)
+
+    def test_214_an_automatic_repair_stop_shows_its_fixed_notice(self):
+        def stop(*_args, **kwargs):
+            self.assertEqual(kwargs, {})
+            raise AutoRepairStopped("analyze", "no_progress")
+
+        with patch.object(self.factory, "run_stage", side_effect=stop):
+            code, _out, stderr = self.run_cli(
+                ["stage", "analyze", "--repo", ".", "--allow-model-data"])
+        self.assertEqual(code, 1)
+        self.assertIn("stopped (no_progress)", stderr)
 
     def test_an_invalid_recipe_is_named_as_the_cause_without_its_values(self):
         recipe_path = Path(self.temporary.name) / "MARKER-recipe.json"

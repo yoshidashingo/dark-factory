@@ -21,7 +21,7 @@ python3 <plugin-root>/bin/factory stage <stage> --repo <target-repository> --run
 
 `<stage>` must be one of `analyze`, `graph`, `requirements`, `spec`, `implement`, `preview`, `verify`, or `report`. Omit `--run` only for `analyze`. For `preview`, pass the user's operator-authored recipe using `--recipe <path>`; do not invent a recipe.
 
-Report the stage result, review verdict, checks, and any stop reason from the CLI. If a gate is blocked or pending, stop and report it; do not retry by changing run state or moving to a later stage.
+Report the stage result, review verdict, checks, and any stop reason from the CLI. If a gate is blocked or pending, stop and report it; do not retry by changing run state or moving to a later stage. Factory makes its own repair attempts, described below; do not add more.
 
 If the status includes `stop_gate.next_action`, use its bounded guidance. Operator and rollback approvals are human gates: `approval approve` requires a one-time code typed on the user's own interactive terminal, so never run it yourself or try to supply the code. Give the user the command, with a concrete rollback plan on stdin when required, to run in their own terminal. Unresolved change-risk coverage cannot be waived by approval; resolve the listed omissions and regenerate the bound report and reviews.
 
@@ -32,5 +32,7 @@ cat <private-answer-file> | python3 <plugin-root>/bin/factory clarify answer --r
 ```
 
 For a scoped self-host run, include its same `--recipe <path> --self-host-grant <absolute-path>` on clarification commands. Answering is local and does not grant permissions. Resume this stage with `--allow-model-data`; the requirements worker reconsiders the answer and either asks one next question or creates requirements for independent review. If this was a `start` or `issue` run through a later target, resume with the same `start --run --through <original-target> --allow-model-data` flags instead; after requirements review passes, continue automatically through that target without rebinding or triaging the issue. If the run uses `--agent-runtime claude-code`, repeat that option on every command that has `--allow-model-data`. An unanswered question gates every stage without consuming an attempt.
+
+After a BLOCK of `requirements`, `spec` or `implement`, Factory repairs and reviews again by itself: up to three attempts per stage, each sending data to the model of the selected runtime. Include this when you ask for consent. `--no-auto-repair` stops at a BLOCK instead. A run does not save that choice, so repeat `--no-auto-repair` on every command that resumes a run started with it, also after a clarification. A plain rerun of a stage that was blocked earlier repairs it or records why it stops. When repair stops, report the message and do not add a retry reason yourself.
 
 If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.

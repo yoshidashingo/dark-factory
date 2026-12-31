@@ -16,6 +16,7 @@ from factory import domain_knowledge, evidence_learning, improvements, retrospec
 from factory.sources import Repository
 from factory.state import StateError
 from test_interventions import CorrectedRequirementAgents, dispatch, fixture, refuse
+from test_workflow import stops_at_a_block
 
 
 class ImprovementTests(unittest.TestCase):
@@ -136,6 +137,7 @@ class ImprovementTests(unittest.TestCase):
                     self.assertEqual((target["context"], target["source_paths"]),
                                      ("sales", {"rules.md": self.git("rev-parse", "HEAD:rules.md")}))
 
+    @stops_at_a_block
     def test_missing_or_unresolved_evidence_cannot_be_registered_or_adopted(self):
         self.source = self.blocked_run()
         for source, reason in (
@@ -309,6 +311,7 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(self.refused(self.decide, identifier, "reject"), "already_applied")
         self.assertEqual(self.refused(self.apply, identifier, run_id=run_id), "already_applied")
 
+    @stops_at_a_block
     def test_an_implementation_attempt_before_the_adoption_is_not_its_result(self):
         class ChangedAgents(test_workflow.FixtureAgents):
             def respond(self, stage, role, instructions, data, schema):
@@ -480,6 +483,7 @@ class ImprovementTests(unittest.TestCase):
         self.assertEqual(self.refused(self.propose, self.addition_payload(
             target={"paths": ["../outside"], "change_paths": ["index.html"]})), "target_paths_invalid")
 
+    @stops_at_a_block
     def test_copies_of_every_private_text_that_the_run_stores_are_refused(self):
         agents = CorrectedRequirementAgents()
         factory = self.base.factory = test_workflow.Factory(self.repo, agents, test_workflow.recipe())
