@@ -40,6 +40,7 @@ from . import (
     issue_refine,
     knowledge,
     retrospective,
+    scaffold,
     sources,
 )
 from .knowledge import _safe_graph_export
@@ -62,6 +63,7 @@ from .state import (
     MAX_STAGE_ATTEMPTS,
     REQUIREMENT_REPAIR_GAP_KINDS,
     RETRY_REASON_CODES,
+    AutoRepairStopped,
     ReviewUnreadError,
     STAGES,
     Store,
@@ -651,12 +653,23 @@ def _add_issue_intake_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_auto_repair(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-auto-repair",
+        dest="auto_repair",
+        action="store_false",
+        help="stop at a BLOCK. By default requirements, spec and implement are repaired and reviewed "
+        "again, up to three attempts per stage, each making separate worker and reviewer requests to the model",
+    )
+
+
 def _add_consent(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-model-data",
         action="store_true",
         required=True,
-        help="explicitly permit sending bounded stage data to the configured model",
+        help="explicitly permit sending bounded stage data to the configured model; with automatic "
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
     )
 
 
@@ -806,6 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_add.add_argument("--depends-on", action="append", default=[], metavar="OWNER/REPO#NUMBER")
     queue_add.add_argument("--rerun", action="store_true")
     queue_add.add_argument("--max-attempts", type=int, default=3)
+    _add_auto_repair(queue_add)
     queue_list = queue_actions.add_parser("list", help="show local dispatch status")
     _add_repo(queue_list)
     queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
@@ -825,6 +839,17 @@ def build_parser() -> argparse.ArgumentParser:
     queue_abandon.add_argument("--queue-id", required=True)
 
 
+    starter = commands.add_parser(
+        "scaffold", help="list, and after your confirmation create, starter files for a repository without code")
+    _add_repo(starter)
+    starter.add_argument("--language", choices=scaffold.LANGUAGES, help="required with --apply")
+    starter.add_argument("--manifest", action="store_true", help="add pyproject.toml or package.json")
+    starter.add_argument("--ci", action="store_true", help="add a GitHub Actions workflow that runs the tests")
+    starter.add_argument("--license", choices=("mit",), help="add LICENSE.txt")
+    starter.add_argument("--license-holder", metavar="NAME", help="copyright holder written in LICENSE.txt")
+    starter.add_argument("--skip", action="append", default=[], metavar="PATH", help="leave this file out")
+    starter.add_argument("--apply", action="store_true", help="create the files; nothing is staged or committed")
+
     start = commands.add_parser("start", help="create or resume a run")
     _add_repo(start)
     _add_start_run(start)
@@ -836,6 +861,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_options(start)
     _add_holdout_scenario(start)
     start.add_argument("--through", choices=STAGES, help="run through this stage (inclusive)")
+    _add_auto_repair(start)
     _add_consent(start)
 
     stage = commands.add_parser("stage", help="run one stage directly on a gated run")
@@ -847,6 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_self_host_grant(stage)
     _add_runtime_options(stage)
     _add_holdout_scenario(stage)
+    _add_auto_repair(stage)
     stage.add_argument(
         "--retry-reason",
         choices=sorted(RETRY_REASON_CODES),
@@ -865,10 +892,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_options(issue)
     _add_holdout_scenario(issue)
     issue.add_argument("--through", choices=STAGES, help="resume through this stage (inclusive)")
+    _add_auto_repair(issue)
     issue.add_argument(
         "--allow-model-data",
         action="store_true",
-        help="explicitly permit sending bounded stage data to the configured model",
+        help="explicitly permit sending bounded stage data to the configured model; with automatic "
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
     )
 
     issue_release = commands.add_parser(
@@ -1204,8 +1233,11 @@ def _run_stage(
     stage: str,
     event_sink: Callable[[dict[str, Any]], Any] | None,
     retry_reason: str | None = None,
+    auto_repair: bool = True,
 ) -> Any:
     kwargs: dict[str, Any] = {}
+    if not auto_repair:
+        kwargs["auto_repair"] = False
     if event_sink is not None:
         kwargs["event_sink"] = event_sink
     if retry_reason is not None:
@@ -2979,7 +3011,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             and re.fullmatch(r"[0-9a-f]{64}", prior_digest)
                             and isinstance(stable_digest, str)
                             and re.fullmatch(r"[0-9a-f]{64}", stable_digest)
-                            and reason_code in {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
+                            and reason_code in {
+                                "environment_recovered", "independent_evidence_added",
+                                "review_feedback_applied", "auto_repair"}
                         ):
                             safe_attempt["regeneration"] = {
                                 "prior_block_attempt": prior_attempt,
@@ -3555,7 +3589,8 @@ def _fixed_notice(error: BaseException | None) -> str | None:
     """Return the fixed text of an error that has one, also when another error wraps it."""
     while error is not None:
         if isinstance(error, (
-                ReviewUnreadError, issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)):
+                ReviewUnreadError, AutoRepairStopped,
+                issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)):
             return error.notice
         error = error.__cause__
     return None
@@ -3701,6 +3736,7 @@ def _emit_clarification_wait(
     factory: Any,
     run_id: str,
     result: Any,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Emit only the question ID and safe status when a stage is paused."""
     status = factory.status(run_id)
@@ -3717,6 +3753,7 @@ def _emit_clarification_wait(
         "state": "waiting_for_clarification",
         "status": _safe_status(status),
         "next_action": f"factory clarify show --repo <PATH> --run {run_id}",
+        **(extra or {}),
     }
     if isinstance(question_id, str) and _CLARIFICATION_ID_RE.fullmatch(question_id):
         output["question_id"] = question_id
@@ -3892,7 +3929,8 @@ def _issue_triage_allows_work(result: dict[str, Any]) -> bool:
 
 
 def _pause_for_issue_triage(
-    result: dict[str, Any], repo: Repository, run_id: str, factory: Any, event_sink: Any
+    result: dict[str, Any], repo: Repository, run_id: str, factory: Any, event_sink: Any,
+    extra: dict[str, Any] | None = None, *, auto_repair: bool = True,
 ) -> None:
     safe_result = _safe_issue_triage(result)
     next_step = None
@@ -3901,6 +3939,8 @@ def _pause_for_issue_triage(
         if isinstance(getattr(factory, "agents", None), ClaudeAgents)
         else []
     )
+    if not auto_repair:  # a suggested command must not turn repair back on
+        runtime_parts.append("--no-auto-repair")
     if safe_result.get("review_unread") is True:
         next_step = {"action": "The answer of the reviewer could not be read in full, so its verdict is unknown and "
                                f"may have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"}
@@ -4000,6 +4040,7 @@ def _pause_for_issue_triage(
             "issue_intake": safe_result,
             "next_step": next_step,
             "status": _safe_status(progress),
+            **(extra or {}),
         }
     )
 
@@ -4134,6 +4175,51 @@ def _require_current_storage(args: argparse.Namespace) -> None:
         storage.require_current(repo)
 
 
+def _scaffold(args: argparse.Namespace, confirm_human: HumanConfirmer) -> int:
+    selected = scaffold.options(
+        language=args.language, manifest=args.manifest, ci=args.ci, license_name=args.license,
+        license_holder=args.license_holder, skip=args.skip, apply=args.apply)
+    planned = scaffold.plan(args.repo, selected)
+    state, created, failed = "plan", [], []
+    next_action = (
+        "Review the list. To create the files, run the same command with --language and --apply in your own "
+        "terminal.")
+    if args.apply:
+        scaffold.require_writable_platform()
+        if planned.create:
+            confirm_human("create starter files (nothing is staged or committed)", planned.details())
+            # The repository can change while the person reads.
+            if scaffold.plan(args.repo, selected) != planned:
+                raise scaffold.ScaffoldError(
+                    "plan_changed", "The repository changed during the confirmation. Run the command again")
+        created, failed = scaffold.write(planned)
+        state = "incomplete" if failed else "written"
+        next_action = (
+            "Some files were not created. Remove what stands in the way and run the same command again."
+            if failed else
+            "Review the files and commit them yourself; Factory did not stage or commit anything. Then start a "
+            "new run with factory start.")
+    _emit({
+        "state": state,
+        "create": planned.paths,
+        "skipped": [{"path": path, "reason": reason} for path, reason in planned.skipped],
+        "created": created,
+        "failed": failed,
+        "next_action": next_action,
+    })
+    return 1 if failed else 0
+
+
+def _starter_hint(args: argparse.Namespace) -> dict[str, Any]:
+    """What a successful start adds for a repository whose only committed file is README.md."""
+    hint = scaffold.start_hint(args.repo)
+    if hint is None:
+        return {}
+    return {"starter_files": {**hint, "next_action": (
+        "To add them, run the command to see the list, run it again with --apply in your own terminal, "
+        "commit the files yourself, then start a new run. This run stays on its commit.")}}
+
+
 def _dispatch(
     args: argparse.Namespace,
     factory_factory: Callable[..., Any] | None,
@@ -4148,6 +4234,8 @@ def _dispatch(
             _emit(storage.migrate(Repository(args.repo)))
             return 0
         _require_current_storage(args)
+        if args.command == "scaffold":
+            return _scaffold(args, confirm_human)
         if args.command == "domain":
             # Receipts and saved split drafts are larger than a proposal.
             limit = _MAX_CODEKB_INPUT_BYTES if args.domain_action == "integration" else _MAX_DOMAIN_INPUT_BYTES
@@ -4218,7 +4306,7 @@ def _dispatch(
                 result = queue_dispatch.add(
                     repo, args.issue, through=args.through, recipe=args.recipe,
                     fixture=args.issue_fixture, depends_on=args.depends_on,
-                    rerun=args.rerun, max_attempts=args.max_attempts,
+                    rerun=args.rerun, max_attempts=args.max_attempts, auto_repair=args.auto_repair,
                 )
             elif args.queue_action == "list":
                 result = queue_dispatch.list_items(repo)
@@ -4474,6 +4562,7 @@ def _dispatch(
 
         if args.command == "start":
             current_stage = "analyze"
+            starter = _starter_hint(args)
             if run_id is None:
                 recovery_from = getattr(args, "recover_from", None)
                 if recovery_from is None:
@@ -4493,9 +4582,11 @@ def _dispatch(
                 raise ValueError("--recipe is required when running through preview or later")
             if recipe is not None:
                 factory.preflight_snapshot_capacity(run_id)
-            analyze_result = _run_stage(factory, run_id, "analyze", event_sink)
+            analyze_result = _run_stage(
+                factory, run_id, "analyze", event_sink,
+                auto_repair=getattr(args, "auto_repair", True))
             if _is_clarification_wait(analyze_result):
-                _emit_clarification_wait(factory, run_id, analyze_result)
+                _emit_clarification_wait(factory, run_id, analyze_result, starter)
                 return 0
             state = factory.status(run_id)
             issue_bound = bool(state.get("issue")) if isinstance(state, dict) else False
@@ -4506,9 +4597,11 @@ def _dispatch(
             if not issue_bound:
                 stages = ("graph",) if _STAGE_INDEX[through] >= _STAGE_INDEX["graph"] else ()
                 for current_stage in stages:
-                    stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                    stage_result = _run_stage(
+                        factory, run_id, current_stage, event_sink,
+                        auto_repair=getattr(args, "auto_repair", True))
                     if _is_clarification_wait(stage_result):
-                        _emit_clarification_wait(factory, run_id, stage_result)
+                        _emit_clarification_wait(factory, run_id, stage_result, starter)
                         return 0
 
                 progress = factory.status(run_id)
@@ -4530,6 +4623,7 @@ def _dispatch(
                         "completed_through": completed_through,
                         "paused_at": paused_at,
                         "status": _safe_status(progress),
+                        **starter,
                     }
                 )
                 return 0
@@ -4546,11 +4640,15 @@ def _dispatch(
                                 run_id,
                                 factory,
                                 event_sink,
+                                starter,
+                                auto_repair=getattr(args, "auto_repair", True),
                             )
                             return 0
-                stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                stage_result = _run_stage(
+                    factory, run_id, current_stage, event_sink,
+                    auto_repair=getattr(args, "auto_repair", True))
                 if _is_clarification_wait(stage_result):
-                    _emit_clarification_wait(factory, run_id, stage_result)
+                    _emit_clarification_wait(factory, run_id, stage_result, starter)
                     return 0
             final_status = factory.status(run_id)
             _emit_waiting_event(final_status, event_sink)
@@ -4560,6 +4658,7 @@ def _dispatch(
                     "state": "completed_through",
                     "completed_through": stages[-1] if stages else "analyze",
                     "status": _safe_status(final_status),
+                    **starter,
                 }
             )
             return 0
@@ -4582,10 +4681,12 @@ def _dispatch(
                         run_id,
                         factory,
                         event_sink,
+                        auto_repair=getattr(args, "auto_repair", True),
                     )
                     return 0
             stage_result = _run_stage(
-                factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None)
+                factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None),
+                auto_repair=getattr(args, "auto_repair", True),
             )
             if _is_clarification_wait(stage_result):
                 _emit_clarification_wait(factory, run_id, stage_result)
@@ -4629,9 +4730,12 @@ def _dispatch(
                                 run_id,
                                 factory,
                                 event_sink,
+                                auto_repair=getattr(args, "auto_repair", True),
                             )
                             return 0
-                stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                stage_result = _run_stage(
+                    factory, run_id, current_stage, event_sink,
+                    auto_repair=getattr(args, "auto_repair", True))
                 if _is_clarification_wait(stage_result):
                     _emit_clarification_wait(factory, run_id, stage_result)
                     return 0
@@ -4774,8 +4878,10 @@ def _dispatch(
 
         raise ValueError("Unsupported command")
     except sources.InitialCommitRequired:
+        hint = scaffold.start_hint(args.repo) if args.command == "start" else None
         _emit(
             {
+                **({"starter_files": hint} if hint else {}),
                 "error": "initial_commit_required",
                 "failure_class": "initial_commit_required",
                 "reason_code": "initial_commit_required",
@@ -4848,6 +4954,17 @@ def _dispatch(
                 "message": f"{exc}. Run this step there, for example in WSL.",
                 "error_type": type(exc).__name__,
                 **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
+            }, sys.stderr)
+            return 1
+        if args.command == "scaffold" and isinstance(exc, (scaffold.ScaffoldError, HumanConfirmationError)):
+            reason = getattr(exc, "reason_code", "human_confirmation_required")
+            _emit({
+                "error": reason,
+                "reason_code": reason,
+                "message": f"{exc}. Nothing was created." + (
+                    " The person must run the same command in their own interactive terminal."
+                    if isinstance(exc, HumanConfirmationError) else ""),
+                "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
         if args.command == "codekb" and isinstance(exc, HumanConfirmationError):

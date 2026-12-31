@@ -11,6 +11,7 @@ import test_workflow
 from factory import cli, delivery, expectations, interventions, preview, workflow
 from factory.state import StateError, Store
 from factory.workflow import Factory, WorkflowError
+from test_workflow import stops_at_a_block
 
 
 _BASIS = "private-basis-canary-7c1e"
@@ -466,10 +467,12 @@ class IndependentExpectationTests(ExpectationCase):
                     "candidate_predates_expectation",
                 )
 
+    @stops_at_a_block
     def test_blocked_earlier_edits_with_another_summary_are_not_promoted(self):
         self.blocked_implementation()
         self.assert_not_promoted()
 
+    @stops_at_a_block
     def test_failed_earlier_edits_are_not_promoted(self):
         factory, run_id = self.blocked_implementation()
         # The next attempt has no retry reason, so it fails before its review.
@@ -487,6 +490,7 @@ class IndependentExpectationTests(ExpectationCase):
             self.shown_status(later, later_id)["checks"][0]["reason"], "candidate_predates_expectation"
         )
 
+    @stops_at_a_block
     def test_old_blocked_candidate_without_an_edit_digest_is_not_comparable(self):
         factory, run_id = self.blocked_implementation()
         self.forget_edit_digest(factory, run_id)
@@ -557,6 +561,7 @@ class IndependentExpectationTests(ExpectationCase):
                 with self.assertRaisesRegex(delivery.DeliveryError, "independent expectation"):
                     delivery.verify_receipt(forged)
 
+    @stops_at_a_block
     def test_approval_warns_when_an_earlier_candidate_already_rules_out_confirmation(self):
         scenario = self.write_scenario(self.fitted)
         factory = self.factory_for(RESPONSE_ONLY_ORDERS, scenario)

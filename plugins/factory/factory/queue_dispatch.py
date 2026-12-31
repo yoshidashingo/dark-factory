@@ -16,7 +16,7 @@ import time
 import uuid
 
 from . import interventions, issue_intake as intake, storage
-from .state import STAGES, StateError, Store
+from .state import STAGES, AutoRepairStopped, StateError, Store
 
 
 def _dump(value):
@@ -40,7 +40,7 @@ def _file_binding(path, repo_root):
     return {"path": str(p), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _config(repo, through, recipe, fixture, depends_on):
+def _config(repo, through, recipe, fixture, depends_on, auto_repair=True):
     if through not in STAGES[STAGES.index("requirements"):]:
         raise intake.IssueIntakeError("queue target must be requirements or later")
     if STAGES.index(through) >= STAGES.index("preview") and recipe is None:
@@ -48,15 +48,18 @@ def _config(repo, through, recipe, fixture, depends_on):
     deps = sorted({intake.normalize_issue_id(x) for x in depends_on})
     if len(deps) > intake.MAX_DEPENDENCIES:
         raise intake.IssueIntakeError("too many queue dependencies")
-    return {"version": 1, "repo": str(repo.root), "base": repo.revision,
-            "through": through, "recipe": _file_binding(recipe, repo.root),
-            "fixture": _file_binding(fixture, repo.root), "depends_on": deps}
+    config = {"version": 1, "repo": str(repo.root), "base": repo.revision,
+              "through": through, "recipe": _file_binding(recipe, repo.root),
+              "fixture": _file_binding(fixture, repo.root), "depends_on": deps}
+    # Always saved. An entry from before this setting has none, and stays without repair.
+    config["auto_repair"] = bool(auto_repair)
+    return config
 
 
 def add(repo, issue, *, through="requirements", recipe=None, fixture=None,
-        depends_on=(), rerun=False, max_attempts=3):
+        depends_on=(), rerun=False, max_attempts=3, auto_repair=True):
     issue = intake.normalize_issue_id(issue)
-    config = _config(repo, through, recipe, fixture, depends_on)
+    config = _config(repo, through, recipe, fixture, depends_on, auto_repair)
     if issue in config["depends_on"]:
         raise intake.IssueIntakeError("queue item cannot depend on itself")
     store = intake.IssueIntakeStore(repo.state_dir)
@@ -401,7 +404,12 @@ def _execute(repo, item, store, agent_runtime=None, agent_timeout=()):
             or (stage == "preview" and Store.risk_approval_status(state) not in {"not_required", "approved"})):
             _update(store, item, "held", "approval_pending")
             return
-        factory.run_stage(run_id, stage)
+        opt_out = {} if config.get("auto_repair") is True else {"auto_repair": False}
+        try:
+            factory.run_stage(run_id, stage, **opt_out)
+        except AutoRepairStopped as exc:
+            _update(store, item, "held", "auto_repair_" + exc.code)
+            return
         if factory.store.load(run_id)["stages"][stage]["status"] != "passed":
             _update(store, item, "held", _stop_reason(repo, run_id, "stage_stopped"))
             return
@@ -627,6 +635,9 @@ def list_items(repo):
                             if row[7] == "binding_changed" and row[6] else
                             "Enqueue a new entry against the intended inputs."
                             if row[7] in {"binding_changed", "attempt_limit"} else
+                            "Read factory review-notes and revisit the premise, then use normal gates and "
+                            "queue reconcile."
+                            if row[3] == "held" and row[6] and str(row[7]).startswith("auto_repair_") else
                             "Inspect the saved run, use normal Factory gates, then queue reconcile."
                             if row[3] in {"failed", "held"} and row[6] else
                             "Inspect the queue binding before adding a new entry."

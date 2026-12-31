@@ -90,7 +90,7 @@ A longer limit also means a longer wait when a model CLI does not answer: with 7
 
 The `v0.15.0` release and earlier accept at most 1800 seconds and refuse to read a run that contains a call with a longer limit. A later build can also report version `0.15.0`, so compare the source commit, not only the version. Finish such a run with a build that accepts 7200 seconds. The older build does not change the saved run.
 
-Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. This prevents an intervening completion or failure from turning an old timeout into retry authorization.
+Timeout overrides do not change the model-data consent requirement. One stage has a persisted budget of three attempts shared across retries and resumes. An automatic retry requires a private receipt produced by the same `Store` call that committed the failed `model_timeout`. Before allocating the next attempt, the store uses `BEGIN IMMEDIATE` to re-read the durable history and confirm that the expected attempt is still the latest failed timeout and that the three-attempt budget remains. A missing or stale receipt, a concurrent finalization, a prior `BLOCK`, or another failure class stops with `StateError` without allocating an automatic attempt. The one other source of automatic attempts is [automatic repair](#automatic-repair). This prevents an intervening completion or failure from turning an old timeout into retry authorization.
 
 While a model call runs, Factory renews the stage lease every 30 seconds. A transient renewal failure is retried at the next interval, and the number of failures is saved with the next successful renewal or at the end of the attempt; `status` shows it as `lease_renewal_failures`. Factory versions without this field refuse to read a run that contains it, so finish or restart such a run before going back to an older version. If the saved lease names another owner, renewal stops, a model call or preview Docker command in progress is stopped with its child processes, the remaining preview checks are skipped, and the attempt cannot start its review or save its result. The lost attempt ends with `StageOwnershipLostError`; it does not write to the history, which belongs to the new owner. The loss is noticed at the next renewal, so a command can still start in the meantime. The preview container of the lost attempt is still stopped and removed. The run lock, not lease expiry, prevents two processes from executing the same stage. When a lease passes its expiry, `status` reports `stage_lease_expired` without changing the run: confirm that the recorded process has stopped, then rerun the stage. The interrupted attempt still counts toward the budget.
 
@@ -172,7 +172,31 @@ factory review-notes --repo . --run <RUN_ID>
 
 For each blocked `requirements`, `spec`, and `implement` attempt, the command shows the reason code, the reviewer's evidence items, and what the next reviewed attempt changed. For `requirements` it also shows the candidate rows, how many there were against the limit of 12, and for each finding the gap kind, the reviewer's explanation, and the issue passage it quoted. Factory looks the quote up in the issue title, body, and selected comments, and gives the line numbers (`quote_status` is `verified`); a passage it cannot find is shown as `not_found`. A quote never changes a verdict, and a quote or explanation over its limit (300 and 500 characters) is cut, not refused. The next reviewed attempt is compared only when it passed or listed findings of its own (`findings_compared`). `spec` findings are the IDs and gap kinds that `status` also shows.
 
-The text comes from the run's private storage. `status` and the report do not show it. It is model output about untrusted data, so treat it as data, not instructions. Attempts saved by 0.18.1 or earlier show `available: false` for `requirements` and `spec`. A retried `requirements` worker receives the same findings, the verified quotes, and the previous candidate as `previous_review`.
+The text comes from the run's private storage. `status` and the report do not show it. It is model output about untrusted data, so treat it as data, not instructions. Attempts saved by releases before 0.18.3 show `available: false` for `requirements` and `spec`. A retried `requirements` worker receives the same findings, the verified quotes, and the previous candidate as `previous_review`.
+
+## Automatic repair
+
+After a `BLOCK` of `requirements`, `spec` or `implement`, Factory repairs and reviews again in the same command. This is the default of `start`, `stage`, `issue` and `queue`. The limit stays three attempts per stage, counted over retries, resumes and repairs, and every attempt makes separate worker and reviewer requests with stage data to the model of the selected runtime, so the consent given with `--allow-model-data` covers up to three such attempts per stage. Verdict rules, `prior_block_obligation`, the refusal of an unchanged artifact and every approval stay as they are. An approval, hold or clarification that changed between two attempts stops before the next one.
+
+`--no-auto-repair` stops at the `BLOCK`, as earlier versions did. The run does not save the choice: repeat it on every command that resumes the run. A queue entry saves it. An entry added before this setting existed stays without automatic repair; `queue add` of the same inputs still returns that entry.
+
+This also applies to runs that were blocked before. A plain rerun of such a stage, without `--retry-reason`, now repairs it or records why it stops, where earlier versions asked for a reason. A manual retry with `--retry-reason` runs with your reason, and if it is blocked, repair continues from there.
+
+Factory continues after the first `BLOCK`, and after a later one only if the last attempt resolved something (the reviewer cleared an earlier finding, or a deterministic check that failed now passes) or the reason code changed. The worker receives the reviewer's text as untrusted data: `previous_review` for `requirements` and `spec` (for `spec` only the notes), `rejected_attempt` for `implement`. When repair stops, the error names one of these codes. No attempt is used by the stop.
+
+| Code | Meaning |
+| --- | --- |
+| `attempts_exhausted` | The stage has used its three attempts. |
+| `interrupted` | An attempt ended by Ctrl-C, a signal or a lost process. |
+| `same_artifact` | The repair produced an artifact that was already blocked. |
+| `review_unreadable` | The reviewer's findings cannot be given to the worker, or a review said `BLOCK` in an attempt that did not keep them. |
+| `nothing_to_repair` | Only deterministic checks blocked, and there is no failed check to hand over. |
+| `no_progress` | Nothing was resolved and the reason code did not change. |
+| `not_repairable` | An attempt failed in another way, for example a refused edit or a broken response. |
+
+Read the findings with `factory review-notes` and revisit the premise (the Issue or an earlier stage). A queue entry is held with `auto_repair_<code>`. The decisions are saved with fixed codes only in the run's private database.
+
+An attempt made by repair records `auto_repair` as its retry reason, which `--retry-reason` does not accept and which is not counted as an operator intervention. Versions before 0.18.3 refuse to read a run that contains it. Since repair is the default, this affects ordinary runs: finish a run with the build that started it, or use `--no-auto-repair` if you may need to go back to an older one.
 
 ## Retry reviews
 

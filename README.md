@@ -95,7 +95,7 @@ python3 -I -S -B scripts/factory_doctor.py --json
 
 Next, analyze an application. Run the `factory` and `scripts/` commands below from the factory clone, and point `--repo` at the application.
 
-> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
+> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime). A stage that a review blocks is [repaired and reviewed again](docs/runtime-controls.md#automatic-repair), so one stage of `requirements`, `spec` or `implement` can take up to three attempts, each making separate worker and reviewer requests; `--no-auto-repair` stops at the `BLOCK`.
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -111,7 +111,7 @@ python3 plugins/factory/bin/factory graph query \
 
 ## Start from an empty project
 
-These steps start with no code at all. The repository contains one committed file, `README.md`. In the example, the first feature creates `price.py` and `app.py`.
+These steps start with no code at all. In the example, the first feature creates `price.py` and `app.py`.
 
 1. **Create the repository and write `README.md`.** Write four things: the purpose of the application, who uses it, the first feature, and what is not decided yet. Mark each undecided point as "undecided".
 
@@ -119,16 +119,42 @@ These steps start with no code at all. The repository contains one committed fil
    git init /path/to/my-app
    ```
 
-2. **Create the first commit.** Without a commit, `start` stops with `initial_commit_required`.
+2. **Add the starter files and create the first commit.** `scaffold` creates the starter files that a repository without code is missing. The content comes from fixed templates, and no model is called. Existing files are never overwritten or appended to.
 
    ```sh
-   git -C /path/to/my-app add README.md
+   # List the files. Nothing is written
+   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci
+   # Run this in your own terminal. It shows the content and writes after you type the code shown
+   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci --apply
+   ```
+
+   | Options | Files |
+   | --- | --- |
+   | Always | `.gitignore`, `.gitattributes`, `.editorconfig`, `README.md`, `AGENTS.md`, `CLAUDE.md` |
+   | `--manifest` (with `--language python` or `node`) | `pyproject.toml` or `package.json` |
+   | `--ci` (with `--language python` or `node`) | `.github/workflows/tests.yml`, which runs the tests |
+   | `--license mit --license-holder NAME` | `LICENSE.txt` |
+
+   `--language` is `python`, `node` or `none`, and `--apply` requires it. Leave a file out with `--skip PATH`. `--apply` only writes files; it does not stage or commit. Read them, then commit them by name.
+
+   ```sh
+   git -C /path/to/my-app add README.md .gitignore .gitattributes .editorconfig AGENTS.md CLAUDE.md pyproject.toml .github/workflows/tests.yml
    git -C /path/to/my-app commit -m "Start project"
    ```
 
-   The files below stop the run or need approval when Factory creates them. If you use them, write and commit them yourself.
+   Without a commit, `start` stops with `initial_commit_required` and lists the missing starter files in `starter_files`.
+
+   Notes on `scaffold`:
+
+   - It works only in a repository that has no commit, or whose only committed file is `README.md`, and that holds no other code. Once the first commit holds anything besides `README.md`, it refuses. Give `--manifest`, `--ci` and `--license` before the first commit.
+   - Files that Git ignores are not considered when it decides whether there is code. An ignore rule can also keep a created file out of `git add`, so check `git status` before you commit.
+   - Put Python tests directly in `tests/`. The `--ci` step does not find tests in folders below it.
+   - With `--ci`, a change to anything other than Python, or to a repository whose code uses `importlib.import_module` or a similar function, is rated `high` and needs a person's approval. The workflow's `permissions:` matches the authentication words.
+   - `--apply` does not work on native Windows. Use WSL.
+
+   The files below stop the run or need approval when Factory creates them later. To have them from the start, create them with `scaffold`, or write and commit them yourself.
    - `package.json`, `pyproject.toml`, test configuration files and test files (for example, files in `tests/` and `test_*.py`): the change is rated `high` and needs two independent review passes and a person's rollback approval ([change risk](docs/change-risk.md), in Japanese).
-   - `.github/`, `.claude/`, `AGENTS.md` and `CLAUDE.md`: Factory cannot create them.
+   - `.github/`, `.claude/`, `AGENTS.md` and `CLAUDE.md`: a change that Factory proposes cannot create them.
 
    You can commit images, fonts and PDF files. The model does not see the contents of binary ones, and a change cannot rewrite or delete them (a text-only PDF or an `.svg` is sent to the model as text). Do not commit other binary files (such as `.so` or `.zip`) or symbolic links. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)).
 
@@ -137,11 +163,15 @@ These steps start with no code at all. The repository contains one committed fil
    - The acceptance conditions, each as an input and its expected output (for example, `total(100, 3)` returns `300`)
    - What is out of scope (for example, authentication and saving data)
 
-4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the committed files that use the files to create, directly or through other files. If at least one file is neither Python nor a document, such as HTML, JavaScript, `package.json` or `.gitignore`, list every file except documents. If one is missing, the run stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) has the exact conditions.
+4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the committed files that use the files to create, directly or through other files. If at least one file, such as HTML or JavaScript, is not Python, a document, or a data or configuration file (`.json`, `.toml`, `.yaml`, `.gitignore` and so on), list every file except documents. The same applies when you change a data or configuration file. If one is missing, the run stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) has the exact conditions.
 
    ```json
    "regression_paths": ["price.py", "app.py"]
    ```
+
+   With files from `scaffold`, the list depends on the language.
+   - Python: you do not need to add any of the created files, even with `--manifest`, `--ci` and `--license`.
+   - Node.js (JavaScript): besides the files to create, list `.gitignore`, `.gitattributes`, `.editorconfig`, and `package.json` and `.github/workflows/tests.yml` if you created them. `README.md`, `AGENTS.md`, `CLAUDE.md` and `LICENSE.txt` are documents and are not listed.
 
    If a check's command (`argv`) contains the path of a file to create, the change is rated `high`. Instead of `["python3", "price.py"]`, import the file and check it like this.
 
@@ -162,7 +192,7 @@ These steps start with no code at all. The repository contains one committed fil
 
 For the second feature and later ones, repeat steps 3 to 6. Start each run from the commit after the merge. In `regression_paths`, also list the existing files that use the files you change, directly or through other files, as in step 5 of "Add it to a prototype" below.
 
-We confirmed that these steps go from `analyze` to `report` with test stand-ins for the model responses and Docker. We have not confirmed them with a real model and real Docker.
+We confirmed that these steps go from `analyze` to `report`, starting with only `README.md`, with test stand-ins for the model responses and Docker. Starting with the files from `scaffold`, we confirmed them up to `preview` with the same stand-ins. We have not confirmed them with a real model and real Docker.
 
 ## Add it to a prototype
 
@@ -189,7 +219,7 @@ These steps continue development from a working prototype. The step numbers matc
 4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write the paths of the files to change, examples of inputs and expected outputs, and what is out of scope. Write each path from the repository root and enclose it in backticks (for example, `src/price.py`). Do not start with payments, authentication or databases, because those changes are rated `high`.
 
 5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true.
-   - The prototype has a file that is neither Python nor a document (for example, HTML, JavaScript, JSON or `.gitignore`)
+   - The prototype has a file that is not Python, a document, or a data or configuration file such as `.json`, `.toml`, `.yaml` or `.gitignore` (for example, HTML or JavaScript)
    - Its Python code calls `eval`, `exec`, `importlib.import_module` or a similar function
 
    `regression_paths` does not accept `.env.example` or a file whose path contains `[`, such as `[slug]` in Next.js. In a prototype that has to list one of them, a code change stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) defines a document and gives the files that are not accepted and the limits.
@@ -426,7 +456,7 @@ Start with `status`. `stop_gate.reason` says why the run stopped. When there is 
 | --- | --- |
 | **A review answer could not be read in full** (`guidance_code` is `review_unread`) | Do not retry or use `issue-release`; leave the run stopped. The verdict may have been `BLOCK`. A new run takes over neither that verdict nor any open finding, so it is not a safe recovery ([details](docs/runtime-controls.md#retry-reviews)). |
 | **A question is waiting** | A person answers in their own terminal, then you resume the same run with its original scope (below). |
-| **A review returned `BLOCK`** | Fix the cause, then check the conditions below before rerunning that stage. |
+| **A review returned `BLOCK`** | `requirements`, `spec` and `implement` are [repaired automatically](docs/runtime-controls.md#automatic-repair). When that stops, fix the cause, then check the conditions below before rerunning that stage. |
 | **The Issue was put on `hold`** | A person releases it with `issue-release`, then requests a new decision. The release alone does not continue the run ([Issue intake](docs/issue-intake.md)). |
 | **The application changed** | A run stays on its original commit. Start a new run to use a newer one. |
 
@@ -442,7 +472,7 @@ The [reference](docs/reference.md#error-and-stop-codes) lists the stop codes and
 
 ### Rerun a stage after a `BLOCK`
 
-`--retry-reason` belongs to `stage`, not to `start`.
+Use this after [automatic repair](docs/runtime-controls.md#automatic-repair) has stopped, or when you ran with `--no-auto-repair`. `--retry-reason` belongs to `stage`, not to `start`. Without a reason, a plain rerun of a blocked `requirements`, `spec` or `implement` repairs it or records why it cannot.
 
 ```sh
 python3 plugins/factory/bin/factory stage STAGE \

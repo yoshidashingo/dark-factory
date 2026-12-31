@@ -23,7 +23,19 @@ Pass `--run <32-character-run-id>` only to resume a known run. Pass `--issue <ex
 
 Report the CLI's run ID, completed stage, paused gate, and any diagnostic. If it pauses for an issue, explain that the run is waiting for an exact issue reference; leave it paused until the user supplies one.
 
+After a BLOCK of `requirements`, `spec` or `implement`, Factory repairs and reviews again by itself: up to three attempts per stage, each making separate worker and reviewer requests to the model of the selected runtime. Include this when you ask for consent. `--no-auto-repair` stops at a BLOCK instead. A run does not save that choice, so repeat `--no-auto-repair` on every command that resumes a run started with it, also after a clarification. A plain rerun of a stage that was blocked earlier repairs it or records why it stops. When repair stops, report the message and do not add a retry reason yourself.
+
 If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.
+
+## Repositories without code
+
+If `start` returns `starter_files` (with `initial_commit_required`, or for a repository whose only committed file is `README.md`), show the missing files and offer to list them:
+
+```text
+python3 <plugin-root>/bin/factory scaffold --repo <target-repository> --language <python|node|none>
+```
+
+Without `--apply` the command writes nothing, so you may run it. Ask the user for the language; add `--manifest`, `--ci` or `--license mit --license-holder <name>` only when the user chooses them. Never run it with `--apply` and never try to supply the confirmation code: give the user the full command to run in their own terminal. After that the user reviews and commits the files, and you start a new run. Do not resume the earlier run, which stays on its old commit.
 
 ## Requirements clarification
 

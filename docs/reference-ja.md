@@ -6,12 +6,13 @@
 
 ## コマンド一覧
 
-`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。
+`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。 `start`、`stage`、`issue`、`queue add` は、`requirements`、`spec`、`implement` の `BLOCK` を既定で自動で直します。1つの工程で最大3回の試行があり、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` で止められます（[自動の修正](runtime-controls.md#automatic-repair)）。
 
 | コマンド | すること |
 | --- | --- |
 | `workflow` | 工程とゲートの定義を表示する |
 | `start` | runを作成または再開して、指定の工程まで進める |
+| `scaffold` | コードがないリポジトリの初期ファイルを一覧にし、人が確認すると作る（[手順](../README-ja.md#空のプロジェクトから始める)） |
 | `stage` | 1つの工程だけを実行する |
 | `issue` / `issue-release` | runにIssueを結び付ける / Issueの保留を解除する |
 | `status` | runの状態を表示する |
@@ -51,7 +52,8 @@
 | `operator_approval_required` / `change_risk_approval_required` | 人の承認が必要 |
 | `change_risk_coverage_unresolved` | 影響範囲を解析しきれない。承認では越えられないので、原因を直して新しいrunを始める |
 | `stage_running` / `stage_lease_expired` | 実行中、または実行していたプロセスが止まった。終了を確認してから再実行する |
-| `human_confirmation_required` | `codekb save`、`domain apply`、`interventions`、`improvement` は本人が対話できる端末で実行する。`approval`、`expectations`、`clarify answer`、`issue-release`、`queue abandon` では、`error` が `operation_failed`、`error_type` が `HumanConfirmationError` になる |
+| `repository_has_code` / `plan_changed` | `scaffold` は、コードがないリポジトリでだけ使える。`plan_changed` は、確認中にリポジトリが変わったので、もう一度実行する |
+| `human_confirmation_required` | `scaffold --apply`、`codekb save`、`domain apply`、`interventions`、`improvement` は本人が対話できる端末で実行する。`approval`、`expectations`、`clarify answer`、`issue-release`、`queue abandon` では、`error` が `operation_failed`、`error_type` が `HumanConfirmationError` になる |
 
 `codekb` のコマンドの `reason_code`:
 
@@ -131,7 +133,7 @@
 | リポジトリと変更案の状態 | 書くファイル |
 | --- | --- |
 | すべてのファイルがPythonか文書で、下の関数を呼び出していない | 変更するファイルと、それを直接または間接に使うファイル |
-| Pythonでも文書でもないファイルが1つでもある（作る場合も含む） | 文書を除くすべてのファイル |
+| Python、文書、データや設定のファイル（`.json`、`.toml`、`.yaml`、`.gitignore` など）のどれでもないファイルが1つでもある。または、Pythonでも文書でもないファイルを作るか変更する | 文書を除くすべてのファイル |
 | Pythonのコードが `eval`、`exec`、`importlib.import_module` などを呼び出す（モジュールを読み込まない呼び出しも含む。[検出範囲](change-risk.md#動的importの検出範囲)） | 文書を除くすべてのファイル |
 
 **メディアファイル**（下の「読めないファイル」で通るもの）は、書く必要がありません。

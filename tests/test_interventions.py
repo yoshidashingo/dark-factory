@@ -15,6 +15,7 @@ import test_workflow
 from factory import cli, interventions, issue_intake, queue_dispatch, retrospective, state as state_module
 from factory.agents import AgentTimeoutError
 from factory.state import StateError, Store
+from test_workflow import stops_at_a_block
 
 MARKER = "Synthetic Person said the private phrase"
 
@@ -87,6 +88,7 @@ class InterventionTests(unittest.TestCase):
         factory.require_operator_approval(run_id, "spec")
         return run_id
 
+    @stops_at_a_block
     def test_planned_approval_and_correction_are_counted_apart(self):
         run_id = self.approved_spec(test_workflow.FixtureAgents())
         zero = {name: (0, "full") for name in interventions.CATEGORIES}
@@ -242,6 +244,7 @@ class InterventionTests(unittest.TestCase):
         value = self.show(run_id)
         self.assertEqual((value["categories"]["correction"]["count"], value["invalid_records"]), (1, 1))
 
+    @stops_at_a_block
     def test_correction_whose_attempt_a_question_undid_is_kept_after_the_pass(self):
         base = fixture(self, test_clarification.ClarificationCLITests)
         base.agents = test_clarification.ClarificationAgents(block_requirements_once=True)
@@ -600,7 +603,8 @@ class InterventionTests(unittest.TestCase):
         """A new confirmed command must be added here, and either recorded or named in ``not_observed``."""
         recorded = {"interventions", "queue", "clarify", "issue-release", "approval", "expectations"}
         not_observed = {"domain": "domain_knowledge_approval", "codekb": "codekb_save",
-                        "improvement": "improvement_candidate_decision"}
+                        "improvement": "improvement_candidate_decision",
+                        "scaffold": "starter_file_creation"}
         command, found = None, set()
         source = Path(cli.__file__).read_text(encoding="utf-8").split("confirm_human = ", 1)[1]
         for line in source.splitlines()[1:]:
