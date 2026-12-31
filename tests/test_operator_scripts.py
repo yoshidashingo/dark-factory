@@ -124,6 +124,81 @@ class RecipeCheckScriptTests(unittest.TestCase):
         self.assertEqual(code, 0, result)
         self.assertEqual(result["check_ids"], ["python-syntax", "cli-response", "snapshot-boundary"])
 
+    def test_invalid_recipe_shows_only_field_and_fixed_reason(self):
+        for change, message in (
+            ({"timeout_seconds": 180}, "checks[0].timeout_seconds must be between 1 and 120.0."),
+            ({"MARKER": "MARKER"}, "checks[0] has missing or unexpected keys."),
+            ({"argv": ["x", "MARKER\nMARKER"]}, "checks[0].argv[1] must not contain control characters."),
+        ):
+            with self.subTest(message=message), patch("factory.branch.check_snapshot_capacity") as capacity:
+                recipe = self.recipe()
+                recipe["checks"][0].update(change)
+                result, code = self.check(recipe)
+                self.assertEqual((code, result["accepted"], result["errors"]), (1, False, ["invalid_recipe"]))
+                self.assertEqual(result["recipe_error"], message)
+                self.assertNotIn("MARKER", json.dumps(result))
+                capacity.assert_not_called()
+
+    def test_snapshot_capacity_uses_committed_paths_including_identical_blobs(self):
+        def git(*args, data):
+            return subprocess.check_output(["git", "-C", str(self.root), *args], input=data).strip()
+
+        full = git("hash-object", "-w", "--stdin", data=b"x" * 1_048_576)
+        empty = git("hash-object", "-w", "--stdin", data=b"")
+        one = git("hash-object", "-w", "--stdin", data=b"x")
+        (self.root / "untracked").write_bytes(b"ignored")
+        for extra, count, total in (([], 2000, 16_777_216), ([empty], 2001, 16_777_216),
+                                    ([one], 17, 16_777_217)):
+            with self.subTest(count=count):
+                blobs = [full] * 16 + [empty] * (count - 16 - len(extra)) + extra
+                records = [b"100644 " + oid + f"\titem-{i:04d}\0".encode() for i, oid in enumerate(blobs)]
+                _git(self.root, "read-tree", "--empty")
+                git("update-index", "-z", "--index-info", data=b"".join(records))
+                _git(self.root, "commit", "-m", "capacity")
+                head = _git(self.root, "rev-parse", "HEAD")
+                result, code = self.check(self.recipe())
+                self.assertEqual(result["revision"], head)
+                self.assertEqual(result["snapshot_capacity"], {
+                    "total_bytes": total, "limit_bytes": 16_777_216, "total_files": count, "limit_files": 2000,
+                })
+                self.assertEqual((code, result["accepted"], result["errors"]),
+                                 (1, False, ["snapshot_capacity_exceeded"]) if extra else (0, True, []))
+                self.assertFalse(self.repo.state_dir.exists())
+
+    def test_other_preview_errors_do_not_expose_exception_text(self):
+        from factory.preview import PreviewError
+
+        with patch("factory.preview.load_recipe", side_effect=PreviewError("MARKER")):
+            result, code = self.check(self.recipe())
+        self.assertEqual((code, result["errors"]), (1, ["invalid_recipe"]))
+        self.assertNotIn("recipe_error", result)
+        self.assertNotIn("MARKER", json.dumps(result))
+
+    def test_recipe_cli_rejects_non_regular_committed_entries_without_paths(self):
+        oid = _git(self.root, "rev-parse", "HEAD:README.md")
+        _git(self.root, "update-index", "--add", "--cacheinfo", f"120000,{oid},MARKER")
+        _git(self.root, "commit", "-m", "link")
+        self.recipe_path.write_text(json.dumps(self.recipe()), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS / "factory_recipe_check.py"),
+             "--repo", str(self.repo.root), "--recipe", str(self.recipe_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        errors = [line for line in result.stderr.splitlines() if not line.startswith("factory: warning: Python ")]
+        self.assertEqual((result.returncode, errors), (1, []))
+        self.assertEqual(json.loads(result.stdout)["errors"], ["snapshot_capacity_unavailable"])
+        self.assertNotIn("MARKER", result.stdout)
+
+    def test_unavailable_snapshot_is_not_reported_as_over_capacity(self):
+        from factory.branch import BranchError
+
+        with patch("factory.branch.check_snapshot_capacity", side_effect=BranchError("MARKER")):
+            result, code = self.check(self.recipe())
+        self.assertEqual((code, result["accepted"], result["errors"]),
+                         (1, False, ["snapshot_capacity_unavailable"]))
+        self.assertNotIn("MARKER", json.dumps(result))
+        self.assertNotIn("snapshot_capacity", result)
+
 
 class IssueTriageScriptTests(unittest.TestCase):
     def test_fixture_cli_emits_reviewed_candidate_without_repository_writes(self):
@@ -226,6 +301,37 @@ class DoctorScriptTests(unittest.TestCase):
         self.assertEqual(report["checks"]["codex"]["status"], "missing")
         self.assertEqual(report["checks"]["claude_code"]["status"], "missing")
         self.assertEqual(report["checks"]["docker"]["status"], "missing")
+
+    def test_git_version_accepts_one_build_label_and_reports_only_the_version(self):
+        git = self.root / "git"
+        git.touch(mode=0o700)
+        for line, code, version in (
+            ("git version 2.54.0 (Apple Git-157)", 0, "2.54.0"),
+            ("git version 2.54.0", 0, "2.54.0"),
+            ("git version 2.50.1.windows.1", 0, "2.50.1.windows.1"),
+            ("git version 2.54.0 ()", 0, None),
+            ("git version 2.54.0 ( )", 0, None),
+            ("git version 2.54.0 (Apple (Git-157))", 0, None),
+            ("git version 2.54.0 (Apple) (Git-157)", 0, None),
+            ("git version 2.54.0 (Apple Git-157", 0, None),
+            ("git version 2.54.0 (Apple Git-157) unexpected", 0, None),
+            ("git version 2.54.0 (Apple Git-157); echo private", 0, None),
+            ("git version " + "1" * 65, 0, None),
+            ("git version 2.54.0 (" + "a" * 110 + ")", 0, None),
+            ("git version 2.54.0 (Apple Git-157)", 1, None),
+        ):
+            with self.subTest(line=line, code=code):
+                def runner(argv, **_kwargs):
+                    self.assertEqual(argv, [str(git), "--version"])
+                    return code, (line + "\n").encode()
+
+                report = self.module.diagnose(
+                    path=str(self.root), env={"HOME": str(self.root)}, cwd=self.root, runner=runner,
+                )
+                expected = {"status": "unsupported"} if version is None else {
+                    "status": "available", "version": version,
+                }
+                self.assertEqual(report["checks"]["git"], expected)
 
     def test_one_available_model_runtime_is_enough(self):
         for codex, claude, expected in (

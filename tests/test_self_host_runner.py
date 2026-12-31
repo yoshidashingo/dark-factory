@@ -533,6 +533,13 @@ class ScriptTests(unittest.TestCase):
                 if status != "available":
                     self.assertIn("3.12 and 3.14", check["detail"])
 
+    def test_packaged_operator_check_follows_the_doctor_rule(self):
+        operators = load_script("operator_smoke_for_support", ROOT / "scripts" / "operator_smoke.py")
+        doctor = load_script("factory_doctor_for_operators", ROOT / "scripts" / "factory_doctor.py")
+        for version in ((3, 11, 9), (3, 12, 1), (3, 13, 1), (3, 14, 0), (3, 15, 0)):
+            with self.subTest(version=version), patch.object(sys, "version_info", version):
+                self.assertEqual(operators._expected_python(), doctor._python_check(version))
+
     def test_smoke_identity_floor_is_312(self):
         with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
             smoke = load_script("factory_smoke_for_support", ROOT / "scripts" / "factory_package_smoke.py")

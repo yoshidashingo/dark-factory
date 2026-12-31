@@ -47,9 +47,14 @@ _INSTRUCTION_NAMES = {
 class KnowledgeError(ValueError):
     """Raised when pinned knowledge evidence or a local record is invalid."""
 
-    def __init__(self, message: str, *, reason_code: str = "unsafe_edit"):
+    def __init__(
+        self, message: str, *, reason_code: str = "unsafe_edit",
+        check: str | None = None, positions: tuple[int, ...] = (),
+    ):
         super().__init__(message)
         self.reason_code = reason_code
+        self.check = check
+        self.positions = positions
 
 
 def _source_lines(text: str) -> list[str]:
@@ -132,11 +137,11 @@ def _apply_original_text_edits(
     """Replace each original text that occurs exactly once in the pinned blob."""
     blobs = {item["blob"] for item in edits}
     if len(blobs) != 1:
-        raise KnowledgeError("anchored edits for one path disagree on the base blob")
+        raise KnowledgeError("anchored edits for one path disagree on the base blob", check="base_blob")
     try:
         source = sources.read_pinned_blob(repo, pinned, path, expected_blob=next(iter(blobs)))
     except SourceError as exc:
-        raise KnowledgeError("anchored edit base blob is stale or unavailable") from exc
+        raise KnowledgeError("anchored edit base blob is stale or unavailable", check="base_blob") from exc
     raw = source["content"].encode("utf-8", "strict")
     patches: list[tuple[int, int, bytes]] = []
     for item in edits:
@@ -144,11 +149,11 @@ def _apply_original_text_edits(
         begin = raw.find(original)
         # Searching from the next byte also finds overlapping occurrences.
         if begin < 0 or raw.find(original, begin + 1) >= 0:
-            raise KnowledgeError("anchored original text is absent or ambiguous")
+            raise KnowledgeError("anchored original text is absent or ambiguous", check="original_not_unique")
         patches.append((begin, begin + len(original), item["replacement"].encode("utf-8", "strict")))
     patches.sort(key=lambda patch: patch[:2])
     if any(later[0] < earlier[1] for earlier, later in zip(patches, patches[1:])):
-        raise KnowledgeError("anchored original texts overlap")
+        raise KnowledgeError("anchored original texts overlap", check="original_overlap")
     for begin, end, replacement in reversed(patches):
         raw = raw[:begin] + replacement + raw[end:]
     return raw.decode("utf-8", "strict")
@@ -164,23 +169,28 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
     if not isinstance(edits, list) or len(edits) > 100:
         raise KnowledgeError("edit list exceeds its bound")
     full: list[dict[str, Any]] = []
+    full_positions: dict[str, int] = {}
+    duplicate: tuple[int, int] | None = None
     ranges: dict[str, list[dict[str, Any]]] = {}
     snippets: dict[str, list[dict[str, Any]]] = {}
-    for item in edits:
+    for position, item in enumerate(edits, 1):
         if not isinstance(item, dict):
-            raise KnowledgeError("edit entry is malformed")
+            raise KnowledgeError("edit entry is malformed", check="invalid_edit")
         if set(item) == {"path", "content"}:
             path, content = item["path"], item["content"]
             if not isinstance(path, str) or not sources._safe_relative_path(path):
-                raise KnowledgeError("full edit path is invalid")
+                raise KnowledgeError("full edit path is invalid", check="path_policy")
             if content is not None and not isinstance(content, str):
-                raise KnowledgeError("full edit content must be text or null")
+                raise KnowledgeError("full edit content must be text or null", check="invalid_edit")
             if content is not None:
                 try:
                     if len(content.encode("utf-8", "strict")) > sources.MAX_BLOB_BYTES:
-                        raise KnowledgeError("full edit content exceeds its byte limit")
+                        raise KnowledgeError("full edit content exceeds its byte limit", check="invalid_edit")
                 except UnicodeError as exc:
                     raise KnowledgeError("full edit content is not valid UTF-8") from exc
+            first = full_positions.setdefault(path, position)
+            if first != position and duplicate is None:
+                duplicate = (first, position)
             full.append({"path": path, "content": content})
         elif set(item) == {"path", "blob", "start_line", "end_line", "expected_sha256", "replacement"}:
             path, blob = item.get("path"), item.get("blob")
@@ -194,10 +204,10 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
                 or end - start > 4_000 or not isinstance(digest, str) or not _SHA_RE.fullmatch(digest)
                 or not isinstance(replacement, str)
             ):
-                raise KnowledgeError("anchored edit fields are invalid")
+                raise KnowledgeError("anchored edit fields are invalid", check="invalid_edit")
             try:
                 if len(replacement.encode("utf-8", "strict")) > sources.MAX_BLOB_BYTES:
-                    raise KnowledgeError("anchored replacement exceeds its byte limit")
+                    raise KnowledgeError("anchored replacement exceeds its byte limit", check="invalid_edit")
             except UnicodeError as exc:
                 raise KnowledgeError("anchored replacement is not valid UTF-8") from exc
             ranges.setdefault(path, []).append(item)
@@ -210,35 +220,36 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
                 or not isinstance(original, str) or not original
                 or not isinstance(replacement, str)
             ):
-                raise KnowledgeError("anchored edit fields are invalid")
+                raise KnowledgeError("anchored edit fields are invalid", check="invalid_edit")
             try:
                 if any(
                     len(text.encode("utf-8", "strict")) > sources.MAX_BLOB_BYTES
                     for text in (original, replacement)
                 ):
-                    raise KnowledgeError("anchored edit text exceeds its byte limit")
+                    raise KnowledgeError("anchored edit text exceeds its byte limit", check="invalid_edit")
             except UnicodeError as exc:
                 raise KnowledgeError("anchored edit text is not valid UTF-8") from exc
             snippets.setdefault(path, []).append(item)
         else:
-            raise KnowledgeError("edit entry must be a full replacement or an anchored edit")
-    full_paths = [item["path"] for item in full]
-    if len(full_paths) != len(set(full_paths)):
-        raise KnowledgeError("full edits contain duplicate paths")
-    if set(full_paths) & (set(ranges) | set(snippets)):
-        raise KnowledgeError("full-file and partial edits cannot target the same path")
+            raise KnowledgeError("edit entry must be a full replacement or an anchored edit", check="invalid_edit")
+    if duplicate is not None:
+        raise KnowledgeError(
+            "full edits contain duplicate paths", check="duplicate_full_path", positions=duplicate
+        )
+    if full_positions.keys() & (set(ranges) | set(snippets)):
+        raise KnowledgeError("full-file and partial edits cannot target the same path", check="mixed_edit_types")
     if set(ranges) & set(snippets):
-        raise KnowledgeError("range and original-text edits cannot target the same path")
+        raise KnowledgeError("range and original-text edits cannot target the same path", check="mixed_edit_types")
     for path, edits_for_path in snippets.items():
         full.append({"path": path, "content": _apply_original_text_edits(repo, pinned, path, edits_for_path)})
     for path, edits_for_path in ranges.items():
         blobs = {item["blob"] for item in edits_for_path}
         if len(blobs) != 1:
-            raise KnowledgeError("anchored edits for one path disagree on the base blob")
+            raise KnowledgeError("anchored edits for one path disagree on the base blob", check="base_blob")
         try:
             source = sources.read_pinned_blob(repo, pinned, path, expected_blob=next(iter(blobs)))
         except SourceError as exc:
-            raise KnowledgeError("anchored edit base blob is stale or unavailable") from exc
+            raise KnowledgeError("anchored edit base blob is stale or unavailable", check="base_blob") from exc
         raw = source["content"].encode("utf-8", "strict")
         lines = _source_lines(source["content"])
         ordered = sorted(edits_for_path, key=lambda item: (item["start_line"], item["end_line"]))
@@ -248,7 +259,7 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
         for item in ordered:
             start, end = item["start_line"], item["end_line"]
             if end > len(lines) or start <= previous_end:
-                raise KnowledgeError("anchored line ranges overlap or are out of bounds")
+                raise KnowledgeError("anchored line ranges overlap or are out of bounds", check="range_invalid")
             needed_boundaries.update((start - 1, end))
             previous_end = end
         boundaries: dict[int, int] = {}
@@ -266,7 +277,7 @@ def apply_line_edits(repo: Repository, revision: str, edits: list[dict[str, Any]
             end_offset = boundaries[end]
             selected = raw[begin_offset:end_offset]
             if hashlib.sha256(selected).hexdigest() != item["expected_sha256"]:
-                raise KnowledgeError("anchored line range hash is stale or ambiguous")
+                raise KnowledgeError("anchored line range hash is stale or ambiguous", check="range_hash")
             patches.append((begin_offset, end_offset, item["replacement"].encode("utf-8", "strict")))
             previous_end = end
         for begin_offset, end_offset, replacement in reversed(patches):

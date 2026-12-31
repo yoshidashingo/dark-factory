@@ -22,7 +22,7 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 <a href="#guides">Guides</a>
 </p>
 
-AI Dark Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code or Codex.
+AI Dark Factory takes an Issue through requirements, a specification, code and tests, and stops whenever a check, an independent AI reviewer or a person has not approved the current step. Use it when you want AI to propose a change but need to see the evidence before you accept it. Run it from the command line, Claude Code, Codex or [OpenCode](#opencode).
 
 ```mermaid
 flowchart TB
@@ -52,12 +52,12 @@ Three terms appear throughout. A **run** is one pass through these stages, pinne
 
 ## How it works
 
-Factory is a Python command that runs on your computer. The Claude Code and Codex skills call the same command.
+Factory is a Python command that runs on your computer. The Claude Code, Codex and OpenCode skills call the same command.
 
 ```mermaid
 flowchart LR
   P[You] --> C[factory command]
-  S[Claude Code / Codex<br>skills] --> C
+  S[Claude Code / Codex / OpenCode<br>skills] --> C
   C --> W[Stages and gates]
   W -->|reads a pinned commit| G[(Application Git repository)]
   W -->|writes and reviews| M[Model CLI<br>Codex or Claude Code]
@@ -105,20 +105,29 @@ If you already built a prototype, start with the [adoption guide](docs/prototype
 
 The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1 and 0.17.2 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+When you specify a recipe, `factory start` checks the committed snapshot before calling a model. `factory issue` runs this check only when you specify a recipe and `--through` specifies `preview` or a later stage. For example, `factory issue --through spec` skips this check.
+
+The snapshot can contain at most **2,000 files and 16 MiB in total**. Each tracked path counts, even when several paths share the same content. The [recipe check](docs/operator-tools.md) measures the current commit and ignores uncommitted changes. [Resuming a run](docs/runtime-controls.md#preview-snapshot-capacity) uses its saved commit.
+
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1, 0.17.2 and 0.17.4 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
 Clone the repository, show the stages and check your tools. These commands send nothing to a model.
 
+Run `scripts/factory_doctor.py` and `scripts/factory_recipe_check.py` from the root of the checkout or any of the three extracted 0.17.4 ZIPs. ZIPs also carry copies under `plugins/factory/scripts/` for use after installation. With a direct marketplace install from Git, use the source checkout for these tools.
+
+The doctor probes the Docker CLI and may contact a local daemon. Run it only in a dedicated environment. Skip it on a shared Mac.
+
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory
 python3 plugins/factory/bin/factory workflow
-python3 scripts/factory_doctor.py --json
+# Dedicated environment only
+python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-Next, analyze an application. Run every command in this README from the dark-factory clone, and point `--repo` at the application.
+Next, analyze an application. Run the following commands from the dark-factory clone, and point `--repo` at the application.
 
 > **`--allow-model-data` is your consent to send data to a model.** The data can include committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
 
@@ -353,12 +362,12 @@ jobs:
 
 ### 1. Write a recipe
 
-Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json`, which tests dark-factory itself.
+Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json` from the source checkout, which tests dark-factory itself. The ZIPs omit `examples/` and all other repository scripts.
 
 For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [acceptance checks and affected files](docs/change-risk.md).
 
 ```sh
-python3 scripts/factory_recipe_check.py \
+python3 -I -S -B scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
 
@@ -480,6 +489,17 @@ Open the application repository and ask in plain language. Both clients run the 
 | `factory:knowledge-update` | Propose domain knowledge from this document. |
 
 </details>
+
+## OpenCode
+
+**At the time of the 0.17.4 candidate review, installation, updates and skill invocation with the actual OpenCode v2.7.0 CLI remain unverified.**
+
+The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
+
+1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-0.17.4-opencode.zip` and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
+2. Add the **absolute** path to its `plugins/factory/skills` directory once to the `skills` array in your OpenCode `opencode.json` or `opencode.jsonc`. Preserve other entries. The local ZIP does not use `opencode plugin add` or `plugin update`.
+3. Restart OpenCode and check that all eight IDs point to this installation. In a trusted project, try `@factory-status` with an existing run ID. For the other skills in the table above, replace `factory:` with `@factory-`.
+4. To update, verify and extract the new release separately, replace only that array entry, restart and check the paths again. Keep the previous folder to roll back by restoring its entry.
 
 ## When a run stops
 
@@ -640,7 +660,7 @@ If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and
 | --- | --- |
 | [`plugins/factory/factory/`](plugins/factory/factory) | The Python package that does the work |
 | [`plugins/factory/bin/factory`](plugins/factory/bin/factory) | Command-line entry point |
-| [`plugins/factory/skills/`](plugins/factory/skills) | Skills for Claude Code and Codex |
+| [`plugins/factory/skills/`](plugins/factory/skills) | Skills for Claude Code and Codex, also used to generate the OpenCode skills |
 | [`scripts/`](scripts) | Helper tools, such as the doctor, the recipe check and the packager |
 | [`tests/`](tests) | Tests |
 | [`formal/`](formal) | Lean models and proofs |
