@@ -18,6 +18,7 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 | `clarify` | Show and answer a requirements question |
 | `approval` / `expectations` | Operator approval / fix expected results before implementation |
 | `requirement-evidence` | Read the candidate requirements of a blocked attempt |
+| `review-notes` | Read why `requirements`, `spec`, and `implement` attempts were blocked, and what changed next |
 | `serve` | Open a verified preview |
 | `graph` | Query, export and publish the source graph |
 | `codekb` | Draft, show, save, check freshness and check candidates |

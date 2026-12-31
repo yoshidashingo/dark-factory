@@ -71,7 +71,7 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
     """Collect the private text that this run still stores, only to compare with it.
 
     ``partial`` skips each stored candidate text that cannot be read, and keeps the others.
-    The run keeps digests of the reviewers' prose, so that text cannot be checked.
+    The run state keeps only digests of the reviewers' prose; what the private tables hold is compared.
     """
     issue, requirements = state.get("issue") or {}, state["stages"]["requirements"]
     saved = [issue.get("title"), issue.get("body"), state.get("clarification"),
@@ -89,6 +89,19 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
                     except unreadable:
                         if not partial:
                             raise
+            for stage in ("requirements", "spec"):
+                for entry in state["stages"][stage]["history"]:
+                    if entry.get("status") == "blocked":
+                        try:
+                            notes = store._read_review_notes(db, state, stage, entry)
+                            candidates.extend(_prose(notes["notes"] if notes else []))
+                            candidates.extend(_prose([
+                                [finding.get("quote"), finding.get("explanation")]
+                                for finding in (notes["findings"] if notes else [])
+                            ]))
+                        except unreadable:
+                            if not partial:
+                                raise
             for entry in state["stages"]["implement"]["history"]:
                 if entry.get("status") == "blocked":
                     try:
