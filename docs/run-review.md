@@ -38,7 +38,7 @@ factory interventions take-over --repo /path/to/repo --run RUN_ID
 
 記録には署名がありません。読み取り時に、承認、回答、試行履歴など、runに残る根拠と照合し、合わない行は `invalid_records` に数えます。`stop` と `take-over` で照合できるのは、記録した時点までの試行履歴だけです。状態保存先に書き込める人が作った行は見分けられません。`terminal_confirmed` は記録の経路を示し、本人確認の証明ではありません。
 
-中断、タイムアウト、理由を分類できない再試行は `not_counted` に分けます。Ctrl-C は、人の判断か端末の切断かを区別できないため停止に数えません。Issueの範囲やコメントの選択と、Factoryの外で行った作業は観測できません。`codekb save`、`domain apply`、`improvement decide`、`improvement applied` も人が端末で確認しますが、runではなくリポジトリに対する操作なので数えません。それぞれの保存先に記録が残ります。数えない操作は `not_observed` に示します。
+中断、タイムアウト、理由を分類できない再試行は `not_counted` に分けます。Ctrl-C は、人の判断か端末の切断かを区別できないため停止に数えません。Issueの範囲やコメントの選択と、Factoryの外で行った作業は観測できません。`codekb save`、`domain apply`、`improvement decide`、`improvement applied` も人が端末で確認しますが、runではなくリポジトリに対する操作なので数えません。それぞれの保存先に記録が残ります。`scaffold --apply` の確認もリポジトリに対する操作なので数えません。作ったファイルのほかに記録は残りません。数えない操作は `not_observed` に示します。
 
 ## 終了時点の振り返り
 
