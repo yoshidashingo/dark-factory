@@ -110,7 +110,7 @@ _DIAGRAM_UNSAFE_RE = re.compile(
     r"(?:^|[\n;])\s*(?:click|links?|properties|style|classDef|linkStyle)\b", re.I
 )
 # Files left out for these reasons hold no source text that could be explained.
-_NOT_SOURCE = frozenset({"binary", "non_regular_file"})
+_NOT_SOURCE = frozenset({"binary", "media_asset", "non_regular_file"})
 
 
 class CodeKBError(ValueError):

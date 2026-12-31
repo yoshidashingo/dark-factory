@@ -7,6 +7,8 @@ description: Show safe status and gate information for a factory run.
 
 Use the status command for a read-only summary of a known run. It reports the run state, stages, attempts, reviews, checks, branch or commit metadata, and a stop gate when present; it does not expose stage artifacts or issue bodies.
 
+When `stages.analyze.unread_media` is present, tell the user how many committed media files (images, fonts, PDF, audio or video) no model was shown, and name the listed paths. The run treats an unchanged one as unable to depend on a change. It cannot say what such a file contains, and a change that replaces or deletes one is rated `unknown`.
+
 When `acceptance_mapping` is present, report its approval and mapping status together with the bounded requirement ID, criterion ID, and configured acceptance check ID rows. A `proposed` mapping from a blocked specification is not approved. An `unavailable` mapping means the saved evidence did not support a validated ID projection.
 
 When `spec_diagnostics` is present, it is a bounded diagnosis for the current blocked specification, checked against the visible spec checks and latest saved attempt. Report its exact `missing_requirement_ids` and whether `acceptance_test_mapping` passed or failed. Follow `stop_gate.next_action`: add substantive, verifiable criteria for uncovered requirements, address the acceptance mapping separately when it failed, and keep proposed rows unapproved. A passed mapping check does not by itself call for a recipe. If diagnostics are absent, do not infer missing requirement IDs or a recipe problem from a blocked status alone.

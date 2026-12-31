@@ -1,6 +1,6 @@
 # ローカル検証契約
 
-[`scripts/factory_verify.py`](../scripts/factory_verify.py) は外部の hosted CI 設定を変更せず、同じローカル検証コマンドを再現します。JSON report は各 check の `PASS`、`FAIL`、`SKIPPED`、終了コード、可能なら test 数と skip 理由を分けて記録します。SKIPPED は PASS として数えません。
+[`scripts/factory_verify.py`](../scripts/factory_verify.py) は手元と GitHub Actions で同じ検証コマンドを実行します。JSON report は各 check の `PASS`、`FAIL`、`SKIPPED`、終了コード、可能なら test 数と skip 理由を分けて記録します。SKIPPED は PASS として数えません。
 
 ## Python 3.12 と 3.14
 
@@ -36,4 +36,8 @@ FACTORY_LEAN=/path/to/lean-4.31.0/bin/lean \
   python3.14 scripts/factory_verify.py --require-matrix --require-lean
 ```
 
-summary の `passed`、`failed`、`skipped` は check 単位です。acceptance 内で unittest が skip した個数・理由は該当 Python check の `test_count` と `skipped_test_reasons` に記録されます。Docker は明示 opt-in のままです。これは再現可能なローカル実行契約であり、GitHub Actions 等の workflow が導入・検証されたことを意味しません。
+summary の `passed`、`failed`、`skipped` は check 単位です。acceptance 内で unittest が skip した個数・理由は該当 Python check の `test_count` と `skipped_test_reasons` に記録されます。Docker は明示 opt-in のままです。
+
+## GitHub Actions
+
+[`.github/workflows/tests.yml`](../.github/workflows/tests.yml) は、pull request と `main` への push で Python 3.12 の全テストを実行します（`main` では、マージ後の組み合わせを確かめます）。手動実行（workflow_dispatch）と `v*` タグでは `--require-matrix` を付けて 3.12 と 3.14 を実行します。workflow は Lean と Docker の検査を実行しないため、成功はリリース時の確認がそろったことを意味しません。
