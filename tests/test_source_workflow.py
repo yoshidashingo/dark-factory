@@ -722,6 +722,7 @@ class SourceWorkflowTests(unittest.TestCase):
             )
         self.assertEqual((code, calls), (1, []))
         self.assertNotIn("sensitive_files", stdout.getvalue())
+        self.assertNotIn("sensitive_locations", stdout.getvalue())
         return stderr.getvalue()
 
     def assert_not_saved(self, run_id, *texts):
@@ -751,6 +752,9 @@ class SourceWorkflowTests(unittest.TestCase):
         error = json.loads(started := self.run_analyze_cli("start"))
         self.assertEqual(error["reason_code"], "sensitive_path")
         self.assertEqual(error["sensitive_files"], expected)
+        self.assertEqual(error["sensitive_locations"], [
+            {"file_index": 1, "line": 2, "column": 1, "category": "quoted_credential"},
+        ])
         self.assertEqual(error["sensitive_files_not_shown"], 0)
         advice = error["next_action"]
         self.assertLess(advice.index("remove the file or the value from Git"), advice.index("ename"))
@@ -764,6 +768,7 @@ class SourceWorkflowTests(unittest.TestCase):
         # The same list is available again by running the stage, not from status.
         again = self.run_analyze_cli("stage", "analyze", "--run", error["run_id"])
         self.assertEqual(json.loads(again)["sensitive_files"], expected)
+        self.assertEqual(json.loads(again)["sensitive_locations"], error["sensitive_locations"])
         for text in (secret_value, "neighbour", "private-setting", "API_" + "KEY", "README.md"):
             self.assertNotIn(text, started + again)
         self.assert_not_saved(error["run_id"], "settings_fixture", "service.env", secret_value)
@@ -777,6 +782,43 @@ class SourceWorkflowTests(unittest.TestCase):
         self.assertNotIn("sensitive_name", analysis["summary"]["omissions"])
         self.assertNotIn("obvious_secret_content", analysis["summary"]["omissions"])
         self.assertNotIn("private-setting", json.dumps(analysis))
+
+    def test_sensitive_locations_for_synthetic_fixture_and_token_shape_are_terminal_only(self):
+        fixture = "to" + "ken: 'replacement'"
+        shaped = "ghp_" + "B" * 32
+        self.write("a.js", "const obj = { " + fixture + " };\n")
+        self.write("b.txt", "adjacent-text\n" + shaped)
+        self.commit("synthetic forms")
+        self.write("a.js", "a different working copy")
+        raw = self.run_analyze_cli("start")
+        error = json.loads(raw)
+        self.assertEqual(error["reason_code"], "sensitive_path")
+        self.assertEqual(error["sensitive_locations"], [
+            {"file_index": 0, "line": 1, "column": 15, "category": "quoted_credential"},
+            {"file_index": 1, "line": 2, "column": 1, "category": "recognizable_token"},
+        ])
+        for text in ("replacement", shaped, "adjacent-text", "const obj"):
+            self.assertNotIn(text, raw)
+        self.assert_not_saved(error["run_id"], "sensitive_locations", "quoted_credential",
+                              "recognizable_token", "replacement", shaped, "adjacent-text")
+
+    def test_sensitive_locations_reject_untrusted_or_unavailable_details(self):
+        files = [("a.js", "obvious_secret_content")]
+        error = workflow.SensitiveSourcePreflightError("blocked", files)
+        del error.sensitive_locations  # Existing exceptions can have paths alone.
+        self.assertNotIn("sensitive_locations", cli._sensitive_source_files(error))
+        for detail in ((1, 1, "unexpected"), (True, 1, "quoted_credential"),
+                       (1, 0, "quoted_credential"), (1, sources.MAX_BLOB_BYTES + 1, "quoted_credential"),
+                       (1, "text", "quoted_credential"), (1, 1, "quoted_credential", "text")):
+            error.sensitive_locations = {"a.js": detail}
+            self.assertNotIn("sensitive_locations", cli._sensitive_source_files(error))
+        hidden = "ghp_" + "B" * 32 + ".js"
+        error.sensitive_files = [(hidden, files[0][1])] + [(f"{i}.pem", "sensitive_name") for i in range(19)] + files
+        error.sensitive_locations = {path: (1, 1, "quoted_credential") for path, _ in error.sensitive_files}
+        result = cli._sensitive_source_files(error)
+        self.assertNotIn("sensitive_locations", result)
+        self.assertNotIn(hidden, json.dumps(result))
+        self.assertEqual(result["sensitive_files_not_shown"], 1)
 
     def test_paths_with_a_credential_anywhere_in_the_name_are_withheld(self):
         random = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"

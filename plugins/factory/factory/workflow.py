@@ -53,6 +53,8 @@ from .state import (
     MAX_SCOPE_DIAGNOSTIC_PATHS,
     snapshot_capacity_record,
     bounded_scope_diagnostic,
+    edit_refusal_metadata,
+    verified_implement_diagnostic,
     normalize_spec_repair_findings,
     normalize_requirement_repair,
     requirement_evidence_catalog_digest,
@@ -415,10 +417,14 @@ class SensitiveSourcePreflightError(WorkflowError):
 
     factory_failure_class = "sensitive_path"
 
-    def __init__(self, message: str, sensitive_files: list[tuple[str, str]] | None = None) -> None:
-        # The message is saved in the run; the paths are only for the operator's terminal.
+    def __init__(
+        self, message: str, sensitive_files: list[tuple[str, str]] | None = None, *,
+        sensitive_locations: dict[str, sources.SecretLocation] | None = None,
+    ) -> None:
+        # Only the message is saved. File details are for the operator's terminal.
         super().__init__(message)
         self.sensitive_files = sensitive_files or []
+        self.sensitive_locations = sensitive_locations or {}
 
 
 class IssueScopeIncompleteError(WorkflowError):
@@ -499,11 +505,16 @@ class EditRejectedError(WorkflowError):
         *,
         reference_ids: list[str] | None = None,
         reason_code: str = "edit_rejected",
+        edits: list[dict[str, Any]] | None = None,
+        check: str | None = None,
+        positions: tuple[int, ...] = (),
     ):
         super().__init__(message)
         self.factory_reference_ids = _bounded_failure_reference_ids(reference_ids)
         self.reason_code = reason_code if reason_code in FAILURE_CLASS_CODES else "edit_rejected"
         self.factory_failure_class = self.reason_code
+        if self.reason_code == "edit_rejected":
+            self.edit_refusal = edit_refusal_metadata(edits, check, positions)
 
 
 class UnknownCheckIdError(WorkflowError):
@@ -5689,6 +5700,10 @@ class Factory:
             ),
             "report_path": str(report_path) if report_path.is_file() else None,
         }
+        if stop_gate and stop_gate["stage"] == "implement" and stop_gate["status"] in {"blocked", "failed"}:
+            diagnostic = verified_implement_diagnostic(state, stages["implement"], acceptance_mapping)
+            if diagnostic is not None:
+                stages["implement"]["diagnostic"] = diagnostic
         if "snapshot_preflight" in state:
             result["snapshot_preflight"] = state["snapshot_preflight"]
         if spec_diagnostics is not None:
@@ -6423,7 +6438,10 @@ class Factory:
         if stage == "analyze":
             revision = state["revision"]
             sensitive_files: list[tuple[str, str]] = []
-            artifact = sources.analyze(self.repo, revision, sensitive_paths=sensitive_files)
+            sensitive_locations: dict[str, sources.SecretLocation] = {}
+            artifact = sources.analyze(
+                self.repo, revision, sensitive_paths=sensitive_files, sensitive_locations=sensitive_locations,
+            )
             if artifact.get("revision") != revision:
                 raise WorkflowError("Analysis did not use the persisted pinned revision")
             omissions = artifact.get("summary", {}).get("omissions", {})
@@ -6439,7 +6457,7 @@ class Factory:
             ):
                 raise SensitiveSourcePreflightError(
                     "Analysis found sensitive source omissions; no model payload was sent",
-                    sensitive_files,
+                    sensitive_files, sensitive_locations=sensitive_locations,
                 )
             artifact.update(
                 {
@@ -7671,17 +7689,20 @@ class Factory:
             raise EditRejectedError(
                 "Implementation contained an invalid or stale anchored edit",
                 reference_ids=failure_references,
+                edits=response["edits"], check=exc.check, positions=exc.positions,
             ) from exc
         except branch.EditValidationError as exc:
             raise EditRejectedError(
                 "Implementation edits were rejected by validation",
                 reference_ids=failure_references,
                 reason_code=exc.reason_code,
+                edits=response["edits"], check=exc.check,
             ) from exc
         if not validated:
             raise EditRejectedError(
                 "No proposed edits remain after validation",
                 reference_ids=failure_references,
+                edits=response["edits"], check="no_effective_edit",
             )
         _business_rule_origin_edit_guard(business_rule_bundle, validated)
         _assert_no_obvious_secret(validated, "Proposed edits")

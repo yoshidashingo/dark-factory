@@ -20,7 +20,7 @@ import subprocess
 import tokenize
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import unquote, urlsplit
 
 
@@ -33,6 +33,8 @@ MAX_FIXTURE_BYTES = 1_048_576
 MAX_GRAPH_EDGES = 20_000
 MAX_QUERY_HITS = 50
 MAX_OMISSION_DETAILS = 2_000
+MAX_SENSITIVE_FILES_SHOWN = 20
+SecretLocation = tuple[int, int, str]  # One-based line and column, fixed category.
 GRAPH_FILE_SCHEMA_VERSION = 3
 GRAPH_SCHEMA_VERSION = 4
 # Emitted only when the analysis carries facts read past the excerpt limit.
@@ -479,7 +481,8 @@ def is_generated_asset_path(path: str) -> bool:
 
 
 def analyze(
-    repo: Repository, revision: str, *, sensitive_paths: list[tuple[str, str]] | None = None
+    repo: Repository, revision: str, *, sensitive_paths: list[tuple[str, str]] | None = None,
+    sensitive_locations: dict[str, SecretLocation] | None = None,
 ) -> dict[str, Any]:
     """Return bounded text excerpts for regular files in a committed tree.
 
@@ -489,6 +492,8 @@ def analyze(
     in ``summary``. The content checks are narrow best-effort filters, not a
     complete secret scan. ``sensitive_paths`` receives every path omitted for a
     credential name or pattern, even when ``omission_details`` is already full.
+    Optional first-match locations are for terminal diagnostics only. Never
+    add them to the artifact, which can be persisted or sent to a model.
     """
 
     if not isinstance(repo, Repository):
@@ -597,7 +602,15 @@ def analyze(
         except UnicodeDecodeError:
             omit("non_utf8_text", path, size=size)
             continue
-        if _contains_obvious_secret(text):
+        offsets = _secret_offsets(text)
+        locate = sensitive_locations is not None and len(sensitive) < MAX_SENSITIVE_FILES_SHOWN
+        first = min(offsets, default=None) if locate else next(offsets, None)
+        if first is not None:
+            if locate:
+                offset, category = first
+                sensitive_locations[path] = (
+                    text.count("\n", 0, offset) + 1, offset - text.rfind("\n", 0, offset), category
+                )
             omit("obvious_secret_content", path, size=size)
             sensitive.append((path, "obvious_secret_content"))
             continue
@@ -1374,14 +1387,24 @@ def _contains_obvious_secret(text: str) -> bool:
     token shapes, and quoted credential assignments. It is not exhaustive.
     """
 
-    if _PRIVATE_KEY_RE.search(text):
-        return True
-    if any(pattern.search(text) for pattern in _RECOGNIZABLE_TOKEN_RES):
-        return True
+    return next(_secret_offsets(text), None) is not None
+
+
+def _secret_offsets(text: str) -> Iterator[tuple[int, str]]:
+    """Yield at most one start per rule. Never return a match or its text."""
+    if match := _PRIVATE_KEY_RE.search(text):
+        yield match.start(), "private_key_header"
+    for pattern in _RECOGNIZABLE_TOKEN_RES:
+        if match := pattern.search(text):
+            yield match.start(), "recognizable_token"
     for match in _QUOTED_CREDENTIAL_RE.finditer(text):
         if not _PLACEHOLDER_SECRET_RE.fullmatch(match.group(2).strip()):
-            return True
-    return False
+            # Skip the optional single delimiter, including a preceding LF.
+            start = match.start()
+            if text[start].isspace() or text[start] in ",{":
+                start += 1
+            yield start, "quoted_credential"
+            break
 
 
 def _windows_component_violations(component: str) -> list[str]:

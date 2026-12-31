@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import tempfile
@@ -295,6 +296,9 @@ class WorkerRefusalTests(unittest.TestCase):
         serialized_failure = json.dumps(failed, sort_keys=True)
         for value in (rejected_path, "candidate body", rejected_text, _SOURCE_CANARY):
             self.assertNotIn(value, serialized_failure)
+        self.assertEqual(cli._safe_status(factory.status(run_id))["stages"]["implement"]["diagnostic"], {
+            "kind": "edit_rejected", "attempt": 1, "check": "path_policy", "positions": [],
+        })
         self.assertFalse((self.repo_root.parent / "OUTSIDE_EDIT_CANARY_60").exists())
         self.assertEqual(self.git_text("rev-parse", "HEAD"), self.head_before)
 
@@ -311,6 +315,105 @@ class WorkerRefusalTests(unittest.TestCase):
             (rejected_path, "candidate body", rejected_text, _SOURCE_CANARY),
         )
         self.assertEqual(self.git_text("rev-parse", "HEAD"), self.head_before)
+
+    def test_edit_diagnostic_keeps_input_positions_and_only_the_latest_attempt(self):
+        # The partial edit between two full edits must count in the original array.
+        partial = {"path": "README.md", "blob": self.git_text("rev-parse", "HEAD:README.md"),
+                   "original": "Approved pinned source.", "replacement": "Updated fixture."}
+        full = {"path": "UNSAVED_161.md", "content": "BODY_CANARY_161"}
+        duplicate = {"summary": "SUMMARY_CANARY_161", "edits": [full, partial, dict(full)]}
+        missing = {"summary": "fixture", "edits": [dict(partial, original="ABSENT_CANARY_161")]}
+        valid = {"summary": "fixture", "edits": [partial, dict(partial, original=_SOURCE_CANARY)]}
+        factory, run_id = self.factory([self.spec_response(), duplicate, missing, valid])
+        factory.run_stage(run_id, "spec")
+        for number, (check, positions) in enumerate(
+            (("duplicate_full_path", [1, 3]), ("original_not_unique", [])), start=1
+        ):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "implement")
+            saved = factory.store.load(run_id)
+            entry = saved["stages"]["implement"]["history"][-1]
+            self.assertEqual(entry["failure_class"], "edit_rejected")
+            self.assertNotIn("artifact", saved["stages"]["implement"])
+            self.assertNotIn("implement", saved["reviews"])
+            expected = {"attempt": number, "kind": "edit_rejected", "check": check, "positions": positions}
+            status = factory.status(run_id)
+            for view in (status, cli._safe_status(status)):
+                self.assertEqual(view["stages"]["implement"]["diagnostic"], expected)
+                self.assertNotIn("rejected_sha256", json.dumps(view))
+                self.assertNotIn("edit_refusal", json.dumps(view))
+            for canary in ("UNSAVED_161", "BODY_CANARY_161", "SUMMARY_CANARY_161", "ABSENT_CANARY_161"):
+                self.assertNotIn(canary, json.dumps([saved, status, cli._safe_status(status)]))
+            if number == 1:
+                for change in ({"check": "path_policy"}, {"positions": [True, 3]}, {"positions": [3, 1]}):
+                    forged = copy.deepcopy(status)
+                    forged["stages"]["implement"]["diagnostic"].update(change)
+                    self.assertNotIn("diagnostic", cli._safe_status(forged)["stages"]["implement"])
+
+        factory.run_stage(run_id, "implement")
+        status = factory.status(run_id)
+        self.assertEqual(status["stages"]["implement"]["status"], "passed")
+        self.assertNotIn("diagnostic", status["stages"]["implement"])
+        self.assertNotIn("diagnostic", cli._safe_status(status)["stages"]["implement"])
+        calls = [c for c in factory.agents.calls if c["stage"] == "implement"]
+        self.assertEqual([c["role"] for c in calls[:4]], ["worker", "worker", "worker", "reviewer"])
+        for call in calls[1:3]:
+            self.assert_refusal_feedback(call, "edit_rejected", ("BODY_CANARY_161", "edit_refusal"))
+        self.assertEqual(self.git_text("rev-parse", "HEAD"), self.head_before)
+
+    def test_edit_refusal_history_is_optional_but_bound_to_run_candidate_stage_and_attempt(self):
+        full = self.edit_response()["edits"][0]
+        mixed = {"summary": "fixture", "edits": [
+            full, {"path": "README.md", "blob": self.git_text("rev-parse", "HEAD:README.md"),
+                   "original": _SOURCE_CANARY, "replacement": "Updated."},
+        ]}
+        factory, run_id = self.factory([self.spec_response(), mixed, self.edit_response("../outside")])
+        factory.run_stage(run_id, "spec")
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        first = factory.store.load(run_id)
+        refusal = first["stages"]["implement"]["history"][0]["edit_refusal"]
+        self.assertEqual(refusal["check"], "mixed_edit_types")
+        self.assertEqual(refusal["positions"], [])
+        legacy = copy.deepcopy(first)
+        del legacy["stages"]["implement"]["history"][0]["edit_refusal"]
+        factory.store._validate_state(legacy, run_id)
+        with patch.object(factory.store, "load_status", return_value=legacy):
+            old = cli._safe_status(factory.status(run_id))["stages"]["implement"]
+            self.assertEqual(old["failure_class"], "edit_rejected")
+            self.assertNotIn("diagnostic", old)
+
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        second = factory.store.load(run_id)
+        other, other_id = self.factory([self.spec_response(), mixed])
+        other.run_stage(other_id, "spec")
+        with self.assertRaises(StateError):
+            other.run_stage(other_id, "implement")
+        other_run = other.store.load(other_id)
+        for state, stage, replacement in (
+            (second, "implement", refusal),
+            (first, "implement", dict(refusal, rejected_sha256="0" * 64)),
+            (first, "implement", dict(refusal, check="path_policy")),
+            (first, "spec", refusal),
+            (other_run, "implement", refusal),
+        ):
+            changed = copy.deepcopy(state)
+            changed["stages"][stage]["history"][-1]["edit_refusal"] = replacement
+            with self.subTest(stage=stage, run=changed["run_id"]), self.assertRaises(StateError):
+                factory.store._validate_state(changed, changed["run_id"])
+
+    def test_secret_implementation_is_not_saved_or_diagnosed_as_an_edit(self):
+        synthetic = "ghp_" + "Z" * 32
+        factory, run_id = self.factory([self.spec_response(), self.edit_response(content=synthetic)])
+        factory.run_stage(run_id, "spec")
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        saved = factory.store.load(run_id)
+        status = factory.status(run_id)
+        self.assertNotIn("edit_refusal", saved["stages"]["implement"]["history"][-1])
+        self.assertNotIn("diagnostic", cli._safe_status(status)["stages"]["implement"])
+        self.assertNotIn(synthetic, json.dumps([saved, status]))
 
     def test_final_path_collision_is_a_deterministic_edit_rejection(self):
         factory, run_id = self.factory(
@@ -365,6 +468,7 @@ class WorkerRefusalTests(unittest.TestCase):
                     expected_failure,
                 )
                 safe = cli._safe_status(status)
+                self.assertNotIn("diagnostic", safe["stages"]["implement"])
                 self.assertEqual(
                     safe["stages"]["implement"]["failure_class"],
                     expected_failure,

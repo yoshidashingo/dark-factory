@@ -357,7 +357,8 @@ def diagnose(
     checks: dict[str, Any] = {
         "python": {"status": python_status, "version": python_version},
         "git": _simple_tool(
-            "git", ["--version"], re.compile(r"git version ([A-Za-z0-9][A-Za-z0-9._+-]{0,63})"),
+            "git", ["--version"],
+            re.compile(r"git version ([A-Za-z0-9][A-Za-z0-9._+-]{0,63})(?: \([A-Za-z0-9][A-Za-z0-9._+, -]*\))?"),
             path=search_path, env=environment, cwd=current_dir, runner=runner,
         ),
         "gh": _simple_tool(
@@ -435,4 +436,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The isolated launcher rejects extra files in the installed Factory package.
+    sys.dont_write_bytecode = True
     raise SystemExit(main())

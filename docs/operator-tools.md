@@ -4,14 +4,25 @@
 
 ## 事前診断とrecipe検証
 
+0.17.4のCodex用、Claude Code用、OpenCode用の各ZIPには、`scripts/factory_doctor.py` と `scripts/factory_recipe_check.py` の原本が入ります。`plugins/factory/scripts/` にも、導入先に合わせて `PLUGIN_ROOT` の1行だけを変更したコピーが入ります。Gitからマーケットプレイス経由で直接導入する場合、2本はソースのルートにある `scripts/` にだけあります。ほかのスクリプトと `examples/` はZIPに含まれないため、この文書のほかのコマンドにはソースを用意してください。
+
+以下はソースのルート、ZIPの展開先直下、またはZIPから導入したFactoryのルートで実行します。事前診断はDocker CLIを調べ、ローカルのデーモンに接続することがあります。安全な専用環境でのみ実行し、共有Macでは省いてください。
+
 ```sh
-python3 scripts/factory_doctor.py --json
-python3 scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to/recipe.json
+# 事前診断は専用環境のみ
+python3 -I -S -B scripts/factory_doctor.py --json
+python3 -I -S -B scripts/factory_recipe_check.py --repo /path/to/target --recipe /path/to/recipe.json
 ```
 
 `factory_doctor.py` はPython、Git、GitHub CLI、Codex CLI、Claude Code、Dockerを診断します。モデルを使う工程に必要なのは、CodexとClaude Codeのうち選んだ一方だけです。終了コードも、どちらか一方が使えれば0になります（ほかの項目がすべて `available` の場合）。環境変数 `DARK_FACTORY_AGENT_RUNTIME` を設定しているときは、その実行系が使える必要があります。Codexの診断では、空の一時 `CODEX_HOME` から版、無効化機能、`exec` の必要なオプションをローカルで確認します。Claude Codeの診断では、空の一時 `CLAUDE_CONFIG_DIR` から版と必要なオプションをローカルで確認します。Docker daemonへ接続するのはローカルUnix socket（Windowsではlocal named pipe）だけです。TCP、SSH、その他のremote contextは接続せず、`remote_not_probed` として報告します。診断はissueの取得、認証、model呼び出し、Dockerコンテナ起動を行いません。
 
 `factory_recipe_check.py` はrecipeを読み、重複JSONキー、重複check ID、必須カテゴリ、recipeの配置場所、既存のpreview正規化規則を確認します。Dockerもmodelも起動しません。recipeは対象リポジトリの外に置き、`static`、`acceptance`、`red_team` のcheckを含めます。`examples/cli-preview-recipe.json` は3カテゴリを1つずつ含むCLI preview用の例です。
+
+`invalid_recipe` の場合、読み込み時の診断 `recipe_error` に、値を含めず項目の位置と理由を示します。例は `checks[0].timeout_seconds must be between 1 and 120.0.` です。
+
+レシピが有効なら、`factory_recipe_check.py` は検査開始時の HEAD を `revision` に、追跡ファイルの件数と合計バイト数、各上限を `snapshot_capacity` に返します。同じ内容でもパスごとに数え、未コミットの変更は含めません。[上限](runtime-controls.md#preview-snapshot-capacity)の2,000件か16 MiBを超えると `snapshot_capacity_exceeded`、Gitの読み取りエラーや通常ファイル以外の項目で集計できないと `snapshot_capacity_unavailable` です。どちらも `accepted` は `false`、終了コードは1です。
+
+`factory` コマンドが既存のrunを再開して容量を検査するときは、そのrunに保存されたコミットを使います。再開前に `factory_recipe_check.py` を使う場合は、出力の `revision` とrunに保存されたコミットが一致することを確認してください。
 
 受け入れ検査が意図的な要件違反を見つけるかは、`factory_mutation_check.py` で確かめます。使い方は[受け入れ検査の証拠](acceptance-evidence.md)を参照してください。
 

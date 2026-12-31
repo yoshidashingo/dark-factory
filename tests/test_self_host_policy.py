@@ -166,6 +166,16 @@ class SelfHostPolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(self_host.SelfHostError, "versioned self-host path policy"):
                     self_host._validate_path(path)
 
+    def test_operator_smoke_test_cannot_be_granted_alone_or_with_other_tests(self):
+        path = "tests/test_operator_smoke.py"
+        self.assertEqual(self_host.classify_self_host_path(path), "ungrantable")
+        self.assertTrue(self_host.self_host_scope_allowed(["tests/test_operator_scripts.py"]))
+        for paths in ([path], ["tests/test_operator_scripts.py", path]):
+            with self.subTest(paths=paths):
+                self.assertFalse(self_host.self_host_scope_allowed(paths))
+                with self.assertRaisesRegex(self_host.SelfHostError, "versioned self-host path policy"):
+                    self_host._paths(paths)
+
     def test_new_files_in_the_policy_surface_must_be_explicitly_classified(self):
         unknown = []
         for current, directories, files in os.walk(REPOSITORY_ROOT):
