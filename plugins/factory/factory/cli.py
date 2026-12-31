@@ -2649,6 +2649,21 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     capacity = snapshot_capacity_record(stage.get("snapshot_capacity"))
                     if capacity is not None:
                         safe_stage["snapshot_capacity"] = capacity
+            unread = stage.get("unread_media")
+            if name == "analyze" and isinstance(unread, dict):
+                count, paths = unread.get("count"), unread.get("paths")
+                if (
+                    type(count) is int
+                    and 1 <= count <= 2_147_483_647
+                    and isinstance(paths, list)
+                    and len(paths) <= sources.MAX_UNREAD_MEDIA_PATHS
+                ):
+                    shown = [path for path in paths if _safe_status_path(path)]
+                    safe_stage["unread_media"] = {
+                        "count": count,
+                        "paths": shown,
+                        "paths_truncated": count > len(shown),
+                    }
             review = stage.get("review")
             if isinstance(review, dict):
                 safe_review: dict[str, Any] = {}

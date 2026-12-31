@@ -2867,7 +2867,7 @@ def _issue_scope_paths(repo: Repository, revision: str, analysis: dict[str, Any]
         # Sensitive names or content and unknown reasons remain private.
         displayable = {
             "binary", "non_utf8_text", "blob_size_limit", "file_count_limit",
-            "total_size_limit", "non_regular_file",
+            "total_size_limit", "non_regular_file", sources.MEDIA_ASSET_REASON,
         }
         visible = [
             path for path in unsafe
@@ -5457,6 +5457,10 @@ class Factory:
                 ),
                 "history": projected_history,
             }
+            if stage == "analyze":
+                unread = sources.unread_media(record.get("artifact"))
+                if unread is not None:
+                    stage_status["unread_media"] = unread
             if record["status"] == "failed":
                 latest = history[-1] if history and isinstance(history[-1], dict) else {}
                 failure_class = latest.get("failure_class")

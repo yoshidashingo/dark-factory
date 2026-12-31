@@ -33,6 +33,33 @@ MAX_FIXTURE_BYTES = 1_048_576
 MAX_GRAPH_EDGES = 20_000
 MAX_QUERY_HITS = 50
 MAX_OMISSION_DETAILS = 2_000
+# A committed image, font, PDF, audio or video file holds no code that imports
+# another file. It is listed under this reason instead of as unread source.
+MEDIA_ASSET_REASON = "media_asset"
+MAX_MEDIA_BYTES = MAX_TOTAL_BYTES
+# Suffix to (offset, bytes) alternatives. Every pair in one alternative must match.
+_MEDIA_SIGNATURES: dict[str, tuple[tuple[tuple[int, bytes], ...], ...]] = {
+    ".png": (((0, b"\x89PNG\r\n\x1a\n"),),),
+    ".jpg": (((0, b"\xff\xd8\xff"),),),
+    ".jpeg": (((0, b"\xff\xd8\xff"),),),
+    ".gif": (((0, b"GIF87a"),), ((0, b"GIF89a"),)),
+    ".webp": (((0, b"RIFF"), (8, b"WEBP")),),
+    ".avif": (((4, b"ftypavif"),), ((4, b"ftypavis"),)),
+    ".ico": (((0, b"\x00\x00\x01\x00"),),),
+    ".bmp": (((0, b"BM"), (6, b"\x00\x00\x00\x00")),),
+    ".tif": (((0, b"II*\x00"),), ((0, b"MM\x00*"),)),
+    ".tiff": (((0, b"II*\x00"),), ((0, b"MM\x00*"),)),
+    ".woff": (((0, b"wOFF"),),),
+    ".woff2": (((0, b"wOF2"),),),
+    ".ttf": (((0, b"\x00\x01\x00\x00"),), ((0, b"true"),)),
+    ".otf": (((0, b"OTTO"),),),
+    ".pdf": (((0, b"%PDF-"),),),
+    ".mp3": (((0, b"ID3"),), ((0, b"\xff\xfb"),), ((0, b"\xff\xf3"),), ((0, b"\xff\xf2"),)),
+    ".mp4": (((4, b"ftyp"),),),
+    ".webm": (((0, b"\x1a\x45\xdf\xa3"),),),
+    ".ogg": (((0, b"OggS"),),),
+    ".wav": (((0, b"RIFF"), (8, b"WAVE")),),
+}
 MAX_SENSITIVE_FILES_SHOWN = 20
 SecretLocation = tuple[int, int, str]  # One-based line and column, fixed category.
 GRAPH_FILE_SCHEMA_VERSION = 3
@@ -480,6 +507,58 @@ def is_generated_asset_path(path: str) -> bool:
     )
 
 
+def _media_suffix(path: str) -> str:
+    name = path.rsplit("/", 1)[-1]
+    return name[name.rfind(".") :].casefold() if "." in name else ""
+
+
+def is_media_path(path: str) -> bool:
+    return _media_suffix(path) in _MEDIA_SIGNATURES
+
+
+def _is_media_blob(path: str, blob: bytes) -> bool:
+    """Return whether a blob the text analysis cannot read is a media file.
+
+    The name and the leading bytes must agree. A ZIP end record near the end of
+    the file means Python could run it as an archive, so it is not media.
+    """
+    if not any(
+        all(blob.startswith(magic, offset) for offset, magic in signature)
+        for signature in _MEDIA_SIGNATURES.get(_media_suffix(path), ())
+    ):
+        return False
+    if b"PK\x05\x06" in blob[-65_557:]:
+        return False
+    if len(blob) > MAX_BLOB_BYTES or b"\0" in blob:
+        return True
+    try:
+        blob.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return True
+    return False  # Readable text stays an ordinary source file.
+
+
+MAX_UNREAD_MEDIA_PATHS = 12
+
+
+def unread_media(analysis: Any) -> dict[str, Any] | None:
+    """Count and name the media files that no model was shown, within bounds."""
+    summary = analysis.get("summary") if isinstance(analysis, dict) else None
+    omissions = summary.get("omissions") if isinstance(summary, dict) else None
+    count = omissions.get(MEDIA_ASSET_REASON) if isinstance(omissions, dict) else None
+    if type(count) is not int or count <= 0:
+        return None
+    details = summary.get("omission_details")
+    paths = sorted(
+        item["path"]
+        for item in (details if isinstance(details, list) else [])
+        if isinstance(item, dict)
+        and item.get("reason") == MEDIA_ASSET_REASON
+        and isinstance(item.get("path"), str)
+    )[:MAX_UNREAD_MEDIA_PATHS]
+    return {"count": count, "paths": paths, "paths_truncated": count > len(paths)}
+
+
 def analyze(
     repo: Repository, revision: str, *, sensitive_paths: list[tuple[str, str]] | None = None,
     sensitive_locations: dict[str, SecretLocation] | None = None,
@@ -487,7 +566,7 @@ def analyze(
     """Return bounded text excerpts for regular files in a committed tree.
 
     Git tree entries, blob sizes, and blob objects are used directly. Symlinks,
-    submodules, binary or non-UTF-8 blobs, credential-named paths, files with
+    submodules, media files, other binary or non-UTF-8 blobs, credential-named paths, files with
     obvious secret patterns, and files beyond the caps are omitted and counted
     in ``summary``. The content checks are narrow best-effort filters, not a
     complete secret scan. ``sensitive_paths`` receives every path omitted for a
@@ -521,6 +600,7 @@ def analyze(
     sensitive = [] if sensitive_paths is None else sensitive_paths
     seen_paths: set[str] = set()
     scanned_bytes = 0
+    media_bytes = 0
     included_bytes = 0
     tracked_entries = 0
     truncated_excerpts = 0
@@ -579,6 +659,15 @@ def analyze(
             raise SourceError("Git returned an invalid blob size") from exc
         if size < 0:
             raise SourceError("Git returned an invalid blob size")
+        blob = None
+        if is_media_path(path) and size <= MAX_MEDIA_BYTES - media_bytes:
+            blob = git_run(repo.root, "cat-file", "blob", object_id).stdout
+            if len(blob) != size:
+                raise SourceError("Git blob size did not match its tree entry")
+            if _is_media_blob(path, blob):
+                media_bytes += size
+                omit(MEDIA_ASSET_REASON, path, size=size)
+                continue
         if size > MAX_BLOB_BYTES:
             omit("blob_size_limit", path, size=size)
             continue
@@ -589,10 +678,10 @@ def analyze(
             omit("total_size_limit", path, size=size)
             continue
 
-        blob_result = git_run(repo.root, "cat-file", "blob", object_id)
-        blob = blob_result.stdout
-        if len(blob) != size:
-            raise SourceError("Git blob size did not match its tree entry")
+        if blob is None:
+            blob = git_run(repo.root, "cat-file", "blob", object_id).stdout
+            if len(blob) != size:
+                raise SourceError("Git blob size did not match its tree entry")
         scanned_bytes += size
         if b"\0" in blob:
             omit("binary", path, size=size)

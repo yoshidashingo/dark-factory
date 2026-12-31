@@ -3311,7 +3311,12 @@ class Store:
             "reasons": list(reasons),
             "affected_paths": list(affected),
             "omissions": [
-                {"reason": item["reason"], "count": item["count"]}
+                {
+                    "reason": item["reason"],
+                    "count": item["count"],
+                    "paths": list(item["paths"]),
+                    "paths_truncated": item["paths_truncated"],
+                }
                 for item in omissions
             ],
             "investigation": {

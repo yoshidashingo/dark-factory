@@ -133,6 +133,8 @@ Except for a change rated `low`, list every file that the change affects in `reg
 | At least one file is neither Python nor a document (including a file to create) | Every file except documents |
 | Python code calls `eval`, `exec`, `importlib.import_module` or a similar function (even if the call does not load a module; [what is detected](change-risk.md#動的importの検出範囲), in Japanese) | Every file except documents |
 
+**Media files** (the ones that pass under "Files the model does not read" below) do not need to be listed.
+
 A **document** is a file whose name ends in `.md`, `.markdown`, `.rst`, `.adoc` or `.txt`, except a `.txt` file whose name starts with `requirements` and `CMakeLists.txt`. `LICENSE`, `package.json` and `.gitignore` are not documents.
 
 **Some files are not accepted.** If a file that the table above requires is committed but is not accepted, a code change stops before preview.
@@ -149,11 +151,21 @@ If one of these is committed, a code change does not reach preview even when `re
 | File | What happens |
 | --- | --- |
 | A symbolic link (such as `CLAUDE.md` pointing to `AGENTS.md`) or a submodule | A run with a recipe stops with `BranchError`. The recipe check reports `snapshot_capacity_unavailable` |
-| A file other than a document that is binary, not UTF-8 (such as a Shift_JIS CSV) or larger than 1 MiB (such as a large `package-lock.json`) | The change is rated `unknown` |
+| A file other than a document or a media file that is binary (such as `.so`, `.zip` or `.sqlite`), not UTF-8 (such as a Shift_JIS CSV) or larger than 1 MiB (such as a large `package-lock.json`) | The change is rated `unknown` |
 | A Python file that cannot be analyzed (for example, it has a syntax error, starts with a BOM, or uses a relative import of a missing module) | The change is rated `unknown` |
 | 65 or more files over 4,000 characters, not counting documents | The change is rated `unknown` |
 
-Approval cannot move `unknown` forward. `change_risk.omissions` in `status` gives only the reason and the count, not the names of the files.
+Approval cannot move `unknown` forward. `change_risk.omissions` in `status` gives the reason, the count and the file names (up to 12 for each reason).
+
+### Files the model does not read (images, fonts, PDF and so on)
+
+The contents of images, fonts, PDF, audio and video files are not sent to a model. Committing them does not stop a change to other files. `stages.analyze.unread_media` in `status` gives their count and names (up to 12).
+
+- **Suffixes**: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.ico`, `.bmp`, `.tif`, `.tiff`, `.woff`, `.woff2`, `.ttf`, `.otf`, `.pdf`, `.mp3`, `.mp4`, `.webm`, `.ogg`, `.wav`
+- **Content check**: a file whose first bytes do not match its suffix, or that has a ZIP structure at its end, is not one of them. `.svg` is read as text.
+- **Size**: up to 16 MiB in total. Files beyond that count as larger than 1 MiB or binary.
+- **Replacing and deleting**: if the change rewrites or deletes one of them, it is rated `unknown`, because the model has not seen it.
+- **Issue declarations**: if the issue names a folder that holds them as a change target, `requirements` stops with `issue_scope_incomplete`. Narrow the declaration to the files or folders that hold code.
 
 ## More on installing and updating the plugin
 

@@ -130,7 +130,7 @@ These steps start with no code at all. The repository contains one committed fil
    - `package.json`, `pyproject.toml`, test configuration files and test files (for example, files in `tests/` and `test_*.py`): the change is rated `high` and needs two independent review passes and a person's rollback approval ([change risk](docs/change-risk.md), in Japanese).
    - `.github/`, `.claude/`, `AGENTS.md` and `CLAUDE.md`: Factory cannot create them.
 
-   Do not commit binary files such as images and fonts, or symbolic links. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)).
+   You can commit images, fonts and PDF files, but the model does not see their contents, and a change cannot rewrite or delete them. Do not commit other binary files (such as `.so` or `.zip`) or symbolic links. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)).
 
 3. **Write the first feature as one GitHub Issue.** One Issue covers one screen or one calculation. Set the repository's `origin` to the GitHub repository that holds the Issue. Write three things in it:
    - The names of the files to create (for example, `price.py` and `app.py`)
@@ -168,7 +168,7 @@ We confirmed that these steps go from `analyze` to `report` with test stand-ins 
 
 These steps continue development from a working prototype. The step numbers match the [adoption guide](docs/prototype-to-production/README.md) (in Japanese), which has the full code, Issues and recipes of two prototypes and the results of running them.
 
-1. **Commit the prototype.** Factory reads only committed files. Leave out `.env`, keys, customer information and real data. Leave out binary files such as images and fonts, and symbolic links, too. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)). Add files by name, and read the staged content before you commit.
+1. **Commit the prototype.** Factory reads only committed files. Leave out `.env`, keys, customer information and real data. Images, fonts and PDF files can be included (the model does not see their contents). Leave out other binary files, and symbolic links, too. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)). Add files by name, and read the staged content before you commit.
 
    ```sh
    git -C /path/to/prototype init
