@@ -34,7 +34,7 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
 1. Obtain the ZIP and its adjacent `.provenance.json` from a trusted release. Compare the target (`opencode`), version (`0.17.4`), full source commit and ZIP SHA-256 with independently trusted values. Stop on any mismatch or missing value. From a trusted source checkout, set `SOURCE_COMMIT` to the approved full commit and run the archive check before extracting.
 
    ```sh
-   ZIP=/path/to/factory-0.17.4-opencode.zip
+   ZIP=/path/to/factory-opencode.zip
    shasum -a 256 "$ZIP"
    python3 scripts/factory_package_smoke.py --target opencode \
      --zip "$ZIP" --source-commit "$SOURCE_COMMIT" --static-only
