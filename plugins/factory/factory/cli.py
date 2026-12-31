@@ -2411,7 +2411,10 @@ def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> s
     history = stage.get("history") if isinstance(stage, dict) else None
     if not isinstance(history, list) or not history:
         return None
-    # A later failure or interrupt leaves the earlier BLOCK in force.
+    # A live owner is still working, so there is nothing to say about a rerun yet.
+    if safe_gate.get("status") == "running" and safe_gate.get("reason") != "stage_lease_expired":
+        return None
+    # A later failure, interrupt or lost owner leaves the earlier BLOCK in force.
     block = next((entry for entry in reversed(history) if entry.get("status") == "blocked"), {})
     source = block.get("stop_source")
     if source == "reviewer_only":
@@ -2420,7 +2423,7 @@ def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> s
         action = _PREVIEW_CHECK_BLOCK_NEXT_ACTION
     else:
         return None
-    if safe_gate.get("status") == "interrupted":
+    if safe_gate.get("status") in {"interrupted", "running"}:
         action = f"{_INTERRUPTED_PROCESS_GUIDANCE} {action}"
     return action
 
@@ -3456,7 +3459,12 @@ def _safe_status(value: Any) -> dict[str, Any]:
                         )
                     safe_gate["next_action"] = cause_action
         # Last, so that the cause of a later attempt cannot suggest a plain rerun.
-        if stage == "preview" and attempt_disposition == "retryable":
+        lease_expired_with_attempts_left = (
+            safe_gate.get("reason") == "stage_lease_expired"
+            and isinstance(summary.get("stages"), dict)
+            and len((summary["stages"].get("preview") or {}).get("history") or []) < MAX_STAGE_ATTEMPTS
+        )
+        if stage == "preview" and (attempt_disposition == "retryable" or lease_expired_with_attempts_left):
             preview_action = _preview_block_next_action(safe_gate, summary.get("stages"))
             if preview_action is not None:
                 safe_gate["next_action"] = preview_action

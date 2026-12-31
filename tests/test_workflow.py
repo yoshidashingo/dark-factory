@@ -4004,7 +4004,7 @@ class WorkflowTests(unittest.TestCase):
                     len([c for c in agent.calls if (c["stage"], c["role"]) == ("preview", "reviewer")]), 1
                 )
 
-
+    def test_preview_timeout_auto_retry_removes_the_timed_out_snapshot(self):
         class TimeoutPreviewReviewOnce(FixtureAgents):
             def __init__(inner_self):
                 super().__init__()

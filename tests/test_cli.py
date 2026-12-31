@@ -1520,7 +1520,22 @@ class CliTests(unittest.TestCase):
                     )
                     self.assertEqual(cli._safe_status(shown)["stop_gate"], shown["stop_gate"])
 
+    def test_status_keeps_preview_block_guidance_when_a_later_attempt_loses_its_lease(self):
+        shown = cli._safe_status({
+            "stages": {"preview": {"status": "running", "attempts": 2, "history": [
+                {"attempt": 1, "status": "blocked", "reviewer_verdict": "BLOCK",
+                 "checks_verdict": "PASS", "stop_source": "reviewer_only"},
+                {"attempt": 2, "status": "running"},
+            ]}},
+            "stop_gate": {"stage": "preview", "status": "running", "reason": "stage_lease_expired"},
+        })
+        action = shown["stop_gate"]["next_action"]
+        self.assertIn("confirm the prior process has stopped", action.lower())
+        self.assertIn("start a new run", action.lower())
+        self.assertNotIn("explicitly rerun this stage", action)
+        self.assertEqual(cli._safe_status(shown)["stop_gate"], shown["stop_gate"])
 
+    def test_status_distinguishes_evidence_timeout_and_interruption_with_remaining_attempts(self):
         mismatch = cli._safe_status(
             {
                 "run_id": RUN_ID,
