@@ -5,6 +5,7 @@ import io
 import json
 import hashlib
 import multiprocessing
+import os
 import signal
 import sqlite3
 import subprocess
@@ -471,8 +472,23 @@ class IssueIntakeTests(unittest.TestCase):
         kill_a_writer()
         store.path.chmod(0o400)
         self.addCleanup(store.path.chmod, 0o600)
-        with self.assertRaisesRegex(IssueIntakeError, "unfinished change"):
+        # root may write a 0400 file. Only then, and only for the database as issue_intake sees it, answer "no".
+        real_access = os.access
+        ignores_mode = real_access(store.path, os.W_OK)
+        asked = []
+
+        def access(path, mode, **options):
+            if path != store.path or mode != os.W_OK:
+                return real_access(path, mode, **options)
+            asked.append(path)
+            return False if ignores_mode else real_access(path, mode, **options)
+
+        replaced = patch.object(issue_intake, "os", SimpleNamespace(**{**vars(os), "access": access}))
+        replaced.start()
+        self.addCleanup(replaced.stop)
+        with self.assertRaises(issue_intake.UnfinishedChangeError) as refused:
             store.has_unread_review(run_id, canonical_sha256(issue))
+        self.assertEqual(refused.exception.__cause__.sqlite_errorcode, issue_intake._SQLITE_READONLY_ROLLBACK)
         self.assertTrue(journal.exists())
         state = {"run_id": run_id, "issue_sha256": canonical_sha256(issue), "issue": issue, "stages": {}}
         with self.assertRaisesRegex(delivery.DeliveryError, "unfinished change"):
@@ -484,6 +500,8 @@ class IssueIntakeTests(unittest.TestCase):
                              "--decision-id", "d" * 32, "--actor", "OPERATOR", "--basis", "checked"])
         self.assertEqual(code, 1)
         self.assertIn("unfinished change", json.loads(stderr.getvalue())["message"])
+        self.assertEqual(asked, [store.path] * 3)  # the read, delivery and issue-release all asked
+        self.assertTrue(journal.exists())
 
     def test_a_signal_whose_decision_cannot_be_saved_says_so(self):
         store = IssueIntakeStore(self.base / "state")
