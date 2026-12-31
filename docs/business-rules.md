@@ -2,7 +2,7 @@
 
 この機能は、レビュー済みの fact と rule を、GitHub Issue に紐づく型付き predicate として明示承認し、固定した preview 内で検査します。Issue・system・revision が一致する binding だけを解決します。グローバルな rule や実アプリ向けの binding は作成・有効化しません。
 
-Python 3.11 以降を使い、dark-factory の checkout ルートから実行します。対象 repository の origin は `--issue-url` の owner/repository と一致する必要があります。
+Python 3.12 か 3.14 を使い、dark-factory の checkout ルートから実行します。対象 repository の origin は `--issue-url` の owner/repository と一致する必要があります。
 
 ## 承認する
 
@@ -12,14 +12,14 @@ Python 3.11 以降を使い、dark-factory の checkout ルートから実行し
 REPO=/path/to/application
 REVISION="$(git -C "$REPO" rev-parse HEAD)"
 
-PYTHONPATH=plugins/factory python3.11 -m factory.knowledge facts add \
+PYTHONPATH=plugins/factory python3.12 -m factory.knowledge facts add \
   --repo "$REPO" --system payments.refunds --revision "$REVISION" \
   --path policy.md --start 1 --end 1 \
   --text 'Refunds up to 500 minor units may be accepted.' \
   --reviewer 'Fact Reviewer' --approve
 
 FACT_ID='<facts add の JSON に返った id 全体>'
-PYTHONPATH=plugins/factory python3.11 -m factory.knowledge rules add \
+PYTHONPATH=plugins/factory python3.12 -m factory.knowledge rules add \
   --repo "$REPO" --system payments.refunds --fact-id "$FACT_ID" \
   --text 'Accept one refund when amount_minor is at most 500 minor units.' \
   --reviewer 'Rule Reviewer' --approve
@@ -29,7 +29,7 @@ PYTHONPATH=plugins/factory python3.11 -m factory.knowledge rules add \
 
 ```sh
 RULE_ID='<rules add の JSON に返った id 全体>'
-PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules add \
+PYTHONPATH=plugins/factory python3.12 -m factory.knowledge machine-rules add \
   --repo "$REPO" --revision "$REVISION" \
   --issue-url https://github.com/owner/repository/issues/123 \
   --issue-number 123 --system payments.refunds --rule-id "$RULE_ID" \
@@ -51,7 +51,7 @@ plan の解決には `--allowed-path` を明示します。fact の根拠 path �
 
 ```sh
 REVISION="$(git -C "$REPO" rev-parse HEAD)"
-PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules list \
+PYTHONPATH=plugins/factory python3.12 -m factory.knowledge machine-rules list \
   --repo "$REPO" --revision "$REVISION" \
   --issue-url https://github.com/owner/repository/issues/123 \
   --issue-number 123 \
@@ -59,7 +59,7 @@ PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules list \
   --allowed-path src/refunds.py \
   --allowed-path tests/test_refunds.py
 
-PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules impact \
+PYTHONPATH=plugins/factory python3.12 -m factory.knowledge machine-rules impact \
   --repo "$REPO" --revision "$REVISION" \
   --issue-url https://github.com/owner/repository/issues/123 \
   --issue-number 123
@@ -68,7 +68,7 @@ PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules impact 
 依存 source、fact の根拠範囲や hash、承認済み rule、acceptance recipe が変わると、古い plan は stale になります。`impact` で差分を確認し、必要な fact/rule を再レビューした後、旧 binding を `invalidate` して新しい binding を登録します。新しい fact/rule ID を使う場合は `--approve`、同じ `rule_id` を再登録する場合だけ `--reapprove` を使います。新 revision への移動だけでは freshness を更新しません。
 
 ```sh
-PYTHONPATH=plugins/factory python3.11 -m factory.knowledge machine-rules invalidate \
+PYTHONPATH=plugins/factory python3.12 -m factory.knowledge machine-rules invalidate \
   --repo "$REPO" --revision "$REVISION" --id "$BINDING_ID" \
   --reviewer 'Machine Rule Operator' \
   --reason 'Source and backing fact were reviewed for the new revision.'

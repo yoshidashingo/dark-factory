@@ -15,7 +15,7 @@
 
 runner と grant、recipe は対象 repository と Git common directory の外に置きます。grant と recipe は operator が確認した regular file とし、パス、ファイル権限、固定値が実行時にも一致する必要があります。モデルへデータを送る場合は、既存の `--allow-model-data` を明示してください。許可は各段階に必要な範囲に限ります。
 
-Python 3.11 以降を使ってください。通常の unscoped command は `python3 plugins/factory/bin/factory ...` の形で起動できます。直接実行する `plugins/factory/bin/factory ...` は shebang で `-I -S -B` を指定します。`python3` から scoped operation や `self-host` command を実行する場合も、Python 起動時に同じ flag を指定してください。実行開始前に隔離 flag がない場合、runner は拒否します。
+Python 3.12 か 3.14 を使ってください。通常の unscoped command は `python3 plugins/factory/bin/factory ...` の形で起動できます。直接実行する `plugins/factory/bin/factory ...` は shebang で `-I -S -B` を指定します。`python3` から scoped operation や `self-host` command を実行する場合も、Python 起動時に同じ flag を指定してください。実行開始前に隔離 flag がない場合、runner は拒否します。
 
 ```sh
 python3 -I -S -B /path/to/dark-factory/plugins/factory/bin/factory self-host identity

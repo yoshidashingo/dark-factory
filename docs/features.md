@@ -129,7 +129,7 @@ See [CodeKB](codekb.md) (in Japanese).
 - A run does not receive `stale` documents, so outdated text does not reach a stage.
 - **It cannot be regenerated automatically.** Regenerating needs model-data consent and time, saving needs a person at a terminal, and there is no incremental update.
 
-The examples below therefore **only warn**; they do not block commits or merges. Regenerate before a release, not at every commit. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed. `python3` must be 3.11 or later; when the state cannot be checked, the script prints `CodeKB: check_failed`.
+The examples below therefore **only warn**; they do not block commits or merges. Regenerate before a release, not at every commit. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed. Factory needs Python 3.12 or 3.14 (an older `python3` restarts with an installed `python3.14` or `python3.12`); when the state cannot be checked, the script prints `CodeKB: check_failed`.
 
 <details>
 <summary>1. Shared script (used by the other three)</summary>

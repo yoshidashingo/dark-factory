@@ -6,6 +6,22 @@
 - **代替**: 模擬の端末やコンテナで確かめた結果です。その環境で動いた証拠にはなりません。
 - **未確認**: 動かしていません。
 
+## Factoryを動かすPythonの版
+
+対応する版は Python 3.12 と 3.14 だけです。対象アプリの言語やPythonの版は制限しません（レシピのイメージはそのまま使えます）。
+
+| Factoryを起動した版 | 動作 |
+|---|---|
+| 3.12、3.14 | 対応 |
+| 3.11以前 | 理由と直し方を示して停止（終了コード2） |
+| 3.13、3.15以降 | 対象外で未確認。標準エラーに警告を出して実行 |
+
+3.11以前を使っていた場合は、3.14か3.12を導入してください。`plugins/factory/bin/factory` を直接起動すると、`python3` が古くても、`PATH` にある `python3.14`、`python3.12` の順で起動し直します。`python3.11` のように版を名前で指定した場合と、`python -m factory` で起動した場合は、起動し直さずに停止します。ダウンロードや設定の変更はしません。3.14では、この変更を確認していません。
+
+3.13や3.15以降では、JSONのエラーや進行状況を標準エラーに出す前に警告の1行が入ります。標準エラー全体をJSONとして読む処理は失敗します。標準出力には混ざりません。
+
+下の記録にある版は、確認した時点のものです。
+
 ## 環境ごとの状況
 
 | 環境 | 導入と更新 | グラフ生成まで | 要件整理以降 | 端末での本人確認 |
@@ -290,7 +306,7 @@ PYTHONPATH=plugins/factory python3 -c 'from factory import sources; repo = sourc
 
 macOSまたはWSLで確かめるときは、同じコミットから作った配布物で次を実行し、OS、Python、Git、CLIの版、ソースのコミットとともに結果を記録してください。
 
-1. `scripts/factory_package_smoke.py` で導入を、`--upgrade-from` で旧版からの更新を確かめる。OpenCodeの導入試験には[配布手順に記載のOS API](packaging.md#install-the-opencode-package)を備えたPython（macOSでは3.13以上）が必要で、条件を満たさない場合は未実施と記録する。
+1. `scripts/factory_package_smoke.py` で導入を、`--upgrade-from` で旧版からの更新を確かめる。OpenCodeの導入試験には[配布手順に記載のOS API](packaging.md#install-the-opencode-package)を備えたPython（macOSでは3.14）が必要で、条件を満たさない場合は未実施と記録する。
 2. 日本語と空白を含むパスのGitリポジトリで、`start`、`status`、`graph query` を実行する。
 3. 端末で `approval approve` を実行し、確認コードが表示されることと、誤ったコードでは承認されないことを確かめる。
 4. プレビューの起動後に止める。

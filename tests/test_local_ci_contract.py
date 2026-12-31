@@ -60,8 +60,8 @@ class LocalVerificationContractTests(unittest.TestCase):
                 environment={"PATH": ""},
             )
 
-        self.assertEqual(optional["summary"], {"passed": 0, "failed": 0, "skipped": 10})
-        self.assertEqual(required["summary"]["failed"], 9)
+        self.assertEqual(optional["summary"], {"passed": 0, "failed": 0, "skipped": 6})
+        self.assertEqual(required["summary"]["failed"], 5)
         self.assertTrue(all(
             item["status"] == "SKIPPED"
             for item in optional["checks"]

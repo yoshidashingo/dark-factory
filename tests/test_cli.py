@@ -2472,7 +2472,8 @@ class SnapshotCapacityCliTests(unittest.TestCase):
         ], env=env, cwd=self.project, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(sentinel.exists(), "model executable was invoked")
-        diagnostic = json.loads(result.stderr)
+        # On an unsupported Python the version warning precedes the diagnostic.
+        diagnostic = json.loads(result.stderr[result.stderr.index("{"):])
         self.assert_capacity(diagnostic, 16_777_217, 17)
         status = subprocess.run([
             *launcher, "status", "--repo", str(self.repo), "--run", diagnostic["run_id"],

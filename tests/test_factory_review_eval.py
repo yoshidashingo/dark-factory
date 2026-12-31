@@ -24,6 +24,17 @@ def load():
     return module
 
 
+def run_script(command, **kwargs):
+    """subprocess.run without the warning that an unsupported Python prints first."""
+    done = subprocess.run(command, **kwargs)
+    marker = "factory: warning: Python "
+    if isinstance(done.stderr, bytes):
+        marker = marker.encode()
+    done.stderr = done.stderr[:0].join(
+        line for line in done.stderr.splitlines(keepends=True) if not line.startswith(marker))
+    return done
+
+
 class ReviewEvaluationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -215,7 +226,7 @@ class ReviewEvaluationTests(unittest.TestCase):
                 "plan_sha256": hashlib.sha256(raw).hexdigest(),
                 "configurations": [self.results("a", lambda c, _: c["expected_verdict"])]}), encoding="utf-8")
             command = [sys.executable, "-B", str(SCRIPT), "score", "--plan", str(plan), "--observations"]
-            done = subprocess.run([*command, str(observations)], capture_output=True)
+            done = run_script([*command, str(observations)], capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(json.loads(done.stdout)["configurations"][0]["outcome"], "criteria_met")
             with contextlib.redirect_stderr(io.StringIO()):
@@ -241,7 +252,7 @@ class ReviewEvaluationTests(unittest.TestCase):
                         "plan_sha256": hashlib.sha256(raw).hexdigest(),
                         "configurations": [results]}), encoding="utf-8")
                     with self.subTest(field=name, negative=value < 0):
-                        done = subprocess.run(command, capture_output=True, text=True)
+                        done = run_script(command, capture_output=True, text=True)
                         self.assertEqual((done.returncode, done.stdout, done.stderr),
                                          (2, "", f"factory_review_eval: Invalid {label}\n"))
 
@@ -256,7 +267,7 @@ class ReviewEvaluationTests(unittest.TestCase):
                 for script, arguments in (("factory_review_eval", ["inputs", "--cases"]),
                                           ("factory_eval", ["--cases"])):
                     with self.subTest(script=script, message=message):
-                        result = subprocess.run([sys.executable, "-B", str(SCRIPT.with_name(f"{script}.py")),
+                        result = run_script([sys.executable, "-B", str(SCRIPT.with_name(f"{script}.py")),
                                                  *arguments, str(path)], capture_output=True, text=True)
                         self.assertEqual((result.returncode, result.stdout, result.stderr),
                                          (2, "", f"{script}: {message}\n"))
@@ -284,7 +295,7 @@ class ReviewEvaluationTests(unittest.TestCase):
                 for path, raw in zip(paths, (raw_corpus, raw_plan, json.dumps(
                         dict(observations, plan_sha256=hashlib.sha256(raw_plan).hexdigest())).encode())):
                     path.write_bytes(raw)
-                return subprocess.run([sys.executable, "-B", str(SCRIPT.with_name(f"{script}.py")), *arguments],
+                return run_script([sys.executable, "-B", str(SCRIPT.with_name(f"{script}.py")), *arguments],
                                       capture_output=True)
 
             def documents():

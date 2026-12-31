@@ -66,7 +66,8 @@ class DomainCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             return json.loads(result.stdout)
         self.assertNotEqual(result.returncode, 0)
-        return json.loads(result.stderr)
+        # On an unsupported Python the version warning precedes the diagnostic.
+        return json.loads(result.stderr[result.stderr.index(b"{"):])
 
     @staticmethod
     def order_plan():
