@@ -135,6 +135,13 @@ A prior `BLOCK` cannot be cleared by reviewing the same stable artifact again. A
 factory stage requirements --repo . --run <RUN_ID> --retry-reason review_feedback_applied --allow-model-data
 ```
 
+`preview` rebuilds its candidate from the approved implementation, and automatic repair does not cover it. The review commit takes its date from the base commit, so unchanged content and check results give the same artifact on every rerun, which is refused without another review and still uses an attempt. Only a changed artifact is reviewed again. The byte counts of operator scenario output and the image ID are part of the artifact, so a check whose output length varies, or a rebuilt image, can reach review again even after a reviewer-only `BLOCK`. What a rerun can do depends on why the stage was blocked, and `stop_gate.next_action` in `status` says which applies:
+
+- Only the reviewer blocked (`stop_source` is `reviewer_only`): do not rerun. Read the review reason and start a new run.
+- A check failed: rerun with `--retry-reason environment_recovered` only if the cause was environmental and has been fixed. A changed result is reviewed again.
+
+This also holds after a later attempt failed or was interrupted: the earlier `BLOCK` stays in force and Factory keeps the review branch. One limit remains for runs blocked by an earlier release, which dated the review commit with the current time. If that release already removed the review branch, the rebuilt commit differs and the unchanged content can be reviewed once more.
+
 The report is generated from the saved run, so it normally cannot change after a `BLOCK`. Versions up to 0.14 did not say that the implementation worker wrote the change summary before verification. If that summary said that the checks had not run yet, the reviewer could block the report with `report_mismatch` although the checks passed later. The report now states who wrote the text and when, so it differs from the blocked one. Continue such a run with the same recipe and options, and the reason above:
 
 ```text

@@ -3,6 +3,7 @@ import json
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -214,6 +215,19 @@ class BranchTests(unittest.TestCase):
         self.git("update-ref", f"refs/heads/{result['branch']}", older)
         again = create_review_branch(self.repo, self.base, "b" * 32, edits)
         self.assertEqual(self.git_text("rev-parse", again["branch"]), older)
+
+    def test_recreated_review_commit_is_identical_and_dated_from_its_base(self):
+        edits = [{"path": "app.py", "content": "value = 'same'\n"}]
+        first = create_review_branch(self.repo, self.base, "c" * 32, edits)
+        self.assertEqual(
+            self.git_text("log", "-1", "--format=%at %ct", first["commit"]),
+            " ".join([self.git_text("log", "-1", "--format=%ct", self.base)] * 2),
+        )
+        self.git("update-ref", "-d", f"refs/heads/{first['branch']}")
+        real_time = time.time
+        with patch("time.time", lambda: real_time() + 3_600):
+            again = create_review_branch(self.repo, self.base, "c" * 32, edits)
+        self.assertEqual(again["commit"], first["commit"])
 
     def test_validate_rejects_unsafe_paths_control_paths_modes_and_case_collisions(self):
         bad_paths = (
