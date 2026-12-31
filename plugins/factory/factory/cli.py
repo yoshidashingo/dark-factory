@@ -40,6 +40,7 @@ from . import (
     issue_refine,
     knowledge,
     retrospective,
+    scaffold,
     sources,
 )
 from .knowledge import _safe_graph_export
@@ -837,6 +838,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_repo(queue_abandon)
     queue_abandon.add_argument("--queue-id", required=True)
 
+
+    starter = commands.add_parser(
+        "scaffold", help="list, and after your confirmation create, starter files for a repository without code")
+    _add_repo(starter)
+    starter.add_argument("--language", choices=scaffold.LANGUAGES, help="required with --apply")
+    starter.add_argument("--manifest", action="store_true", help="add pyproject.toml or package.json")
+    starter.add_argument("--ci", action="store_true", help="add a GitHub Actions workflow that runs the tests")
+    starter.add_argument("--license", choices=("mit",), help="add LICENSE.txt")
+    starter.add_argument("--license-holder", metavar="NAME", help="copyright holder written in LICENSE.txt")
+    starter.add_argument("--skip", action="append", default=[], metavar="PATH", help="leave this file out")
+    starter.add_argument("--apply", action="store_true", help="create the files; nothing is staged or committed")
 
     start = commands.add_parser("start", help="create or resume a run")
     _add_repo(start)
@@ -3724,6 +3736,7 @@ def _emit_clarification_wait(
     factory: Any,
     run_id: str,
     result: Any,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Emit only the question ID and safe status when a stage is paused."""
     status = factory.status(run_id)
@@ -3740,6 +3753,7 @@ def _emit_clarification_wait(
         "state": "waiting_for_clarification",
         "status": _safe_status(status),
         "next_action": f"factory clarify show --repo <PATH> --run {run_id}",
+        **(extra or {}),
     }
     if isinstance(question_id, str) and _CLARIFICATION_ID_RE.fullmatch(question_id):
         output["question_id"] = question_id
@@ -3916,7 +3930,7 @@ def _issue_triage_allows_work(result: dict[str, Any]) -> bool:
 
 def _pause_for_issue_triage(
     result: dict[str, Any], repo: Repository, run_id: str, factory: Any, event_sink: Any,
-    *, auto_repair: bool = True,
+    extra: dict[str, Any] | None = None, *, auto_repair: bool = True,
 ) -> None:
     safe_result = _safe_issue_triage(result)
     next_step = None
@@ -4026,6 +4040,7 @@ def _pause_for_issue_triage(
             "issue_intake": safe_result,
             "next_step": next_step,
             "status": _safe_status(progress),
+            **(extra or {}),
         }
     )
 
@@ -4160,6 +4175,51 @@ def _require_current_storage(args: argparse.Namespace) -> None:
         storage.require_current(repo)
 
 
+def _scaffold(args: argparse.Namespace, confirm_human: HumanConfirmer) -> int:
+    selected = scaffold.options(
+        language=args.language, manifest=args.manifest, ci=args.ci, license_name=args.license,
+        license_holder=args.license_holder, skip=args.skip, apply=args.apply)
+    planned = scaffold.plan(args.repo, selected)
+    state, created, failed = "plan", [], []
+    next_action = (
+        "Review the list. To create the files, run the same command with --language and --apply in your own "
+        "terminal.")
+    if args.apply:
+        scaffold.require_writable_platform()
+        if planned.create:
+            confirm_human("create starter files (nothing is staged or committed)", planned.details())
+            # The repository can change while the person reads.
+            if scaffold.plan(args.repo, selected) != planned:
+                raise scaffold.ScaffoldError(
+                    "plan_changed", "The repository changed during the confirmation. Run the command again")
+        created, failed = scaffold.write(planned)
+        state = "incomplete" if failed else "written"
+        next_action = (
+            "Some files were not created. Remove what stands in the way and run the same command again."
+            if failed else
+            "Review the files and commit them yourself; Factory did not stage or commit anything. Then start a "
+            "new run with factory start.")
+    _emit({
+        "state": state,
+        "create": planned.paths,
+        "skipped": [{"path": path, "reason": reason} for path, reason in planned.skipped],
+        "created": created,
+        "failed": failed,
+        "next_action": next_action,
+    })
+    return 1 if failed else 0
+
+
+def _starter_hint(args: argparse.Namespace) -> dict[str, Any]:
+    """What a successful start adds for a repository whose only committed file is README.md."""
+    hint = scaffold.start_hint(args.repo)
+    if hint is None:
+        return {}
+    return {"starter_files": {**hint, "next_action": (
+        "To add them, run the command to see the list, run it again with --apply in your own terminal, "
+        "commit the files yourself, then start a new run. This run stays on its commit.")}}
+
+
 def _dispatch(
     args: argparse.Namespace,
     factory_factory: Callable[..., Any] | None,
@@ -4174,6 +4234,8 @@ def _dispatch(
             _emit(storage.migrate(Repository(args.repo)))
             return 0
         _require_current_storage(args)
+        if args.command == "scaffold":
+            return _scaffold(args, confirm_human)
         if args.command == "domain":
             # Receipts and saved split drafts are larger than a proposal.
             limit = _MAX_CODEKB_INPUT_BYTES if args.domain_action == "integration" else _MAX_DOMAIN_INPUT_BYTES
@@ -4500,6 +4562,7 @@ def _dispatch(
 
         if args.command == "start":
             current_stage = "analyze"
+            starter = _starter_hint(args)
             if run_id is None:
                 recovery_from = getattr(args, "recover_from", None)
                 if recovery_from is None:
@@ -4523,7 +4586,7 @@ def _dispatch(
                 factory, run_id, "analyze", event_sink,
                 auto_repair=getattr(args, "auto_repair", True))
             if _is_clarification_wait(analyze_result):
-                _emit_clarification_wait(factory, run_id, analyze_result)
+                _emit_clarification_wait(factory, run_id, analyze_result, starter)
                 return 0
             state = factory.status(run_id)
             issue_bound = bool(state.get("issue")) if isinstance(state, dict) else False
@@ -4538,7 +4601,7 @@ def _dispatch(
                         factory, run_id, current_stage, event_sink,
                         auto_repair=getattr(args, "auto_repair", True))
                     if _is_clarification_wait(stage_result):
-                        _emit_clarification_wait(factory, run_id, stage_result)
+                        _emit_clarification_wait(factory, run_id, stage_result, starter)
                         return 0
 
                 progress = factory.status(run_id)
@@ -4560,6 +4623,7 @@ def _dispatch(
                         "completed_through": completed_through,
                         "paused_at": paused_at,
                         "status": _safe_status(progress),
+                        **starter,
                     }
                 )
                 return 0
@@ -4576,6 +4640,7 @@ def _dispatch(
                                 run_id,
                                 factory,
                                 event_sink,
+                                starter,
                                 auto_repair=getattr(args, "auto_repair", True),
                             )
                             return 0
@@ -4583,7 +4648,7 @@ def _dispatch(
                     factory, run_id, current_stage, event_sink,
                     auto_repair=getattr(args, "auto_repair", True))
                 if _is_clarification_wait(stage_result):
-                    _emit_clarification_wait(factory, run_id, stage_result)
+                    _emit_clarification_wait(factory, run_id, stage_result, starter)
                     return 0
             final_status = factory.status(run_id)
             _emit_waiting_event(final_status, event_sink)
@@ -4593,6 +4658,7 @@ def _dispatch(
                     "state": "completed_through",
                     "completed_through": stages[-1] if stages else "analyze",
                     "status": _safe_status(final_status),
+                    **starter,
                 }
             )
             return 0
@@ -4812,8 +4878,10 @@ def _dispatch(
 
         raise ValueError("Unsupported command")
     except sources.InitialCommitRequired:
+        hint = scaffold.start_hint(args.repo) if args.command == "start" else None
         _emit(
             {
+                **({"starter_files": hint} if hint else {}),
                 "error": "initial_commit_required",
                 "failure_class": "initial_commit_required",
                 "reason_code": "initial_commit_required",
@@ -4886,6 +4954,17 @@ def _dispatch(
                 "message": f"{exc}. Run this step there, for example in WSL.",
                 "error_type": type(exc).__name__,
                 **({"run_id": run_id} if run_id is not None and args.command != "domain" else {}),
+            }, sys.stderr)
+            return 1
+        if args.command == "scaffold" and isinstance(exc, (scaffold.ScaffoldError, HumanConfirmationError)):
+            reason = getattr(exc, "reason_code", "human_confirmation_required")
+            _emit({
+                "error": reason,
+                "reason_code": reason,
+                "message": f"{exc}. Nothing was created." + (
+                    " The person must run the same command in their own interactive terminal."
+                    if isinstance(exc, HumanConfirmationError) else ""),
+                "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
         if args.command == "codekb" and isinstance(exc, HumanConfirmationError):

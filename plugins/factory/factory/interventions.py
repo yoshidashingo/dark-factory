@@ -65,6 +65,8 @@ _NOT_OBSERVED = (
     "codekb_save",
     "domain_knowledge_approval",
     "improvement_candidate_decision",
+    # Also for the repository. The created files are the only record.
+    "starter_file_creation",
 )
 
 

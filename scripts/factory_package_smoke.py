@@ -390,6 +390,7 @@ def _inspect_contents(
         "plugins/factory/factory/codekb.py",
         "plugins/factory/factory/codekb_draft.py",
         "plugins/factory/factory/storage.py",
+        "plugins/factory/factory/scaffold.py",
         "plugins/factory/factory/conditions.py",
         "plugins/factory/factory/expectations.py",
         "plugins/factory/factory/improvements.py",

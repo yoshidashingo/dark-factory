@@ -1855,6 +1855,93 @@ class CliTests(unittest.TestCase):
 
 
 
+class StarterFileHintTests(unittest.TestCase):
+    """`start` points at `scaffold` only where the repository holds no code."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name).resolve()
+        self.template = run_tests.isolate_git_environment(self, self.base)
+        self.root = self.base / "repo"
+        self.root.mkdir()
+        self.git("init", "--initial-branch=main")
+        self.git("config", "core.hooksPath", str(self.template))
+        self.git("config", "user.email", "factory-tests@example.invalid")
+        self.git("config", "user.name", "Factory Tests")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, check=True)
+
+    def commit(self, name):
+        (self.root / name).write_text("fixture\n", encoding="utf-8")
+        self.git("add", "--", name)
+        self.git("commit", "-m", name)
+
+    def start(self, *extra):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                ["start", "--repo", str(self.root), *extra, "--allow-model-data"],
+                factory_factory=lambda repo, agents, recipe: Factory(repo, run_tests.FixtureAgents(), recipe),
+            )
+        return code, json.loads(stdout.getvalue() or stderr.getvalue())
+
+    def with_issue(self):
+        fixture = self.base / "issue.json"
+        fixture.write_text(json.dumps({
+            "number": 1, "title": "Show a total", "body": "Create price.py.", "state": "OPEN",
+            "url": "https://github.com/example/project/issues/1", "repository": "example/project",
+        }), encoding="utf-8")
+        return ("--issue", "example/project#1", "--issue-fixture", str(fixture), "--through", "graph")
+
+    def test_an_unborn_repository_lists_the_missing_files_and_the_command(self):
+        (self.root / ".gitignore").write_text("mine\n", encoding="utf-8")
+        code, output = self.start()
+        self.assertEqual((code, output["error"], output["reason_code"]),
+                         (1, "initial_commit_required", "initial_commit_required"))
+        self.assertEqual(output["next_action"], "Create an initial commit, then rerun factory start.")
+        self.assertEqual(output["starter_files"], {
+            "missing": [".gitattributes", ".editorconfig", "README.md", "AGENTS.md", "CLAUDE.md"],
+            "command": ["factory", "scaffold", "--repo", "<PATH>", "--language", "<python|node|none>"],
+        })
+        self.assertNotIn(str(self.root), json.dumps(output))
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), [".git", ".gitignore"])
+
+    def test_an_unborn_repository_with_code_keeps_the_old_output(self):
+        (self.root / "app.py").write_text("x = 1\n", encoding="utf-8")
+        code, output = self.start()
+        self.assertEqual((code, output["error"]), (1, "initial_commit_required"))
+        self.assertNotIn("starter_files", output)
+
+    def test_a_failing_hint_leaves_the_output_as_it_was(self):
+        with patch("factory.scaffold.plan", side_effect=OSError("unreadable")):
+            code, output = self.start()
+        self.assertEqual((code, output["error"]), (1, "initial_commit_required"))
+        self.assertNotIn("starter_files", output)
+
+    def test_a_readme_only_repository_starts_and_is_told_to_start_a_new_run_after_the_commit(self):
+        self.commit("README.md")
+        for extra in ((), self.with_issue()):
+            with self.subTest(issue=bool(extra)):
+                code, output = self.start(*extra)
+                self.assertEqual((code, output["completed_through"]), (0, "graph"), output)
+                hint = output["starter_files"]
+                self.assertEqual(hint["missing"], [
+                    ".gitignore", ".gitattributes", ".editorconfig", "AGENTS.md", "CLAUDE.md"])
+                self.assertIn("commit", hint["next_action"])
+                self.assertIn("new run", hint["next_action"])
+
+    def test_a_repository_with_code_keeps_the_old_output(self):
+        self.commit("README.md")
+        self.commit("app.py")
+        for extra in ((), self.with_issue()):
+            with self.subTest(issue=bool(extra)):
+                code, output = self.start(*extra)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn("starter_files", output)
+
+
 class CommittedAssetTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

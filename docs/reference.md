@@ -12,6 +12,7 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 | --- | --- |
 | `workflow` | Show the stage and gate definitions |
 | `start` | Create or resume a run and go to the stage you name |
+| `scaffold` | List, and after a person confirms create, the starter files of a repository without code ([steps](../README.md#start-from-an-empty-project)) |
 | `stage` | Run one stage |
 | `issue` / `issue-release` | Bind an Issue to a run / release an Issue hold |
 | `status` | Show a run's state |
@@ -51,7 +52,8 @@ These are the main codes. A command error appears in `reason_code` or `error`; a
 | `operator_approval_required` / `change_risk_approval_required` | A person's approval is needed |
 | `change_risk_coverage_unresolved` | The impact could not be analyzed. Approval cannot waive it; fix the cause and start a new run |
 | `stage_running` / `stage_lease_expired` | A stage is running, or its process stopped. Confirm it has ended, then rerun |
-| `human_confirmation_required` | A person must run `codekb save`, `domain apply`, `interventions` or `improvement` in an interactive terminal. `approval`, `expectations`, `clarify answer`, `issue-release` and `queue abandon` report `error` `operation_failed` with `error_type` `HumanConfirmationError` |
+| `repository_has_code` / `plan_changed` | `scaffold` works only without code. `plan_changed`: the repository changed during the confirmation, so run it again |
+| `human_confirmation_required` | A person must run `scaffold --apply`, `codekb save`, `domain apply`, `interventions` or `improvement` in an interactive terminal. `approval`, `expectations`, `clarify answer`, `issue-release` and `queue abandon` report `error` `operation_failed` with `error_type` `HumanConfirmationError` |
 
 `reason_code` from `codekb` commands:
 
@@ -131,7 +133,7 @@ Except for a change rated `low`, list every file that the change affects in `reg
 | State of the repository and the change | Files to list |
 | --- | --- |
 | Every file is Python or a document, and no code calls the functions below | The files to change, and the files that use them directly or through other files |
-| At least one file is neither Python nor a document (including a file to create) | Every file except documents |
+| At least one file is not Python, a document, or a data or configuration file (`.json`, `.toml`, `.yaml`, `.gitignore` and so on), or the change adds or edits a file that is neither Python nor a document | Every file except documents |
 | Python code calls `eval`, `exec`, `importlib.import_module` or a similar function (even if the call does not load a module; [what is detected](change-risk.md#動的importの検出範囲), in Japanese) | Every file except documents |
 
 **Media files** (the ones that pass under "Files the model does not read" below) do not need to be listed.
