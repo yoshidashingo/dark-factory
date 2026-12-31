@@ -3896,6 +3896,10 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(StateError, "same stage artifact was already blocked"):
                     factory.run_stage(run_id, "preview")
         self.assertFalse(list(parent.glob("snapshot-*")))
+        reviewer = next(call for call in agent.calls if (call["stage"], call["role"]) == ("preview", "reviewer"))
+        self.assertNotIn("snapshot_manifest", reviewer["data"]["artifact"])
+        self.assertIn("list of exported files (snapshot_manifest) is intentionally not shown", reviewer["instructions"])
+        self.assertIn("not by itself a reason to BLOCK", reviewer["instructions"])
         state = factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["preview"]["history"]],

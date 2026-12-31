@@ -10520,6 +10520,20 @@ class Factory:
                 "with omission_reason is metadata only, with no prefix, and that file's contents are unseen. "
                 "Do not infer behavior from omitted source contents."
             )
+        elif stage == "preview":
+            review_scope = (
+                "Review scope: artifact is a summary. The list of exported files (snapshot_manifest) is "
+                "intentionally not shown; snapshot_file_count and snapshot_digest are its count and digest. "
+                "The host itself computes the branch_parent and snapshot_manifest checks, and a failed check "
+                "blocks the stage whatever your verdict is. branch_parent checks only that artifact.revision is "
+                "this run's pinned revision and artifact.branch is this run's review branch. Separately, before "
+                "exporting the snapshot, the host required that branch to point at artifact.commit, with the "
+                "pinned revision as its parent and artifact.tree as its tree, and required the edited and deleted "
+                "paths to match the approved implementation. snapshot_manifest checks only that the recorded file "
+                "list hashes to snapshot_digest; it does not compare that list with the commit again. The absence "
+                "of the file list or of the Git data behind these two checks is not by itself a reason to BLOCK. "
+                "A contradiction between the artifact and its prerequisites is still a reason to BLOCK."
+            )
         if stage == "requirements":
             review_scope += (
                 " For this requirements-stage review, `requirement_mismatch` describes a candidate that does "
