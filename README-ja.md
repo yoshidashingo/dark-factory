@@ -355,7 +355,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 
 [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0)向けに、8つの[ローカルスキル](https://opencode.ai/docs/skills/)とFactory CLIを配布します。モデルを使う工程の実行先はCodex CLIまたはClaude Codeです。`.agents/skills` や `.claude/skills` にある互換スキルをOpenCodeが見つけただけでは、この版のFactoryを導入したことにはなりません。
 
-1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、`factory-0.17.4-opencode.zip` と付属のprovenanceを信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。
+1. [配布物の確認・導入手順](docs/packaging.md#install-the-opencode-package)に従い、[リリース](https://github.com/yoshidashingo/dark-factory/releases)にある `factory-opencode.zip` と付属のprovenanceを、信頼できるリリースの版・コミット・SHA-256と照合します。対象アプリの外に、版ごとに空のディレクトリを用意して展開します。
 2. OpenCodeの `opencode.json` または `opencode.jsonc` の `skills` 配列に、展開先の `plugins/factory/skills` の**絶対パス**を1件だけ追加します。既存の設定を残してください。ローカルZIPには `opencode plugin add` や `plugin update` は使いません。
 3. OpenCodeを再起動し、8つのIDがこの導入先を指すことを確認します。信頼できるプロジェクトで、既存のrun IDを指定して `@factory-status` に状態確認を依頼できます。上の表のほかのスキルも `factory:` を `@factory-` に置き換えて呼べます。
 4. 更新時は新版を確認して別のディレクトリに展開し、該当する設定1件だけを差し替えます。再起動後に読込先を再確認してください。旧版のフォルダーを残しておけば、設定を戻して切り戻せます。

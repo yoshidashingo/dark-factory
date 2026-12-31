@@ -355,7 +355,7 @@ With the actual OpenCode v2.7.0 CLI, a new installation of 0.17.4, an update and
 
 The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
 
-1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-0.17.4-opencode.zip` and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
+1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-opencode.zip` from the [release](https://github.com/yoshidashingo/dark-factory/releases) and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
 2. Add the **absolute** path to its `plugins/factory/skills` directory once to the `skills` array in your OpenCode `opencode.json` or `opencode.jsonc`. Preserve other entries. The local ZIP does not use `opencode plugin add` or `plugin update`.
 3. Restart OpenCode and check that all eight IDs point to this installation. In a trusted project, try `@factory-status` with an existing run ID. For the other skills in the table above, replace `factory:` with `@factory-`.
 4. To update, verify and extract the new release separately, replace only that array entry, restart and check the paths again. Keep the previous folder to roll back by restoring its entry.
