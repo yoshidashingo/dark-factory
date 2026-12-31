@@ -75,6 +75,23 @@ class LocalVerificationContractTests(unittest.TestCase):
         self.assertEqual(docker["status"], "SKIPPED")
         self.assertIn("does not contact a container daemon", docker["reason"])
 
+    def test_hosted_workflow_stays_safe_for_fork_pull_requests(self):
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("pull_request_target", code)
+        self.assertNotIn("secrets", code)
+        self.assertNotIn(": write", code)
+        self.assertIn("\npermissions:\n  contents: read\n", code)
+        actions = [line for line in code.splitlines() if "uses:" in line]
+        self.assertTrue(actions)
+        for line in actions:
+            self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+        self.assertEqual(
+            code.count("persist-credentials: false"), sum("actions/checkout@" in line for line in actions)
+        )
+        self.assertEqual(code.count("timeout-minutes:"), code.count("runs-on:"))
+        self.assertIn("factory_verify.py --require-matrix", code)
+
     def test_static_acceptance_matrix_commands_and_skip_reasons(self):
         calls = []
         with patch.object(self.contract.shutil, "which", return_value=None):

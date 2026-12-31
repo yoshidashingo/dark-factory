@@ -1,0 +1,65 @@
+name: Tests
+
+# Fork pull requests run here too: keep `pull_request` (never `pull_request_target`),
+# read-only permissions and no secrets, and pin every action to a full commit SHA.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to a pull request cancels its older run; other runs all finish.
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # Pull requests, and main after a merge: the full suite on Python 3.12 only.
+  python-3-12:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run the verification contract
+        shell: bash
+        run: |
+          python3 scripts/factory_verify.py --jobs 4 | tee "$RUNNER_TEMP/report.json"
+      # The script exits 0 when an interpreter is missing, so check what actually ran.
+      - name: Confirm that the suite ran on Python 3.12 only
+        run: |
+          python3 - "$RUNNER_TEMP/report.json" <<'PY'
+          import json, sys
+          checks = {c["name"]: c["status"] for c in json.load(open(sys.argv[1]))["checks"]}
+          ran = {name: status for name, status in checks.items() if name.startswith("python")}
+          expected = {"python3.12:static": "PASS", "python3.12:acceptance": "PASS",
+                      "python3.14:static": "SKIPPED", "python3.14:acceptance": "SKIPPED"}
+          if ran != expected:
+              sys.exit(f"unexpected Python checks: {ran}")
+          PY
+
+  # Release checks (manual run or a v* tag): Python 3.12 and 3.14 must both run.
+  release-python-matrix:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: |
+            3.12
+            3.14
+      - name: Run the verification contract
+        run: python3 scripts/factory_verify.py --require-matrix --jobs 4
