@@ -600,7 +600,8 @@ class InterventionTests(unittest.TestCase):
         """A new confirmed command must be added here, and either recorded or named in ``not_observed``."""
         recorded = {"interventions", "queue", "clarify", "issue-release", "approval", "expectations"}
         not_observed = {"domain": "domain_knowledge_approval", "codekb": "codekb_save",
-                        "improvement": "improvement_candidate_decision"}
+                        "improvement": "improvement_candidate_decision",
+                        "scaffold": "starter_file_creation"}
         command, found = None, set()
         source = Path(cli.__file__).read_text(encoding="utf-8").split("confirm_human = ", 1)[1]
         for line in source.splitlines()[1:]:
