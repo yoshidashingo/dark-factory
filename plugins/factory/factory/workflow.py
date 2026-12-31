@@ -5286,7 +5286,7 @@ class Factory:
             and gate() is not None
         ):
             retry_reason = AUTO_REPAIR_REASON
-        reprepare = False
+        reprepare = regate = False
         runtime_records: list[dict[str, Any]] = []
         collector_token = self._runtime_call_records.set(runtime_records)
         effective_provider = runtime_provider or (lambda: list(runtime_records))
@@ -5328,6 +5328,10 @@ class Factory:
                     if waiting is not None:
                         return waiting
                     self._codekb_material.set((run_id, codekb_material))
+                if regate:
+                    # The findings may no longer be deliverable to the next worker.
+                    regate = False
+                    gate()
                 attempts_before = (
                     self.store.load(run_id)["stages"][stage]["attempts"] if active else 0
                 )
@@ -5384,7 +5388,7 @@ class Factory:
                         if stale_snapshot is not None:
                             self._remove_candidate_snapshot(stale_snapshot)
                         expected_timeout_attempt = retry_attempt
-                        reprepare = retry_reason == AUTO_REPAIR_REASON
+                        reprepare = regate = retry_reason == AUTO_REPAIR_REASON
                         continue
                     if not active:
                         raise

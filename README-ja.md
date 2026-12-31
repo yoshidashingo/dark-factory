@@ -95,7 +95,7 @@ python3 -I -S -B scripts/factory_doctor.py --json
 
 次に、アプリを分析します。以下の `factory` と `scripts/` のコマンドは、factoryをcloneしたディレクトリで実行し、`--repo` に対象のアプリを指定します。
 
-> **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。レビューが不合格にした工程は[自動で直して再レビューする](docs/runtime-controls.md#automatic-repair)ため、`requirements`、`spec`、`implement` は1つの工程で最大3回データを送ります。`--no-auto-repair` を付けると `BLOCK` で止まります。
+> **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。レビューが不合格にした工程は[自動で直して再レビューする](docs/runtime-controls.md#automatic-repair)ため、`requirements`、`spec`、`implement` は1つの工程で最大3回まで試行し、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` を付けると `BLOCK` で止まります。
 
 ```sh
 python3 plugins/factory/bin/factory start \

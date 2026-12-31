@@ -39,7 +39,7 @@ class FactorySkillCasesTests(unittest.TestCase):
     def test_skills_say_how_automatic_repair_sends_data_and_is_turned_off(self):
         for name in ("start", "stage", "issue"):
             text = (ROOT / "plugins/factory/skills" / name / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("up to three attempts per stage, each sending data", text, name)
+            self.assertIn("up to three attempts per stage, each making separate worker and reviewer requests", text, name)
             self.assertIn("repeat `--no-auto-repair` on every command that resumes", text, name)
 
     def test_negative_non_match_and_missing_consent_have_distinct_safe_expectations(self):

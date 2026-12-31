@@ -659,7 +659,7 @@ def _add_auto_repair(parser: argparse.ArgumentParser) -> None:
         dest="auto_repair",
         action="store_false",
         help="stop at a BLOCK. By default requirements, spec and implement are repaired and reviewed "
-        "again, up to three attempts per stage, and each attempt sends stage data to the model",
+        "again, up to three attempts per stage, each making separate worker and reviewer requests to the model",
     )
 
 
@@ -669,7 +669,7 @@ def _add_consent(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         required=True,
         help="explicitly permit sending bounded stage data to the configured model; with automatic "
-        "repair a stage can send it up to three times",
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
     )
 
 
@@ -897,7 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-model-data",
         action="store_true",
         help="explicitly permit sending bounded stage data to the configured model; with automatic "
-        "repair a stage can send it up to three times",
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
     )
 
     issue_release = commands.add_parser(

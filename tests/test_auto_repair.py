@@ -230,6 +230,18 @@ class AutoRepairTests(unittest.TestCase):
                 self.assertEqual(record["history"][2]["regeneration"]["reason_code"], "auto_repair")
                 self.assertEqual([row[3] for row in self.rows(factory, run_id)], ["blocked", "timeout"])
 
+    def test_214_a_timeout_retry_stops_when_the_findings_are_no_longer_deliverable(self):
+        factory, agents, run_id = self.prepared("spec", ["block"])
+        agents.worker_error[2] = AgentTimeoutError("synthetic")
+        previous = factory._previous_review
+
+        def gone_after_the_timeout(*args):
+            return None if agents.workers >= 2 else previous(*args)
+
+        with patch.object(factory, "_previous_review", gone_after_the_timeout):
+            self.stopped(factory, run_id, "spec", "review_unreadable")
+        self.assertEqual((agents.workers, self.record(factory, run_id, "spec")["attempts"]), (2, 2))
+
     def test_resume_continues_an_auto_timeout_that_ended_the_process(self):
         factory, agents, run_id = self.prepared("spec", ["block"])
         agents.worker_error[2] = AgentTimeoutError("synthetic")

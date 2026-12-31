@@ -7,6 +7,9 @@ from typing import Any
 
 _RETRYABLE_FAILURE_CLASSES = frozenset({"model_timeout"})
 
+# How many feedback and failed check IDs an attempt saves. A full list may be cut off.
+SAVED_ID_LIMIT = 10
+
 # 0.15.0 reads any message here, so an old version can still open the run.
 INTERRUPTED_AFTER_BLOCK = "Stage execution was interrupted after a review said BLOCK"
 FAILED_AFTER_BLOCK = "The attempt failed after a review said BLOCK"
@@ -83,7 +86,9 @@ def _strings(entry: Any, key: str) -> set[str]:
 def resolved_findings(prev_entry: Any, last_entry: Any, last_review: Any) -> int:
     """Count what the last attempt resolved: findings the reviewer cleared and checks that now pass.
 
-    A check that the last attempt did not run is not resolved.
+    A check that the last attempt did not run is not resolved. ``last_review`` is the last attempt's
+    saved review, which lists every check. Without that list, a full list of failed IDs may be cut
+    off, so no check counts.
     """
     resolution = last_review.get("prior_block_resolution") if isinstance(last_review, dict) else None
     feedback = resolution.get("feedback") if isinstance(resolution, dict) else None
@@ -91,8 +96,17 @@ def resolved_findings(prev_entry: Any, last_entry: Any, last_review: Any) -> int
         isinstance(item, dict) and item.get("disposition") == "cleared"
         for item in (feedback if isinstance(feedback, list) else [])
     )
-    fixed = _strings(prev_entry, "failed_check_ids") & _strings(last_entry, "emitted_check_ids")
-    return cleared + len(fixed - _strings(last_entry, "failed_check_ids"))
+    checks = last_review.get("checks") if isinstance(last_review, dict) else None
+    failed = _strings(last_entry, "failed_check_ids")
+    if isinstance(checks, list):
+        ran = [item for item in checks if isinstance(item, dict) and isinstance(item.get("id"), str)]
+        passed = {item["id"] for item in ran if item.get("passed") is True}
+        passed -= {item["id"] for item in ran if item.get("passed") is not True}
+    elif len(failed) < SAVED_ID_LIMIT:
+        passed = _strings(last_entry, "emitted_check_ids") - failed
+    else:
+        passed = set()
+    return cleared + len(_strings(prev_entry, "failed_check_ids") & passed)
 
 
 def auto_repair_decision(
@@ -129,6 +143,8 @@ def auto_repair_decision(
     if attempts >= max_attempts:
         return "stop", "attempts_exhausted"
     latest = history[-1]
+    unread = blocked[-1].get("reviewer_verdict") == "BLOCK"
+    undeliverable = "stop", "review_unreadable" if unread else "nothing_to_repair"
     if latest.get("status") != "blocked":
         if latest.get("status") == "interrupted":
             return "stop", "interrupted"
@@ -137,11 +153,10 @@ def auto_repair_decision(
         if ended_after_block(latest):
             return "stop", "review_unreadable"
         if latest.get("failure_class") == "model_timeout" and continued_from == blocked[-1].get("attempt"):
-            return "continue", "timeout"
+            return ("continue", "timeout") if deliverable else undeliverable
         return malformed
     if not deliverable:
-        unread = latest.get("reviewer_verdict") == "BLOCK"
-        return "stop", "review_unreadable" if unread else "nothing_to_repair"
+        return undeliverable
     if (
         len(blocked) >= 2
         and latest.get("reason_code") == blocked[-2].get("reason_code")

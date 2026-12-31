@@ -336,7 +336,7 @@ class CliTests(unittest.TestCase):
                 opted_out = [*command, *consent, "--no-auto-repair"]
                 self.assertFalse(cli.build_parser().parse_args(opted_out).auto_repair)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            cli.build_parser().parse_args([*commands[1], "--retry-reason", "auto_repair"])
+            cli.build_parser().parse_args([*commands[1], "--allow-model-data", "--retry-reason", "auto_repair"])
 
     def test_214_the_opt_out_reaches_every_stage_of_stage_start_and_issue(self):
         run_stage = self.factory.run_stage

@@ -50,6 +50,23 @@ class AutoRepairDecisionTests(unittest.TestCase):
         changed = _record(_blocked(1), _blocked(2, reason="other"))
         self.assertEqual(self.decide(changed, review=_review("confirmed"))[0], "continue")
 
+    def test_214_timeout_needs_a_deliverable_block(self):
+        record = _record(_blocked(1), {"attempt": 2, "status": "failed", "failure_class": "model_timeout"})
+        self.assertEqual(self.decide(record, continued_from=1), ("continue", "timeout"))
+        self.assertEqual(
+            self.decide(record, continued_from=1, deliverable=False), ("stop", "review_unreadable"))
+
+    def test_214_a_check_cut_off_the_saved_list_is_not_resolved(self):
+        ids = [f"c{index:02}" for index in range(12)]
+        previous = _blocked(1, failed=ids[:10], emitted=ids)
+        # c00 still fails, but ten other failures pushed it off the saved list.
+        latest = _blocked(2, failed=ids[1:11], emitted=ids[1:11] + ids[:1])
+        self.assertEqual(retry_policy.resolved_findings(previous, latest, None), 0)
+        review = {"checks": [{"id": item, "passed": False} for item in ids]}
+        self.assertEqual(retry_policy.resolved_findings(previous, latest, review), 0)
+        review["checks"][0]["passed"] = True
+        self.assertEqual(retry_policy.resolved_findings(previous, latest, review), 1)
+
     def test_a_check_that_stopped_failing_counts(self):
         record = _record(_blocked(1, failed=["a"], emitted=["a"]), _blocked(2, emitted=["a"]))
         self.assertEqual(self.decide(record)[0], "continue")

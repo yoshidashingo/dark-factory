@@ -176,7 +176,7 @@ The text comes from the run's private storage. `status` and the report do not sh
 
 ## Automatic repair
 
-After a `BLOCK` of `requirements`, `spec` or `implement`, Factory repairs and reviews again in the same command. This is the default of `start`, `stage`, `issue` and `queue`. The limit stays three attempts per stage, counted over retries, resumes and repairs, and every attempt sends stage data to the model of the selected runtime, so the consent given with `--allow-model-data` covers up to three attempts per stage. Verdict rules, `prior_block_obligation`, the refusal of an unchanged artifact and every approval stay as they are. An approval, hold or clarification that changed between two attempts stops before the next one.
+After a `BLOCK` of `requirements`, `spec` or `implement`, Factory repairs and reviews again in the same command. This is the default of `start`, `stage`, `issue` and `queue`. The limit stays three attempts per stage, counted over retries, resumes and repairs, and every attempt makes separate worker and reviewer requests with stage data to the model of the selected runtime, so the consent given with `--allow-model-data` covers up to three such attempts per stage. Verdict rules, `prior_block_obligation`, the refusal of an unchanged artifact and every approval stay as they are. An approval, hold or clarification that changed between two attempts stops before the next one.
 
 `--no-auto-repair` stops at the `BLOCK`, as earlier versions did. The run does not save the choice: repeat it on every command that resumes the run. A queue entry saves it. An entry added before this setting existed stays without automatic repair; `queue add` of the same inputs still returns that entry.
 

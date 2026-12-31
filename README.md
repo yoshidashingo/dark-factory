@@ -95,7 +95,7 @@ python3 -I -S -B scripts/factory_doctor.py --json
 
 Next, analyze an application. Run the `factory` and `scripts/` commands below from the factory clone, and point `--repo` at the application.
 
-> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime). A stage that a review blocks is [repaired and reviewed again](docs/runtime-controls.md#automatic-repair), so one stage of `requirements`, `spec` or `implement` can send data up to three times; `--no-auto-repair` stops at the `BLOCK`.
+> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime). A stage that a review blocks is [repaired and reviewed again](docs/runtime-controls.md#automatic-repair), so one stage of `requirements`, `spec` or `implement` can take up to three attempts, each making separate worker and reviewer requests; `--no-auto-repair` stops at the `BLOCK`.
 
 ```sh
 python3 plugins/factory/bin/factory start \

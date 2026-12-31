@@ -198,7 +198,7 @@ _MAX_CAUSE_LENGTH = 1_000
 _STAGE_LEASE_SECONDS = 180
 _STAGE_HEARTBEAT_SECONDS = 30
 _MAX_RENEWAL_FAILURES = 10_000
-_MAX_REVIEW_IDS = 10
+_MAX_REVIEW_IDS = retry_policy.SAVED_ID_LIMIT
 # Current maximum is 133: 100 configured checks, 20 acceptance criteria,
 # 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
 # round-number headroom while preserving every emitted check identifier.
