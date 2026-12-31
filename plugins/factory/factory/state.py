@@ -3989,7 +3989,8 @@ class Store:
                 evidence_record,
                 regeneration,
                 review_note(None),
-                implement_findings=findings,
+                # Passed only when there is something, which only an implement review gives.
+                **({} if findings is None else {"implement_findings": findings}),
             )
             unsaved.attempt = None
             self._emit_event(

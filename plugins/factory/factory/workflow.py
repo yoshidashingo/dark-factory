@@ -7635,7 +7635,7 @@ class Factory:
         self, state: dict[str, Any], run_id: str, source_files: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
         """Return the latest reviewed BLOCK of implement, for the next worker only."""
-        history = state["stages"]["implement"].get("history")
+        history = state["stages"].get("implement", {}).get("history")
         entry = next(
             (
                 item for item in reversed(history if isinstance(history, list) else [])
