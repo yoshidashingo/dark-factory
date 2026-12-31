@@ -30,6 +30,8 @@
     {"path": "codekb/state/.gitignore", "class": "hard_deny", "hard_denied": true},
     {"path": ".dark-factory/domain/knowledge.json", "class": "hard_deny", "hard_denied": true},
     {"path": "plugins/factory/factory/storage.py", "class": "execution", "hard_denied": false},
+    {"path": "plugins/factory/factory/scaffold.py", "class": "execution", "hard_denied": false},
+    {"path": "tests/test_scaffold.py", "class": "verification", "hard_denied": false},
     {"path": "plugins/factory/factory/queue_dispatch.py", "class": "execution", "hard_denied": false},
     {"path": "plugins/factory/factory/codekb.py", "class": "execution", "hard_denied": false},
     {"path": "tests/test_codekb.py", "class": "verification", "hard_denied": false},
