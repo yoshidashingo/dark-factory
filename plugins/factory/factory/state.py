@@ -151,6 +151,7 @@ MAX_IMPLEMENT_CANDIDATE_BYTES = 256_000
 _REVIEW_NOTES_TABLE = "blocked_review_notes"
 _REVIEW_NOTES_STAGES = ("requirements", "spec")
 MAX_REVIEW_QUOTE_CHARS = 300
+MAX_REVIEW_EXPLANATION_CHARS = 500
 SPEC_REPAIR_GAP_KINDS = (
     "missing_scenario",
     "precondition_mismatch",
@@ -948,11 +949,19 @@ def _review_notes_record(
     for item in raw if isinstance(raw, list) else []:
         if len(findings) == MAX_REQUIREMENT_REPAIR_FINDINGS or not isinstance(item, dict):
             break
-        quote = item.get("quote")
-        if isinstance(quote, str) and (
-            len(quote) > MAX_REVIEW_QUOTE_CHARS or sources._contains_obvious_secret(quote)
-        ):
-            item = {**item, "quote": None, "quote_status": "none", "location": None}
+        # Too long text is cut, and never refuses the review that carried it.
+        quote, explanation = item.get("quote"), item.get("explanation")
+        if isinstance(quote, str):
+            if sources._contains_obvious_secret(quote):
+                item = {**item, "quote": None, "quote_status": "none", "location": None}
+            else:
+                item = {**item, "quote": quote[:MAX_REVIEW_QUOTE_CHARS]}
+        if isinstance(explanation, str):
+            item = {
+                **item,
+                "explanation": None if sources._contains_obvious_secret(explanation)
+                else explanation[:MAX_REVIEW_EXPLANATION_CHARS],
+            }
         findings.append(item)
     record = {
         "run_id": run_id,
@@ -981,14 +990,20 @@ def _same_gap(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if first and second:
         return (
             (first["source"], first.get("comment_id")) == (second["source"], second.get("comment_id"))
-            and first["line_start"] <= second["line_end"]
-            and second["line_start"] <= first["line_end"]
+            and first["char_start"] < second["char_end"]
+            and second["char_start"] < first["char_end"]
         )
     if first or second:
         return False
-    # Requirement IDs are renumbered between requirements attempts, so compare their text.
-    keys = ("requirement_text", "quote") if "quote" in left else ("requirement_id", "criterion_id", "check_id")
-    return all(left.get(key) == right.get(key) for key in keys)
+    if "quote" in left:
+        # Requirement IDs are renumbered between requirements attempts, so compare text.
+        for key in ("quote", "requirement_text"):
+            values = (left.get(key), right.get(key))
+            if any(values):
+                return all(values) and " ".join(values[0].split()) == " ".join(values[1].split())
+        return False
+    keys = ("requirement_id", "criterion_id", "check_id")
+    return bool(left.get("requirement_id")) and all(left.get(key) == right.get(key) for key in keys)
 
 
 def _review_changes(item: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
@@ -999,8 +1014,10 @@ def _review_changes(item: dict[str, Any], later: dict[str, Any]) -> dict[str, An
         old, new = [row["text"] for row in before], [row["text"] for row in after]
         changes["requirements_added"] = [text for text in new if text not in old]
         changes["requirements_removed"] = [text for text in old if text not in new]
-    if later["status"] == "passed" or later.get("available"):
-        previous, current = item.get("findings", []), later.get("findings", [])
+    # A later BLOCK that listed no findings says nothing about the earlier ones.
+    previous, current = item.get("findings") or [], later.get("findings") or []
+    changes["findings_compared"] = bool(previous) and (later["status"] == "passed" or bool(current))
+    if changes["findings_compared"]:
         changes["findings_repeated"] = [f for f in previous if any(_same_gap(f, g) for g in current)]
         changes["findings_no_longer_reported"] = [
             f for f in previous if not any(_same_gap(f, g) for g in current)
@@ -3329,7 +3346,7 @@ class Store:
                         if stage == "implement":
                             record = self._read_implement_rejection(db, state, entry)
                             if record is not None:
-                                item["available"] = True
+                                item["available"] = bool(record["findings"])
                                 item["reviewer_notes"] = list(record["findings"])
                                 item["candidate_paths"] = [edit["path"] for edit in record["edits"]]
                             continue
@@ -3338,7 +3355,8 @@ class Store:
                             item["findings"] = _copy_json(entry.get("spec_repair_findings") or [])
                         if record is None:
                             continue
-                        item["available"] = True
+                        # A record of a BLOCK whose text was dropped says nothing.
+                        item["available"] = bool(record["notes"] or record["findings"])
                         item["reviewer_notes"] = list(record["notes"])
                         if stage == "requirements":
                             texts = {

@@ -44,6 +44,7 @@ from .state import (
     STAGES,
     MAX_SPEC_REPAIR_FINDINGS,
     MAX_REQUIREMENT_REPAIR_FINDINGS,
+    MAX_REVIEW_EXPLANATION_CHARS,
     MAX_REVIEW_QUOTE_CHARS,
     REQUIREMENT_REPAIR_GAP_KINDS,
     SPEC_REPAIR_GAP_KINDS,
@@ -1116,11 +1117,20 @@ _REQUIREMENT_REPAIR_FINDING_SCHEMA = _object(
             "type": "string",
             "enum": sorted(REQUIREMENT_REPAIR_GAP_KINDS),
         },
+        # No length limits here: a response that fails the schema is lost as a whole.
         "issue_quote": {
-            "anyOf": [_string(MAX_REVIEW_QUOTE_CHARS), {"type": "null"}],
+            "anyOf": [{"type": "string"}, {"type": "null"}],
             "description": (
                 "The exact contiguous passage of the approved issue title, body or selected comment that "
-                "this gap comes from, or null when no issue passage applies."
+                f"this gap comes from, at most {MAX_REVIEW_QUOTE_CHARS} characters, or null when no issue "
+                "passage applies."
+            ),
+        },
+        "explanation": {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": (
+                "In your own words, what is missing or wrong for this gap, at most "
+                f"{MAX_REVIEW_EXPLANATION_CHARS} characters."
             ),
         },
     }
@@ -1134,8 +1144,8 @@ _REQUIREMENTS_REVIEW_SCHEMA = _object(
                 "For a requirement_mismatch BLOCK, provide only bounded structured locations: exact "
                 "current candidate requirement IDs that also appear in feedback_ids, exact registered "
                 "host evidence IDs, or null when a safe anchor is unavailable. Never invent IDs or add "
-                "free text; issue_quote only copies an issue passage. PASS requires an empty list; other "
-                "BLOCK reasons also use an empty list."
+                "free text in the ID fields; issue_quote only copies an issue passage and explanation is "
+                "your own words. PASS requires an empty list; other BLOCK reasons also use an empty list."
             ),
         },
     }
@@ -1164,6 +1174,8 @@ def _issue_quote_location(
         if match is not None:
             return {
                 **place,
+                "char_start": match.start(),
+                "char_end": match.end(),
                 "line_start": text.count("\n", 0, match.start()) + 1,
                 "line_end": text.count("\n", 0, match.end()) + 1,
             }
@@ -1193,6 +1205,7 @@ def _requirement_review_note_findings(
         quote = finding.get("issue_quote")
         quote = quote if isinstance(quote, str) and quote.strip() else None
         location = None if quote is None else _issue_quote_location(quote, issue, comments)
+        explanation = finding.get("explanation")
         result.append(
             {
                 "requirement_id": requirement_id if requirement_id in candidate_ids else None,
@@ -1201,6 +1214,7 @@ def _requirement_review_note_findings(
                 "quote": quote,
                 "quote_status": "none" if quote is None else "not_found" if location is None else "verified",
                 "location": location,
+                "explanation": explanation if isinstance(explanation, str) and explanation.strip() else None,
             }
         )
     return result
@@ -1239,7 +1253,7 @@ def _validated_requirement_repair_findings(
         rows: list[Any] = []
         for item in raw_findings:
             if isinstance(item, dict):
-                item = {key: value for key, value in item.items() if key != "issue_quote"}
+                item = {key: value for key, value in item.items() if key not in {"issue_quote", "explanation"}}
             if item not in rows:
                 rows.append(item)
         raw_findings = rows
@@ -6962,6 +6976,7 @@ class Factory:
                     "requirement_id": item.get("requirement_id"),
                     "gap_kind": item.get("gap_kind"),
                     "issue_quote": item.get("quote") if item.get("quote_status") == "verified" else None,
+                    "explanation": item.get("explanation"),
                 }
                 for item in record["findings"]
             ],
@@ -10522,11 +10537,14 @@ class Factory:
                 "approved issue, selected comments, and pinned source evidence, with exact IDs, source, "
                 "reference, and content digest. Its IDs are locators, not evidence by themselves; assess the "
                 "visible approved inputs. For a requirement_mismatch BLOCK, fill the required bounded "
-                "`repair_findings` array with only `{requirement_id, evidence_id, gap_kind, issue_quote}`, one "
+                "`repair_findings` array with only `{requirement_id, evidence_id, gap_kind, issue_quote, "
+                "explanation}`, one "
                 f"row for each distinct gap and at most {MAX_REQUIREMENT_REPAIR_FINDINGS}; name any further gap "
                 "in evidence. issue_quote is the one exception to not quoting input text: for a gap that comes "
                 "from the approved issue title, body or a selected comment, copy that passage exactly from one "
-                "contiguous place, so that the operator can find it; otherwise use null. Copy a "
+                f"contiguous place of at most {MAX_REVIEW_QUOTE_CHARS} characters, so that the operator can find "
+                "it; otherwise use null. In explanation, say in your own words what is missing or wrong, in at "
+                f"most {MAX_REVIEW_EXPLANATION_CHARS} characters. Copy a "
                 "requirement_id only when it is an exact current candidate REQ ID also returned in "
                 "feedback_ids; use null for a missing requirement or when no exact candidate anchor exists. "
                 "Copy evidence_id only from the requirement_evidence catalogue; use null when no registered "

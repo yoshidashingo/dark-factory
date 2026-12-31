@@ -95,6 +95,10 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
                         try:
                             notes = store._read_review_notes(db, state, stage, entry)
                             candidates.extend(_prose(notes["notes"] if notes else []))
+                            candidates.extend(_prose([
+                                [finding.get("quote"), finding.get("explanation")]
+                                for finding in (notes["findings"] if notes else [])
+                            ]))
                         except unreadable:
                             if not partial:
                                 raise

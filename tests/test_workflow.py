@@ -342,6 +342,7 @@ class RequirementRepairAgents(FixtureAgents):
                         "evidence_id": evidence_id,
                         "gap_kind": "missing_behavior",
                         "issue_quote": None,
+                        "explanation": None,
                     }
                 ],
             }
@@ -475,6 +476,7 @@ class MissingItemAgents(FixtureAgents):
                     "evidence_id": evidence_id,
                     "gap_kind": gap_kind,
                     "issue_quote": quote,
+                    "explanation": f"SYNTHETIC_EXPLANATION_{attempt}: not covered.",
                 }
                 for quote, requirement_id, gap_kind in self.reviews[attempt - 1]
             ],
@@ -1324,6 +1326,7 @@ class WorkflowTests(unittest.TestCase):
                                 "evidence_id": evidence_id,
                                 "gap_kind": "unsupported_claim",
                                 "issue_quote": None,
+                                "explanation": None,
                             }
                         ],
                     }, metadata
@@ -1529,7 +1532,7 @@ class WorkflowTests(unittest.TestCase):
         finding_schema = first_reviewer["schema"]["properties"]["repair_findings"]["items"]
         self.assertEqual(
             set(finding_schema["properties"]),
-            {"requirement_id", "evidence_id", "gap_kind", "issue_quote"},
+            {"requirement_id", "evidence_id", "gap_kind", "issue_quote", "explanation"},
         )
         self.assertNotEqual(first_worker["session_id"], first_reviewer["session_id"])
         self.assertEqual(
@@ -1667,6 +1670,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(previous["attempt"], 1)
         self.assertEqual(len(previous["requirements"]), 12)
         self.assertIn("SYNTHETIC_REASON_1", previous["reviewer_notes"][0])
+        self.assertEqual(
+            previous["findings"][0]["explanation"], "SYNTHETIC_EXPLANATION_1: not covered."
+        )
         quotes = [row["issue_quote"] for row in previous["findings"]]
         self.assertIn("15. Synthetic toolbar rule number 15 applies.", quotes)
         # A quote that is not in the issue is not passed on.
@@ -1707,9 +1713,109 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn("factory review-notes", status_text)
         saved = json.dumps(factory.store.load(run_id)["stages"]["requirements"]["history"])
-        for private in ("SYNTHETIC_REASON", "does not contain", "Candidate row for rule"):
+        self.assertIn("SYNTHETIC_EXPLANATION_1", first["findings"][0]["explanation"])
+        for private in (
+            "SYNTHETIC_REASON", "SYNTHETIC_EXPLANATION", "does not contain", "Candidate row for rule"
+        ):
             self.assertNotIn(private, status_text)
             self.assertNotIn(private, saved)
+
+    def _blocked_missing_item_run(self, agents, body):
+        self.write_issue(body=body)
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements")
+        return factory, run_id
+
+    def test_an_overlong_quote_or_explanation_does_not_break_the_review(self):
+        long_line = "Synthetic long rule " + "very " * 80 + "end."
+
+        class LongAgents(MissingItemAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == "reviewer":
+                    finding = response["repair_findings"][0]
+                    finding["issue_quote"] = long_line
+                    finding["explanation"] = "Synthetic explanation " * 60
+                    response["repair_findings"] = [finding]
+                return response, metadata
+
+        factory, run_id = self._blocked_missing_item_run(LongAgents(), "Intro.\n" + long_line)
+
+        [item] = factory.store.review_notes_report(run_id)
+        self.assertEqual(item["reason_code"], "requirement_mismatch")
+        self.assertEqual(item["feedback_ids"], ["REQ-001"])
+        [finding] = item["findings"]
+        self.assertEqual(finding["quote_status"], "verified")
+        self.assertEqual(finding["location"]["line_start"], 2)
+        self.assertEqual(finding["quote"], long_line[:300])
+        self.assertEqual(finding["explanation"], ("Synthetic explanation " * 60)[:500])
+
+    def test_review_notes_do_not_call_findings_resolved_after_an_unusable_review(self):
+        class BrokenSecondReview(MissingItemAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == "reviewer" and len(self.requirement_worker_calls) == 2:
+                    response["evidence"] = ["Synthetic."] * 13
+                return response, metadata
+
+        factory, run_id = self._blocked_missing_item_run(
+            BrokenSecondReview(), "Toolbar work.\n\n" + FIFTEEN_ITEMS
+        )
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+
+        first, second = factory.store.review_notes_report(run_id)
+        self.assertFalse(second["available"])
+        changes = first["next_reviewed_attempt"]
+        self.assertFalse(changes["findings_compared"])
+        for key in ("findings_repeated", "findings_no_longer_reported", "findings_new"):
+            self.assertNotIn(key, changes)
+
+    def test_review_notes_do_not_match_neighbouring_or_anchorless_gaps(self):
+        issue = {"title": "Synthetic", "body": "Keep rule alpha. Keep rule beta."}
+        gap = lambda quote: {
+            "gap_kind": "missing_behavior",
+            "quote": quote,
+            "location": workflow._issue_quote_location(quote, issue, []),
+        }
+        self.assertFalse(state_module._same_gap(gap("Keep rule alpha."), gap("Keep rule beta.")))
+        self.assertTrue(state_module._same_gap(gap("Keep rule alpha."), gap("rule alpha.")))
+        anchorless = {"gap_kind": "missing_behavior", "quote": None, "location": None}
+        self.assertFalse(state_module._same_gap(anchorless, dict(anchorless)))
+
+    def test_review_notes_output_and_status_pointers(self):
+        class ControlAgents(FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "spec" and role == "reviewer":
+                    response["evidence"] = ["Synthetic\u009b31m reason\u202e here."]
+                return response, metadata
+
+        agents = ControlAgents(block_once={"spec"})
+        factory = Factory(self.repo, agents, recipe())
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        factory.run_stage(run_id, "requirements")
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "spec")
+
+        value, _text = self.cli_json(
+            factory, "review-notes", "--repo", str(self.repo_root), "--run", run_id
+        )
+        self.assertEqual(value["attempts"][0]["reviewer_notes"], ["Synthetic?31m reason? here."])
+        _status, status_text = self.cli_json(
+            factory, "status", "--repo", str(self.repo_root), "--run", run_id
+        )
+        self.assertIn("factory review-notes", status_text)
 
     def test_review_notes_keep_why_a_spec_attempt_was_blocked(self):
         agents = FixtureAgents(block_once={"spec"})
