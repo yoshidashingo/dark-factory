@@ -7736,6 +7736,12 @@ class Factory:
             " configured_acceptance_checks contains only operator-controlled public non-executable contracts; "
             "use them to satisfy the approved specification, and do not alter or replace the checks."
         )
+        if _configured_acceptance_checks(recipe_snapshot):
+            instructions += (
+                " You cannot execute checks or tests here. The later verify stage runs the recipe's configured "
+                "checks, which may not exercise every criterion or new test. Write the code and tests that "
+                "satisfy the criteria, and do not report the absence of execution results as unfinished work."
+            )
         if business_rule_bundle is not None:
             instructions += (
                 " business_rule_plans contains the exact typed rule limits, provenance, reserved requirement and "
@@ -10458,6 +10464,16 @@ class Factory:
                 "acceptance contract; commands and private test inputs are omitted. Check approved edits against "
                 "its visible path, format, and properties."
             )
+            if prerequisites.get("configured_acceptance_checks"):
+                review_scope += (
+                    " No check or test has been executed at this implement stage, and execution results are not "
+                    "expected. The later verify stage runs the recipe's configured checks and fails the run when "
+                    "one fails. The absence of execution evidence, or a candidate statement that tests were not "
+                    "run, is not by itself a reason to BLOCK, including for a criterion that requires tests or "
+                    "commands to pass. Do not assume the configured checks exercise every criterion or new test: "
+                    "judge from the visible code and tests whether the candidate would satisfy each criterion, "
+                    "and BLOCK for missing or wrong tests or code."
+                )
         if stage == "analyze":
             review_scope += (
                 " Analyze-stage boundary: assess only whether this analysis artifact is internally "
@@ -10562,6 +10578,12 @@ class Factory:
                 "allowed only when the prior BLOCK is resolved. Do not assume a change fixed a finding "
                 "without current evidence."
             )
+            if stage == "implement" and prerequisites.get("configured_acceptance_checks"):
+                base_instructions += (
+                    " At this stage current evidence means the candidate's code and tests. Mark a prior feedback "
+                    "ID cleared when they would satisfy it and the only open point is that nothing has been "
+                    "executed yet; cite that code and those tests."
+                )
             if stage == "requirements" and run_id is not None:
                 findings = self._prior_requirement_findings(run_id, state, artifact)
                 if findings:

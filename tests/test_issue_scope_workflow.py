@@ -191,6 +191,74 @@ class IssueScopeWorkflowTests(unittest.TestCase):
         ))
         self.assertEqual([item["path"] for item in call["data"]["source_files"]][:len(required)], required)
 
+    def test_implement_prompts_do_not_expect_execution_results(self):
+        factory, agents, run_id = self.prepare(self.files(1), "Update `docs/knowledge/`.")
+        agents.block_once = {"implement"}
+        respond = agents.respond
+
+        def revised(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if (stage, role) == ("implement", "worker"):
+                # A retry must not replay the blocked candidate.
+                response["edits"][0]["content"] = f"Revision {len(agents.calls)}\n"
+            return response, metadata
+
+        agents.respond = revised
+        for stage in ("requirements", "spec"):
+            code, stdout, stderr = self.stage(factory, run_id, stage)
+            self.assertEqual(code, 0, (stdout, stderr))
+        code, stdout, stderr = self.stage(factory, run_id, "implement")
+        self.assertNotEqual(code, 0, (stdout, stderr))
+        code, stdout, stderr = self.stage(
+            factory, run_id, "implement", "--retry-reason", "review_feedback_applied"
+        )
+        self.assertEqual(code, 0, (stdout, stderr))
+        calls = [c for c in agents.calls if c["stage"] == "implement"]
+        self.assertEqual([c["role"] for c in calls], ["worker", "reviewer", "worker", "reviewer"])
+        for worker in calls[::2]:
+            self.assertIn("You cannot execute checks or tests here", worker["instructions"])
+        for reviewer in calls[1::2]:
+            self.assertIn("is not by itself a reason to BLOCK", reviewer["instructions"])
+            self.assertIn("Do not assume the configured checks exercise", reviewer["instructions"])
+            self.assertIn("BLOCK for missing or wrong tests or code", reviewer["instructions"])
+        self.assertNotIn("only open point", calls[1]["instructions"])
+        self.assertIn("prior_block_obligation", calls[3]["data"])
+        self.assertIn("only open point", calls[3]["instructions"])
+        for call in agents.calls:
+            if call["stage"] != "implement":
+                self.assertNotIn("is not by itself a reason to BLOCK", call["instructions"])
+
+    def test_implement_prompts_promise_no_later_check_without_configured_checks(self):
+        factory, agents, run_id = self.prepare(self.files(1), "Update `docs/knowledge/`.")
+        factory.recipe = factory.recipe_digest = None
+        agents.block_once = {"implement"}
+        respond = agents.respond
+
+        def revised(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if (stage, role) == ("spec", "worker"):
+                for criterion in response["criteria"]:
+                    criterion["check_ids"] = []  # No recipe, so no IDs to name.
+            if (stage, role) == ("implement", "worker"):
+                response["edits"][0]["content"] = f"Revision {len(agents.calls)}\n"
+            return response, metadata
+
+        agents.respond = revised
+        for stage in ("requirements", "spec"):
+            code, stdout, stderr = self.stage(factory, run_id, stage)
+            self.assertEqual(code, 0, (stdout, stderr))
+        code, stdout, stderr = self.stage(factory, run_id, "implement")
+        self.assertNotEqual(code, 0, (stdout, stderr))
+        code, stdout, stderr = self.stage(
+            factory, run_id, "implement", "--retry-reason", "review_feedback_applied"
+        )
+        self.assertEqual(code, 0, (stdout, stderr))
+        calls = [c for c in agents.calls if c["stage"] == "implement"]
+        self.assertEqual([c["role"] for c in calls], ["worker", "reviewer", "worker", "reviewer"])
+        for call in calls:
+            for phrase in ("verify stage", "execution results", "only open point"):
+                self.assertNotIn(phrase, call["instructions"])
+
     def test_nontext_file_in_scope_stops_without_disclosing_content(self):
         files = self.files(1)
         files["docs/knowledge/opaque.dat"] = "BINARY_SENTINEL\0not text"
