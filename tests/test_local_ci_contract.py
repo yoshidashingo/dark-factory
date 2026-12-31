@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -74,6 +75,28 @@ class LocalVerificationContractTests(unittest.TestCase):
         docker = next(item for item in optional["checks"] if item["name"].startswith("docker:"))
         self.assertEqual(docker["status"], "SKIPPED")
         self.assertIn("does not contact a container daemon", docker["reason"])
+
+    def test_hosted_workflow_stays_safe_for_fork_pull_requests(self):
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("pull_request_target", code)
+        self.assertNotIn("secrets", code)
+        # One block, at the top level, so that no job can override it.
+        self.assertEqual(len(re.findall(r"(?m)^\s*permissions\s*:", code)), 1)
+        block = re.search(r"(?m)^permissions:\n((?:[ \t]+.*\n|\n)+)", code)
+        self.assertIsNotNone(block)
+        self.assertEqual(block.group(1).split(), ["contents:", "read"])
+        actions = [line for line in code.splitlines() if "uses:" in line]
+        self.assertTrue(actions)
+        for line in actions:
+            self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+        steps = re.split(r"(?m)^(?=      - )", code)
+        checkouts = [step for step in steps if "actions/checkout@" in step]
+        self.assertEqual(len(checkouts), sum("actions/checkout@" in line for line in actions))
+        for step in checkouts:
+            self.assertRegex(step, r"(?m)^        with:\n(?:          .*\n)*?          persist-credentials: false$")
+        self.assertEqual(code.count("timeout-minutes:"), code.count("runs-on:"))
+        self.assertIn("factory_verify.py --require-matrix", code)
 
     def test_static_acceptance_matrix_commands_and_skip_reasons(self):
         calls = []
