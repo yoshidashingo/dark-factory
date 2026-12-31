@@ -63,6 +63,7 @@ from .state import (
     MAX_STAGE_ATTEMPTS,
     REQUIREMENT_REPAIR_GAP_KINDS,
     RETRY_REASON_CODES,
+    AutoRepairStopped,
     ReviewUnreadError,
     STAGES,
     Store,
@@ -652,12 +653,23 @@ def _add_issue_intake_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_auto_repair(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-auto-repair",
+        dest="auto_repair",
+        action="store_false",
+        help="stop at a BLOCK. By default requirements, spec and implement are repaired and reviewed "
+        "again, up to three attempts per stage, each making separate worker and reviewer requests to the model",
+    )
+
+
 def _add_consent(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-model-data",
         action="store_true",
         required=True,
-        help="explicitly permit sending bounded stage data to the configured model",
+        help="explicitly permit sending bounded stage data to the configured model; with automatic "
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
     )
 
 
@@ -807,6 +819,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_add.add_argument("--depends-on", action="append", default=[], metavar="OWNER/REPO#NUMBER")
     queue_add.add_argument("--rerun", action="store_true")
     queue_add.add_argument("--max-attempts", type=int, default=3)
+    _add_auto_repair(queue_add)
     queue_list = queue_actions.add_parser("list", help="show local dispatch status")
     _add_repo(queue_list)
     queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
@@ -848,6 +861,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_options(start)
     _add_holdout_scenario(start)
     start.add_argument("--through", choices=STAGES, help="run through this stage (inclusive)")
+    _add_auto_repair(start)
     _add_consent(start)
 
     stage = commands.add_parser("stage", help="run one stage directly on a gated run")
@@ -859,6 +873,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_self_host_grant(stage)
     _add_runtime_options(stage)
     _add_holdout_scenario(stage)
+    _add_auto_repair(stage)
     stage.add_argument(
         "--retry-reason",
         choices=sorted(RETRY_REASON_CODES),
@@ -877,10 +892,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_runtime_options(issue)
     _add_holdout_scenario(issue)
     issue.add_argument("--through", choices=STAGES, help="resume through this stage (inclusive)")
+    _add_auto_repair(issue)
     issue.add_argument(
         "--allow-model-data",
         action="store_true",
-        help="explicitly permit sending bounded stage data to the configured model",
+        help="explicitly permit sending bounded stage data to the configured model; with automatic "
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
     )
 
     issue_release = commands.add_parser(
@@ -1216,8 +1233,11 @@ def _run_stage(
     stage: str,
     event_sink: Callable[[dict[str, Any]], Any] | None,
     retry_reason: str | None = None,
+    auto_repair: bool = True,
 ) -> Any:
     kwargs: dict[str, Any] = {}
+    if not auto_repair:
+        kwargs["auto_repair"] = False
     if event_sink is not None:
         kwargs["event_sink"] = event_sink
     if retry_reason is not None:
@@ -2991,7 +3011,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             and re.fullmatch(r"[0-9a-f]{64}", prior_digest)
                             and isinstance(stable_digest, str)
                             and re.fullmatch(r"[0-9a-f]{64}", stable_digest)
-                            and reason_code in {"environment_recovered", "independent_evidence_added", "review_feedback_applied"}
+                            and reason_code in {
+                                "environment_recovered", "independent_evidence_added",
+                                "review_feedback_applied", "auto_repair"}
                         ):
                             safe_attempt["regeneration"] = {
                                 "prior_block_attempt": prior_attempt,
@@ -3567,7 +3589,8 @@ def _fixed_notice(error: BaseException | None) -> str | None:
     """Return the fixed text of an error that has one, also when another error wraps it."""
     while error is not None:
         if isinstance(error, (
-                ReviewUnreadError, issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)):
+                ReviewUnreadError, AutoRepairStopped,
+                issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)):
             return error.notice
         error = error.__cause__
     return None
@@ -3907,7 +3930,7 @@ def _issue_triage_allows_work(result: dict[str, Any]) -> bool:
 
 def _pause_for_issue_triage(
     result: dict[str, Any], repo: Repository, run_id: str, factory: Any, event_sink: Any,
-    extra: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None, *, auto_repair: bool = True,
 ) -> None:
     safe_result = _safe_issue_triage(result)
     next_step = None
@@ -3916,6 +3939,8 @@ def _pause_for_issue_triage(
         if isinstance(getattr(factory, "agents", None), ClaudeAgents)
         else []
     )
+    if not auto_repair:  # a suggested command must not turn repair back on
+        runtime_parts.append("--no-auto-repair")
     if safe_result.get("review_unread") is True:
         next_step = {"action": "The answer of the reviewer could not be read in full, so its verdict is unknown and "
                                f"may have been BLOCK. This run stays stopped. A new run {UNREAD_NOT_SETTLED}"}
@@ -4281,7 +4306,7 @@ def _dispatch(
                 result = queue_dispatch.add(
                     repo, args.issue, through=args.through, recipe=args.recipe,
                     fixture=args.issue_fixture, depends_on=args.depends_on,
-                    rerun=args.rerun, max_attempts=args.max_attempts,
+                    rerun=args.rerun, max_attempts=args.max_attempts, auto_repair=args.auto_repair,
                 )
             elif args.queue_action == "list":
                 result = queue_dispatch.list_items(repo)
@@ -4557,7 +4582,9 @@ def _dispatch(
                 raise ValueError("--recipe is required when running through preview or later")
             if recipe is not None:
                 factory.preflight_snapshot_capacity(run_id)
-            analyze_result = _run_stage(factory, run_id, "analyze", event_sink)
+            analyze_result = _run_stage(
+                factory, run_id, "analyze", event_sink,
+                auto_repair=getattr(args, "auto_repair", True))
             if _is_clarification_wait(analyze_result):
                 _emit_clarification_wait(factory, run_id, analyze_result, starter)
                 return 0
@@ -4570,7 +4597,9 @@ def _dispatch(
             if not issue_bound:
                 stages = ("graph",) if _STAGE_INDEX[through] >= _STAGE_INDEX["graph"] else ()
                 for current_stage in stages:
-                    stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                    stage_result = _run_stage(
+                        factory, run_id, current_stage, event_sink,
+                        auto_repair=getattr(args, "auto_repair", True))
                     if _is_clarification_wait(stage_result):
                         _emit_clarification_wait(factory, run_id, stage_result, starter)
                         return 0
@@ -4612,9 +4641,12 @@ def _dispatch(
                                 factory,
                                 event_sink,
                                 starter,
+                                auto_repair=getattr(args, "auto_repair", True),
                             )
                             return 0
-                stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                stage_result = _run_stage(
+                    factory, run_id, current_stage, event_sink,
+                    auto_repair=getattr(args, "auto_repair", True))
                 if _is_clarification_wait(stage_result):
                     _emit_clarification_wait(factory, run_id, stage_result, starter)
                     return 0
@@ -4649,10 +4681,12 @@ def _dispatch(
                         run_id,
                         factory,
                         event_sink,
+                        auto_repair=getattr(args, "auto_repair", True),
                     )
                     return 0
             stage_result = _run_stage(
-                factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None)
+                factory, run_id, args.phase, event_sink, getattr(args, "retry_reason", None),
+                auto_repair=getattr(args, "auto_repair", True),
             )
             if _is_clarification_wait(stage_result):
                 _emit_clarification_wait(factory, run_id, stage_result)
@@ -4696,9 +4730,12 @@ def _dispatch(
                                 run_id,
                                 factory,
                                 event_sink,
+                                auto_repair=getattr(args, "auto_repair", True),
                             )
                             return 0
-                stage_result = _run_stage(factory, run_id, current_stage, event_sink)
+                stage_result = _run_stage(
+                    factory, run_id, current_stage, event_sink,
+                    auto_repair=getattr(args, "auto_repair", True))
                 if _is_clarification_wait(stage_result):
                     _emit_clarification_wait(factory, run_id, stage_result)
                     return 0

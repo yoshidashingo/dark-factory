@@ -1062,8 +1062,12 @@ class QueueAcceptanceTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "held", rows)
         state = Store(Repository(self.repo).state_dir).load(rows[0]["run_id"])
         self.assertNotEqual(state["stages"]["requirements"]["status"], "passed")
-        self.assertEqual(state["stages"]["requirements"]["history"][-1]["reviewer_verdict"], "BLOCK")
-        self.assertEqual(state["stages"]["requirements"]["history"][-1]["stop_source"], "reviewer_only")
+        # Automatic repair made one more attempt, which was the same artifact, and stopped.
+        history = state["stages"]["requirements"]["history"]
+        self.assertEqual(rows[0]["reason"], "auto_repair_same_artifact", rows)
+        self.assertEqual(history[0]["reviewer_verdict"], "BLOCK")
+        self.assertEqual(history[0]["stop_source"], "reviewer_only")
+        self.assertEqual([entry["status"] for entry in history], ["blocked", "failed"])
         before = list(self.agents.calls)
         self.run_queue("--allow-model-data")
         self.assertEqual(self.agents.calls, before)

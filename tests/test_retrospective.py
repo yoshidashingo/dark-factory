@@ -11,6 +11,7 @@ import test_workflow
 from factory import interventions, preview, retrospective
 from factory.state import BlockedArtifactReplayError, StateError, Store, _digest
 from test_interventions import CorrectedRequirementAgents, dispatch, fixture
+from test_workflow import stops_at_a_block
 
 PRIVATE = (*test_workflow.RequirementRepairAgents.candidate_texts, *test_workflow.RequirementRepairAgents.reviewer_texts,
            "Please change the heading", "The pinned artifact and its evidence", "approved checkout heading is visible")
@@ -91,6 +92,7 @@ class RetrospectiveTests(unittest.TestCase):
             change(state)
             db.execute("UPDATE state SET payload=?", (json.dumps(state),))
 
+    @stops_at_a_block
     def test_first_divergence_and_final_stop_are_separate(self):
         _factory, run_id = self.stopped_in_preview()
         value, stages = self.build(run_id), self.store.load(run_id)["stages"]
@@ -148,6 +150,7 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertIn("independent_review_record", judgements["needed_evidence"])
         self.assertEqual(value["facts"]["first_divergence"]["status"], "undetermined")
 
+    @stops_at_a_block
     def test_missing_reasons_make_an_unknown_range(self):
         _factory, run_id = self.stopped_in_preview()
 
@@ -167,6 +170,7 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertEqual([(item["code"], item["confirmed"]) for item in value["cause_hypotheses"]],
                          [("not_known", False)])
 
+    @stops_at_a_block
     def test_attempt_refused_before_its_prerequisites_has_no_known_order(self):
         factory, run_id = self.ready(CorrectedRequirementAgents())
         with self.assertRaises(StateError):
@@ -185,6 +189,7 @@ class RetrospectiveTests(unittest.TestCase):
                 {"stage": "preview", "attempt": 1, "status": "failed", "missing": missing}])
             self.rewrite(run_id, name_reason)
 
+    @stops_at_a_block
     def test_clock_set_back_does_not_hide_the_first_divergence(self):
         class BlockedSpecAgents(CorrectedRequirementAgents):
             def respond(self, stage, role, instructions, data, schema):
@@ -217,6 +222,7 @@ class RetrospectiveTests(unittest.TestCase):
             retrospective.build(Store(base.repo.state_dir), run_id)
         self.assertEqual(caught.exception.reason_code, "run_waits_for_clarification")
 
+    @stops_at_a_block
     def test_unresolved_and_foreign_references_are_not_facts(self):
         _factory, run_id = self.stopped_in_preview()
 
@@ -240,6 +246,7 @@ class RetrospectiveTests(unittest.TestCase):
         self.rewrite(run_id, lambda saved: saved.update(run_id="e" * 32))
         self.assertEqual(self.refused(run_id), "run_history_unreadable")
 
+    @stops_at_a_block
     def test_same_end_point_is_saved_once_and_a_resumed_run_gets_its_own(self):
         factory, run_id = self.stopped_in_preview()
         code, first, stderr = self.cli("create", run_id)
@@ -323,6 +330,7 @@ class RetrospectiveTests(unittest.TestCase):
         code, _value, stderr = self.cli("create", run_id)
         self.assertEqual((code, json.loads(stderr)["reason_code"]), (1, "run_history_unreadable"))
 
+    @stops_at_a_block
     def test_no_prose_is_copied(self):
         _factory, run_id = self.stopped_in_preview()
         text = json.dumps(self.cli("create", run_id)[1])
@@ -330,6 +338,7 @@ class RetrospectiveTests(unittest.TestCase):
         for private in (*PRIVATE, "SECRET-DETAIL", "synthetic environment failure"):
             self.assertNotIn(private, text)
 
+    @stops_at_a_block
     def test_the_same_blocked_artifact_still_cannot_be_reviewed_again(self):
         factory, run_id = self.ready(test_workflow.FixtureAgents(block_once={"requirements"}))
         with self.assertRaises(StateError):

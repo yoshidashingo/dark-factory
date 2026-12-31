@@ -392,6 +392,7 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
     refused = {(stage, entry["attempt"], str(entry.get("started_at_ms")))
                for stage, stage_record in state["stages"].items() for entry in stage_record["history"]
                if entry.get("failure_class") in _REFUSED_RETRIES}
+    automatic = {(stage, str(started)) for stage, started in store.auto_repair_attempts(run_id)}
     for key, record in declared.items():
         if key in refused:
             continue
@@ -405,6 +406,9 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
             timeouts += entry.get("failure_class") == "model_timeout"
             known = declared.pop((stage, entry["attempt"], str(entry.get("started_at_ms"))), None)
             saved = entry.get("regeneration")
+            if (stage, str(entry.get("started_at_ms"))) in automatic \
+                    or isinstance(saved, dict) and saved["reason_code"] == "auto_repair":
+                continue  # no person made this retry
             if isinstance(saved, dict):
                 retry(stage, entry["attempt"], saved["reason_code"], saved["prior_review_sha256"],
                       entry.get("finished_at_ms", entry.get("started_at_ms")), saved["artifact_stable_sha256"])
@@ -420,12 +424,17 @@ def summary(store: Any, state: dict[str, Any]) -> dict[str, Any]:
         questions.add(clarification["question"]["id"])
         answered_at.setdefault(clarification["question"]["id"], len(history))
     undone = [attempt - 1 for stage, attempt, _started in declared if stage == "requirements"]
+    # An automatic attempt that asked a question was undone too, and no person retried.
+    kept = {str(entry.get("started_at_ms")) for entry in history}
+    unasked = sum(stage == "requirements" and started not in kept for stage, started in automatic)
     for question in sorted(questions):
         position = answered_at.get(question, len(history))
         if _latest_block(history[:position]) is None:
             continue
         if question in answered_at and position in undone:
             undone.remove(position)
+        elif unasked:
+            unasked -= 1
         else:
             reason_lost("requirements", None)
     records.extend(item for item in retries.values() if item["category"] is not None)

@@ -95,7 +95,7 @@ python3 -I -S -B scripts/factory_doctor.py --json
 
 Next, analyze an application. Run the `factory` and `scripts/` commands below from the factory clone, and point `--repo` at the application.
 
-> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
+> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime). A stage that a review blocks is [repaired and reviewed again](docs/runtime-controls.md#automatic-repair), so one stage of `requirements`, `spec` or `implement` can take up to three attempts, each making separate worker and reviewer requests; `--no-auto-repair` stops at the `BLOCK`.
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -456,7 +456,7 @@ Start with `status`. `stop_gate.reason` says why the run stopped. When there is 
 | --- | --- |
 | **A review answer could not be read in full** (`guidance_code` is `review_unread`) | Do not retry or use `issue-release`; leave the run stopped. The verdict may have been `BLOCK`. A new run takes over neither that verdict nor any open finding, so it is not a safe recovery ([details](docs/runtime-controls.md#retry-reviews)). |
 | **A question is waiting** | A person answers in their own terminal, then you resume the same run with its original scope (below). |
-| **A review returned `BLOCK`** | Fix the cause, then check the conditions below before rerunning that stage. |
+| **A review returned `BLOCK`** | `requirements`, `spec` and `implement` are [repaired automatically](docs/runtime-controls.md#automatic-repair). When that stops, fix the cause, then check the conditions below before rerunning that stage. |
 | **The Issue was put on `hold`** | A person releases it with `issue-release`, then requests a new decision. The release alone does not continue the run ([Issue intake](docs/issue-intake.md)). |
 | **The application changed** | A run stays on its original commit. Start a new run to use a newer one. |
 
@@ -472,7 +472,7 @@ The [reference](docs/reference.md#error-and-stop-codes) lists the stop codes and
 
 ### Rerun a stage after a `BLOCK`
 
-`--retry-reason` belongs to `stage`, not to `start`.
+Use this after [automatic repair](docs/runtime-controls.md#automatic-repair) has stopped, or when you ran with `--no-auto-repair`. `--retry-reason` belongs to `stage`, not to `start`. Without a reason, a plain rerun of a blocked `requirements`, `spec` or `implement` repairs it or records why it cannot.
 
 ```sh
 python3 plugins/factory/bin/factory stage STAGE \

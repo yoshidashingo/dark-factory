@@ -36,6 +36,12 @@ class FactorySkillCasesTests(unittest.TestCase):
             self.assertNotIn("observed_detection", case)
             self.assertNotIn("observed_operation_result", case)
 
+    def test_skills_say_how_automatic_repair_sends_data_and_is_turned_off(self):
+        for name in ("start", "stage", "issue"):
+            text = (ROOT / "plugins/factory/skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("up to three attempts per stage, each making separate worker and reviewer requests", text, name)
+            self.assertIn("repeat `--no-auto-repair` on every command that resumes", text, name)
+
     def test_negative_non_match_and_missing_consent_have_distinct_safe_expectations(self):
         value = json.loads(FIXTURE.read_text(encoding="utf-8"))
         negatives = [case for case in value["cases"] if case["kind"] == "negative"]
