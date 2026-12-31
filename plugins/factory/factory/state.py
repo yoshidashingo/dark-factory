@@ -59,6 +59,20 @@ FAILURE_CLASS_CODES = frozenset(
 )
 
 
+def _status_omission(item: dict[str, Any]) -> dict[str, Any]:
+    """Keep file names for status, leaving out names that look like secrets."""
+    paths = [
+        path for path in item["paths"]
+        if isinstance(path, str) and not sources._contains_obvious_secret(path)
+    ]
+    return {
+        "reason": item["reason"],
+        "count": item["count"],
+        "paths": paths,
+        "paths_truncated": item["paths_truncated"] or len(paths) < len(item["paths"]),
+    }
+
+
 def snapshot_capacity_record(value: Any) -> dict[str, int] | None:
     """Accept only bounded numeric evidence of a capacity refusal."""
     keys = {"total_bytes", "limit_bytes", "total_files", "limit_files"}
@@ -3424,10 +3438,7 @@ class Store:
             "band": report["band"],
             "reasons": list(reasons),
             "affected_paths": list(affected),
-            "omissions": [
-                {"reason": item["reason"], "count": item["count"]}
-                for item in omissions
-            ],
+            "omissions": [_status_omission(item) for item in omissions],
             "investigation": {
                 "initial_reasons": list(investigation["initial_reasons"]),
                 "final_reasons": list(investigation["final_reasons"]),
