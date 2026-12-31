@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
+import signal
 import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -162,6 +167,193 @@ class LocalVerificationContractTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in python_checks], ["FAIL", "FAIL"])
         self.assertIn("did not report Python 3.14", python_checks[0]["reason"])
         self.assertEqual(len(calls), 1)
+
+    def parallel(self, files, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, source in files.items():
+                (Path(directory) / name).write_text("import unittest\n" + source, encoding="utf-8")
+            options.setdefault("jobs", 2)
+            return self.contract._parallel_acceptance(
+                "python3:acceptance", sys.executable, tests=Path(directory),
+                environment=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=directory), **options,
+            )
+
+    def assert_exited(self, pid):
+        # A killed process may stay a zombie until its new parent reaps it.
+        deadline = time.monotonic() + 30
+        while True:
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+            ).stdout.strip()
+            if not state or state.startswith("Z") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertTrue(not state or state.startswith("Z"), state)
+
+    PASSING = "class T(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): pass\n"
+
+    def test_parallel_merges_counts_and_skips_including_fixture_skips(self):
+        result = self.parallel({
+            "test_a.py": self.PASSING,
+            "test_b.py": (
+                "class S(unittest.TestCase):\n    @unittest.skip('one')\n    def test_a(self): pass\n"
+                "class F(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('two')\n"
+                "    def test_a(self): pass\n    def test_b(self): pass\n"
+            ),
+            "test_helpers_only.py": "",
+        })
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual(result["name"], "python3:acceptance")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["test_count"], 3)
+        self.assertEqual(result["skipped_test_reasons"], ["two", "one"])
+        self.assertEqual(result["skipped_test_count"], 2)
+
+    def test_parallel_fails_on_each_kind_of_module_failure(self):
+        cases = {
+            "failure": ("class T(unittest.TestCase):\n    def test_x(self): self.fail('boom')\n", {}),
+            "import error": ("import no_such_module_here\n", {}),
+            "crash": ("import os\nclass T(unittest.TestCase):\n    def test_x(self): os._exit(0)\n", {}),
+            "timeout": ("import time\nclass T(unittest.TestCase):\n    def test_x(self): time.sleep(60)\n", {"timeout": 2}),
+        }
+        for label, (source, options) in cases.items():
+            with self.subTest(label):
+                result = self.parallel({"test_a.py": self.PASSING, "test_bad.py": source}, **options)
+                self.assertEqual(result["status"], "FAIL", result)
+                self.assertNotEqual(result["exit_code"], 0)
+                self.assertIn("test_bad.py", result["reason"])
+                self.assertIn("test_bad.py", result["diagnostic"])
+
+    def test_parallel_fails_when_the_executed_total_differs_from_discovery(self):
+        # Discovery counts two tests; the file's own run is made to hold only one.
+        source = (
+            "import sys\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+            "if '-c' in sys.argv:\n    T.test_b = T.test_a\n"
+        )
+        result = self.parallel({"test_a.py": source})
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("discovery found 2", result["reason"])
+
+    def test_parallel_fails_when_changes_in_two_files_cancel_out(self):
+        head = "import sys\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
+        result = self.parallel({
+            "test_a.py": head + "if '-c' in sys.argv:\n    T.test_b = T.test_a\n",
+            "test_b.py": head + "if '-c' not in sys.argv:\n    T.test_b = T.test_a\n",
+        })
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("test_a.py: ran 1", result["reason"])
+        self.assertIn("test_b.py: ran 2", result["reason"])
+
+    def test_parallel_counts_a_shared_skipped_class_once_per_file(self):
+        result = self.parallel({
+            "test_a.py": (
+                "class F(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('x')\n"
+                "    def test_a(self): pass\n"
+            ),
+            "test_b.py": "from test_a import F\n" + self.PASSING,
+        })
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual(result["test_count"], 2)
+
+    def test_parallel_fails_when_no_tests_ran(self):
+        for files in ({}, {"test_a.py": ""}):
+            with self.subTest(files=files):
+                self.assertEqual(self.parallel(files)["status"], "FAIL")
+
+    @unittest.skipUnless(shutil.which("ps"), "ps is needed to follow descendants into new sessions")
+    def test_interrupted_parallel_run_leaves_no_processes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "pid"
+            grandchild = (
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_x(self):\n"
+                "        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+                f"        Path({str(marker)!r} + '.new').write_text(str(child.pid))\n"
+                f"        Path({str(marker)!r} + '.new').rename({str(marker)!r})\n"
+                "        time.sleep(60)\n"
+            )
+            (Path(directory) / "test_a.py").write_text("import unittest\n" + grandchild, encoding="utf-8")
+            driver = (
+                "import importlib.util, os, sys\nfrom pathlib import Path\n"
+                f"spec = importlib.util.spec_from_file_location('fv', {str(SCRIPT)!r})\n"
+                "fv = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(fv)\n"
+                f"fv._parallel_acceptance('x', sys.executable, tests=Path({directory!r}), environment=dict(os.environ), jobs=2)\n"
+            )
+            for number in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(signal=number.name):
+                    marker.unlink(missing_ok=True)
+                    process = subprocess.Popen(
+                        [sys.executable, "-B", "-c", driver],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        deadline = time.monotonic() + 30
+                        while not marker.exists() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        pid = int(marker.read_text())
+                        process.send_signal(number)
+                        self.assertNotEqual(process.wait(timeout=30), 0)
+                    finally:
+                        process.kill()
+                        process.wait()
+                    self.assert_exited(pid)
+
+    def test_timeout_without_ps_kills_the_group_and_restores_the_handlers(self):
+        before = [signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+        real_run = subprocess.run
+
+        def without_ps(command, *args, **kwargs):
+            if command[0] == "ps":
+                raise FileNotFoundError("ps")
+            return real_run(command, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "pid"
+            # The child stays in the test's process group, which is killed even without ps.
+            source = (
+                "import subprocess, sys, time\nfrom pathlib import Path\n"
+                "class T(unittest.TestCase):\n    def test_x(self):\n"
+                "        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"        Path({str(marker)!r}).write_text(str(child.pid))\n"
+                "        time.sleep(60)\n"
+            )
+            started = time.monotonic()
+            with patch.object(self.contract.subprocess, "run", without_ps):
+                result = self.parallel({"test_a.py": self.PASSING, "test_bad.py": source}, timeout=5)
+            pid = int(marker.read_text())
+        if shutil.which("ps"):
+            self.assert_exited(pid)
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIn("test_bad.py: timed out", result["reason"])
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(
+            [signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], before
+        )
+
+    def test_parallel_ignores_discovery_text_printed_by_a_test_module(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream):
+                printed = f"import sys\nprint('discovery=not json', file=sys.{stream})\n"
+                result = self.parallel({"test_a.py": printed + self.PASSING})
+                self.assertEqual(result["status"], "PASS", result)
+
+    def test_one_job_keeps_the_single_discover_command(self):
+        with patch.object(self.contract.shutil, "which", return_value=None), \
+                patch.object(self.contract, "_parallel_acceptance") as parallel:
+            default, one = [], []
+            for calls, options in ((default, {}), (one, {"jobs": 1})):
+                self.contract.run_contract(
+                    which=lambda name: "/fake/python3.14" if name == "python3.14" else None,
+                    runner=self.fake_runner(calls), environment={"PATH": ""}, **options,
+                )
+            parallel.assert_not_called()
+        self.assertEqual(default, one)
+        self.assertEqual(one[-1][0], [
+            "/fake/python3.14", "-W", "error::ResourceWarning", "-m", "unittest",
+            "discover", "-s", str(ROOT / "tests"), "-p", "test_*.py", "-v",
+        ])
 
 
 if __name__ == "__main__":

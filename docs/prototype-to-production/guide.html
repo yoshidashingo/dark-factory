@@ -274,7 +274,8 @@ href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/runtime-contr
 「各ファイルの役割」と「決めたこと」を数行で書いてコミットします。上の例では
 「総合評価は人が決める」がこれにあたります。
 まだ決まっていないことは、決まったように書かず「未決」と書いてください。
-企画書だけでコードがない場合は、先に小さな試作を1つ作ってから始めます。</p>
+コードが1行もない場合は、この手順ではなく、<a
+href="https://github.com/yoshidashingo/dark-factory/blob/main/README-ja.md#空のプロジェクトから始める">READMEの「空のプロジェクトから始める」</a>の手順を使います。</p>
 <h2 id="3-分析してソースグラフを作る">3. 分析してソースグラフを作る</h2>
 <pre class="sh"><code>python3 &quot;$F&quot; start --repo &quot;$PWD/hrms&quot; --through graph \
   --agent-runtime claude-code --allow-model-data</code></pre>
@@ -580,8 +581,9 @@ HRMS の <code>app.py</code> は実行されず、漫画のレシピはどのパ
 <pre class="sh"><code>git -C hrms status
 git -C hrms diff --cached</code></pre>
 <p>残すなら中身を確認してコミットします。残さないなら
-<code>git -C hrms restore --staged codekb</code> で
-ステージから外します。そのあと、通常の Git 手順でマージします。</p>
+<code>git -C hrms restore --staged --worktree codekb</code> で
+最後のコミットの状態に戻します。新しく作られたファイルは消えます。ステージから外すだけでファイルを残すと、
+次の run が <code>graph</code> で止まります。そのあと、通常の Git 手順でマージします。</p>
 <pre class="sh"><code>git -C hrms merge &quot;factory/$RUN&quot;</code></pre>
 <p>Factory は push、Pull Request
 の作成、デプロイをしません。本番に出す前に、移行先の運用手順で
@@ -642,6 +644,6 @@ git -C hrms diff --cached</code></pre>
 <li><a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/field-master-lab">0.14.11 向けの旧演習</a>（<a
 href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/field-master-lab.zip">ZIP</a>）。この版向けには確かめていません。</li>
 <li>このガイドの <a href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/guide.html">HTML</a> 版と <a
-href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/guide.pdf">PDF</a> 版</li>
+href="https://github.com/yoshidashingo/dark-factory/blob/main/docs/prototype-to-production/guide.pdf">PDF</a> 版。PDF版は 0.17.0 の時点の内容で、その後の変更は入っていません。</li>
 </ul>
 </article></main></body></html>
