@@ -1,6 +1,6 @@
 {
   "name": "factory",
-  "version": "0.18.0",
+  "version": "0.18.1",
   "description": "Run a local, gated software factory workflow from a target Git repository.",
   "license": "MIT",
   "author": {
