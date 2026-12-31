@@ -2191,8 +2191,9 @@ def _rejected_candidate(
             raw = ""
         serialized = _json_text(item)
         size = len(serialized.encode("utf-8", "replace"))
-        # JSON escapes quotes, so the text is also screened as it was written.
-        if sources._contains_obvious_secret(raw) or sources._contains_obvious_secret(serialized):
+        # JSON escapes quotes and a diff prefixes lines, so the file itself is screened too.
+        shown = (raw, content or "") if raw else ()
+        if any(map(sources._contains_obvious_secret, (*shown, serialized))):
             item = {"path": path, "omission_reason": "credential_like_text"}
         elif used + size > MAX_REJECTED_CANDIDATE_BYTES:
             item = {"path": path, "omission_reason": "size_limit"}

@@ -141,6 +141,17 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         state = factory.store.load(run_id)
         self.assertTrue(improvements._copies_private_text(factory.store, state, [_FINDING]))
 
+    def test_copy_check_refuses_when_saved_findings_were_changed(self):
+        factory, run_id = self.blocked_run([self.edit_response()], [_block()])
+        database = factory.store.run_dir(run_id) / "state.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute(
+                "UPDATE implement_rejected_candidate SET payload = "
+                "replace(payload, 'FINDING_CANARY_187', 'CHANGED')"
+            )
+        with self.assertRaises(improvements.ImprovementError):
+            improvements._copies_private_text(factory.store, factory.store.load(run_id), [_FINDING])
+
     def test_findings_survive_a_refused_attempt_and_include_unresolved_answers(self):
         factory, run_id = self.blocked_run(
             [
@@ -274,6 +285,8 @@ class RejectedCandidateViewTests(unittest.TestCase):
         secret = 'password = "' + "hunter2-" + 'not-a-placeholder"\n'
         item = self.view("new.py", secret, new=["new.py"])
         self.assertEqual(item, {"path": "new.py", "omission_reason": "credential_like_text"})
+        added = self.view("a.py", secret, pinned="x\n")
+        self.assertEqual(added, {"path": "a.py", "omission_reason": "credential_like_text"})
         record = state._implement_rejection_record(
             run_id="0" * 32, revision="0" * 40, attempt=1, artifact_sha256="0" * 64,
             review_sha256="0" * 64, artifact={}, findings=[secret, "kept"],
