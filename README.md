@@ -10,15 +10,14 @@ An AI software factory that turns a GitHub issue into a local review branch and 
 </p>
 
 <p align="center">
-<a href="#how-it-works">How it works</a> •
 <a href="#ways-to-start-a-request">Ways to start</a> •
 <a href="#quick-start">Quick start</a> •
-<a href="#code-graph">Code graph</a> •
-<a href="#codekb">CodeKB</a> •
+<a href="#start-from-an-empty-project">Empty project</a> •
+<a href="#add-it-to-a-prototype">Prototype</a> •
 <a href="#from-an-issue-to-a-report">Issue to report</a> •
+<a href="#features">Features</a> •
 <a href="#when-a-run-stops">When a run stops</a> •
 <a href="#safety-and-approvals">Safety</a> •
-<a href="#where-the-code-is">Code</a> •
 <a href="#guides">Guides</a>
 </p>
 
@@ -50,49 +49,20 @@ flowchart TB
 
 Three terms appear throughout. A **run** is one pass through these stages, pinned to one commit. A **gate** is a condition that must pass before the next stage. A **recipe** is a JSON file you write that says how to preview and test your application in Docker.
 
-## How it works
-
-Factory is a Python command that runs on your computer. The Claude Code, Codex and OpenCode skills call the same command.
-
-```mermaid
-flowchart LR
-  P[You] --> C[factory command]
-  S[Claude Code / Codex / OpenCode<br>skills] --> C
-  C --> W[Stages and gates]
-  W -->|reads a pinned commit| G[(Application Git repository)]
-  W -->|writes and reviews| M[Model CLI<br>Codex or Claude Code]
-  W -->|preview and checks| D[Local Docker]
-  W --> K[(codekb/ in the application)]
-  H[GitHub Issue] -->|read with gh| C
-```
-
-The stages run in this order. All eight need a pass from a reviewer (a model) other than the author, and need `--allow-model-data`.
-
-| Stage | Author | Main input | Result | Extra condition |
-| --- | --- | --- | --- | --- |
-| `analyze` | Program | The pinned commit | File excerpts and path checks | No file that looks like a credential |
-| `graph` | Program | `analyze` result | Source graph | |
-| `requirements` | Model | Issue, analysis, graph | Requirements (`REQ-001` and so on), or a question | A bound Issue with an `adopt` decision |
-| `spec` | Model | Requirements, the recipe's checks | Specification and acceptance criteria | |
-| `implement` | Model | Requirements, spec, source | Proposed edits and a change-risk assessment | The same recipe as for `spec` |
-| `preview` | Program | Edits, recipe | Review branch and a start-up check in Docker | A recipe; a person's rollback approval for high risk. `unknown` risk stops here even with approval |
-| `verify` | Program | Preview, recipe | Check results | Every configured check passes |
-| `report` | Program | The saved run, recipe | `report.md` | The same recipe as for preview; rollback approval for high risk |
-
-`factory workflow` prints the stage definitions.
+The [design principles](docs/principles.md) explain why it is built this way. [How it works and main features](docs/features.md) has the architecture diagram and the conditions of each stage.
 
 ## Ways to start a request
 
 | What you want | How to start |
 | --- | --- |
+| Build something new, with no code yet | Follow [Start from an empty project](#start-from-an-empty-project). |
+| Continue from a working prototype | Follow [Add it to a prototype](#add-it-to-a-prototype). |
 | Look into an application without an Issue | `start` (`factory:start`). It stops after analysis and the source graph. |
 | Make a change from a GitHub Issue | `start --issue`. To attach an Issue to an existing run, use `issue` (`factory:issue`). |
 | Try it without filing an Issue | Pass `--issue owner/repo#number` together with the request as JSON in `--issue-fixture`. |
 | Split a large request | `factory:issue-refine` proposes small Issues. File them, then `queue` processes them in order. |
 
 It cannot start from an existing pull request or branch, or read Jira or Backlog ([entry points](docs/entry-points.md), in Japanese).
-
-If you already built a prototype, start with the [adoption guide](docs/prototype-to-production/README.md) (in Japanese).
 
 ## Before you start
 
@@ -103,33 +73,29 @@ If you already built a prototype, start with the [adoption guide](docs/prototype
 | Read a GitHub Issue | `gh`, signed in, and an application whose `origin` is the Issue's `github.com` repository |
 | Preview, verify and serve | A local Docker Engine, a recipe, and the image it names already on your computer |
 
-The application must be a Git repository with at least one commit. Analysis stops if a committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
+The application must be a Git repository with at least one commit. Analysis stops if the name or content of a committed file matches the credential check ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
 
-When you specify a recipe, `factory start` checks the committed snapshot before calling a model. `factory issue` runs this check only when you specify a recipe and `--through` specifies `preview` or a later stage. For example, `factory issue --through spec` skips this check.
+A run that you start with a recipe can target a commit of at most **2,000 files and 16 MiB in total**. Each path counts, even when several files share the same content. The [reference](docs/reference.md#size-check-of-the-commit) says when this is checked.
 
-The snapshot can contain at most **2,000 files and 16 MiB in total**. Each tracked path counts, even when several paths share the same content. The [recipe check](docs/operator-tools.md) measures the current commit and ignores uncommitted changes. [Resuming a run](docs/runtime-controls.md#preview-snapshot-capacity) uses its saved commit.
-
-Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1, 0.17.2 and 0.17.4 are not recorded here yet ([results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
+Factory runs on macOS and Linux, and on Windows through WSL. Version 0.15.0 was tested only on Linux. Test results for 0.16.0, 0.17.0, 0.17.1 and 0.17.2 are not recorded here yet. For 0.17.4, see [what was tested](docs/compatibility.md#0174で確かめたこと) (in Japanese) ([all results](docs/compatibility.md), [platforms](docs/runtime-controls.md#platforms)).
 
 ## Quick start
 
 Clone the repository, show the stages and check your tools. These commands send nothing to a model.
 
-Run `scripts/factory_doctor.py` and `scripts/factory_recipe_check.py` from the root of the checkout or any of the three extracted 0.17.4 ZIPs. ZIPs also carry copies under `plugins/factory/scripts/` for use after installation. With a direct marketplace install from Git, use the source checkout for these tools.
-
-The doctor probes the Docker CLI and may contact a local daemon. Run it only in a dedicated environment. Skip it on a shared Mac.
+When the Docker CLI points at a local Docker daemon, the doctor (`factory_doctor.py`) connects to it to read its version. Run the doctor only in a dedicated, isolated environment. Skip it on a shared Mac.
 
 ```sh
 git clone https://github.com/yoshidashingo/dark-factory.git
 cd dark-factory
 python3 plugins/factory/bin/factory workflow
-# Dedicated environment only
+# Dedicated, isolated environment only
 python3 -I -S -B scripts/factory_doctor.py --json
 ```
 
-Next, analyze an application. Run the following commands from the dark-factory clone, and point `--repo` at the application.
+Next, analyze an application. Run the `factory` and `scripts/` commands below from the dark-factory clone, and point `--repo` at the application.
 
-> **`--allow-model-data` is your consent to send data to a model.** The data can include committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
+> **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime).
 
 ```sh
 python3 plugins/factory/bin/factory start \
@@ -143,211 +109,106 @@ python3 plugins/factory/bin/factory graph query \
   --repo /path/to/application --run RUN_ID checkout
 ```
 
-## Code graph
+## Start from an empty project
 
-A program builds the source graph by reading the files of a pinned commit statically. Building it uses no model (`start --through graph` uses one to review the result). It never runs the application's code.
+These steps start with no code at all. The repository contains one committed file, `README.md`. In the example, the first feature creates `price.py` and `app.py`.
 
-```mermaid
-flowchart LR
-  T[Files in<br>the commit] --> A[Filter and excerpt<br>analyze] --> F[File nodes and<br>dependency edges] --> J[(graph.json)]
-  A --> Y[Python definitions<br>and references] --> J
-```
+1. **Create the repository and write `README.md`.** Write four things: the purpose of the application, who uses it, the first feature, and what is not decided yet. Mark each undecided point as "undecided".
 
-| Element | Meaning |
-| --- | --- |
-| Node | A file. Python files also carry definitions and references |
-| Edge `imports` | A Python `import` |
-| Edge `tests` | An `import` from a test |
-| Edge `documents` | A Markdown link or wiki link |
-| Edge `python_reference` | A Python reference matched to a definition (static inference) |
+   ```sh
+   git init /path/to/my-app
+   ```
 
-Each edge records the commit, file and line.
+2. **Create the first commit.** Without a commit, `start` stops with `initial_commit_required`.
 
-**Limits**
+   ```sh
+   git -C /path/to/my-app add README.md
+   git -C /path/to/my-app commit -m "Start project"
+   ```
 
-- Code in other languages appears as file nodes only, with no dependency edges ([#134](https://github.com/yoshidashingo/dark-factory/issues/134)).
-- Python definitions and references come only from files of 4,000 characters or fewer. `import` lines are read from larger files too.
-- The limits are 2,000 files, 1 MiB per file, 16 MiB in total and 20,000 edges. Binary files and files that look like secrets are left out.
-- Dynamic calls are not resolved.
+   The files below stop the run or need approval when Factory creates them. If you use them, write and commit them yourself.
+   - `package.json`, `pyproject.toml`, test configuration files and test files (for example, files in `tests/` and `test_*.py`): the change is rated `high` and needs two independent review passes and a person's rollback approval ([change risk](docs/change-risk.md), in Japanese).
+   - `.github/`, `.claude/`, `AGENTS.md` and `CLAUDE.md`: Factory cannot create them.
 
-`graph query` returns the files whose path or excerpt (first 4,000 characters) contains your term, with their edges. An approved graph is staged as `codekb/graphs/graph.json`. CodeKB is separate: `codekb draft` does not read `graph.json`. See [source graph and tools](docs/source-tools.md).
+   Do not commit binary files such as images and fonts, or symbolic links. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)).
 
-## CodeKB
+3. **Write the first feature as one GitHub Issue.** One Issue covers one screen or one calculation. Set the repository's `origin` to the GitHub repository that holds the Issue. Write three things in it:
+   - The names of the files to create (for example, `price.py` and `app.py`)
+   - The acceptance conditions, each as an input and its expected output (for example, `total(100, 3)` returns `300`)
+   - What is out of scope (for example, authentication and saving data)
 
-CodeKB is a set of nine Markdown documents that explain one repository. Each statement cites a file and line as evidence (a "Nothing found" item records the searched range instead). They are saved under `codekb/docs/`. A normal run never creates them.
+4. **Write a recipe outside the application repository.** [1. Write a recipe](#1-write-a-recipe) lists the checks it needs and the command that checks its format. List every file name from step 3 in `regression_paths` of the `acceptance` checks, including files that do not exist yet. Also list the committed files that use the files to create, directly or through other files. If at least one file is neither Python nor a document, such as HTML, JavaScript, `package.json` or `.gitignore`, list every file except documents. If one is missing, the run stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) has the exact conditions.
 
-### The documents
+   ```json
+   "regression_paths": ["price.py", "app.py"]
+   ```
 
-"Typical use" is a suggestion, not something the tool enforces.
+   If a check's command (`argv`) contains the path of a file to create, the change is rated `high`. Instead of `["python3", "price.py"]`, import the file and check it like this.
 
-| Document | What it covers | Typical use |
-| --- | --- | --- |
-| `business-overview.md` | Business domain, purpose, key functionality | Orienting a newcomer |
-| `architecture.md` | System overview, component relationships, data flow, main business flows (with diagrams) | Design discussion, estimating impact |
-| `code-structure.md` | Modules, file classification, code patterns | Finding where to change |
-| `api-documentation.md` | External and internal APIs, endpoints, contracts | Checking integrations and compatibility |
-| `component-inventory.md` | Components and what they depend on | Checking the effect of a change |
-| `technology-stack.md` | Languages, frameworks and libraries with versions | Setting up, planning upgrades |
-| `dependencies.md` | External dependencies and dependencies between packages | Updating and auditing dependencies |
-| `code-quality-assessment.md` | Tests, linting, CI/CD, documentation, technical debt | Planning improvements |
-| `reverse-engineering-timestamp.md` | Commit, coverage and evidence record (written by Factory) | Checking freshness and unread parts |
+   ```json
+   "argv": ["python3", "-c", "from price import total; assert total(100, 3) == 300"]
+   ```
 
-### From draft to saved documents
+   The preview has no network access. Prepare a local Docker image that already contains the libraries the application uses.
 
-```mermaid
-flowchart LR
-  D[codekb draft<br>the author writes 8 documents] --> R[Another session<br>reviews]
-  R -->|findings| F[The author fixes] --> R
-  R -->|pass| H[codekb show<br>you read it] --> S[codekb save<br>approve in a terminal, staged] --> T[codekb status<br>check freshness]
-  R -->|BLOCK| N[--continue-draft] --> F
-  T -->|stale| D
-```
+5. **Follow steps 2 to 6 of [From an Issue to a report](#from-an-issue-to-a-report).** Start a new run with `start --issue` instead of continuing the quick start run.
 
-```sh
-python3 plugins/factory/bin/factory codekb draft \
-  --repo /path/to/application --language en --allow-model-data
-python3 plugins/factory/bin/factory codekb show --repo /path/to/application --draft DRAFT_ID
-python3 plugins/factory/bin/factory codekb save \
-  --repo /path/to/application --draft DRAFT_ID --approve DIGEST
-```
+6. **Merge the result.** Factory stages files under `codekb/` in the application. Read them, and commit them if you want to keep them. If not, the first line below returns `codekb/` to the last commit and deletes the files that were created. The run records (`codekb/state/`) stay. If you only unstage the files and leave them there, the next run stops at `graph` (`asset_publication_failed`). Then merge.
 
-- A person runs `save` in their own terminal and types a confirmation code at least nine times. Committing is up to you.
-- A run reads CodeKB only in `requirements` and `spec`, up to 48,000 bytes, and only documents that are `current` and have an approval record in your clone.
-- There is a limit on how much source is read, so parts of a large repository stay unread. A passing review does not mean the documents are free of errors.
+   ```sh
+   git -C /path/to/my-app restore --staged --worktree codekb
+   git -C /path/to/my-app merge factory/RUN_ID
+   ```
 
-**How long it takes:** one private TypeScript repository with 79 files, using Claude Code and `--parallel 3`, took about 34 model calls and about 3 hours 13 minutes. This is a single measurement, and other repositories may differ. `--max-minutes` limits the whole command, and the same command resumes an interrupted draft.
+For the second feature and later ones, repeat steps 3 to 6. Start each run from the commit after the merge. In `regression_paths`, also list the existing files that use the files you change, directly or through other files, as in step 5 of "Add it to a prototype" below.
 
-See [CodeKB](docs/codekb.md) (in Japanese).
+We confirmed that these steps go from `analyze` to `report` with test stand-ins for the model responses and Docker. We have not confirmed them with a real model and real Docker.
 
-### Detect when CodeKB drifts from the code
+## Add it to a prototype
 
-`codekb status` compares the source CodeKB was written from with the source at `HEAD`.
+These steps continue development from a working prototype. The step numbers match the [adoption guide](docs/prototype-to-production/README.md) (in Japanese), which has the full code, Issues and recipes of two prototypes and the results of running them.
 
-| `status` | Meaning |
-| --- | --- |
-| `current` | The source has not changed |
-| `stale` | Committed source has changed |
-| `missing` | Not created yet |
-| `unknown` | Cannot be checked (see `reason`) |
+1. **Commit the prototype.** Factory reads only committed files. Leave out `.env`, keys, customer information and real data. Leave out binary files such as images and fonts, and symbolic links, too. With even one, a code change does not reach preview ([other files that stop the run](docs/reference.md#files-that-stop-the-run-even-when-the-list-is-complete)). Add files by name, and read the staged content before you commit.
 
-- **The exit code is 0 in every state.** Automation has to read `status` from the JSON output.
-- Any committed file change makes it `stale`, including a documentation-only change, except changes to files Factory generates, such as CodeKB itself.
-- A run does not receive `stale` documents, so outdated text does not reach a stage.
-- **It cannot be regenerated automatically.** Regenerating needs model-data consent and time, saving needs a person at a terminal, and there is no incremental update.
+   ```sh
+   git -C /path/to/prototype init
+   git -C /path/to/prototype add app.py progress.py
+   git -C /path/to/prototype diff --cached
+   git -C /path/to/prototype commit -m "Record prototype"
+   ```
 
-The examples below therefore **only warn**; they do not block commits or merges. Regenerate at milestones such as releases. Dark Factory ships no hooks, so copy these into your application. Point `DARK_FACTORY` at your dark-factory clone (the default is `$HOME/dark-factory`). If no clone is found, nothing is printed. `python3` must be 3.11 or later; when the state cannot be checked, the script prints `CodeKB: check_failed`.
+2. **Describe the prototype in `README.md` and commit it.** Write three things: the role of each file, what is decided, and what is not decided yet.
 
-<details>
-<summary>1. Shared script (used by the other three)</summary>
+3. **Build the source graph.** Step 6 uses the `run_id` from the output.
 
-Save it as `scripts/codekb-status.sh` in your application.
+   ```sh
+   python3 plugins/factory/bin/factory start \
+     --repo /path/to/prototype --through graph --allow-model-data
+   ```
 
-```sh
-#!/bin/sh
-# scripts/codekb-status.sh: prints one line only when the CodeKB needs attention. Never fails.
-factory="${DARK_FACTORY:-$HOME/dark-factory}/plugins/factory/bin/factory"
-[ -f "$factory" ] || exit 0
-python3 "$factory" codekb status --repo "${1:-.}" 2>/dev/null | python3 -c '
-import json, sys
-try:
-    state = json.load(sys.stdin)["status"]
-except Exception:
-    state = "check_failed"
-if state in ("stale", "unknown", "check_failed"):
-    print("CodeKB: " + state)
-'
-exit 0
-```
+4. **Write the change as one GitHub Issue.** The first Issue changes one function or one screen. Write the paths of the files to change, examples of inputs and expected outputs, and what is out of scope. Write each path from the repository root and enclose it in backticks (for example, `src/price.py`). Do not start with payments, authentication or databases, because those changes are rated `high`.
 
-</details>
+5. **Write a recipe outside the prototype repository.** In `regression_paths`, list the files to change and the files that use them, directly or through other files. List every file except documents if either of these is true.
+   - The prototype has a file that is neither Python nor a document (for example, HTML, JavaScript, JSON or `.gitignore`)
+   - Its Python code calls `eval`, `exec`, `importlib.import_module` or a similar function
 
-<details>
-<summary>2. Git post-commit hook (commits by you, Claude Code or Codex)</summary>
+   `regression_paths` does not accept `.env.example` or a file whose path contains `[`, such as `[slug]` in Next.js. In a prototype that has to list one of them, a code change stops before preview. [Files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) defines a document and gives the files that are not accepted and the limits.
 
-Save it as `post-commit` in the folder that `git rev-parse --git-path hooks` prints, and run `chmod +x` on it. If a `post-commit` already exists, do not overwrite it. If it is a shell script, add the last two lines to it, before any `exit`; if it is written in another language, call those two lines from it. Each clone sets up its own hooks.
+   If a check's `argv` contains the path of a file to change, the change is rated `high`.
 
-```sh
-#!/bin/sh
-root="$(git rev-parse --show-toplevel)"
-sh "$root/scripts/codekb-status.sh" "$root" >&2
-```
+6. **Attach the Issue to the run from step 3 and continue to the specification.**
 
-</details>
+   ```sh
+   python3 plugins/factory/bin/factory issue \
+     --repo /path/to/prototype --run RUN_ID --issue "owner/repository#123" \
+     --recipe /path/to/recipe.json --through spec --allow-model-data
+   ```
 
-<details>
-<summary>3. Claude Code PostToolUse hook</summary>
+7. **Implement.** Follow [step 3 of From an Issue to a report](#3-implement). If the change is rated `high`, a person approves it in [step 4](#4-approve-a-high-risk-change).
 
-After Claude Code runs `git commit`, this tells Claude the result. It acts only when the command contains the text `git commit` (not `git -C ... commit` or an alias), and it checks the project folder. First save this as `scripts/codekb-claude-hook.py`.
+8. **Preview, verify and report.** Follow [step 5](#5-preview-verify-and-report).
 
-```python
-#!/usr/bin/env python3
-# scripts/codekb-claude-hook.py
-import json, os, subprocess, sys
-
-event = json.load(sys.stdin)
-if "git commit" not in event.get("tool_input", {}).get("command", ""):
-    sys.exit()
-root = os.environ.get("CLAUDE_PROJECT_DIR", ".")
-result = subprocess.run(["sh", os.path.join(root, "scripts/codekb-status.sh"), root],
-                        capture_output=True, text=True, timeout=50)
-message = result.stdout.strip()
-if message:
-    print(json.dumps({"systemMessage": message, "hookSpecificOutput": {
-        "hookEventName": "PostToolUse", "additionalContext": message}}))
-```
-
-Then add this to `.claude/settings.json`. If the file or a `PostToolUse` list already exists, add the entry instead of replacing it.
-
-```json
-{
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\" ] || python3 \"$CLAUDE_PROJECT_DIR/scripts/codekb-claude-hook.py\"",
-            "timeout": 60
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-</details>
-
-<details>
-<summary>4. GitHub Actions (warn on pull requests)</summary>
-
-It calls no model and uses no credentials. A failed check never fails the pull request check. Expect a warning on almost every pull request that changes source. The Dark Factory version is pinned by tag.
-
-```yaml
-# .github/workflows/codekb-status.yml
-name: CodeKB status
-on: pull_request
-permissions:
-  contents: read
-jobs:
-  codekb:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        continue-on-error: true
-      - name: Warn when the CodeKB needs attention
-        continue-on-error: true
-        run: |
-          git clone --depth 1 --branch v0.17.1 \
-            https://github.com/yoshidashingo/dark-factory.git "$RUNNER_TEMP/dark-factory" ||
-            { echo "::warning::CodeKB: check_failed"; exit 0; }
-          message="$(DARK_FACTORY="$RUNNER_TEMP/dark-factory" sh scripts/codekb-status.sh .)" ||
-            message="CodeKB: check_failed"
-          if [ -n "$message" ]; then echo "::warning::$message"; fi
-```
-
-</details>
+9. **Have a person check and merge the result.** Check it as in [step 6](#6-look-at-the-result), then merge it as in step 6 of [Start from an empty project](#start-from-an-empty-project).
 
 ## From an Issue to a report
 
@@ -362,14 +223,16 @@ jobs:
 
 ### 1. Write a recipe
 
-Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json` from the source checkout, which tests dark-factory itself. The ZIPs omit `examples/` and all other repository scripts.
+Keep it outside the application repository. It needs `static`, `acceptance` and `red_team` checks. Adapt `examples/cli-preview-recipe.json` from the source, which tests dark-factory itself. The release ZIPs do not contain `examples/`.
 
-For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [acceptance checks and affected files](docs/change-risk.md).
+For any change beyond ordinary documentation, the `acceptance` checks must also list every affected file in `regression_paths`, as exact paths without wildcards. Affected files include those that depend on the changed code. If one is missing, the run stops before preview and you need a new run with a corrected recipe; the recipe check below does not detect this. See [files to list in `regression_paths`](docs/reference.md#files-to-list-in-regression_paths) for which files to list, and [change risk](docs/change-risk.md) (in Japanese) for the format.
 
 ```sh
 python3 -I -S -B scripts/factory_recipe_check.py \
   --repo /path/to/application --recipe /path/to/recipe.json
 ```
+
+This command checks the recipe format, and the number of files and total size of the current commit (`HEAD`). It does not look at uncommitted changes. When `accepted` in the output is `false`, look up the values of `errors` in the [reference](docs/reference.md#doctor-and-recipe-check-tools).
 
 ### 2. Create the specification
 
@@ -430,7 +293,7 @@ To change a result that has already passed review, edit the Issue and start a ne
 
 ## Use it from Claude Code or Codex
 
-Register the GitHub repository with the client you use. Later versions then install with the update commands. This follows the `main` branch, so you can get changes newer than the latest release.
+Register the GitHub repository with the client you use. After the version number goes up, the update commands install the new version. They install the content of the `main` branch at the time you run them.
 
 **Claude Code**
 
@@ -447,8 +310,6 @@ Update:
 claude plugin marketplace update dark-factory
 claude plugin update factory@dark-factory --scope user
 ```
-
-Claude Code's update command replaces the plugin only when its version number changes. To get newer changes from `main` under the same version number, run `claude plugin marketplace update dark-factory` first, then `claude plugin uninstall factory@dark-factory --scope user`, then the `claude plugin install` command again.
 
 **Codex**
 
@@ -468,9 +329,7 @@ codex plugin add factory@dark-factory
 
 Restart running sessions after installing or updating.
 
-**Switching from a local folder:** first remove the old registration with `claude plugin marketplace remove dark-factory` (this also uninstalls the plugin) or `codex plugin marketplace remove dark-factory`, then run the install commands.
-
-**Local clone or extracted release ZIP:** you can instead run the install commands from that folder with `"$PWD"` in place of the URL. Use the ZIP for your client (`-claude-code.zip` or `-codex.zip`). Update the folder first (`git pull`, or replace its contents with the newer ZIP's), then run the update commands. For Codex, run only `codex plugin add factory@dark-factory`.
+The [reference](docs/reference.md#more-on-installing-and-updating-the-plugin) explains how to get changes from `main` under the same version number, switch from a local folder, and install from a local clone or release ZIP.
 
 Open the application repository and ask in plain language. Both clients run the stages through Codex CLI unless you ask for the Claude Code runtime.
 
@@ -492,14 +351,56 @@ Open the application repository and ask in plain language. Both clients run the 
 
 ## OpenCode
 
-**At the time of the 0.17.4 candidate review, installation, updates and skill invocation with the actual OpenCode v2.7.0 CLI remain unverified.**
+With the actual OpenCode v2.7.0 CLI, a new installation of 0.17.4, an update and the loading of all eight skills were tested on Linux x86_64 and macOS arm64. The update started from an unreleased build of 0.17.4. **Calling a skill so that a model runs it was not tested** ([results](docs/compatibility.md#0174で確かめたこと), in Japanese).
 
 The OpenCode package targets [OpenCode v2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0). It provides eight [local skills](https://opencode.ai/docs/skills/) and the Factory CLI. Factory still uses Codex CLI or Claude Code for model stages. Finding a compatible skill in `.agents/skills` or `.claude/skills` alone does not install this package.
 
-1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-0.17.4-opencode.zip` and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
+1. Follow the [package integrity and installation steps](docs/packaging.md#install-the-opencode-package) to verify `factory-opencode.zip` from the [release](https://github.com/yoshidashingo/dark-factory/releases) and its provenance against the trusted release version, commit and SHA-256. Extract it into a new version-specific directory outside the application.
 2. Add the **absolute** path to its `plugins/factory/skills` directory once to the `skills` array in your OpenCode `opencode.json` or `opencode.jsonc`. Preserve other entries. The local ZIP does not use `opencode plugin add` or `plugin update`.
 3. Restart OpenCode and check that all eight IDs point to this installation. In a trusted project, try `@factory-status` with an existing run ID. For the other skills in the table above, replace `factory:` with `@factory-`.
 4. To update, verify and extract the new release separately, replace only that array entry, restart and check the paths again. Keep the previous folder to roll back by restoring its entry.
+
+## Features
+
+Most guides are in Japanese. **(EN)** marks those in English.
+
+### Built into every run
+
+These always apply once the run reaches their stage.
+
+| Feature | What it does | Details |
+| --- | --- | --- |
+| Code graph | Reads a pinned commit statically and maps its files and dependencies. Code dependencies are traced for Python only. | [Code graph](docs/features.md#code-graph) (EN) |
+| Issue decision | Decides adopt, hold or reject before any work starts. The run continues only when an agent and an independent reviewer both adopt. | [Issue intake](docs/issue-intake.md) (EN) |
+| Requirements questions | Stops when something important about behavior or an acceptance condition is unknown, and asks one question at a time, with choices and a recommendation. The same run resumes after your answer. | [Clarification and resuming](docs/clarification.md) |
+| Independent review | A reviewer other than the author judges the result of all eight stages. | [Safety and approvals](#safety-and-approvals) |
+| Change risk | Rates a change by what it affects and adds conditions as the risk rises. A change rated `unknown`, because its impact could not be analyzed, does not continue even with approval. | [Change risk and gates](docs/change-risk.md) |
+| Human approval | Approving a high-risk change or answering a question takes a code shown in the person's own terminal. | [Safety and approvals](#safety-and-approvals) |
+| Isolated preview and checks | Starts the changed application in Docker without network access and runs the recipe's checks. | [Runtime controls](docs/runtime-controls.md) (EN) |
+| Resume and retry | Saves the state of a run and resumes where it stopped. A stage has three attempts per run. | [Retry conditions](docs/runtime-controls.md#timeouts-attempts-and-progress) (EN) |
+
+### Used when you choose
+
+These apply only when you ask for them or run a separate command.
+
+| Feature | What it does | Details |
+| --- | --- | --- |
+| Skills for coding agents | Eight skills call the `factory` command from Claude Code, Codex and OpenCode. Model stages run through Codex CLI or Claude Code. | [Claude Code and Codex](#use-it-from-claude-code-or-codex), [OpenCode](#opencode) |
+| Model runtime | Uses Codex CLI (the default) or Claude Code. You can also change the time limits of the stages. | [Agent runtime](docs/runtime-controls.md#agent-runtime) (EN) |
+| CodeKB | Generates, reviews and saves nine documents that explain a repository. It can also detect when they drift from the code. | [Overview and drift detection](docs/features.md#codekb) (EN), [CodeKB](docs/codekb.md) |
+| Request splitting and domain knowledge | Saves evidence-backed terms and rules, and refines a request into dependent Issue proposals. It creates nothing on GitHub. | [Domain knowledge](docs/domain-workflow.md) |
+| Local queue | Processes several Issues in dependency order. A stopped run is held for inspection while independent entries continue. Model-data consent and human approvals still apply. | [Automatic dispatch](docs/issue-intake.md#automatic-dispatch) (EN) |
+| Business rules | Approves and checks typed business rules. | [Business rules](docs/business-rules.md) |
+| Acceptance evidence and expected results | Shows evidence per condition and fixes expected results before implementation. It can also test whether your checks notice a broken requirement. | [Acceptance evidence](docs/acceptance-evidence.md) |
+| Traceability queries | Follows requirements, knowledge and code. | [Traceability queries](docs/traceability.md) |
+| Delivery records | Creates verification receipts and an offline Draft PR plan. | [Delivery records](docs/delivery.md) (EN) |
+| Run review and improvements | Records human operations, looks back at a run and keeps improvement candidates. | [Run review and improvements](docs/run-review.md) |
+| Source and knowledge tools | Reads a pinned commit, reviews impact and records knowledge. | [Source graph and tools](docs/source-tools.md) (EN) |
+| Evidence prefetch | Learns which file to give the analyze reviewer first. It is off by default. | [Evidence prefetch](docs/evidence-learning.md) (EN) |
+| Operator commands | Runs the doctor and the recipe check, and shows the run list and metrics. | [Operator commands](docs/operator-tools.md) |
+| Self-hosting | Makes changes to dark-factory with itself. A separate procedure covers verifying and promoting the candidate. | [Self-host operations](docs/self-hosting.md), [Self-host migration](docs/self-host-migration.md) |
+
+The [reference](docs/reference.md) lists the `factory` subcommands and the places Factory writes to.
 
 ## When a run stops
 
@@ -513,13 +414,15 @@ Start with `status`. `stop_gate.reason` says why the run stopped. When there is 
 | **The Issue was put on `hold`** | A person releases it with `issue-release`, then requests a new decision. The release alone does not continue the run ([Issue intake](docs/issue-intake.md)). |
 | **The application changed** | A run stays on its original commit. Start a new run to use a newer one. |
 
+The [reference](docs/reference.md#error-and-stop-codes) lists the stop codes and explains how to read `status.acceptance_mapping`.
+
 ### Answer a question and resume
 
 - Read the question with `clarify show` and answer with `clarify answer` ([clarification](docs/clarification.md)).
 - If you had run only `stage requirements`, rerun only that stage in the same run.
 - Otherwise use `start --run RUN_ID` with the original `--through`, or without it if you gave none. Do not give `--issue` again.
 - Keep the original `--recipe`, `--self-host-grant` and `--agent-runtime`. Add `--allow-model-data` only if your existing consent covers this same operation.
-- Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It records minor uncertainties as assumptions and may miss some ambiguities.
+- Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It asks when important behavior, an acceptance condition or product permission is undecided, or when sources contradict each other. It records a minor ambiguity as an assumption with a reason. The model judges what is important and what is minor. An ambiguity that the model does not notice is not recorded.
 
 ### Rerun a stage after a `BLOCK`
 
@@ -531,190 +434,43 @@ python3 plugins/factory/bin/factory stage STAGE \
   --retry-reason review_feedback_applied --allow-model-data
 ```
 
-- Also give the original options, such as the recipe.
+- If you started the run with `--recipe`, `--holdout-scenario`, `--agent-runtime`, `--agent-timeout` or `--self-host-grant`, give the same options again.
 - The reason is a fixed value. In `status`, find the last `blocked` entry in `stages.STAGE.history`. If `feedback_ids` or `failed_check_ids` names an ID, use `review_feedback_applied`; if neither does, use `independent_evidence_added`.
+- When `implement` stops because an acceptance criterion was not met, or with `edit_rejected` in `stop_gate.failure_class`, `stages.implement.diagnostic` in `status` names the criterion or the rule ([how to read it](docs/reference.md#how-to-read-stagesimplementdiagnostic)).
 - If the artifact is still the same as a blocked one, the run stops without another review. A missing or unsuitable reason also stops it.
 - A stage has three attempts per run, and a stop like the ones above still uses one.
-- The report is built from the saved run, so it normally does not change. Read the [retry conditions](docs/runtime-controls.md#timeouts-attempts-and-progress) before rerunning it.
+- The report is built from the saved run, so the same records give the same report. Read the [retry conditions](docs/runtime-controls.md#timeouts-attempts-and-progress) before rerunning it.
 - The next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews).
-
-<details>
-<summary>How to read <code>status.acceptance_mapping</code></summary>
-
-It shows which tests cover each requirement.
-
-| State | Meaning |
-| --- | --- |
-| `approved` | Approved |
-| `proposed` | The specification was blocked, so this is not approved |
-| `unevaluated` | Not evaluated, for example because there is no recipe |
-| `unavailable` | Cannot be shown; see its `reason` |
-
-</details>
-
-### Error and stop codes
-
-<details>
-<summary>Codes you may see and what to do</summary>
-
-These are the main codes. A command error appears in `reason_code` or `error`; a stopped run shows `stop_gate.reason` in `status`. When the output has a `next_action`, follow it.
-
-| Code | Meaning and action |
-| --- | --- |
-| `storage_migration_required` | Storage from 0.17.0 or earlier is present. Run `factory storage migrate --repo <app>` |
-| `snapshot_capacity_exceeded` | More than 2,000 tracked files or 16 MiB. Reduce them and start a new run ([#164](https://github.com/yoshidashingo/dark-factory/issues/164)) |
-| `sensitive_path` | A committed file looks like a credential ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)) |
-| `unborn_branch` | The current branch has no commit. Switch to one that does |
-| `unsupported_platform` | Not macOS, Linux or WSL |
-| `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/dark-factory/issues/155)) |
-| `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it. A new `start` reports `reason_code` `run_not_created` with `next_action` `correct_recipe_then_retry_start` |
-| `issue_scope_incomplete` | The files declared by the Issue could not all be supplied. Fix the declaration or split the Issue |
-| `review_blocked` / `spec_review_blocked` | A review failed. Fix the cause, then [rerun the stage](#rerun-a-stage-after-a-block) |
-| `clarification_required` | Answer the question |
-| `operator_approval_required` / `change_risk_approval_required` | A person's approval is needed |
-| `change_risk_coverage_unresolved` | The impact could not be analyzed. Approval cannot waive it; fix the cause and start a new run |
-| `stage_running` / `stage_lease_expired` | A stage is running, or its process stopped. Confirm it has ended, then rerun |
-| `human_confirmation_required` | A person must run `codekb save`, `domain apply`, `interventions` or `improvement` in an interactive terminal. `approval`, `expectations`, `clarify answer`, `issue-release` and `queue abandon` report `error` `operation_failed` with `error_type` `HumanConfirmationError` |
-
-`reason_code` from `codekb` commands:
-
-| Code | Meaning and action |
-| --- | --- |
-| `model_timeout` | One call timed out. Raise `--agent-timeout` and run the same command |
-| `time_limit_reached` | `--max-minutes` was reached. Follow the `stopped` line |
-| `source_changed` / `store_changed` | The source or saved documents changed after the draft. Draft again |
-| `draft_already_running` | The same draft is running elsewhere |
-| `review_unread` | A review verdict could not be read. [Do not work around the stop](docs/codekb.md#作成とレビュー) |
-| `save_interrupted` | A save stopped partway ([recovery](docs/codekb.md#保存の仕組み)) |
-| `uncommitted_deletion` | Deletion of the nine documents is staged. Commit or restore it |
-| `private_storage_unsafe` | A private folder has wrong permissions or is a link. Fix the permissions |
-
-</details>
 
 ## Safety and approvals
 
 - **Independent review.** A separate reviewer evaluates every stage, and the required checks run before the next stage.
-- **Human approval.** Actions such as stage approval, `hold` release, answers and saving knowledge require a one-time code typed in a person's own terminal. This is a procedural control, not authentication: a process that drives a pseudo-terminal could answer it. Do not let an agent run these commands.
-- **Risk.** Medium risk and above requires acceptance tests mapped to every affected file. High risk also requires two independent reviews and rollback approval. It includes changes to payments, authentication, databases, tests, check or CI configuration and agent instructions. `unknown` risk stops before preview, and approval cannot waive it. Detection is heuristic, so a lower rating does not mean a change is safe ([change risk](docs/change-risk.md)).
+- **Human approval.** Approving a stage, releasing a `hold`, answering a question, saving domain knowledge or CodeKB, fixing independent expectations, recording an intervention, deciding on an improvement candidate and abandoning a queue entry each require a one-time code typed in a person's own terminal. This is a procedural control, not authentication: a process that drives a pseudo-terminal could answer it. Do not let an agent run these commands.
+- **Risk.** Medium risk and above requires acceptance tests mapped to every affected file. High risk also requires two independent reviews and rollback approval. It includes changes to payments, authentication, databases, tests, check or CI configuration and agent instructions. `unknown` risk stops before preview, and approval cannot waive it. The rating compares the paths and content of the changed and affected files, and the paths named in the recipe's checks, with fixed rules. It does not detect a danger outside those rules, so a lower rating does not prove that a change is safe ([change risk](docs/change-risk.md)).
 - **Model tools.** With Codex, Factory confirms that prohibited tools are disabled before it sends data. With Claude Code, it requests a session without tools and rejects the response if one was used.
-- **Credentials.** The credential check knows only common forms. It is not a complete secret scan.
+- **Credentials.** The credential check detects only fixed names such as `.env` and `*.pem`, private key headers, known token formats such as those of GitHub, Slack and AWS, and quoted assignments such as `password="…"`. It does not detect a secret written in any other form.
 - **Docker.** Previews run without network access, as a non-root user, on a read-only copy. Factory never pulls images or connects to a remote Docker.
-
-## Commands
-
-<details>
-<summary>Subcommands of <code>factory</code></summary>
-
-`python3 plugins/factory/bin/factory <command> --help` shows the options.
-
-| Command | What it does |
-| --- | --- |
-| `workflow` | Show the stage and gate definitions |
-| `start` | Create or resume a run and go to the stage you name |
-| `stage` | Run one stage |
-| `issue` / `issue-release` | Bind an Issue to a run / release an Issue hold |
-| `status` | Show a run's state |
-| `clarify` | Show and answer a requirements question |
-| `approval` / `expectations` | Operator approval / fix expected results before implementation |
-| `requirement-evidence` | Read the candidate requirements of a blocked attempt |
-| `serve` | Open a verified preview |
-| `graph` | Query, export and publish the source graph |
-| `codekb` | Draft, show, save, check freshness and check candidates |
-| `domain` | Manage domain knowledge and propose Issue splits |
-| `queue` | Process several Issues in order |
-| `assets` | Read and publish committed metadata |
-| `storage` | Migrate from the old storage layout |
-| `interventions` / `retrospective` / `improvement` | Record human operations, look back, track improvements |
-| `delivery` | Delivery receipts |
-| `self-host` | Inspect the self-host runner |
-
-</details>
-
-## What Factory writes
-
-| Default location | Contents |
-| --- | --- |
-| `codekb/` in the application (`docs/`, `graphs/`, `issues/`, `knowledge/`, `domain/`) | CodeKB documents and approved graph, Issue and knowledge metadata, staged but never committed or pushed |
-| `codekb/state/.git/` in the main worktree | Run history and reports (`runs/<RUN_ID>/`), approvals and other private records, outside Git |
-| `codekb/drafts/` in the main worktree | CodeKB drafts, outside Git |
-| `~/.local/state/dark-factory/snapshots` (Linux), `~/Library/Application Support/dark-factory/snapshots` (macOS) | Preview copies of the code |
-| `~/.config/dark-factory/runtime-auth.key` | Key that protects preview records |
-
-Review the committed part of `codekb/` before you commit it, because anyone who can read the repository can then read it. Committed metadata is for reference and never authorizes a run. To search it:
-
-```sh
-python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
-```
-
-If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and `dark-factory/` in the Git directory), run `factory storage migrate --repo /path/to/application` once. `git clean -fdx` deletes the private records. See [compatibility](docs/compatibility.md#保存先の統合0171).
-
-## More features
-
-- [Domain knowledge](docs/domain-workflow.md): save evidence-backed terms and rules, and refine a request into dependent Issue proposals. It creates nothing on GitHub.
-- [CodeKB](#codekb): generate, review and save documents that explain a repository.
-- [Local queue](docs/issue-intake.md#automatic-dispatch): process several Issues in dependency order. A stopped run is held for inspection while independent entries continue. Model-data consent and human approvals still apply.
-
-## Where the code is
-
-| Path | Contents |
-| --- | --- |
-| [`plugins/factory/factory/`](plugins/factory/factory) | The Python package that does the work |
-| [`plugins/factory/bin/factory`](plugins/factory/bin/factory) | Command-line entry point |
-| [`plugins/factory/skills/`](plugins/factory/skills) | Skills for Claude Code and Codex, also used to generate the OpenCode skills |
-| [`scripts/`](scripts) | Helper tools, such as the doctor, the recipe check and the packager |
-| [`tests/`](tests) | Tests |
-| [`formal/`](formal) | Lean models and proofs |
-| [`examples/`](examples) | Example recipes |
-| [`docs/`](docs) | Guides |
-
-To start reading the code, pick a file in `plugins/factory/factory/`.
-
-| You want to know about | File |
-| --- | --- |
-| Commands and options | [`cli.py`](plugins/factory/factory/cli.py) |
-| How stages and gates advance | [`workflow.py`](plugins/factory/factory/workflow.py) |
-| How run state is saved | [`state.py`](plugins/factory/factory/state.py) |
-| Model calls | [`agents.py`](plugins/factory/factory/agents.py) |
-| Reading sources and the graph | [`sources.py`](plugins/factory/factory/sources.py), [`knowledge.py`](plugins/factory/factory/knowledge.py) |
-| Change risk | [`risk.py`](plugins/factory/factory/risk.py) |
-| Creating the review branch | [`branch.py`](plugins/factory/factory/branch.py) |
-| Docker previews | [`preview.py`](plugins/factory/factory/preview.py) |
 
 ## Guides
 
-Most guides are in Japanese. **(EN)** marks those in English.
+Open the guide for each feature from [Features](#features).
+
+### How it works and why
+
+| Guide | What it covers |
+| --- | --- |
+| [Design principles](docs/principles.md) (EN) | Why it is built this way: the ideas it adopted and where they came from |
+| [How it works and main features](docs/features.md) (EN) | Architecture, stage conditions, the code graph, CodeKB and drift-detection examples |
+| [Reference](docs/reference.md) (EN) | Commands, stop codes, files to list in `regression_paths`, what Factory writes and where the code is |
+| [Software factory definition](docs/software-factory-definition.md) | How StrongDM, Sonar and Hassan et al. define it |
+| [Lean and Dafny](docs/lean-and-dafny.md) | Choosing a formal verification tool |
 
 ### First steps
 
 | Guide | What it covers |
 | --- | --- |
 | [Entry points](docs/entry-points.md) | Where each kind of request starts, and what is out of scope |
-| [Adoption guide](docs/prototype-to-production/README.md) | Bringing AI Dark Factory to an app you prototyped |
-
-### Planning and intake
-
-| Guide | What it covers |
-| --- | --- |
-| [Source graph and tools](docs/source-tools.md) (EN) | Reading a pinned commit, reviewing impact, recording knowledge |
-| [Issue intake](docs/issue-intake.md) (EN) | Adopt, hold or reject, and the local queue |
-| [Clarification and resuming](docs/clarification.md) | Answering questions and resuming |
-| [Business rules](docs/business-rules.md) | Approving and checking typed business rules |
-| [Evidence prefetch](docs/evidence-learning.md) (EN) | Learning which file to give the analyze reviewer first |
-| [CodeKB](docs/codekb.md) | Documents that explain a repository |
-
-### Operation and delivery
-
-| Guide | What it covers |
-| --- | --- |
-| [Operator commands](docs/operator-tools.md) | Doctor, run list and metrics |
-| [Runtime controls](docs/runtime-controls.md) (EN) | Timeouts, retries, agent runtime and preview |
-| [Change risk and gates](docs/change-risk.md) | Risk levels and extra conditions |
-| [Acceptance evidence](docs/acceptance-evidence.md) | Evidence per condition, and results fixed in advance |
-| [Delivery records](docs/delivery.md) (EN) | Verification receipts and an offline Draft PR plan |
-| [Run review and improvements](docs/run-review.md) | Recording human operations and looking back |
-| [Traceability queries](docs/traceability.md) | Following requirements, knowledge and code |
-| [Self-host operations](docs/self-hosting.md) | Making changes to dark-factory with itself |
-| [Self-host migration](docs/self-host-migration.md) | Verifying and promoting a self-host candidate |
+| [Adoption guide](docs/prototype-to-production/README.md) | Details of [Add it to a prototype](#add-it-to-a-prototype), with the code and results of two prototypes |
 
 ### Verification and release
 
@@ -726,7 +482,7 @@ Most guides are in Japanese. **(EN)** marks those in English.
 | [Lean model boundary](docs/lean.md) | What is formalized (needs Lean 4.31.0) |
 | [Issue implementation coverage](docs/issue-coverage.md) | Index of files and tests per Issue |
 | [Compatibility results](docs/compatibility.md) | Where install and update were checked |
-| [Packaging](docs/packaging.md) (EN) | Building the distribution ZIPs |
+| [Packaging](docs/packaging.md) (EN) | Building the distribution ZIPs, and verifying and installing the OpenCode ZIP |
 | [Release versioning](docs/release-versioning.md) (EN) | Version numbers and provenance |
 
 ## License
