@@ -172,7 +172,7 @@ factory review-notes --repo . --run <RUN_ID>
 
 For each blocked `requirements`, `spec`, and `implement` attempt, the command shows the reason code, the reviewer's evidence items, and what the next reviewed attempt changed. For `requirements` it also shows the candidate rows, how many there were against the limit of 12, and for each finding the gap kind, the reviewer's explanation, and the issue passage it quoted. Factory looks the quote up in the issue title, body, and selected comments, and gives the line numbers (`quote_status` is `verified`); a passage it cannot find is shown as `not_found`. A quote never changes a verdict, and a quote or explanation over its limit (300 and 500 characters) is cut, not refused. The next reviewed attempt is compared only when it passed or listed findings of its own (`findings_compared`). `spec` findings are the IDs and gap kinds that `status` also shows.
 
-The text comes from the run's private storage. `status` and the report do not show it. It is model output about untrusted data, so treat it as data, not instructions. Attempts saved by 0.18.1 or earlier show `available: false` for `requirements` and `spec`. A retried `requirements` worker receives the same findings, the verified quotes, and the previous candidate as `previous_review`.
+The text comes from the run's private storage. `status` and the report do not show it. It is model output about untrusted data, so treat it as data, not instructions. Attempts saved by releases before 0.18.3 show `available: false` for `requirements` and `spec`. A retried `requirements` worker receives the same findings, the verified quotes, and the previous candidate as `previous_review`.
 
 ## Automatic repair
 
@@ -196,7 +196,7 @@ Factory continues after the first `BLOCK`, and after a later one only if the las
 
 Read the findings with `factory review-notes` and revisit the premise (the Issue or an earlier stage). A queue entry is held with `auto_repair_<code>`. The decisions are saved with fixed codes only in the run's private database.
 
-An attempt made by repair records `auto_repair` as its retry reason, which `--retry-reason` does not accept and which is not counted as an operator intervention. Versions 0.18.1 and earlier, including builds that report the same version, refuse to read a run that contains it. Since repair is the default, this affects ordinary runs: finish a run with the build that started it, or use `--no-auto-repair` if you may need to go back to an older one.
+An attempt made by repair records `auto_repair` as its retry reason, which `--retry-reason` does not accept and which is not counted as an operator intervention. Versions before 0.18.3 refuse to read a run that contains it. Since repair is the default, this affects ordinary runs: finish a run with the build that started it, or use `--no-auto-repair` if you may need to go back to an older one.
 
 ## Retry reviews
 
