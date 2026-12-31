@@ -10521,18 +10521,29 @@ class Factory:
                 "Do not infer behavior from omitted source contents."
             )
         elif stage == "preview":
+            # IDs and results only: a check row can also carry text and private scenario evidence.
+            data["host_checks"] = [
+                {"id": item["id"], "passed": item["passed"]} for item in deterministic_checks
+            ]
             review_scope = (
                 "Review scope: artifact is a summary. The list of exported files (snapshot_manifest) is "
                 "intentionally not shown; snapshot_file_count and snapshot_digest are its count and digest. "
-                "The host itself computes the branch_parent and snapshot_manifest checks, and a failed check "
-                "blocks the stage whatever your verdict is. branch_parent checks only that artifact.revision is "
-                "this run's pinned revision and artifact.branch is this run's review branch. Separately, before "
-                "exporting the snapshot, the host required that branch to point at artifact.commit, with the "
-                "pinned revision as its parent and artifact.tree as its tree, and required the edited and deleted "
-                "paths to match the approved implementation. snapshot_manifest checks only that the recorded file "
-                "list hashes to snapshot_digest; it does not compare that list with the commit again. The absence "
-                "of the file list or of the Git data behind these two checks is not by itself a reason to BLOCK. "
-                "A contradiction between the artifact and its prerequisites is still a reason to BLOCK."
+                "host_checks gives the ID and result of each check the host itself computed for this preview; "
+                "a failed check blocks the stage whatever your verdict is. A passed check is the host's result "
+                "for what that check covers and nothing more. branch_parent checks only that artifact.revision "
+                "is this run's pinned revision and artifact.branch is this run's review branch. Separately, "
+                "before exporting the snapshot, the host required that branch to point at artifact.commit, with "
+                "the pinned revision as its parent and artifact.tree as its tree, and required that tree to be "
+                "the pinned revision's tree with exactly the approved implementation's edits and deletions "
+                "applied, so no other path changed. snapshot_manifest checks only that the recorded file list "
+                "hashes to snapshot_digest; it does not compare that list with the commit again. preview_health "
+                "checks only that the preview was recorded healthy and its loopback proxy bind was checked. "
+                "operator_scenario checks that the operator scenario is the one the specification pinned and "
+                "that its checks passed; when none was pinned it passes with nothing run, so it is then no "
+                "evidence of behavior. acceptance_plan_binding checks only that the preview is bound to the "
+                "approved requirement-to-check plan; it does not run those acceptance checks. The absence of "
+                "the file list or of the data behind a passed check is not by itself a reason to BLOCK. A failed "
+                "check, or a contradiction between the artifact and its prerequisites, is still a reason to BLOCK."
             )
         if stage == "requirements":
             review_scope += (

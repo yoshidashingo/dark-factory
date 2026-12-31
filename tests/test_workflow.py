@@ -3900,6 +3900,21 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("snapshot_manifest", reviewer["data"]["artifact"])
         self.assertIn("list of exported files (snapshot_manifest) is intentionally not shown", reviewer["instructions"])
         self.assertIn("not by itself a reason to BLOCK", reviewer["instructions"])
+        self.assertIn("so no other path changed", reviewer["instructions"])
+        self.assertEqual(
+            reviewer["data"]["host_checks"],
+            [
+                {"id": identifier, "passed": True}
+                for identifier in (
+                    "branch_parent", "snapshot_manifest", "preview_health",
+                    "operator_scenario", "acceptance_plan_binding",
+                )
+            ],
+        )
+        self.assertFalse(any(
+            "host_checks" in call["data"] for call in agent.calls
+            if (call["stage"], call["role"]) != ("preview", "reviewer")
+        ))
         state = factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["preview"]["history"]],
