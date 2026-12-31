@@ -956,6 +956,20 @@ print(json.dumps(results))
             with self.subTest(body=body):
                 self.assert_qualified_exclusion_stops_before_requirements(body)
 
+    def test_qualified_exclusions_keep_scope_until_the_condition_is_removed(self):
+        for template, condition in (
+            ("{}\r\n`docs/knowledge/` is excluded.", "Unless active,"),
+            ("3) {}`docs/knowledge/` is excluded.", "Only when archived, "),
+            ("* `docs/knowledge/` は対象外{}。", "（ただし更新する）"),
+        ):
+            for qualifier, expected in ((condition, ["docs/knowledge/"]), ("", [])):
+                body = template.format(qualifier)
+                with self.subTest(body=body):
+                    self.assertEqual(workflow._scope_declarations(
+                        {"title": "Fixture", "body": body},
+                        {"title": "Fixture", "body_included_ranges": [{"start": 0, "end": len(body)}]},
+                    ), expected)
+
     def test_conditional_soft_break_boundaries_and_japanese_controls(self):
         cases = (
             ("If archived,\n`docs/knowledge/` is excluded. `docs/old/` is excluded.", ["docs/knowledge/"]),
