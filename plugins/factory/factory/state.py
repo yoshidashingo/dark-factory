@@ -161,7 +161,7 @@ SPEC_REPAIR_GAP_KINDS = (
     "requirement_link_mismatch",
     "check_observation_mismatch",
 )
-MAX_SPEC_REPAIR_FINDINGS = MAX_REQUIREMENTS + MAX_CRITERIA
+MAX_SPEC_REPAIR_FINDINGS = 32
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 _EVIDENCE_ID_RE = re.compile(r"ev-[0-9a-f]{56}\Z")

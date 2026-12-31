@@ -1447,7 +1447,7 @@ class ClaudeAgentsTests(unittest.TestCase):
 
     def test_a_block_the_cli_refused_is_reported_without_its_text(self):
         """The CLI checks the schema itself, so a refused BLOCK is only in the stream."""
-        broken = {"verdict": "BLOCK", "evidence": ["UNTRUSTED"] * 13, "reason_code": "other",
+        broken = {"verdict": "BLOCK", "evidence": ["UNTRUSTED"] * (workflow.MAX_REQUIREMENTS + 1), "reason_code": "other",
                   "feedback_ids": ["windows_paths"]}
         passed = {"verdict": "PASS", "evidence": ["ok"], "reason_code": "none", "feedback_ids": []}
         exhausted = {"is_error": True, "subtype": "error_max_structured_output_retries",
