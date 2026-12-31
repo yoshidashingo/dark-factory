@@ -47,7 +47,7 @@
 | 環境変数 | `DARK_FACTORY_AGENT_RUNTIME`、`DARK_FACTORY_AUTH_DIR` | `FACTORY_AGENT_RUNTIME`、`FACTORY_AUTH_DIR`。以前の名前も読み、両方あるときは新しい名前を使う |
 | previewのコンテナ名 | `dark-factory-preview-…` | `factory-preview-…` |
 
-- 保存先（`~/.config/dark-factory/`、snapshot、Gitディレクトリと `codekb/` の中）と、記録の種類名は変えていません。以前の版のrun、承認、previewの記録はそのまま使えます。
+- 保存先（`~/.config/dark-factory/`、snapshot、Gitディレクトリと `codekb/` の中）と、記録の種類名は変えていません。名前の変更は、以前の版のrun、承認、previewの記録に影響しません。ただし0.18.0では判定規則も変わるため、変更リスクの版 `1`〜`3` のreportが `medium` か `high` のrunは、previewや配信に進めず、発行済みのreceiptの検証も失敗します。新しいrunを始めてください（[変更リスク](change-risk.md)）。
 - 導入済みのClaude CodeとCodexは、[READMEの手順](../README-ja.md)で一度削除してから入れ直します。プラグインの置き場所が変わるので、その場所を直接指すhookは直してください。OpenCodeは、新しいZIPを展開して登録先を差し替えます。
 - ローカルのフォルダーで登録した旧登録は、Claude Code 2.1.358で更新コマンドを実行すると、`factory@dark-factory` という名前のまま0.18.0に更新されました（Linux x86_64、隔離した設定フォルダー）。GitHubのURLで登録した場合と、Codexでの動きは確かめていません。
 - 入れ直しの手順は、Claude Code 2.1.358で0.17.4の配布ZIPから確かめました（Linux x86_64）。Codexの手順は、実際のCLIでは確かめていません。
