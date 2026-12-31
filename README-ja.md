@@ -467,7 +467,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 - `clarify show` で質問を確認し、`clarify answer` で回答します（[要件の確認と再開](docs/clarification.md)）。
 - 元が単独の `stage requirements` だった場合は、同じrunでその工程だけを再実行します。
 - それ以外は `start --run RUN_ID` を使います。`--through` は元の値に揃え、指定していなかった場合は省略します。`--issue` は付けません。
-- `--recipe`、`--self-host-grant`、`--agent-runtime` は元の指定に揃えます。`--allow-model-data` は、すでにある同意が同じ操作を対象にする場合だけ付けます。
+- `--recipe`、`--self-host-grant`、`--agent-runtime` は元の指定に揃えます。`--no-auto-repair` を付けていた場合は、もう一度付けます（runには保存されません）。`--allow-model-data` は、すでにある同意が同じ操作を対象にする場合だけ付けます。
 - 質問は1回のrunで最大6問です。選択肢と推奨案を添えて、1問ずつ尋ねます。質問するのは、重要な振る舞い、受け入れ条件、製品として許すかどうかが決まらないときと、根拠の資料どうしが矛盾するときです。軽微な曖昧さは、理由を付けた仮定として記録します。重要か軽微かはモデルが判断します。モデルが気づかなかった曖昧さは、記録に残りません。
 
 ### `BLOCK` のあとに再実行する
@@ -480,7 +480,7 @@ python3 plugins/factory/bin/factory stage STAGE \
   --retry-reason review_feedback_applied --allow-model-data
 ```
 
-- runを始めたときに `--recipe`、`--holdout-scenario`、`--agent-runtime`、`--agent-timeout`、`--self-host-grant` を付けた場合は、同じ指定を付けてください。
+- runを始めたときに `--recipe`、`--holdout-scenario`、`--agent-runtime`、`--agent-timeout`、`--self-host-grant`、`--no-auto-repair` を付けた場合は、同じ指定を付けてください。`--no-auto-repair` を付けないと、新しい `BLOCK` はまた自動で直されます。
 - 理由は固定の値から選びます。`status` の `stages.STAGE.history` で最後の `blocked` を見て、`feedback_ids` か `failed_check_ids` にIDがあれば `review_feedback_applied`、どちらもなければ `independent_evidence_added` を使います。
 - `implement` が、受け入れ条件との不一致か、`stop_gate.failure_class` が `edit_rejected` の拒否で止まったときは、`status` の `stages.implement.diagnostic` で、合わなかった条件か、拒否した規則を確認します（[読み方](docs/reference-ja.md#stagesimplementdiagnostic-の読み方)）。
 - 成果物が `BLOCK` されたものと同じままなら、再レビューされずに止まります。理由の指定がない、または合わない場合も止まります。

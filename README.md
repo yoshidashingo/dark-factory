@@ -467,7 +467,7 @@ The [reference](docs/reference.md#error-and-stop-codes) lists the stop codes and
 - Read the question with `clarify show` and answer with `clarify answer` ([clarification](docs/clarification.md)).
 - If you had run only `stage requirements`, rerun only that stage in the same run.
 - Otherwise use `start --run RUN_ID` with the original `--through`, or without it if you gave none. Do not give `--issue` again.
-- Keep the original `--recipe`, `--self-host-grant` and `--agent-runtime`. Add `--allow-model-data` only if your existing consent covers this same operation.
+- Keep the original `--recipe`, `--self-host-grant` and `--agent-runtime`. If you gave `--no-auto-repair`, give it again; the run does not save it. Add `--allow-model-data` only if your existing consent covers this same operation.
 - Factory asks up to six questions per run, one at a time, each with choices and a recommendation. It asks when important behavior, an acceptance condition or product permission is undecided, or when sources contradict each other. It records a minor ambiguity as an assumption with a reason. The model judges what is important and what is minor. An ambiguity that the model does not notice is not recorded.
 
 ### Rerun a stage after a `BLOCK`
@@ -480,7 +480,7 @@ python3 plugins/factory/bin/factory stage STAGE \
   --retry-reason review_feedback_applied --allow-model-data
 ```
 
-- If you started the run with `--recipe`, `--holdout-scenario`, `--agent-runtime`, `--agent-timeout` or `--self-host-grant`, give the same options again.
+- If you started the run with `--recipe`, `--holdout-scenario`, `--agent-runtime`, `--agent-timeout`, `--self-host-grant` or `--no-auto-repair`, give the same options again. Without `--no-auto-repair`, this command repairs a new `BLOCK` again.
 - The reason is a fixed value. In `status`, find the last `blocked` entry in `stages.STAGE.history`. If `feedback_ids` or `failed_check_ids` names an ID, use `review_feedback_applied`; if neither does, use `independent_evidence_added`.
 - When `implement` stops because an acceptance criterion was not met, or with `edit_rejected` in `stop_gate.failure_class`, `stages.implement.diagnostic` in `status` names the criterion or the rule ([how to read it](docs/reference.md#how-to-read-stagesimplementdiagnostic)).
 - If the artifact is still the same as a blocked one, the run stops without another review. A missing or unsuitable reason also stops it.
