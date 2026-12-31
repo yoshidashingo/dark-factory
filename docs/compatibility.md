@@ -282,7 +282,7 @@ PYTHONPATH=plugins/factory python3 -c 'from factory import sources; repo = sourc
 
 macOSまたはWSLで確かめるときは、同じコミットから作った配布物で次を実行し、OS、Python、Git、CLIの版、ソースのコミットとともに結果を記録してください。
 
-1. `scripts/factory_package_smoke.py` で導入を、`--upgrade-from` で旧版からの更新を確かめる。OpenCodeの導入試験には[配布手順に記載のOS API](packaging.md#install-the-opencode-package)を備えたPython（macOSでは3.13以上）が必要で、条件を満たさない場合は未実施と記録する。
+1. `scripts/factory_package_smoke.py` で導入を、`--upgrade-from` で旧版からの更新を確かめる。OpenCodeの導入試験には[配布手順に記載のOS API](packaging.md#install-the-opencode-package)を備えたPython（macOSでは3.14）が必要で、条件を満たさない場合は未実施と記録する。
 2. 日本語と空白を含むパスのGitリポジトリで、`start`、`status`、`graph query` を実行する。
 3. 端末で `approval approve` を実行し、確認コードが表示されることと、誤ったコードでは承認されないことを確かめる。
 4. プレビューの起動後に止める。
