@@ -212,14 +212,14 @@ factory storage migrate --repo /path/to/repo
 | `analyze`の後で止めたrunを再開する | `python_imports`を無視して版4のグラフを作る。対応する版は後でこのグラフを警告なしで受け付ける。Pythonの`import`の辺は欠けたまま |
 | コミット済みの版5の`.dark-factory/graphs/graph.json` | 保存と、保存済みの内容の表示（`assets show`、`graph materialize`）が止まる。新しく`start`したrunも`graph`工程が`GraphPublicationError`で止まる |
 
-変更リスクのreportは、base側の`import`を読み直す版では`schema_version`が`4`です。対応前の版（v0.16.0以前と、版`3`までしか読めない開発中の版）は`4`を読めないため、次のように動きます。対応する版へ戻せば、そのまま読めます。
+変更リスクのreportは、base側の`import`を読み直す版では`schema_version`が`4`です。対応前の版（v0.16.0以前、v0.17.0、v0.17.1、v0.17.2、v0.17.4と、版`3`までしか読めない開発中の版）は`4`を読めないため、次のように動きます。対応する版へ戻せば、そのまま読めます。
 
 | 対象 | 対応前の版の動き |
 |---|---|
 | 版4のreportを持つrunの`preview`以降、承認、receiptの作成 | reportを`invalid`として止める。対応前の版で新しいrunを始めて判定し直す |
 | 版4のreportを含む発行済みreceiptの検証 | 失敗する。旧規則とは表示せず、不正なreceiptとして扱う |
 
-逆に、対応する版は版`1`、`2`の`medium`と`high`、およびPythonファイルを変える版`3`の`medium`と`high`を無効にします（[変更リスク](change-risk.md)）。判定の読み直しは保存済みのグラフを書き換えません。読み直しで足した辺は、`graph query`と`graph export`には出ません。
+逆に、対応する版は版`1`、`2`、`3`の`medium`と`high`を無効にします（[変更リスク](change-risk.md)）。判定の読み直しは保存済みのグラフを書き換えません。読み直しで足した辺は、`graph query`と`graph export`には出ません。
 
 対応する版へ戻した後は、runのグラフをどちらの版が作ったかで変わります。
 

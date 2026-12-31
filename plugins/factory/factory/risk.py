@@ -369,18 +369,9 @@ def _band_may_have_risen(report: dict[str, Any]) -> bool:
     Version 2 added sensitive signals. Version 3 reads imports past the excerpt
     limit, parser bounds and mixed-case suffixes, which can widen the affected
     set, raise "medium" to "high", or leave either unresolved. Version 4 reads
-    more base-side imports, which matters only to a change of Python files.
+    more base-side imports, which can widen the affected set of any change.
     """
-    if report.get("band") not in ("medium", "high"):
-        return False
-    if report.get("schema_version") in (1, 2):
-        return True
-    changed = report.get("changed_paths")
-    return (
-        report.get("schema_version") == 3
-        and _ordered_paths(changed, MAX_CHANGED_PATHS)
-        and any(sources.is_python_path(path) for path in changed)
-    )
+    return report.get("schema_version") in (1, 2, 3) and report.get("band") in ("medium", "high")
 
 
 def judged_by_older_rules(report: Any) -> bool:

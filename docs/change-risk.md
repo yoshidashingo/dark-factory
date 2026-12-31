@@ -37,7 +37,7 @@ base側の`import`は、レビュー済みgraphの辺に加えて固定した内
 
 risk reportの`schema_version`は、保存済みreportの帯が上がり得る規則変更のたびに上げます。変更パスだけで該当reportを見分けられる規則は、版を上げずに該当reportだけを無効にします。
 現在は`4`です。版`3`では抜粋より後の`import`、構文解析の上限、大文字を含む拡張子の扱いを、版`4`ではbase側の`import`の読み直しを変え、影響範囲が広がる、`medium`が`high`になる、または未解決になる場合があるためです。
-`1`と`2`の`medium`と`high`、および変更パスにPythonファイル（`.py`、`.pyi`。大文字を含む拡張子も対象）がある版`3`の`medium`と`high`は旧規則で判定されているため無効とし、previewへ進めません。Pythonファイルを変えない版`3`のreportは読めます。`high`はrollback承認済みでも同じです。新しいrunで判定し直してください。
+`1`、`2`、`3`の`medium`と`high`は旧規則で判定されているため無効とし、previewへ進めません。版`3`は、Pythonファイルを変えないreportでも、解析上限を超える未変更のPythonファイルを起点に影響範囲が広がることがあります。`high`はrollback承認済みでも同じです。新しいrunで判定し直してください。
 `low`（文書だけの変更）はこれらの規則で変わらないため読めます。`unknown`はもともと停止します。
 verifyまで完了したrunも対象です。無効なreportを持つrunからは、receiptとdraft PR計画を新しく作れません。発行済みのreceiptも、改ざんとは別のエラー（旧規則で判定）として検証に失敗します。
 `status`の`change_risk.status`は`invalid`になります。

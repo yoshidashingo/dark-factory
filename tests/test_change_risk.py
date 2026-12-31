@@ -1119,7 +1119,7 @@ class ChangeRiskTests(unittest.TestCase):
         self.assertEqual(report["band"], "unknown")
         self.assertIn("analysis_coverage_incomplete", report["reasons"])
 
-    def test_149_version_three_report_is_outdated_only_for_python_edits(self) -> None:
+    def test_149_version_three_medium_or_high_report_is_outdated(self) -> None:
         self._add_plain_module_with_test()
         edits = [{"path": "src/arith.py", "content": "def add(left, right):\n    return right + left\n"}]
         report = self.assess(edits, repo=self.repo)
@@ -1131,16 +1131,24 @@ class ChangeRiskTests(unittest.TestCase):
         }
         high = dict(report, band="high", reasons=sorted([*report["reasons"], "database_signal"]))
         for saved in (report, high):
-            for path, outdated in (("src/arith.py", True), ("src/arith.PYI", True), ("src/arith.js", False)):
+            # An unchanged file over a parser bound can widen any change.
+            for path in ("src/arith.py", "src/arith.js"):
                 older = dict(saved, schema_version=3, changed_paths=[path])
                 with self.subTest(band=saved["band"], path=path):
-                    self.assertEqual(risk.validate_change_risk(older, **arguments), not outdated)
-                    self.assertEqual(risk.judged_by_older_rules(older), outdated)
+                    self.assertFalse(risk.validate_change_risk(older, **arguments))
+                    self.assertTrue(risk.judged_by_older_rules(older))
         for changed in (None, 1, "src/arith.py", [1], [["a"]], [None, "a.py"]):
             with self.subTest(changed=changed):
                 older = dict(report, schema_version=3, changed_paths=changed)
-                self.assertFalse(risk.judged_by_older_rules(older))
                 self.assertFalse(risk.validate_change_risk(older, **arguments))
+                self.assertTrue(risk.judged_by_older_rules(older))
+        documents = [{"path": "README.md", "content": "New notes.\n"}]
+        low = dict(self.assess(documents, repo=self.repo), schema_version=3)
+        self.assertEqual(low["band"], "low")
+        self.assertTrue(risk.validate_change_risk(
+            low, **{**arguments, "edit_digest": _digest(documents)}
+        ))
+        self.assertFalse(risk.judged_by_older_rules(low))
 
     def test_truncated_python_dependency_tail_triggers_sensitive_signal(self) -> None:
         self.write("src/lib.py", "def normalize(value):\n    return value.strip()\n")
