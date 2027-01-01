@@ -221,6 +221,7 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_mutation_check.py",
         "tests/test_receipt_recovery.py",
         "tests/test_rejected_candidate.py",
+        "tests/test_implement_evidence_retry.py",
         "tests/test_delivery.py",
         "tests/test_domain_cli.py",
         "tests/test_domain_knowledge.py",

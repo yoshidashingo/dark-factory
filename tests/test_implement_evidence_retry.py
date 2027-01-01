@@ -1,0 +1,288 @@
+"""An implement review that misses unchanged pinned files gets them once, additively."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from unittest.mock import patch
+
+from factory import workflow
+from factory.state import StateError
+
+import test_worker_refusal as refusal
+from test_workflow import stops_at_a_block
+
+
+_LATE = "zz_late.txt"
+_LATER = "zz_later.txt"
+_PREFIX = "evidence_retry_audit_json:"
+_PASS = {"verdict": "PASS", "evidence": ["The candidate meets REQ-001."], "reason_code": "none", "feedback_ids": []}
+
+
+def _block(feedback_ids, reason_code="insufficient_context"):
+    return {
+        "verdict": "BLOCK",
+        "evidence": ["REQ-001 cannot be judged from the visible files."],
+        "reason_code": reason_code,
+        "feedback_ids": feedback_ids,
+    }
+
+
+def _request(*paths, extra=(), reason_code="insufficient_context"):
+    """Answer with a BLOCK that asks for ``paths`` by the IDs the host issued."""
+
+    def answer(data):
+        ids = {item["path"]: item["id"] for item in data["prerequisites"]["available_source_evidence"]}
+        return _block([ids[path] for path in paths] + list(extra), reason_code)
+
+    return answer
+
+
+def _sources(call):
+    data = call["data"]
+    rows = data["source_files"] if "source_files" in data else data["prerequisites"]["pinned_source_files"]
+    return {row["path"]: row for row in rows}
+
+
+class _Agents(refusal._QueueAgents):
+    def __init__(self, workers, reviews):
+        super().__init__(workers)
+        self.reviews = list(reviews)
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage != "implement" or role != "reviewer":
+            return response, metadata
+        response = self.reviews.pop(0)
+        if callable(response):
+            response = response(data)
+        if "prior_block_resolution" in schema["properties"]:
+            obligation = data["prior_block_obligation"]
+            cleared = response["verdict"] == "PASS"
+            response = {
+                **response,
+                "prior_block_resolution": {
+                    "reason_code": obligation["reason_code"],
+                    "disposition": "resolved" if cleared else "unresolved",
+                    "evidence": "Checked against the current candidate.",
+                    "feedback": [
+                        {"id": item, "disposition": "cleared" if cleared else "confirmed", "evidence": "Checked."}
+                        for item in obligation["feedback_ids"]
+                    ],
+                },
+            }
+        return response, metadata
+
+
+class ImplementEvidenceRetryTests(unittest.TestCase):
+    git = refusal.WorkerRefusalTests.git
+    git_text = refusal.WorkerRefusalTests.git_text
+
+    def setUp(self):
+        refusal.WorkerRefusalTests.setUp(self)
+        self.extra: dict[str, bytes] = {}
+
+    def start(self, reviews, *, attempts=1):
+        files = {f"m{number:02d}.txt": f"Synthetic note {number}.\n".encode() for number in range(12)}
+        files[_LATE] = b"LATE_CONTENT\n"
+        files[_LATER] = b"LATER_CONTENT\n"
+        files.update(self.extra)
+        for name, content in files.items():
+            (self.repo_root / name).write_bytes(content)
+        self.git("add", ".")
+        self.git("commit", "-qm", "synthetic files")
+        self.revision = self.git_text("rev-parse", "HEAD")
+        self.repo = refusal.Repository(self.repo_root)
+        factory, run_id = refusal.WorkerRefusalTests.factory(
+            self,
+            [refusal.WorkerRefusalTests.spec_response()]
+            + [
+                refusal.WorkerRefusalTests.edit_response(content=f"Revision {number}.\n")
+                for number in range(attempts)
+            ],
+        )
+        factory.agents = _Agents(factory.agents.workers, reviews)
+        factory.run_stage(run_id, "spec")
+        return factory, run_id
+
+    @staticmethod
+    def calls(factory, role):
+        return [c for c in factory.agents.calls if c["stage"] == "implement" and c["role"] == role]
+
+    @staticmethod
+    def audits(factory, run_id):
+        return [
+            json.loads(item[len(_PREFIX):])
+            for record in factory.store.load(run_id)["evidence"]
+            if record["stage"] == "implement"
+            for item in record["items"]
+            if item.startswith(_PREFIX)
+        ]
+
+    def blocked(self, factory, run_id, **kwargs):
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement", **kwargs)
+        return factory.store.load(run_id)["stages"]["implement"]
+
+    def test_requested_files_are_added_to_one_follow_up_review(self):
+        factory, run_id = self.start([_request(_LATE), _PASS])
+        factory.run_stage(run_id, "implement")
+
+        first, second = self.calls(factory, "reviewer")
+        before, after = _sources(first), _sources(second)
+        self.assertNotIn(_LATE, before)
+        self.assertEqual(after[_LATE]["content"], "LATE_CONTENT\n")
+        self.assertEqual(list(after), [*before, _LATE])
+        self.assertEqual({path: after[path] for path in before}, before)
+        self.assertNotIn("available_source_evidence", second["data"]["prerequisites"])
+
+        [audit] = self.audits(factory, run_id)
+        self.assertEqual(audit["requested_paths"], [_LATE])
+        self.assertEqual(audit["supplied_paths"], [_LATE])
+        self.assertEqual(audit["retry_status"], "reviewed")
+        self.assertEqual(audit["initial"]["reason_code"], "insufficient_context")
+        self.assertNotEqual(audit["initial"]["session_sha256"], audit["final"]["session_sha256"])
+        state = factory.store.load(run_id)
+        self.assertEqual(state["stages"]["implement"]["status"], "passed")
+        self.assertEqual(state["reviews"]["implement"]["evidence_retry"], audit)
+        self.assertNotIn("requested_evidence_ids", state["reviews"]["implement"])
+
+    @stops_at_a_block
+    def test_next_attempt_worker_and_reviewer_keep_the_supplied_files(self):
+        factory, run_id = self.start(
+            [_request(_LATE), _block([], "other"), _request(_LATER), _block([], "other"), _PASS], attempts=3
+        )
+        self.blocked(factory, run_id)
+        self.blocked(factory, run_id, retry_reason="independent_evidence_added")
+        factory.run_stage(run_id, "implement", retry_reason="independent_evidence_added")
+
+        workers, reviewers = self.calls(factory, "worker"), self.calls(factory, "reviewer")
+        self.assertNotIn(_LATE, _sources(workers[0]))
+        for call in (workers[1], reviewers[2]):
+            self.assertEqual(_sources(call)[_LATE]["content"], "LATE_CONTENT\n")
+            self.assertNotIn(_LATER, _sources(call))
+        # Files of both earlier attempts stay.
+        for call in (workers[2], reviewers[4]):
+            self.assertEqual(list(_sources(call))[-2:], [_LATE, _LATER])
+        self.assertEqual(len(reviewers), 5)
+
+    @stops_at_a_block
+    def test_follow_up_block_leaves_no_request_ids_in_history(self):
+        factory, run_id = self.start([_request(_LATE), _block([])])
+        record = self.blocked(factory, run_id)
+        self.assertEqual(record["history"][-1]["feedback_ids"], [])
+
+    @stops_at_a_block
+    def test_no_follow_up_for_other_reasons_or_invalid_requests(self):
+        cases = (
+            _request(_LATE, reason_code="other"),
+            _request(_LATE, extra=["REQ-001"]),
+            _request(_LATE, extra=["ev-unknown"]),
+            _request(_LATE, extra=["not a valid id"]),
+            _request(_LATE, _LATE),
+            _block([]),
+        )
+        factory, run_id = self.start([cases[0]])
+        for number, case in enumerate(cases):
+            with self.subTest(number):
+                if number:
+                    factory, run_id = self.fresh(case)
+                self.blocked(factory, run_id)
+                self.assertEqual(len(self.calls(factory, "reviewer")), 1)
+                self.assertEqual(self.audits(factory, run_id), [])
+
+    def fresh(self, review):
+        factory, run_id = refusal.WorkerRefusalTests.factory(
+            self,
+            [refusal.WorkerRefusalTests.spec_response(), refusal.WorkerRefusalTests.edit_response()],
+        )
+        factory.agents = _Agents(factory.agents.workers, [review])
+        factory.run_stage(run_id, "spec")
+        return factory, run_id
+
+    @stops_at_a_block
+    def test_no_follow_up_when_a_deterministic_check_fails(self):
+        factory, run_id = self.start([_request(_LATE)])
+        original = factory._stage_checks
+
+        def failing(stage, artifact, state):
+            checks = original(stage, artifact, state)
+            if stage == "implement":
+                checks = [{**checks[0], "passed": False}, *checks[1:]]
+            return checks
+
+        with patch.object(factory, "_stage_checks", side_effect=failing):
+            self.blocked(factory, run_id)
+        self.assertEqual(len(self.calls(factory, "reviewer")), 1)
+
+    def test_unsafe_and_oversized_files_are_not_supplied(self):
+        secret = "ghp_" + "a1B2" * 9
+        self.extra = {
+            "zz_binary.txt": b"a\0b",
+            "zz_secret.txt": f"token = '{secret}'\n".encode(),
+            "zz_huge.txt": b"x" * 255_990 + b"\n",
+        }
+        offered = []
+
+        def request(data):
+            offered.extend(item["path"] for item in data["prerequisites"]["available_source_evidence"])
+            wanted = [path for path in ("zz_binary.txt", "zz_secret.txt", "zz_huge.txt") if path in offered]
+            return _request(*wanted, _LATE)(data)
+
+        factory, run_id = self.start([request, _PASS])
+        factory.run_stage(run_id, "implement")
+
+        first, second = self.calls(factory, "reviewer")
+        after = _sources(second)
+        self.assertEqual(after[_LATE]["content"], "LATE_CONTENT\n")
+        for name in [name for name in after if name in ("zz_binary.txt", "zz_secret.txt", "zz_huge.txt")]:
+            self.assertIsNone(after[name]["content"])
+            self.assertTrue(after[name]["omission_reason"])
+        self.assertNotIn(secret, json.dumps(second["data"]))
+        self.assertLessEqual(
+            len(workflow._json_text(second["data"]["prerequisites"]["pinned_source_files"]).encode()),
+            workflow.MAX_SOURCE_CONTEXT_JSON_BYTES,
+        )
+        self.assertEqual({path: after[path] for path in _sources(first)}, _sources(first))
+        self.assertEqual(self.audits(factory, run_id)[0]["supplied_paths"], [_LATE])
+
+    def review_at_high_risk(self, factory, run_id):
+        """The risk band only selects the second review here."""
+        state = factory.store.load(run_id)
+        artifact = factory._implement(state, run_id)
+        artifact = {**artifact, "change_risk": {**artifact["change_risk"], "band": "high"}}
+        return factory._review("implement", artifact, state, run_id)
+
+    def test_high_change_risk_second_review_sees_the_same_files(self):
+        cases = (([_request(_LATE), _PASS, _PASS], 2), ([_PASS, _request(_LATE), _PASS], 1))
+        for reviews, view in cases:
+            with self.subTest(view):
+                factory, run_id = self.start(reviews) if view == 2 else self.fresh(reviews[0])
+                factory.agents.reviews = list(reviews)
+                result = self.review_at_high_risk(factory, run_id)
+
+                reviewers = self.calls(factory, "reviewer")
+                self.assertEqual(len(reviewers), 3)
+                self.assertEqual(_sources(reviewers[2])[_LATE]["content"], "LATE_CONTENT\n")
+                self.assertEqual(result["verdict"], "PASS")
+                self.assertEqual([item["verdict"] for item in result["change_risk_reviews"]], ["PASS", "PASS"])
+                self.assertEqual(len({item["session_sha256"] for item in result["change_risk_reviews"]}), 2)
+                self.assertEqual(result["evidence_retry"]["supplied_paths"], [_LATE])
+                self.assertEqual(sum(item.startswith(_PREFIX) for item in result["evidence"]), 1)
+
+    @stops_at_a_block
+    def test_an_unusable_follow_up_keeps_the_block_and_stops_the_run(self):
+        def broken(_data):
+            return {"verdict": "PASS"}
+
+        factory, run_id = self.start([_request(_LATE), broken, _PASS], attempts=2)
+        # The unread follow-up stops the run, as for the analyze follow-up.
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        record = factory.store.load(run_id)["stages"]["implement"]
+        self.assertEqual(record["status"], "blocked")
+        self.assertEqual(record["history"][-1]["reason_code"], "insufficient_context")
+        self.assertEqual(self.audits(factory, run_id)[0]["retry_status"], "review_failed")
+
+if __name__ == "__main__":
+    unittest.main()
