@@ -19,6 +19,7 @@ _FINDING = "REQ-001 is unmet: FINDING_CANARY_187 keeps no boundary line."
 _CANDIDATE = "REJECTED_CANDIDATE_CANARY_187"
 _PREMISE = "question the assumption behind the current approach"
 _KEEP = "Start from the candidate shown in rejected_attempt"
+_REWRITE = "names with omission_reason are not shown"
 
 
 class _BlockingAgents(refusal._QueueAgents):
@@ -124,6 +125,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertIn("rejected_attempt", self.calls(factory, "worker")[1]["instructions"])
         self.assertNotIn(_KEEP, self.calls(factory, "worker")[0]["instructions"])
         self.assertIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
+        self.assertNotIn(_REWRITE, self.calls(factory, "worker")[1]["instructions"])
 
         reviewer = self.calls(factory, "reviewer")[1]
         shown = json.dumps(reviewer["data"]) + reviewer["instructions"]
@@ -215,6 +217,22 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         )
         self.assertEqual(rejected["reviewer_findings"], [_FINDING])
         self.assertNotIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
+
+    @stops_at_a_block
+    def test_partly_shown_candidate_asks_to_rewrite_the_omitted_files(self):
+        large = "x" * workflow.MAX_REJECTED_CANDIDATE_BYTES + "\n"
+        first = {"summary": "fixture", "edits": [
+            {"path": "README.md", "content": large},
+            {"path": "NOTES.md", "content": f"{_CANDIDATE}\n"},
+        ]}
+        factory, run_id = self.blocked_run([first, self.edit_response()], [_block(), _PASS])
+        self.retry(factory, run_id)
+        shown, omitted = self.rejected(factory)["candidate"]  # listed in path order
+        self.assertEqual(omitted, {"path": "README.md", "omission_reason": "size_limit"})
+        self.assertIn(_CANDIDATE, shown["content"])
+        instructions = self.worker_instructions(factory)[1]
+        self.assertIn(_KEEP, instructions)
+        self.assertIn(_REWRITE, instructions)
 
     @stops_at_a_block
     def test_missing_or_changed_record_is_left_out_and_does_not_stop_the_retry(self):

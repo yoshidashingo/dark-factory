@@ -1238,14 +1238,9 @@ class CodexAgents:
         except RuntimeProfileError as exc:
             raise AgentError("Runtime timeout overrides are invalid") from exc
         self.allow_model_data = allow_model_data
-        # ClaudeAgents inherits this method and must not read the Codex variable.
-        if self.executor_kind == CodexAgents.executor_kind:
-            effort = os.environ.get(CODEX_EFFORT_VARIABLE) or EFFORT
-            if effort not in CODEX_EFFORTS:
-                raise AgentRuntimeError(
-                    f"{CODEX_EFFORT_VARIABLE} must be one of {', '.join(CODEX_EFFORTS)}"
-                )
-            self.effort = effort
+        # Without consent no model is asked. ClaudeAgents inherits this method and must not read it.
+        if allow_model_data and self.executor_kind == CodexAgents.executor_kind:
+            self.effort = resolve_codex_effort()
 
     def respond(
         self,
@@ -1969,6 +1964,17 @@ def environment_agent_runtime() -> str | None:
     """Return the first non-empty runtime choice of the environment."""
 
     return next((value for name in AGENT_RUNTIME_VARIABLES if (value := os.environ.get(name))), None)
+
+
+def resolve_codex_effort() -> str:
+    """Return the effort of Codex calls: the environment's, or the default."""
+
+    effort = os.environ.get(CODEX_EFFORT_VARIABLE) or EFFORT
+    if effort not in CODEX_EFFORTS:
+        raise AgentRuntimeError(
+            f"{CODEX_EFFORT_VARIABLE} must be one of {', '.join(CODEX_EFFORTS)}"
+        )
+    return effort
 
 
 def resolve_agent_runtime(runtime: str | None) -> str:
