@@ -2,7 +2,7 @@
 
 Factory packages are built from a committed Git tree. A release candidate is the pair of a target ZIP and its detached `.provenance.json` file. The sidecar records the full source commit, target, version, ZIP SHA-256, and each archive member's path, Git mode, byte count, and SHA-256.
 
-The current package version is `0.18.6`. Keep it synchronized in `scripts/package_factory.py`, `plugins/factory/plugin.json`, `plugins/factory/.claude-plugin/plugin.json`, and the `version` field for Factory in `.claude-plugin/marketplace.json`. The packager checks the four source manifests before creating any of the three targets. The Codex marketplace continues to use its Codex-specific source and policy fields. OpenCode uses local skills and the CLI without a marketplace.
+The current package version is `0.18.7`. Keep it synchronized in `scripts/package_factory.py`, `plugins/factory/plugin.json`, `plugins/factory/.claude-plugin/plugin.json`, and the `version` field for Factory in `.claude-plugin/marketplace.json`. The packager checks the four source manifests before creating any of the three targets. The Codex marketplace continues to use its Codex-specific source and policy fields. OpenCode uses local skills and the CLI without a marketplace.
 
 ## Build a candidate
 
@@ -13,15 +13,15 @@ SOURCE_COMMIT="$(git rev-parse HEAD)"
 python3 scripts/package_factory.py \
   --target codex \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.18.6-codex.zip
+  --output dist/factory-0.18.7-codex.zip
 python3 scripts/package_factory.py \
   --target claude-code \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.18.6-claude-code.zip
+  --output dist/factory-0.18.7-claude-code.zip
 python3 scripts/package_factory.py \
   --target opencode \
   --source-commit "$SOURCE_COMMIT" \
-  --output dist/factory-0.18.6-opencode.zip
+  --output dist/factory-0.18.7-opencode.zip
 ```
 
 The ZIP has a fixed member order, timestamp, storage method, and Git-derived mode. Rebuilding from the same commit for the same target produces the same ZIP bytes. The detached sidecar is canonical JSON and is written next to the ZIP as `<zip-name>.provenance.json`.
@@ -32,15 +32,15 @@ Run the smoke command for each target at the exact release commit. For OpenCode,
 
 ```sh
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.18.6-codex.zip \
+  --zip dist/factory-0.18.7-codex.zip \
   --target codex \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.18.6-claude-code.zip \
+  --zip dist/factory-0.18.7-claude-code.zip \
   --target claude-code \
   --source-commit "$SOURCE_COMMIT"
 python3 scripts/factory_package_smoke.py \
-  --zip dist/factory-0.18.6-opencode.zip \
+  --zip dist/factory-0.18.7-opencode.zip \
   --target opencode --opencode-cli /path/to/opencode \
   --source-commit "$SOURCE_COMMIT"
 ```
