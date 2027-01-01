@@ -156,6 +156,7 @@ _ORDINARY_PATHS = frozenset(
         "docs/principles.md",
         "docs/reference-ja.md",
         "docs/reference.md",
+        "docs/run-history.md",
         "docs/run-review.md",
         "docs/traceability.md",
         "docs/delivery.md",

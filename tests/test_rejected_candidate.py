@@ -17,6 +17,7 @@ from test_workflow import stops_at_a_block
 
 _FINDING = "REQ-001 is unmet: FINDING_CANARY_187 keeps no boundary line."
 _CANDIDATE = "REJECTED_CANDIDATE_CANARY_187"
+_PREMISE = "question the assumption behind the current approach"
 
 
 class _BlockingAgents(refusal._QueueAgents):
@@ -253,6 +254,101 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertEqual(rejected["failed_check_ids"], ["gate-187"])
         self.assertNotIn("reviewer_findings", rejected)
         self.assertIn(_CANDIDATE, rejected["candidate"][0]["diff"])
+
+    def worker_instructions(self, factory):
+        return [call["instructions"] for call in self.calls(factory, "worker")]
+
+    @stops_at_a_block
+    def test_premise_check_is_asked_only_after_two_review_blocks(self):
+        factory, run_id = self.blocked_run(
+            [
+                self.edit_response(content="First revision.\n"),
+                self.edit_response(content="Second revision.\n"),
+                self.edit_response(content="Third revision.\n"),
+            ],
+            [_block(), _block(), _PASS],
+        )
+        with self.assertRaises(StateError):
+            self.retry(factory, run_id)
+        self.retry(factory, run_id)
+
+        first, second, third = self.worker_instructions(factory)
+        for instructions in (first, second, third):
+            self.assertIn("Make the smallest change", instructions)
+            self.assertIn("what a user of the code can observe", instructions)
+        self.assertNotIn(_PREMISE, first)
+        self.assertNotIn(_PREMISE, second)
+        self.assertIn(_PREMISE, third)
+
+    @stops_at_a_block
+    def test_gate_only_block_does_not_count_toward_the_premise_check(self):
+        factory, run_id = self.factory(
+            [
+                self.spec_response(),
+                self.edit_response(content="First revision.\n"),
+                self.edit_response(content="Second revision.\n"),
+                self.edit_response(content="Third revision.\n"),
+            ]
+        )
+        factory.agents = _BlockingAgents(factory.agents.workers, [_PASS, _block(), _PASS])
+        factory.run_stage(run_id, "spec")
+        failed = [{"id": "gate-187", "passed": False, "detail": "fixture"}]
+        with patch.object(factory, "_stage_checks", return_value=failed):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "implement")
+        with self.assertRaises(StateError):
+            self.retry(factory, run_id)
+        self.retry(factory, run_id)
+
+        history = self.implement(factory, run_id)["history"]
+        self.assertEqual([entry["status"] for entry in history], ["blocked", "blocked", "passed"])
+        self.assertNotIn(_PREMISE, self.worker_instructions(factory)[2])
+
+    @stops_at_a_block
+    def test_failed_attempt_does_not_count_toward_the_premise_check(self):
+        factory, run_id = self.blocked_run(
+            [
+                self.edit_response(content="First revision.\n"),
+                self.edit_response("../outside", content="refused\n"),
+                self.edit_response(content="Second revision.\n"),
+            ],
+            [_block(), _PASS],
+        )
+        with self.assertRaises(StateError):
+            self.retry(factory, run_id)
+        self.retry(factory, run_id)
+
+        history = self.implement(factory, run_id)["history"]
+        self.assertEqual([entry["status"] for entry in history], ["blocked", "failed", "passed"])
+        self.assertNotIn(_PREMISE, self.worker_instructions(factory)[2])
+
+    @stops_at_a_block
+    def test_block_whose_result_was_not_saved_counts_toward_the_premise_check(self):
+        factory, run_id = self.factory(
+            [
+                self.spec_response(),
+                self.edit_response(content="First revision.\n"),
+                self.edit_response(content="Second revision.\n"),
+                self.edit_response(content="Third revision.\n"),
+            ]
+        )
+        factory.agents = _BlockingAgents(factory.agents.workers, [_block(), _block(), _PASS])
+        factory.run_stage(run_id, "spec")
+        with patch.object(
+            factory.store, "_finalize_reviewed_attempt", side_effect=StateError("disk full")
+        ):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "implement")
+        with self.assertRaises(StateError):
+            self.retry(factory, run_id)
+        self.retry(factory, run_id)
+
+        history = self.implement(factory, run_id)["history"]
+        self.assertEqual([entry["status"] for entry in history], ["failed", "blocked", "passed"])
+        first, second, third = self.worker_instructions(factory)
+        self.assertNotIn(_PREMISE, first)
+        self.assertNotIn(_PREMISE, second)
+        self.assertIn(_PREMISE, third)
 
 
 class RejectedCandidateViewTests(unittest.TestCase):
