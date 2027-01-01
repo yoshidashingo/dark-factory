@@ -92,7 +92,7 @@ class AutoRepairTests(unittest.TestCase):
 
     def prepared(self, stage, reviews=()):
         """Return a run that is ready for ``stage``, with the agents that answer it."""
-        agents = Agents(stage, reviews)
+        agents = getattr(self, "agents_class", Agents)(stage, reviews)
         factory = Factory(self.repo, agents, base.recipe())
         run_id = factory.new_run()
         factory.run_stage(run_id, "analyze")
@@ -456,6 +456,101 @@ class AutoRepairTests(unittest.TestCase):
         status = cli._safe_status(factory.status(run_id))
         self.assertEqual(
             status["stages"]["spec"]["history"][1]["regeneration"]["reason_code"], "auto_repair")
+
+
+class PremiseAgents(Agents):
+    """Answer the premise request apart from the stage worker."""
+
+    premise = None
+
+    def respond(self, stage, role, instructions, data, schema):
+        if schema is not workflow._PREMISE_SCHEMA:
+            return super().respond(stage, role, instructions, data, schema)
+        self.calls.append({"stage": stage, "role": "premise", "data": data})
+        answer = self.premise(data) if callable(self.premise) else self.premise
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer, {"session_id": "premise-session", "executor_kind": "fixture"}
+
+
+def _answer(statement="The heading alone satisfies the request.", path="issue", quote=None):
+    def build(data):
+        return {"statement": statement, "path": path,
+                "quote": data["issue"]["title"] if quote is None else quote}
+    return build
+
+
+class PremiseCheckTests(unittest.TestCase):
+    """#144: before the third attempt of a stage, its worker states the premise of the first two."""
+
+    asks_premise = True
+    agents_class = PremiseAgents
+    setUp = base.WorkflowTests.setUp
+    git = base.WorkflowTests.git
+    git_text = base.WorkflowTests.git_text
+    write_issue = base.WorkflowTests.write_issue
+    prepared = AutoRepairTests.prepared
+    calls = AutoRepairTests.calls
+
+    def run_three(self, stage, premise):
+        factory, agents, run_id = self.prepared(stage, ("block", "cleared", "pass"))
+        agents.premise = premise
+        factory.run_stage(run_id, stage)
+        return factory, agents, run_id
+
+    def premise_calls(self, agents):
+        return [call for call in agents.calls if call["role"] == "premise"]
+
+    def test_144_the_third_attempt_records_the_premise_and_only_its_worker_sees_it(self):
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage):
+                factory, agents, run_id = self.run_three(stage, _answer())
+                self.assertEqual(len(self.premise_calls(agents)), 1)
+                expected = {"attempt": 3, "statement": "The heading alone satisfies the request.", "verified": True}
+                status = factory.status(run_id)["stages"][stage]
+                self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
+                self.assertEqual(status["premise_check"], expected)
+                self.assertEqual(cli._safe_status(factory.status(run_id))["stages"][stage]["premise_check"], expected)
+                workers = self.calls(agents, "worker")
+                self.assertEqual(["premise_check" in call["data"] for call in workers], [False, False, True])
+                for call in self.calls(agents, "reviewer"):
+                    self.assertNotIn("heading alone satisfies", json.dumps(call["data"]))
+                # Older builds reject unknown state fields, so the record stays out of the state.
+                self.assertNotIn("premise", json.dumps(factory.store.load(run_id)))
+
+    def test_144_a_quote_of_a_supplied_source_line_is_verified(self):
+        def premise(data):
+            source = next(item for item in data["source_files"] if item["content"])
+            line = max(source["content"].splitlines(), key=len).strip()
+            return {"statement": "The page is the only file.", "path": source["path"], "quote": line}
+
+        factory, _agents, run_id = self.run_three("implement", premise)
+        self.assertTrue(factory.status(run_id)["stages"]["implement"]["premise_check"]["verified"])
+
+    def test_144_no_answer_to_the_premise_request_stops_the_attempt(self):
+        cases = {
+            "timeout": (AgentTimeoutError("implement", "worker", 1), None),
+            "wrong shape": ({"nothing": True}, None),
+            "missing quote": (_answer(quote="This line is in no supplied file."), "The heading alone satisfies the request."),
+            "secret": (_answer(statement="password = 'hunter2hunter2'"), None),
+            "reviewer text": (_answer(statement="REVIEW_NOTE_CANARY_214 the heading rule is missing."), None),
+        }
+        for name, (premise, statement) in cases.items():
+            with self.subTest(name):
+                factory, _agents, run_id = self.run_three("implement", premise)
+                status = factory.status(run_id)["stages"]["implement"]
+                self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
+                self.assertEqual(status["premise_check"],
+                                 {"attempt": 3, "statement": statement, "verified": False})
+
+    def test_144_a_record_that_cannot_be_saved_does_not_stop_the_attempt(self):
+        with patch.object(state.Store, "save_premise_check", side_effect=sqlite3.OperationalError("locked")):
+            factory, agents, run_id = self.run_three("implement", _answer())
+        status = factory.status(run_id)["stages"]["implement"]
+        self.assertEqual(status["status"], "passed")
+        self.assertNotIn("premise_check", status)
+        with closing(sqlite3.connect(factory.store.run_dir(run_id) / state._DB_NAME)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='premise_checks'").fetchone())
 
 
 if __name__ == "__main__":

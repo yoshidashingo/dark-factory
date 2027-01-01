@@ -2714,6 +2714,14 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     stop_gate = {"stage": name, "status": status}
             if isinstance(attempts, int) and not isinstance(attempts, bool):
                 safe_stage["attempts"] = attempts
+            premise = stage.get("premise_check")
+            if isinstance(premise, dict) and type(premise.get("attempt")) is int:
+                statement = premise.get("statement")
+                safe_stage["premise_check"] = {
+                    "attempt": premise["attempt"],
+                    "statement": statement if isinstance(statement, str) and len(statement) <= 500 else None,
+                    "verified": premise.get("verified") is True,
+                }
             operator_approval = stage.get("operator_approval")
             if isinstance(operator_approval, dict):
                 approval_status = operator_approval.get("status")
