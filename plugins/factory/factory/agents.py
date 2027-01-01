@@ -57,6 +57,7 @@ MAX_EVENT_BYTES = 2 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 MAX_JSON_DEPTH = 32
 MAX_EVENT_LINES = 8_192
+MAX_OBSERVED_SESSIONS = 4  # a sound call shows one
 
 _STAGE_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _JSON_TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
@@ -135,6 +136,8 @@ class AgentError(ValueError):
     received: bytes = b""
     # The answer could not be read in full: it came late, past a limit, in a broken event, or its pipe or file failed.
     unread_output: bool = False
+    # Set by an adapter: digests of the session IDs that a failed call showed (also set on an interrupt).
+    observed_session_sha256: tuple[str, ...] = ()
 
 
 class AgentRuntimeError(AgentError):
@@ -749,6 +752,30 @@ def _readable_events(raw: bytes) -> tuple[bytes, bool]:
     return b"\n".join(readable), broken and (bool(readable) or raw.lstrip().startswith(b"{"))
 
 
+def _note_observed_sessions(exc: BaseException, output: bytes | None) -> None:
+    """Attach the session IDs of a failed call, however broken it is, so that no review may answer in one."""
+    source = exc if hasattr(exc, "received") else exc.__context__
+    output = getattr(source, "received", b"") or output or b""
+    digests: list[str] = []
+    for line in output.splitlines()[:MAX_EVENT_LINES]:
+        try:
+            event = _decode_json(line)
+        except AgentError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        # Codex names the session once; every event of Claude Code carries it.
+        identity = event.get("thread_id") if event.get("type") == "thread.started" else event.get("session_id")
+        if isinstance(identity, str) and identity:
+            digest = hashlib.sha256(identity.encode("utf-8", "replace")).hexdigest()
+            if digest not in digests:
+                digests.append(digest)
+                if len(digests) == MAX_OBSERVED_SESSIONS:
+                    break
+    if digests:
+        exc.observed_session_sha256 = tuple(digests)
+
+
 def _codex_messages(events: bytes) -> list[Any]:
     """Return every message of the model as text, which ``mentions_block`` reads as JSON too."""
     items = (_decode_json(line).get("item") for line in events.splitlines())
@@ -1275,6 +1302,7 @@ class CodexAgents:
         executor_version: str | None = None
         response: Any = None
         contradicted = False
+        event_bytes = b""
         try:
             executable, environment = _minimal_environment()
             temp = _neutral_temp_dir()
@@ -1322,7 +1350,6 @@ class CodexAgents:
                     "-",
                 ]
                 call_started = time.monotonic()
-                event_bytes = b""
                 try:
                     _returncode, event_bytes, _stderr = _run_bounded(
                         argv,
@@ -1428,6 +1455,8 @@ class CodexAgents:
                 )
             return response, metadata
         except (KeyboardInterrupt, SystemExit) as exc:
+            if call_started is not None:
+                _note_observed_sessions(exc, event_bytes)
             # The answer is also in the events, so one after the call needs no response file.
             if call_started is not None and getattr(exc, "refused_block", None) is None:
                 _note_refused_codex_block(exc, _stopped_output(exc, event_bytes), output_path, schema)
@@ -1437,11 +1466,17 @@ class CodexAgents:
                 exc.unread_output = False  # no model was asked
             raise
         except AgentError as exc:
+            if call_started is not None:
+                _note_observed_sessions(exc, event_bytes)
             if call_started is not None and exc.refused_block is None and not contradicted:
                 _note_refused_codex_block(exc, exc.received or event_bytes, None, schema)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )
+            raise
+        except Exception as exc:  # not expected, but the session may already exist
+            if call_started is not None:
+                _note_observed_sessions(exc, event_bytes)
             raise
 
     def _record_failure(
@@ -1891,6 +1926,7 @@ class ClaudeAgents(CodexAgents):
             return response, metadata
         except AgentError as exc:
             if call_started is not None:
+                _note_observed_sessions(exc, event_bytes)
                 _note_refused_block(exc, exc.received if event_bytes is None else event_bytes, schema)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
@@ -1898,9 +1934,14 @@ class ClaudeAgents(CodexAgents):
             raise
         except (KeyboardInterrupt, SystemExit) as exc:
             if call_started is not None:
+                _note_observed_sessions(exc, event_bytes)
                 _note_refused_block(exc, _stopped_output(exc, event_bytes), schema)
             else:
                 exc.unread_output = False  # no model was asked
+            raise
+        except Exception as exc:  # not expected, but the session may already exist
+            if call_started is not None:
+                _note_observed_sessions(exc, event_bytes)
             raise
 
 
