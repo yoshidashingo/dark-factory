@@ -173,6 +173,8 @@ These steps start with no code at all. In the example, the first feature creates
    - Python: you do not need to add any of the created files, even with `--manifest`, `--ci` and `--license`.
    - Node.js (JavaScript): besides the files to create, list `.gitignore`, `.gitattributes`, `.editorconfig`, and `package.json` and `.github/workflows/tests.yml` if you created them. `README.md`, `AGENTS.md`, `CLAUDE.md` and `LICENSE.txt` are documents and are not listed.
 
+   A `package.json` created by `--manifest --language node` declares a test command (`npm test`), so the recipe also needs `repository_test`: the check that runs it, or the reason to leave it out ([repository tests](docs/runtime-controls.md#repository-tests-and-sandbox-limits)).
+
    If a check's command (`argv`) contains the path of a file to create, the change is rated `high`. Instead of `["python3", "price.py"]`, import the file and check it like this.
 
    ```json

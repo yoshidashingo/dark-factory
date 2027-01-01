@@ -173,6 +173,8 @@ python3 plugins/factory/bin/factory graph query \
    - Python: `--manifest`、`--ci`、`--license` を付けていても、作ったファイルを書き足す必要はありません。
    - Node.js（JavaScript）: 作るファイルに加えて、`.gitignore`、`.gitattributes`、`.editorconfig` と、作った場合は `package.json`、`.github/workflows/tests.yml` も書きます。`README.md`、`AGENTS.md`、`CLAUDE.md`、`LICENSE.txt` は文書なので書きません。
 
+   `--manifest --language node` で作った `package.json` はテストコマンド（`npm test`）を宣言するので、レシピに `repository_test` も必要です。テストを実行する検査を指定するか、実行しない理由を書きます（[リポジトリのテスト](docs/runtime-controls.md#repository-tests-and-sandbox-limits)）。
+
    検査のコマンド（`argv`）に、作るファイルのパスを書くと、変更リスクは `high` になります。`["python3", "price.py"]` ではなく、次のように読み込んで確かめます。
 
    ```json

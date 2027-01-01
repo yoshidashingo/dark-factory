@@ -249,6 +249,7 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_recipe_approval.py",
         "tests/test_risk_approval.py",
         "tests/test_recovery_cli.py",
+        "tests/test_repository_test.py",
         "tests/test_retry_policy.py",
         "tests/test_auto_repair.py",
         "tests/test_review_attempt_history.py",
