@@ -1105,6 +1105,8 @@ _WORKSPACE_FINAL_INSTRUCTIONS = (
 MAX_WORKSPACE_TERM_CHARS = 200
 MAX_WORKSPACE_SEARCH_MATCHES = 20
 MAX_WORKSPACE_SEARCH_JSON_BYTES = 16_000
+# Paths per git grep call, so that one call fits any command line and gives a bounded output.
+_MAX_WORKSPACE_PATHSPEC_BYTES = 16_000
 
 _REVIEW_SCHEMA = _object(
     {
@@ -4058,27 +4060,40 @@ def _workspace_search(
     """Locate a literal string in the pinned text files. Return paths and counts, never text."""
     if not (3 <= len(term) <= MAX_WORKSPACE_TERM_CHARS) or not term.isprintable():
         return {"term": term[:MAX_WORKSPACE_TERM_CHARS], "refused": "invalid_term"}
-    try:
-        found = sources.git_run(
-            repo.root, "grep", "-z", "-c", "-F", "-I", "--no-textconv", "--no-color", "--full-name",
-            "-e", term, revision, "--", check=False,
-        )
-    except sources.SourceError:
-        return {"term": term, "refused": "search_failed"}
-    if found.returncode not in {0, 1}:
-        return {"term": term, "refused": "search_failed"}
-    matches: list[tuple[int, str]] = []
-    prefix, rest = f"{revision}:".encode("ascii"), found.stdout
-    while rest:
-        name, _, rest = rest.partition(b"\0")
-        count, _, rest = rest.partition(b"\n")
-        try:
-            path = name.removeprefix(prefix).decode("utf-8", "strict")
-        except UnicodeDecodeError:
+    # Only files that a request could be given: sensitive and secret files are not among them.
+    batches: list[list[str]] = []
+    size = _MAX_WORKSPACE_PATHSPEC_BYTES
+    for path in sorted(metadata):
+        if sources._is_sensitive_path(path):
             continue
-        # Only files that a request could be given: sensitive and secret files are not among them.
-        if path in metadata and not sources._is_sensitive_path(path) and count.isdigit():
-            matches.append((int(count), path))
+        length = len(path.encode("utf-8", "replace")) + 1
+        if size + length > _MAX_WORKSPACE_PATHSPEC_BYTES:
+            batches.append([])
+            size = 0
+        batches[-1].append(path)
+        size += length
+    matches: list[tuple[int, str]] = []
+    prefix = f"{revision}:".encode("ascii")
+    for batch in batches:
+        try:
+            found = sources.git_run(
+                repo.root, "--literal-pathspecs", "grep", "-z", "-c", "-F", "-I", "--no-textconv",
+                "--no-color", "--full-name", "-e", term, revision, "--", *batch, check=False,
+            )
+        except sources.SourceError:
+            return {"term": term, "refused": "search_failed"}
+        if found.returncode not in {0, 1}:
+            return {"term": term, "refused": "search_failed"}
+        rest = found.stdout
+        while rest:
+            name, _, rest = rest.partition(b"\0")
+            count, _, rest = rest.partition(b"\n")
+            try:
+                path = name.removeprefix(prefix).decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                continue
+            if path in metadata and count.isdigit():
+                matches.append((int(count), path))
     matches.sort(key=lambda item: (-item[0], item[1]))
     return {
         "term": term,
@@ -4903,7 +4918,7 @@ class Factory:
         self._runtime_call_records: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             f"factory_runtime_calls_{id(self)}", default=None
         )
-        # What the running --workspace implement attempt has been given, for its history entry.
+        # How the running --workspace implement attempt saves what it sends.
         self._workspace_attempt: ContextVar[dict[str, Any] | None] = ContextVar(
             f"factory_workspace_attempt_{id(self)}", default=None
         )
@@ -5681,7 +5696,9 @@ class Factory:
         workspace_attempt: dict[str, Any] = {}
         workspace_token = self._workspace_attempt.set(workspace_attempt)
         if stage == "implement" and "workspace" in state:
-            run_stage_workspace = {"workspace_provider": lambda: workspace_attempt.get("record")}
+            run_stage_workspace = {
+                "workspace_sink": lambda persist: workspace_attempt.update(persist=persist)
+            }
         else:
             run_stage_workspace = {}
 
@@ -8448,20 +8465,24 @@ class Factory:
         refused: list[dict[str, str]] = []
         searches: list[dict[str, Any]] = []
         sessions: list[str] = []
+        over_limit = {"read_paths": 0, "search_terms": 0}
         rounds = term_count = 0
+        holder = self._workspace_attempt.get() or {}
+        persist = holder.get("persist", lambda _record: None)
         while True:
+            counts = Counter(item["reason"] for item in refused)
+            if any(over_limit.values()):
+                counts["request_limit"] = sum(over_limit.values())
             record = {
                 "rounds": rounds,
                 "supplied_paths": list(accepted),
                 "added_bytes": max(0, _json_size(view) - _json_size(base)),
                 "search_term_count": term_count,
-                "refused": dict(sorted(Counter(item["reason"] for item in refused).items())),
+                "refused": dict(sorted(counts.items())),
                 "worker_session_sha256": list(sessions),
             }
-            # Saved with the attempt even if this call fails: these files are about to be sent.
-            holder = self._workspace_attempt.get()
-            if holder is not None:
-                holder["record"] = record
+            # Saved before the call: these files are about to be sent, however the attempt ends.
+            persist(record)
             final = rounds >= MAX_WORKSPACE_ROUNDS
             data = {
                 **worker_data,
@@ -8471,6 +8492,7 @@ class Factory:
                     "added_bytes_left": MAX_WORKSPACE_ADDED_BYTES - record["added_bytes"],
                     "search_results": searches,
                     "refused": refused,
+                    "over_request_limit": over_limit,
                 },
             }
             response, worker = self._worker(
@@ -8479,13 +8501,16 @@ class Factory:
                 data,
                 _IMPLEMENT_SCHEMA if final else _WORKSPACE_IMPLEMENT_SCHEMA,
             )
+            # Also saved: no later review of this run may answer in an author's session.
+            sessions.append(_review_session_sha256(worker["session_id"]))
+            record["worker_session_sha256"] = list(sessions)
+            persist(record)
             if final or response["edits"]:
                 return response, worker, record
             paths = list(dict.fromkeys(response["read_paths"]))
             terms = list(dict.fromkeys(response["search_terms"]))
             if not paths and not terms:
                 return response, worker, record  # refused below as a proposal with no edit
-            sessions.append(_review_session_sha256(worker["session_id"]))
             rounds += 1
             view, supplied, not_supplied = _add_workspace_sources(
                 self.repo, revision, analysis, base, [*accepted, *paths[:MAX_WORKSPACE_PATHS_PER_ROUND]]
@@ -8497,6 +8522,8 @@ class Factory:
                 {"path": path[:1_024], "reason": "request_limit"}
                 for path in paths[MAX_WORKSPACE_PATHS_PER_ROUND:][:MAX_WORKSPACE_PATHS_PER_ROUND]
             )
+            over_limit["read_paths"] += max(0, len(paths) - MAX_WORKSPACE_PATHS_PER_ROUND)
+            over_limit["search_terms"] += max(0, len(terms) - MAX_WORKSPACE_TERMS_PER_ROUND)
             for term in terms[:MAX_WORKSPACE_TERMS_PER_ROUND]:
                 term_count += 1
                 result = _workspace_search(self.repo, revision, metadata, term)
@@ -8600,8 +8627,8 @@ class Factory:
         if _configured_acceptance_checks(recipe_snapshot):
             instructions += (
                 " You cannot execute checks or tests here. The later verify stage runs the recipe's configured "
-                "checks, which may not exercise every criterion or new test. Write the code and tests that "
-                "satisfy the criteria, and do not report the absence of execution results as unfinished work."
+                "checks, which may not exercise every criterion or new test. Write the code, and the tests a "
+                "behavior change needs, that satisfy the criteria, and do not report the absence of execution results as unfinished work."
             )
         if business_rule_bundle is not None:
             instructions += (
@@ -8616,10 +8643,10 @@ class Factory:
         instructions += (
             " Make the smallest change that satisfies the approved criteria, follow the patterns already in "
             "source_files, and do not add unrequested behavior, layers, or refactoring. Fix a defect where it "
-            "originates rather than guarding the symptom. Write tests that assert what a user of the code can "
-            "observe, so that each fails if that behavior breaks and still passes if only internals change; do "
-            "not write a test that only mirrors the implementation or its mocks. Keep the tests and the fix within "
-            "the files you may edit."
+            "originates rather than guarding the symptom. When the task changes behavior or fixes a defect, write "
+            "tests that assert what a user of the code can observe, so that each fails if that behavior breaks and "
+            "still passes if only internals change; do not write a test that only mirrors the implementation or "
+            "its mocks. Keep the tests and the fix within the files you may edit."
         )
         acceptance_checks = _configured_acceptance_checks(recipe_snapshot)
         approved_reference_ids = _approved_input_reference_id_candidates(
@@ -10409,9 +10436,10 @@ class Factory:
             state["stages"]["analyze"]["artifact"],
             initial_sources,
             requested,
-            # What a --workspace worker read must not take the room of the reviewer's request.
+            # Only the bytes that a --workspace worker added do not count. A retry gives these
+            # files again under the same limit, before the worker's files.
             max_bytes=MAX_SOURCE_CONTEXT_JSON_BYTES
-            + (MAX_WORKSPACE_ADDED_BYTES if "workspace" in artifact else 0),
+            + (artifact.get("workspace") or {}).get("added_bytes", 0),
         )
         audit = {
             "initial": self._review_audit_projection(review),
@@ -10824,9 +10852,13 @@ class Factory:
         prior_session_hashes.update(
             item for item in excluded_session_sha256 if isinstance(item, str)
         )
-        # The read rounds of a --workspace worker are sessions of the author too.
-        workspace = artifact.get("workspace") if stage == "implement" else None
-        for record in (workspace, (state["stages"]["implement"].get("artifact") or {}).get("workspace")):
+        # Every --workspace worker session is an author's: also those of read rounds and of
+        # attempts that were blocked or failed, which only the history keeps.
+        records = [artifact.get("workspace") if stage == "implement" else None]
+        records.extend(
+            entry.get("workspace") for entry in state["stages"]["implement"].get("history", [])
+        )
+        for record in records:
             if isinstance(record, dict):
                 prior_session_hashes.update(record.get("worker_session_sha256", []))
         for prior_stage in STAGES:

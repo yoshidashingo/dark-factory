@@ -2459,6 +2459,16 @@ def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str,
     return risk_action
 
 
+_WORKSPACE_NOT_CHOSEN = (
+    "--workspace applies only when a run is created, and this run was created without it. "
+    "Start a new run with --workspace, or leave the option out to continue this one."
+)
+
+
+class _WorkspaceNotChosenError(ValueError):
+    pass
+
+
 def _safe_history_workspace(entry: dict[str, Any]) -> dict[str, Any] | None:
     """Keep the paths and counts of one attempt's read rounds; never file contents."""
     record = entry.get("workspace")
@@ -4659,10 +4669,7 @@ def _dispatch(
         # The choice is fixed when a run is created; a saved run keeps the one it has.
         workspace = {"workspace": True} if getattr(args, "workspace", False) else {}
         if workspace and run_id is not None and "workspace" not in Store(repo.state_dir).load(run_id):
-            raise ValueError(
-                "--workspace applies only when a run is created; this run was created without it. "
-                "Start a new run with --workspace, or leave the option out to continue this one"
-            )
+            raise _WorkspaceNotChosenError(_WORKSPACE_NOT_CHOSEN)
         saved_run = run_id or getattr(args, "recover_from", None)
         if saved_run is not None and getattr(args, "allow_model_data", False):
             store = getattr(factory, "store", None)
@@ -5176,6 +5183,10 @@ def _dispatch(
             })
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        if isinstance(exc, _WorkspaceNotChosenError):
+            diagnostic.update(
+                {"reason_code": "workspace_not_chosen_at_creation", "message": _WORKSPACE_NOT_CHOSEN}
+            )
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
             # The message and the advice are fixed sentences without run data.
             diagnostic["message"] = f"{exc}."

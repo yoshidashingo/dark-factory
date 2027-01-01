@@ -220,12 +220,13 @@ An attempt made by repair records `auto_repair` as its retry reason, which `--re
 `--workspace` is chosen when `start`, `stage` or `queue add` creates a run, and stays with that run: retries, automatic repair and queue resume behave the same, and a saved run cannot gain it later. A run created with `--recover-from` needs the option again. Giving it for a saved run without it is refused before any model call. The model CLI still gets no tool. Instead, the `implement` worker may answer with an empty edit list and requests, and Factory calls it again with what it asked for.
 
 - A request holds exact repository-relative paths (at most 8) and literal, case-sensitive search strings of 3 to 200 characters (at most 4). A search returns matching paths and counts, never text: at most 20 paths per string and 16,000 bytes in all.
+- A request beyond these numbers is not served. The worker is told how many paths and strings that was, and the record counts them as `request_limit`.
 - There are at most 3 such rounds, so one attempt calls the worker at most 4 times. The last call accepts only edits. Each call has the usual timeout of `implement:worker`, and each is a new model session that receives the files and results so far.
 - The added files share 128,000 bytes, apart from the 256,000 bytes of the selection. A later attempt of the run is given the files that earlier attempts read from the start, within the same 128,000 bytes.
 - Only text files of the pinned commit that pass the usual name and secret checks are sent. The worker is told why a path was refused: `invalid_path`, `sensitive_path`, `secret_content`, `not_utf8_text`, `not_in_pinned_text_files` (absent, or left out by analysis as binary or too large), `unavailable`, `already_supplied`, `byte_limit` or `request_limit`.
-- The independent reviewer receives the same added files. Its own one-time request for unseen files still works beside them.
-- `status` shows, for each `implement` attempt, `read_rounds`, `supplied_paths`, `added_bytes`, `search_term_count` and the number of refusals by reason, without file contents or search strings. A failed attempt keeps the record too.
-- Builds that do not know the option refuse to read a run that has it.
+- The independent reviewer receives the same added files. Its own one-time request for unseen files still works beside them: the bytes the worker added do not count toward that request's limit. No reviewer of the run may answer in the session of any worker call of any attempt.
+- `status` shows, for each `implement` attempt, `read_rounds`, `supplied_paths`, `added_bytes`, `search_term_count` and the number of refusals by reason, without file contents or search strings. The record is saved before each call, so a failed or interrupted attempt keeps it too.
+- Builds that do not know the option refuse to read a run that has it, and refuse a queue entry saved with it (`binding_changed`).
 
 ## Retry reviews
 

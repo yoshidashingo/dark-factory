@@ -53,9 +53,12 @@ def _config(repo, through, recipe, fixture, depends_on, auto_repair=True, worksp
               "fixture": _file_binding(fixture, repo.root), "depends_on": deps}
     # Always saved. An entry from before this setting has none, and stays without repair.
     config["auto_repair"] = bool(auto_repair)
-    # Saved only when chosen, so that other entries keep the same saved settings.
+    # Saved only when chosen, so that other entries keep the same saved settings. The version
+    # changes too: an earlier dispatcher would ignore the key and run without it, and it refuses
+    # a version it does not know.
     if workspace:
         config["workspace"] = True
+        config["version"] = 2
     return config
 
 
@@ -72,7 +75,8 @@ def add(repo, issue, *, through="requirements", recipe=None, fixture=None,
 
 
 def _binding_matches(config, repo):
-    if config.get("version") != 1 or config.get("base") != repo.revision:
+    version = 2 if config.get("workspace") is True else 1
+    if config.get("version") != version or config.get("base") != repo.revision:
         return False
     # Require the same checkout as well as the same committed revision.
     if config.get("repo") != str(repo.root):

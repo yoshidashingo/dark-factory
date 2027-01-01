@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -1912,7 +1913,8 @@ def workspace_record_valid(value: Any) -> bool:
             reason in WORKSPACE_REFUSAL_REASONS and type(count) is int and count > 0
             for reason, count in refused.items()
         )
-        and isinstance(sessions, list) and len(sessions) <= MAX_WORKSPACE_ROUNDS
+        # The read rounds and the proposal: every worker session of the attempt.
+        and isinstance(sessions, list) and len(sessions) <= MAX_WORKSPACE_ROUNDS + 1
         and all(isinstance(item, str) and _SHA256_RE.fullmatch(item) for item in sessions)
     )
 
@@ -4021,7 +4023,7 @@ class Store:
         auto_deliverable_sha256: str | None = None,
         stage_retry: _StageRetry | None = None,
         codekb_use: dict[str, str] | None = None,
-        workspace_provider: Callable[[], dict[str, Any] | None] | None = None,
+        workspace_sink: Callable[[Callable[[dict[str, Any]], None]], None] | None = None,
         review_note: Callable[[BaseException | None], str | None] = lambda _exc: None,
     ) -> dict[str, Any]:
         """Run one gated stage with a durable attempt record and fenced ownership.
@@ -4169,6 +4171,8 @@ class Store:
                     if retry_reason not in (None, AUTO_REPAIR_REASON):
                         # Before any model call, and where an interrupt still ends the attempt.
                         interventions.note_retry(self, state, stage, retry_reason)
+                    if workspace_sink is not None:
+                        workspace_sink(functools.partial(self._save_workspace_record, run_id, stage, token))
                     artifact = self._artifact(produce(_copy_json(callback_state)))
                     artifact_digest = _digest(artifact)
                     stable_digest = _stable_artifact_digest(artifact)
@@ -4303,7 +4307,6 @@ class Store:
                             edit_digest=edit_digest,
                             regeneration=regeneration,
                             review_note=review_note(exc),
-                            workspace=None if workspace_provider is None else workspace_provider(),
                         )
                     except Exception:
                         if not interrupted:
@@ -4356,7 +4359,6 @@ class Store:
                 evidence_record,
                 regeneration,
                 review_note(None),
-                **({} if workspace_provider is None else {"workspace": workspace_provider()}),
                 # Passed only when there is something, which only an implement review gives.
                 **({} if findings is None else {"implement_findings": findings}),
                 **({} if notes is None else {"review_notes": notes}),
@@ -4826,6 +4828,26 @@ class Store:
         }
         entry["cause"] = _copy_json(record["cause"])
 
+    def _save_workspace_record(
+        self, run_id: str, stage: str, token: str, workspace: dict[str, Any]
+    ) -> None:
+        """Save what a running --workspace attempt sends, so that it survives the process."""
+        if not workspace_record_valid(workspace):
+            raise StateError("Workspace attempt record is invalid")
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._read_state(db, run_id)
+                self._validate_state(state, run_id)
+                _record, entry, _lease = self._owned_attempt(state, stage, token)
+                entry["workspace"] = _copy_json(workspace)
+                self._write_state(db, state)
+                db.commit()
+            except Exception:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
     def _finalize_failed_attempt(
         self,
         run_id: str,
@@ -4840,7 +4862,6 @@ class Store:
         edit_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
         review_note: str | None = None,
-        workspace: dict[str, Any] | None = None,
     ) -> str | None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -4890,8 +4911,6 @@ class Store:
                         entry["reference_ids"] = refs
                 if runtime_records:
                     entry["runtime"] = runtime_records
-                if workspace is not None:
-                    entry["workspace"] = workspace
                 candidate_digest = artifact_digest or getattr(exc, "factory_artifact_sha256", None)
                 candidate_stable = stable_digest or getattr(
                     exc, "factory_stable_artifact_sha256", None
@@ -4964,7 +4983,6 @@ class Store:
         review_note: str | None = None,
         implement_findings: Any = None,
         review_notes: Any = None,
-        workspace: dict[str, Any] | None = None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -5140,8 +5158,6 @@ class Store:
                     self._save_blocked_checks(db, stage, entry, review_state["checks"])
                 if runtime_records:
                     entry["runtime"] = runtime_records
-                if workspace is not None:
-                    entry["workspace"] = workspace
                 record.pop("active_lease", None)
                 record["status"] = "blocked" if blocked else "passed"
                 state["checks"][stage] = _copy_json(review_state.get("checks", []))

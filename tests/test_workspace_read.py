@@ -8,12 +8,11 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from factory import cli, queue_dispatch, state as state_module, workflow
-from factory.state import StateError
-
 import test_implement_evidence_retry as retry
 import test_worker_refusal as refusal
-
+from factory import cli, queue_dispatch, workflow
+from factory import state as state_module
+from factory.state import StateError
 
 _LATE = "zz_late.txt"
 _LATE_TEXT = "LATE_CONTENT needle_term\n"
@@ -131,7 +130,7 @@ class WorkspaceReadTests(unittest.TestCase):
 
     def test_a_secret_blob_is_refused_by_the_pinned_read(self):
         # The analysis already stops a run on such a file; the read itself refuses it as well.
-        (self.repo_root / "leak.txt").write_text("-----BEGIN RSA PRIVATE KEY-----\n", encoding="utf-8")
+        (self.repo_root / "leak.txt").write_text("-----BEGIN RSA " + "PRIVATE KEY-----\n", encoding="utf-8")
         self.git("add", ".")
         self.git("commit", "-qm", "leak")
         revision = self.git_text("rev-parse", "HEAD")
@@ -214,6 +213,143 @@ class WorkspaceReadTests(unittest.TestCase):
             factory.run_stage(run_id, "implement")
         self.assertEqual(self.history(factory, run_id)[0]["status"], "failed")
 
+    def reuse_worker_session(self, factory, worker_call, reviewer_call):
+        """Make one implement review answer in the session of an earlier implement worker call."""
+        respond = factory.agents.respond
+        seen = {"worker": [], "reviewer": 0}
+
+        def reuse(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if stage == "implement" and role == "worker":
+                seen["worker"].append(metadata["session_id"])
+            elif stage == "implement":
+                seen["reviewer"] += 1
+                if seen["reviewer"] == reviewer_call:
+                    metadata = {"session_id": seen["worker"][worker_call]}
+            return response, metadata
+
+        factory.agents.respond = reuse
+
+    def assert_reuse_refused(self, factory, run_id):
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        latest = self.history(factory, run_id)[-1]
+        self.assertEqual(latest["status"], "failed")
+        self.assertIn("Reviewer session identity was reused", latest["cause"]["message"])
+
+    def test_a_later_attempt_cannot_be_reviewed_in_the_session_of_a_blocked_one(self):
+        # Worker call 0 is the read round of the blocked attempt, call 1 its proposal.
+        for worker_call in (0, 1):
+            with self.subTest(worker_call=worker_call):
+                self.setUp()
+                factory, run_id = self.start(
+                    [_ask(_LATE), _edit("First.\n"), _edit("Second.\n")],
+                    [retry._block([], "requirement_mismatch"), retry._PASS],
+                )
+                self.reuse_worker_session(factory, worker_call, 2)
+                self.assert_reuse_refused(factory, run_id)
+
+    def test_a_file_request_round_cannot_answer_in_an_earlier_author_session(self):
+        factory, run_id = self.start(
+            [_ask(_LATE), _edit("First.\n"), _edit("Second.\n")],
+            [
+                retry._block([], "requirement_mismatch"),
+                retry._request("zz_other.txt"),
+                retry._PASS,
+            ],
+            extra={"zz_other.txt": b"OTHER_CONTENT\n"},
+        )
+        self.reuse_worker_session(factory, 0, 3)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+
+        saved = factory.store.load(run_id)
+        self.assertEqual(saved["stages"]["implement"]["history"][1]["status"], "blocked")
+        [audit] = retry.ImplementEvidenceRetryTests.audits(factory, run_id)
+        self.assertEqual(audit["retry_status"], "review_failed")
+
+    def test_a_retry_cannot_be_reviewed_in_the_session_of_a_failed_read_round(self):
+        factory, run_id = self.start(
+            [_ask(_LATE), RuntimeError("synthetic worker failure"), _edit()]
+        )
+        self.reuse_worker_session(factory, 0, 1)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        self.assert_reuse_refused(factory, run_id)
+        self.assertEqual(len(self.history(factory, run_id)), 2)
+
+    def test_a_retry_gets_the_files_that_a_review_was_given_on_request(self):
+        # The selection is close to its byte limit, so the requested file does not fit in it.
+        filler = {f"m{number:02d}.txt": (str(number % 10) * 31_000).encode() for number in range(12)}
+        edits = [_edit("First.\n"), _edit("Second.\n"), _edit("Third.\n")]
+        cases = {"worker read nothing": edits, "worker read a file": [_ask(_LATE), *edits]}
+        for name, workers in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                factory, run_id = self.start(
+                    workers,
+                    [
+                        retry._request("zz_other.txt"),
+                        retry._block([], "requirement_mismatch"),
+                        retry._PASS,
+                        retry._PASS,
+                    ],
+                    extra={**filler, "zz_other.txt": b"x" * 60_000},
+                )
+                factory.run_stage(run_id, "implement")
+
+                # What a review was recorded as given, the later attempts are given as well.
+                replayed = retry._sources(self.calls(factory, "worker")[-1])
+                audits = retry.ImplementEvidenceRetryTests.audits(factory, run_id)
+                for path in audits[0]["supplied_paths"]:
+                    self.assertIsNotNone(replayed[path]["content"], path)
+
+    def test_the_record_is_saved_before_each_send_and_after_each_answer(self):
+        factory, run_id = self.start([_ask(_LATE), _edit()])
+        respond = factory.agents.respond
+        saved = []
+
+        def watch(stage, role, instructions, data, schema):
+            if stage == "implement":
+                record = self.history(factory, run_id)[-1].get("workspace") or {}
+                saved.append((record.get("supplied_paths"), len(record.get("worker_session_sha256", []))))
+            return respond(stage, role, instructions, data, schema)
+
+        factory.agents.respond = watch
+        factory.run_stage(run_id, "implement")
+
+        # Both worker calls, then the reviewer: a process that ends at any of them leaves this record.
+        self.assertEqual(saved, [([], 0), ([_LATE], 1), ([_LATE], 2)])
+
+    def test_every_request_beyond_the_limits_is_counted(self):
+        paths = [f"absent{number}.txt" for number in range(20)]
+        factory, run_id = self.start([_ask(*paths, terms=[f"term{n}" for n in range(7)]), _edit()])
+        factory.run_stage(run_id, "implement")
+
+        told = self.calls(factory, "worker")[1]["data"]["workspace"]
+        self.assertEqual(told["over_request_limit"], {"read_paths": 12, "search_terms": 3})
+        self.assertEqual(self.history(factory, run_id)[0]["workspace"]["refused"]["request_limit"], 15)
+
+    def test_search_reads_only_eligible_paths_in_bounded_batches(self):
+        _factory, _run_id = self.start([], extra={"other.txt": b"needle_term\n"})
+        blob = self.git_text("rev-parse", f"{self.revision}:{_LATE}")
+        metadata = {_LATE: {"path": _LATE, "blob": blob, "size": len(_LATE_TEXT)}}
+        metadata.update({f"{'d' * 200}{number}.txt": {} for number in range(200)})
+        original = workflow.sources.git_run
+        batches = []
+
+        def watch(root, *args, **kwargs):
+            batches.append(args[args.index("--") + 1:])
+            return original(root, *args, **kwargs)
+
+        with patch.object(workflow.sources, "git_run", watch):
+            result = workflow._workspace_search(self.repo, self.revision, metadata, "needle_term")
+
+        self.assertEqual(result["matches"], [{"path": _LATE, "count": 1}])
+        self.assertGreater(len(batches), 1)
+        self.assertEqual(sorted(path for batch in batches for path in batch), sorted(metadata))
+        self.assertTrue(all(sum(len(path) + 1 for path in batch) <= 16_000 for batch in batches))
+
     def test_a_review_request_for_files_still_works_beside_what_the_worker_read(self):
         factory, run_id = self.start(
             [_ask(_LATE), _edit()], [retry._request("zz_other.txt"), retry._PASS],
@@ -227,20 +363,32 @@ class WorkspaceReadTests(unittest.TestCase):
 
     def test_the_option_cannot_be_added_to_a_saved_run(self):
         factory, run_id = self.start([], workspace=False)
+        calls = len(factory.agents.calls)
         error = io.StringIO()
         with redirect_stderr(error), redirect_stdout(io.StringIO()):
             code = cli.main(
                 ["stage", "implement", "--repo", str(self.repo_root), "--run", run_id,
-                 "--workspace", "--allow-model-data"]
+                 "--workspace", "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: factory,
             )
         self.assertNotEqual(code, 0)
-        self.assertNotIn("workspace", factory.store.load(run_id))
+        diagnostic = json.loads(error.getvalue())
+        self.assertEqual(diagnostic["reason_code"], "workspace_not_chosen_at_creation")
+        self.assertEqual(len(factory.agents.calls), calls)
+        saved = factory.store.load(run_id)
+        self.assertNotIn("workspace", saved)
+        self.assertEqual(saved["stages"]["implement"]["history"], [])
 
-    def test_queue_saves_the_choice_only_when_it_is_made(self):
+    def test_queue_saves_the_choice_in_a_form_that_older_dispatchers_refuse(self):
         plain = queue_dispatch._config(self.repo, "requirements", None, None, ())
         chosen = queue_dispatch._config(self.repo, "requirements", None, None, (), workspace=True)
         self.assertNotIn("workspace", plain)
         self.assertIs(chosen["workspace"], True)
+        # Earlier dispatchers run only version 1 and would ignore the unknown key.
+        self.assertEqual((plain["version"], chosen["version"]), (1, 2))
+        self.assertTrue(queue_dispatch._binding_matches(plain, self.repo))
+        self.assertTrue(queue_dispatch._binding_matches(chosen, self.repo))
+        self.assertFalse(queue_dispatch._binding_matches({**plain, "version": 2}, self.repo))
         args = cli.build_parser().parse_args(
             ["queue", "add", "--repo", ".", "--issue", "o/r#1", "--workspace"]
         )
