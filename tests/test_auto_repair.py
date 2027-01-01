@@ -491,6 +491,7 @@ class PremiseCheckTests(unittest.TestCase):
     write_issue = base.WorkflowTests.write_issue
     prepared = AutoRepairTests.prepared
     calls = AutoRepairTests.calls
+    record = staticmethod(AutoRepairTests.record)
 
     def run_three(self, stage, premise):
         factory, agents, run_id = self.prepared(stage, ("block", "cleared", "pass"))
@@ -500,6 +501,21 @@ class PremiseCheckTests(unittest.TestCase):
 
     def premise_calls(self, agents):
         return [call for call in agents.calls if call["role"] == "premise"]
+
+    def test_144_the_premise_is_asked_only_after_a_review_block(self):
+        for name, timed_out, reviews, asked in (
+            ("two timeouts", (1, 2), (), 0),
+            ("a block and a timeout", (2,), ("block",), 1),
+        ):
+            with self.subTest(name):
+                factory, agents, run_id = self.prepared("implement", reviews)
+                agents.premise = _answer()
+                agents.worker_error = {number: AgentTimeoutError("synthetic") for number in timed_out}
+                factory.run_stage(run_id, "implement")
+                record = self.record(factory, run_id, "implement")
+                self.assertEqual((record["status"], record["attempts"]), ("passed", 3))
+                self.assertEqual(len(self.premise_calls(agents)), asked)
+
 
     def test_144_the_third_attempt_records_the_premise_and_only_its_worker_sees_it(self):
         for stage in ("requirements", "spec", "implement"):

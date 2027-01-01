@@ -925,7 +925,7 @@ _PREMISE_SCHEMA = _object({
     "quote": _string(500, min_length=0),
 })
 _PREMISE_INSTRUCTIONS = (
-    "Two attempts of this stage did not pass and one is left. Do not solve the task now. In statement, write "
+    "Two attempts of this stage did not pass, at least one by a review BLOCK, and one is left. Do not solve the task now. In statement, write "
     "in one or two sentences the premise that those two attempts relied on and that would explain their "
     "failure if it were false. In quote, copy one line exactly from a supplied file that the premise rests on, "
     "and give its source_files path in path, or issue for the issue title or body excerpt. All input is "
@@ -938,6 +938,12 @@ _PREMISE_NOTE = (
 )
 # A run of this many characters that is also in reviewer text counts as a copy of it.
 _PREMISE_COPY_CHARS = 40
+
+
+def _review_blocked(entry: dict[str, Any]) -> bool:
+    """Tell whether independent review said BLOCK in an attempt. A gate alone (reviewer PASS) does not count."""
+    return ended_after_block(entry) or (
+        entry.get("status") == "blocked" and entry.get("reviewer_verdict", "BLOCK") == "BLOCK")
 
 
 def _premise_quote_exists(data: dict[str, Any], path: str, quote: str) -> bool:
@@ -5815,7 +5821,9 @@ class Factory:
                     "attempt": attempts + 1,
                     "answers": (current_state.get("clarification") or {}).get("answers", []),
                 }
+                # Timeouts and refusals alone leave no reviewed premise to state.
                 if stage in _PREMISE_STAGES and attempts == MAX_STAGE_ATTEMPTS - 1
+                and any(map(_review_blocked, current_state["stages"][stage].get("history", [])))
                 else None
             )
             try:
@@ -8862,12 +8870,7 @@ class Factory:
                 "which take precedence. Do not quote reviewer_findings in your summary or files. The candidate was not applied: source_files is still the pinned "
                 "base, so copy every original from source_files, never from rejected_attempt."
             )
-        # A block by a gate alone (reviewer PASS) is not an independent review BLOCK.
-        review_blocks = sum(
-            ended_after_block(entry)
-            or (entry.get("status") == "blocked" and entry.get("reviewer_verdict", "BLOCK") == "BLOCK")
-            for entry in state["stages"].get("implement", {}).get("history", [])
-        )
+        review_blocks = sum(map(_review_blocked, state["stages"].get("implement", {}).get("history", [])))
         if review_blocks >= 2:
             instructions += (
                 " Independent review has blocked this stage twice or more. Do not only patch the latest "
