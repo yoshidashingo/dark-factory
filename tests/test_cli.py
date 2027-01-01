@@ -1594,6 +1594,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(timeout_gate["attempts_remaining"], 0)
         self.assertIn("3-attempt limit", timeout_gate["next_action"])
         self.assertIn("do not retry this stage in the current run", timeout_gate["next_action"])
+        self.assertIn("--agent-timeout requirements:worker=SECONDS", timeout_gate["next_action"])
 
         interrupted_history = [
             {"attempt": 1, "status": "failed", "failure_class": "model_timeout"},

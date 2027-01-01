@@ -21,7 +21,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.18.6"
+VERSION = "0.19.0"
 MARKETPLACE_TARGETS = ("codex", "claude-code")
 TARGETS = (*MARKETPLACE_TARGETS, "opencode")
 SKILLS = ("start", "stage", "issue", "status", "graph", "serve", "issue-refine", "knowledge-update")

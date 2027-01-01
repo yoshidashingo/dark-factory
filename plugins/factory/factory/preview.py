@@ -55,6 +55,17 @@ MAX_SERVE_TTL_SECONDS = 86_400
 DEFAULT_SERVE_TTL_SECONDS = 3_600
 DEFAULT_CHECK_TIMEOUT = 30.0
 MAX_CHECK_TIMEOUT = 120.0
+# The designated repository test runs a whole suite, so it may take longer.
+MAX_REPOSITORY_TEST_TIMEOUT = 1_800.0
+MAX_REPOSITORY_TEST_OUTPUT_BYTES = 8_192
+MAX_WAIVE_REASON_LENGTH = 500
+# name: (default, maximum). A recipe may raise a limit, never lower or remove it.
+SANDBOX_LIMITS = {
+    "memory_mb": (512, 8_192),
+    "cpus": (1, 8),
+    "pids": (64, 4_096),
+    "tmpfs_mb": (64, 4_096),
+}
 HEALTH_TIMEOUT = 30.0
 HEALTH_REQUEST_TIMEOUT = 2.0
 _DOCKER_TIMEOUT = 15.0
@@ -103,6 +114,7 @@ _DIAGNOSTIC_PAIRS = frozenset(
 )
 _DIAGNOSTIC_MARKER_PREFIX = "factory-diagnostic:"
 _RECIPE_KEYS = {"version", "image", "argv", "port", "health_path", "checks"}
+_OPTIONAL_RECIPE_KEYS = {"sandbox", "repository_test"}
 _CHECK_KEYS = {
     "id",
     "category",
@@ -576,10 +588,37 @@ def _regression_paths(value: Any, label: str) -> list[str]:
     return sorted(normalized)
 
 
+def _sandbox(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict) or not value or set(value) - set(SANDBOX_LIMITS):
+        raise PreviewError("sandbox may set only memory_mb, cpus, pids, and tmpfs_mb")
+    result = {}
+    for field, (default, maximum) in SANDBOX_LIMITS.items():
+        limit = value.get(field, default)
+        if type(limit) is not int or not default <= limit <= maximum:
+            raise PreviewError(f"sandbox.{field} must be an integer from its default to its documented maximum")
+        result[field] = limit
+    return result
+
+
+def _repository_test(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict) or set(value) not in ({"check_id"}, {"waive_reason"}):
+        raise PreviewError("repository_test must contain exactly check_id or waive_reason")
+    if "check_id" in value:
+        check_id = _safe_text(value["check_id"], "repository_test.check_id", max_length=64)
+        return {"check_id": check_id}
+    return {
+        "waive_reason": _contract_text(
+            value["waive_reason"], "repository_test.waive_reason", max_length=MAX_WAIVE_REASON_LENGTH
+        )
+    }
+
+
 def normalize_recipe(recipe: Any) -> dict[str, Any]:
     """Validate a recipe and return a stable JSON-ready normalized copy."""
-    if not isinstance(recipe, dict) or set(recipe) != _RECIPE_KEYS:
-        raise PreviewError("recipe must contain exactly version, image, argv, port, health_path, and checks")
+    if not isinstance(recipe, dict) or set(recipe) - _OPTIONAL_RECIPE_KEYS != _RECIPE_KEYS:
+        raise PreviewError(
+            "recipe must contain exactly version, image, argv, port, health_path, and checks"
+        )
     if type(recipe["version"]) is not int or recipe["version"] != 1:
         raise PreviewError("recipe version must be integer 1")
     image = _image_reference(recipe["image"])
@@ -591,6 +630,11 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
     raw_checks = recipe["checks"]
     if not isinstance(raw_checks, list) or len(raw_checks) > MAX_CHECKS:
         raise PreviewError(f"checks must be a list of at most {MAX_CHECKS} items")
+    sandbox = _sandbox(recipe["sandbox"]) if "sandbox" in recipe else None
+    repository_test = (
+        _repository_test(recipe["repository_test"]) if "repository_test" in recipe else None
+    )
+    test_check_id = (repository_test or {}).get("check_id")
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     regression_path_total = 0
@@ -670,8 +714,9 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
             numeric_timeout = float(timeout)
         except (OverflowError, ValueError) as exc:
             raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}") from exc
-        if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_CHECK_TIMEOUT:
-            raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}")
+        MAX_SECONDS = MAX_REPOSITORY_TEST_TIMEOUT if check_id == test_check_id else MAX_CHECK_TIMEOUT
+        if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_SECONDS:
+            raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_SECONDS}")
         normalized_check = {
             "id": check_id,
             "category": category,
@@ -690,7 +735,15 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         checks.append(normalized_check)
     if len(conditions.declared({"checks": checks})) > conditions.MAX_CONDITIONS_PER_RECIPE:
         raise PreviewError("recipe acceptance conditions exceed the total limit")
+    if test_check_id is not None and test_check_id not in seen_ids:
+        raise PreviewError("repository_test.check_id must name one of the checks")
+    optional: dict[str, Any] = {}
+    if sandbox is not None:
+        optional["sandbox"] = sandbox
+    if repository_test is not None:
+        optional["repository_test"] = repository_test
     return {
+        **optional,
         "version": 1,
         "image": image,
         "argv": command,
@@ -698,6 +751,60 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         "health_path": health_path,
         "checks": checks,
     }
+
+
+_TEST_COMMANDS = (
+    ("npm", "test"), ("npm", "run", "test"), ("node", "--run", "test"), ("pnpm", "test"),
+    ("pnpm", "run", "test"), ("yarn", "test"), ("yarn", "run", "test"),
+)
+_SCRIPT_TAIL_RE = re.compile(
+    r"(?:\A|&&|;|\n)[ \t]*(?:exec[ \t]+)?(?:"
+    + "|".join("[ \t]+".join(map(re.escape, command)) for command in _TEST_COMMANDS)
+    + r")\s*\Z"
+)
+
+
+def runs_test_command(argv: list[str]) -> bool:
+    """Whether a check's exit status is that of the repository's test command.
+
+    Accepted are the command itself, and a ``sh -c`` or ``bash -c`` script that
+    ends with it. This guards against an accidental partial test run; it cannot
+    prove what an operator's script does before that.
+    """
+    if tuple(argv) in _TEST_COMMANDS:
+        return True
+    return (
+        len(argv) == 3
+        and argv[0] in {"sh", "bash", "/bin/sh", "/bin/bash"}
+        and argv[1] in {"-c", "-ec", "-euc"}
+        and _SCRIPT_TAIL_RE.search(argv[2]) is not None
+    )
+
+
+def safe_output_tail(result: dict[str, Any]) -> str:
+    """Bounded, secret-filtered tail of a check's output. It stays untrusted data."""
+    parts = []
+    for stream in ("stdout", "stderr"):
+        text = _PRIVATE_KEY_RE.sub("[redacted]", result.get(stream) or "")
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+        lines = []
+        for line in text.split("\n"):
+            line = "".join(c for c in line if c == "\t" or unicodedata.category(c)[0] != "C")
+            if (
+                _SECRET_ASSIGNMENT_RE.search(line)
+                or _AUTH_CREDENTIAL_RE.search(line)
+                or _URL_CREDENTIAL_RE.search(line)
+                or "PRIVATE KEY-----" in line
+                or any(token_re.search(line) for token_re in _TOKEN_RES)
+                or sources._contains_obvious_secret(line)
+            ):
+                line = "[line withheld: it looks like a credential]"
+            lines.append(line)
+        text = "\n".join(lines).strip()
+        if text:
+            parts.append(f"--- {stream} (end) ---\n{text}")
+    tail = "\n".join(parts)
+    return "" if sources._contains_obvious_secret(tail) else tail
 
 
 def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
@@ -895,8 +1002,12 @@ def _bounded_process(
     output_limit: int = MAX_EVIDENCE_BYTES,
     environment: dict[str, str] | None = None,
     input_data: bytes | None = None,
+    keep_tail: bool = False,
 ) -> dict[str, Any]:
-    """Run a vector command while continuously draining bounded captured output."""
+    """Run a vector command while continuously draining bounded captured output.
+
+    ``keep_tail`` keeps the last ``output_limit`` bytes instead of the first.
+    """
     if input_data is not None and (not isinstance(input_data, bytes) or len(input_data) > 64 * 1024):
         raise PreviewError("local preview input exceeds its byte limit")
     exit_if_terminated()
@@ -979,6 +1090,12 @@ def _bounded_process(
                     key.fileobj.close()
                     continue
                 totals[name] += len(chunk)
+                if keep_tail:
+                    captured[name].extend(chunk)
+                    if len(captured[name]) > output_limit:
+                        del captured[name][:-output_limit]
+                        truncated[name] = True
+                    continue
                 room = max(0, output_limit - len(captured[name]))
                 if room:
                     captured[name].extend(chunk[:room])
@@ -1333,8 +1450,7 @@ class PreviewDeployment:
             except (TypeError, json.JSONDecodeError) as exc:
                 raise PreviewError("local image configuration is invalid") from exc
             _validate_image_config(image_config)
-            self._start_container()
-            self._wait_healthy()
+            self._launch()
             return self
         except BaseException as exc:
             failure = self._close_and_restore(raise_on_failure=False)
@@ -1348,6 +1464,10 @@ class PreviewDeployment:
                 self._note_leftover(error)
                 raise error from exc
             raise
+
+    def _launch(self) -> None:
+        self._start_container()
+        self._wait_healthy()
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
         failure = self._close_and_restore(raise_on_failure=exc_type is None)
@@ -1415,6 +1535,7 @@ class PreviewDeployment:
         timeout: float = _DOCKER_TIMEOUT,
         output_limit: int = MAX_EVIDENCE_BYTES,
         input_data: bytes | None = None,
+        keep_tail: bool = False,
     ) -> dict[str, Any]:
         if self.context is None or self._docker_host is None or self._environment is None:
             raise PreviewError("preview Docker context is not initialized")
@@ -1424,7 +1545,32 @@ class PreviewDeployment:
             output_limit=output_limit,
             environment=self._environment,
             input_data=input_data,
+            **({"keep_tail": True} if keep_tail else {}),
         )
+
+    def _isolation_arguments(self) -> list[str]:
+        """The isolation and resource limits of every container that runs candidate code."""
+        limits = self.recipe.get("sandbox") or {
+            key: default for key, (default, _maximum) in SANDBOX_LIMITS.items()
+        }
+        return [
+            "--rm",
+            "--pull=never",
+            f"--name={self.container_name}",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user=65534:65534",
+            f"--memory={limits['memory_mb']}m",
+            f"--memory-swap={limits['memory_mb']}m",
+            f"--cpus={limits['cpus']}",
+            f"--pids-limit={limits['pids']}",
+            "--ulimit=nofile=256:256",
+            f"--tmpfs=/tmp:rw,nosuid,nodev,noexec,size={limits['tmpfs_mb']}m,mode=1777",
+            "--log-driver=none",
+            "--workdir=/workspace",
+        ]
 
     def _start_container(self) -> None:
         assert self.image_id is not None
@@ -1443,22 +1589,7 @@ class PreviewDeployment:
         command = [
             "run",
             "--detach",
-            "--rm",
-            "--pull=never",
-            f"--name={self.container_name}",
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges:true",
-            "--user=65534:65534",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--cpus=1",
-            "--pids-limit=64",
-            "--ulimit=nofile=256:256",
-            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
-            "--log-driver=none",
-            "--workdir=/workspace",
+            *self._isolation_arguments(),
             *mounts,
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
@@ -1768,7 +1899,10 @@ class PreviewDeployment:
             expected = check.pop("independent_expectation", None)
             try:
                 normalized = normalize_recipe(
-                    {**self.recipe, "checks": [check]}
+                    {
+                        **{key: value for key, value in self.recipe.items() if key != "repository_test"},
+                        "checks": [check],
+                    }
                 )["checks"][0]
             except PreviewError as exc:
                 raise PreviewError("operator scenario check identity is invalid") from exc
@@ -2098,6 +2232,61 @@ def run_residue(run_id: str) -> dict[str, Any]:
     if active == 0 and expired == 0:
         return {"status": "absent", "active": 0, "expired": 0}
     return {"status": "present", "active": active, "expired": expired}
+
+
+class RepositoryTestDeployment(PreviewDeployment):
+    """Run only the designated repository test, without starting the application.
+
+    Entering checks Docker and the image. The test runs as the container's only
+    process, with the isolation and limits of a preview.
+    """
+
+    def _launch(self) -> None:
+        return
+
+    def run_test(self) -> dict[str, Any]:
+        """Return the outcome. Raise PreviewError when Docker itself could not run it."""
+        check_id = self.recipe["repository_test"]["check_id"]
+        check = next(item for item in self.recipe["checks"] if item["id"] == check_id)
+        exit_if_terminated()
+        if "," in str(self.snapshot):
+            raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
+        command = [
+            "run",
+            *self._isolation_arguments(),
+            "--mount",
+            f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate",
+            "--env=HOME=/tmp",
+            "--env=PYTHONDONTWRITEBYTECODE=1",
+            f"--entrypoint={check['argv'][0]}",
+            self.image_id,
+            *check["argv"][1:],
+        ]
+        # Until the command ends by itself, the container has to be looked for.
+        self._start_attempted = self._start_unconfirmed = True
+        result = self._docker(
+            *command,
+            timeout=check["timeout_seconds"],
+            output_limit=MAX_REPOSITORY_TEST_OUTPUT_BYTES,
+            keep_tail=True,
+        )
+        code = result["returncode"]
+        if not result["timed_out"]:
+            # 125 to 127 with a daemon message: the Engine could not start the command.
+            if (
+                code is None or code < 0
+                or code in {125, 126, 127}
+                and any(text in result["stderr"] for text in ("Error response from daemon", "docker: "))
+            ):
+                raise PreviewError("Docker could not run the repository test")
+            self._start_unconfirmed = False
+        return {
+            "check_id": check_id,
+            "passed": code == 0 and not result["timed_out"],
+            "exit_code": code,
+            "timed_out": result["timed_out"],
+            "output": safe_output_tail(result),
+        }
 
 
 def serve(snapshot: Path | str, recipe: dict[str, Any], *, port: int = 0) -> str:

@@ -72,6 +72,8 @@ FAILURE_CLASS_CODES = frozenset(
         "start_point_mismatch",
         "issue_scope_incomplete",
         "unknown_check_id",
+        "repository_test_failed",
+        "repository_test_unavailable",
         "unknown",
     }
 )
@@ -165,6 +167,10 @@ MAX_IMPLEMENT_FINDINGS = MAX_REQUIREMENTS + 20
 MAX_IMPLEMENT_FINDING_BYTES = 2_000
 MAX_IMPLEMENT_CANDIDATE_FILES = 12
 MAX_IMPLEMENT_CANDIDATE_BYTES = 256_000
+# The failed check and output tail of a repository test, kept only for the next implementation attempt.
+_TEST_FAILURE_TABLE = "implement_test_failure"
+# The image and recipe with which the repository test passed on the unchanged base.
+_TEST_BASELINE_TABLE = "repository_test_baseline"
 # Why a requirements or spec attempt was blocked, for the operator and the next requirements worker.
 _REVIEW_NOTES_TABLE = "blocked_review_notes"
 _REVIEW_NOTES_STAGES = ("requirements", "spec")
@@ -3239,6 +3245,38 @@ class Store:
             raise StateError("Saved implement rejection does not match its attempt")
         return record
 
+    def implement_test_failure(self, run_id: str, attempt: int) -> dict[str, Any] | None:
+        """Return the saved repository test failure of one attempt. Untrusted candidate output.
+
+        This is help for the next worker, not gate evidence, so an unreadable
+        record is left out instead of stopping the retry.
+        """
+        try:
+            self._assert_private_run_storage(run_id)
+            with closing(self._connect(run_id, read_only=True)) as db:
+                row = db.execute(
+                    f"SELECT payload FROM {_TEST_FAILURE_TABLE} WHERE attempt = ?", (attempt,)
+                ).fetchone()
+            value = json.loads(row[0]) if row is not None else None
+        except (OSError, StateError, sqlite3.Error, TypeError, ValueError, RecursionError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def test_baseline_passed(self, run_id: str, key: str) -> bool:
+        with closing(self._connect(run_id, read_only=True)) as db:
+            return db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_TEST_BASELINE_TABLE,)
+            ).fetchone() is not None and db.execute(
+                f"SELECT 1 FROM {_TEST_BASELINE_TABLE} WHERE key = ?", (key,)
+            ).fetchone() is not None
+
+    def save_test_baseline(self, run_id: str, key: str) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(f"CREATE TABLE IF NOT EXISTS {_TEST_BASELINE_TABLE} (key TEXT PRIMARY KEY)")
+            db.execute(f"INSERT OR REPLACE INTO {_TEST_BASELINE_TABLE} VALUES (?)", (key,))
+            db.commit()
+
     def implement_rejection(self, run_id: str, attempt: int) -> dict[str, Any] | None:
         """Read what one blocked implement attempt rejected.
 
@@ -4041,7 +4079,9 @@ class Store:
                                 self._write_state(db, state)
                                 db.commit()
                             raise StateError(f"Automatic repair of stage {stage} is not allowed")
-                        repaired_attempt = blocked["attempt"]
+                        repaired_attempt = (
+                            retry_policy.pending_test_failure(stage_state.get("history")) or blocked
+                        )["attempt"]
 
                     if stage_state["attempts"] >= MAX_STAGE_ATTEMPTS:
                         if stage_state["status"] == "interrupted":
@@ -4823,6 +4863,16 @@ class Store:
                     entry["candidate_stable_sha256"] = candidate_stable
                 if edit_digest is not None:
                     entry["candidate_edit_sha256"] = edit_digest
+                test_failure = getattr(exc, "test_failure", None)
+                if stage == "implement" and failure_class == "repository_test_failed" and test_failure:
+                    db.execute(
+                        f"CREATE TABLE IF NOT EXISTS {_TEST_FAILURE_TABLE} ("
+                        "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        f"INSERT OR REPLACE INTO {_TEST_FAILURE_TABLE} VALUES (?, ?)",
+                        (entry["attempt"], _json_text(test_failure, sort_keys=True)),
+                    )
                 if stage == "implement" and failure_class == "edit_rejected":
                     refusal = _bound_edit_refusal(state, entry, getattr(exc, "edit_refusal", None))
                     if refusal is not None:

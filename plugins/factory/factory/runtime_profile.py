@@ -33,7 +33,10 @@ _MAX_ELAPSED_MS = 86_400_000
 _OUTCOMES = frozenset({"completed", "timed_out", "failed", "preflight_failed"})
 _OBSERVATION_STATUSES = frozenset({"observed", "unobserved"})
 CLAUDE_MODEL = "claude-opus-5-5"
-CLAUDE_EFFORT = "max"
+# The default effort of every Claude Code call; FACTORY_CLAUDE_EFFORT overrides it.
+CLAUDE_EFFORT = "high"
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CLAUDE_EFFORT_VARIABLE = "FACTORY_CLAUDE_EFFORT"
 _CLAUDE_MIN_VERSION = (2, 1, 351)
 
 
@@ -62,6 +65,8 @@ class _Executor(NamedTuple):
     provider_source: str
     provider_model_supported: Callable[[Any], bool]
     earlier_models: tuple[str, ...] = ()
+    # Other effort levels a record may have requested; ``effort`` is the default.
+    other_efforts: tuple[str, ...] = ()
 
 
 # Each executor has one fixed set of values, so a record cannot mix two of them.
@@ -73,6 +78,7 @@ _EXECUTORS = {
     "claude-code": _Executor(
         CLAUDE_MODEL, CLAUDE_EFFORT, claude_version_supported,
         "claude --version", "claude stream-json events", is_claude_model,
+        other_efforts=CLAUDE_EFFORTS,
     ),
 }
 
@@ -170,7 +176,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
         or not isinstance(requested.get("model"), str)
         or requested.get("model") not in (profile.model, *profile.earlier_models)
         or not isinstance(requested.get("effort"), str)
-        or requested.get("effort") != profile.effort
+        or requested.get("effort") not in (profile.effort, *profile.other_efforts)
         or type(requested.get("timeout_seconds")) is not int
         or not 1 <= requested["timeout_seconds"] <= MAX_TIMEOUT_SECONDS
     ):

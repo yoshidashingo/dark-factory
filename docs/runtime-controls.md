@@ -64,9 +64,11 @@ factory start --repo . --allow-model-data --agent-runtime claude-code
 | `--agent-runtime` | CLI | Requested model and effort |
 | --- | --- | --- |
 | `codex` (default) | Codex CLI 0.162.1 | Codex CLI's default model (`codex-default` in records), `max` |
-| `claude-code` | Claude Code 2.1.351 or a later 2.x release | `claude-opus-5-5`, `max` |
+| `claude-code` | Claude Code 2.1.351 or a later 2.x release | `claude-opus-5-5`, `high` |
 
 `start`, `stage`, `issue`, `queue run`, and `scripts/factory_issue_triage.py triage` accept the option. Without it, Factory reads `FACTORY_AGENT_RUNTIME`; only when that is empty does it read the older `DARK_FACTORY_AGENT_RUNTIME`; otherwise it uses `codex`. `FACTORY_AUTH_DIR` (older name: `DARK_FACTORY_AUTH_DIR`) moves the preview key folder. Releases before 0.18.0 read only the older names. Factory never switches to the other runtime after a failure. Pass the option (or set the variable) for every command of a run. If a run has already used Claude Code and neither is given, Factory stops instead of sending its data to Codex; `queue run` holds such an entry with the reason `agent_runtime_choice_required`. This check reads the saved call records, so it cannot see a call that is still running, a call that was interrupted or killed, or a call made by `factory_issue_triage.py triage`. Pass the option yourself in those cases.
+
+Claude Code calls request the effort `high`. Set `FACTORY_CLAUDE_EFFORT` to `low`, `medium`, `high`, `xhigh` or `max` to change it for every worker and reviewer call of a command; any other value stops the command before a model call. Give it again on each command, because the run does not save it. Each call record shows the effort that was requested. Releases before 0.19.0 requested `max` and drop the call records of another level, so they no longer see that such a run used Claude Code: pass `--agent-runtime` if you go back. The Codex runtime is unchanged.
 
 Codex calls pass no model. The pinned CLI picks its own default for the signed-in account, which can change without a Factory release, and Factory ignores the model set in your Codex configuration. Codex does not report the model that answered, so the run does not show which one it was. Releases up to 0.17.2 requested `gpt-6-luna`. Their saved call records stay readable, but those releases cannot read a run that contains a `codex-default` call, so finish such a run with a version that records it.
 
@@ -75,6 +77,45 @@ Factory 0.14.13 and earlier accept only Codex call records and refuse to read a 
 With `claude-code`, each worker and reviewer call is a separate `claude -p` process in an empty temporary directory. Before sending data, Factory checks the version and the required options without signing in. The call offers no tools, MCP servers, or skills, ignores user, project, and local settings, and does not save the session. Settings and hooks managed by an organization still apply, and Factory cannot prevent or detect them before the call. Do not use this runtime where a managed hook runs: the hook can receive the request, and the response is rejected afterwards. Factory also rejects the response if the session reported any other tool, a subagent, or an answer from another model, or if the answer does not match the response schema. Later 2.x releases are accepted because Claude Code updates often; these checks run on every call.
 
 Sign in with `claude` first, or set `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. When an API key is set, Claude Code may bill it instead of a subscription. Endpoint, proxy, Amazon Bedrock, and Google Vertex AI settings are not passed on, so those setups are not supported. The response schema is passed as a process argument, so other processes of the same computer can read it while the call runs; stage data goes through standard input.
+
+## Repository tests and sandbox limits
+
+When the pinned `package.json` has a `scripts.test` (other than the `npm init` placeholder), or cannot be parsed, a run with a recipe stops before any model call, up to and including `implement`, unless the recipe has `repository_test`:
+
+```json
+"repository_test": {"check_id": "repository-test"}
+```
+
+or, to run no repository test and record why:
+
+```json
+"repository_test": {"waive_reason": "The suite needs a network service that the sandbox does not have."}
+```
+
+The designated check is one of `checks`. Its `argv` must be `npm test` (or `npm run test`, `node --run test`, `pnpm test`, `yarn test`), or a `sh -c` or `bash -c` script that ends with one of them, for preparation such as copying the read-only tree to `/tmp`. This guards against running part of the tests by accident; it does not prove what the script does before. Its `timeout_seconds` may be up to 1800. Only `package.json` is detected; a recipe for another kind of repository can still designate a check, under the same `argv` rule only when a test script is declared. The test script that runs is the candidate's, so a candidate that edits `package.json` or its tests changes what runs; the review sees those edits.
+
+A recipe may raise the limits of every container that runs candidate code. Omitted keys keep the default, and values below the default are refused:
+
+```json
+"sandbox": {"memory_mb": 4096, "cpus": 4, "pids": 1024, "tmpfs_mb": 1024}
+```
+
+| Key | Default | Maximum |
+| --- | --- | --- |
+| `memory_mb` | 512 | 8192 |
+| `cpus` | 1 | 8 |
+| `pids` | 64 | 4096 |
+| `tmpfs_mb` | 64 | 4096 |
+
+`implement` runs the designated check like this:
+
+- Before the first worker call, on the unchanged base. A pass is remembered for the run, image and recipe. If it fails, the command stops with `repository_test_baseline_failed` and uses no attempt.
+- After the worker's edits pass the host checks, on the base with those edits, **before the independent review**. Candidate code therefore runs in the container before anyone has reviewed it, also for `high` and `unknown` risk, which need rollback approval only before `preview`.
+- The container runs only the check: the application server is not started, and the network, file system, user, capability and mount restrictions are those of `preview`.
+
+If the check fails on the candidate, no reviewer call is made and the attempt ends as `failed` with `repository_test_failed`. It counts toward the three attempts, and automatic repair continues. The next implementation worker, and no one else, receives the check ID, the exit status and the end of the output (at most the last 8,192 bytes of stdout and of stderr, control characters removed, lines that look like credentials withheld) as untrusted data. That text is produced by unreviewed code and goes to the model of the selected runtime under the consent of `--allow-model-data`. It is saved in the run's private database and is not shown in `status` or reports. This is the one case in which raw check output reaches a worker.
+
+If Docker or the image is unavailable, nothing passes: before an attempt the command stops with `repository_test_unavailable`, and during one the attempt fails with that class. `preview` and `verify` run the designated check again with the other checks, as before, with the application running.
 
 ## Timeouts, attempts, and progress
 
@@ -210,6 +251,8 @@ Factory continues after the first `BLOCK`, and after a later one only if the las
 | `nothing_to_repair` | Only deterministic checks blocked, and there is no failed check to hand over. |
 | `no_progress` | Nothing was resolved and the reason code did not change. |
 | `not_repairable` | An attempt failed in another way, for example a refused edit or a broken response. |
+
+A failed [repository test](#repository-tests-and-sandbox-limits) is repaired in the same way, without a review and without the progress rule.
 
 Read the findings with `factory review-notes` and revisit the premise (the Issue or an earlier stage). A queue entry is held with `auto_repair_<code>`. The decisions are saved with fixed codes only in the run's private database.
 

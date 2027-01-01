@@ -264,6 +264,15 @@ python3 -I -S -B scripts/factory_recipe_check.py \
 
 This command checks the recipe format, and the number of files and total size of the current commit (`HEAD`). It does not look at uncommitted changes. When `accepted` in the output is `false`, look up the values of `errors` in the [reference](docs/reference.md#doctor-and-recipe-check-tools).
 
+If the application declares tests (`package.json` `scripts.test`), the recipe must name the check that runs them, or waive them with a reason. `implement` runs that check on the candidate before the independent review. A `sandbox` entry raises the memory, CPU, process and `/tmp` limits when the tests need more. See [repository tests and sandbox limits](docs/runtime-controls.md#repository-tests-and-sandbox-limits).
+
+```json
+"repository_test": {"check_id": "repository-test"},
+"sandbox": {"memory_mb": 4096, "cpus": 4, "pids": 1024, "tmpfs_mb": 1024}
+```
+
+With `--agent-runtime claude-code`, calls request the effort `high`; [`FACTORY_CLAUDE_EFFORT`](docs/runtime-controls.md#agent-runtime) changes it.
+
 ### 2. Create the specification
 
 Pass the recipe now: a run whose specification passed without one cannot reach preview.

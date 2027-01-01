@@ -1071,6 +1071,43 @@ def export_revision_snapshot(
     return _export_commit_snapshot(repo, commit, destination)
 
 
+def export_candidate_snapshot(
+    repo: Repository,
+    revision: str,
+    edits: list[dict[str, Any]],
+    destination: Path,
+) -> Path:
+    """Export the pinned commit and apply already validated edits, without any ref.
+
+    ``edits`` must be the result of ``validate_edits`` for this revision.
+    """
+    target = export_revision_snapshot(repo, revision, destination)
+    try:
+        for item in edits:
+            if item["content"] is None:
+                path = target.joinpath(*item["path"].split("/"))
+                path.unlink()
+                for parent in path.parents:
+                    if parent == target or any(parent.iterdir()):
+                        break
+                    parent.rmdir()
+        for item in edits:
+            if item["content"] is None:
+                continue
+            path = target.joinpath(*item["path"].split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for parent in path.parents:
+                if parent == target:
+                    break
+                os.chmod(parent, 0o755)
+            path.write_bytes(item["content"].encode("utf-8"))
+            os.chmod(path, 0o755 if item["mode"] == "100755" else 0o644)
+        return target
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+
+
 def _export_commit_snapshot(repo: Repository, commit: str, destination: Path) -> Path:
     """Write validated Git blobs with the common snapshot policy and permissions."""
     _check_snapshot_capacity(repo, commit)

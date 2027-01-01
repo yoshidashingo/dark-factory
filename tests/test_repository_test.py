@@ -1,0 +1,361 @@
+"""The repository's own tests are mandatory and run before the implement review."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from factory import agents, branch, preview, retry_policy, runtime_profile, workflow
+from factory.sources import Repository
+from factory.state import AutoRepairStopped, StateError
+
+import test_auto_repair as repair
+import test_workflow as base
+
+
+def recipe(**extra):
+    check = lambda identifier, category, argv: {
+        "id": identifier, "category": category, "description": identifier, "argv": argv,
+    }
+    return {
+        "version": 1, "image": "local-image:1", "argv": ["node", "server.js"], "port": 8000,
+        "health_path": "/",
+        "checks": [
+            check("repo-test", "static", ["npm", "test"]),
+            check("accept", "acceptance", ["true"]),
+            check("red", "red_team", ["true"]),
+        ],
+        **extra,
+    }
+
+
+def init_repo(root: Path, files: dict[str, str]) -> Repository:
+    def git(*args):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    git("init", "-q")
+    for name, content in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(content, encoding="utf-8")
+    git("add", *files)
+    git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "base")
+    return Repository(root)
+
+
+class RecipeTests(unittest.TestCase):
+    def test_limits_and_designation_are_bounded_and_optional(self):
+        plain = preview.normalize_recipe(recipe())
+        self.assertNotIn("sandbox", plain)
+        self.assertNotIn("repository_test", plain)
+        raised = preview.normalize_recipe(recipe(sandbox={"memory_mb": 4096, "tmpfs_mb": 1024}))
+        self.assertEqual(
+            raised["sandbox"], {"memory_mb": 4096, "cpus": 1, "pids": 64, "tmpfs_mb": 1024}
+        )
+        for bad in ({}, {"memory_mb": 256}, {"memory_mb": 16384}, {"cpus": 9}, {"pids": True}, {"disk": 1}):
+            with self.assertRaises(preview.PreviewError, msg=bad):
+                preview.normalize_recipe(recipe(sandbox=bad))
+        for bad in ({}, {"check_id": "missing"}, {"check_id": "repo-test", "waive_reason": "x"},
+                    {"waive_reason": ""}):
+            with self.assertRaises(preview.PreviewError, msg=bad):
+                preview.normalize_recipe(recipe(repository_test=bad))
+
+    def test_only_the_designated_check_may_run_long(self):
+        value = recipe(repository_test={"check_id": "repo-test"})
+        value["checks"][0]["timeout_seconds"] = 900
+        preview.normalize_recipe(value)
+        value["checks"][1]["timeout_seconds"] = 900
+        with self.assertRaises(preview.PreviewError):
+            preview.normalize_recipe(value)
+
+    def test_the_designated_argv_must_end_with_the_test_command(self):
+        for argv in (["npm", "test"], ["npm", "run", "test"], ["node", "--run", "test"],
+                     ["sh", "-c", "cp -r /workspace /tmp/w && cd /tmp/w && npm test"],
+                     ["bash", "-ec", "cd /tmp/w\nexec npm test\n"]):
+            self.assertTrue(preview.runs_test_command(argv), argv)
+        for argv in (["npm", "run", "lint"], ["node", "--test", "test/a.mjs"], ["echo", "npm", "test"],
+                     ["sh", "-c", "echo npm test"], ["sh", "-c", "npm test || true"],
+                     ["sh", "-c", "npm test; exit 0"], ["sh", "-c", "npm test -- one.mjs"]):
+            self.assertFalse(preview.runs_test_command(argv), argv)
+
+    def test_output_tail_drops_credentials_and_control_characters(self):
+        tail = preview.safe_output_tail({
+            "stdout": "\x1b[31mfail\x1b[0m\ntoken=abcdef123456\nlast line\n", "stderr": "",
+        })
+        self.assertIn("fail", tail)
+        self.assertIn("last line", tail)
+        self.assertNotIn("abcdef123456", tail)
+        self.assertNotIn("\x1b", tail)
+
+    def test_bounded_process_can_keep_the_tail(self):
+        result = preview._bounded_process(
+            ["sh", "-c", "printf 'head-0123456789-tail'"], timeout=10, output_limit=4, keep_tail=True
+        )
+        self.assertEqual((result["stdout"], result["stdout_truncated"]), ("tail", True))
+
+
+class DockerRunTests(unittest.TestCase):
+    def run_test(self, result, **extra):
+        value = recipe(repository_test={"check_id": "repo-test"}, **extra)
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment = preview.RepositoryTestDeployment(Path(temporary), value)
+            deployment.image_id = "sha256:" + "0" * 64
+            seen = []
+
+            def docker(*args, **options):
+                seen.append((args, options))
+                return {"returncode": 0, "timed_out": False, "stdout": "", "stderr": "", **result}
+
+            deployment._docker = docker
+            return deployment.run_test(), seen[0][0], deployment
+
+    def test_the_server_is_not_started_and_isolation_and_limits_apply(self):
+        outcome, args, _ = self.run_test({}, sandbox={"memory_mb": 4096, "cpus": 4, "pids": 1024})
+        self.assertTrue(outcome["passed"])
+        for flag in ("--network=none", "--read-only", "--cap-drop=ALL", "--user=65534:65534",
+                     "--memory=4096m", "--cpus=4", "--pids-limit=1024", "--entrypoint=npm"):
+            self.assertIn(flag, args)
+        self.assertNotIn("--detach", args)
+        self.assertNotIn("server.js", args)
+        self.assertEqual(args[-1], "test")
+
+    def test_a_failing_command_fails_and_a_docker_error_is_not_a_result(self):
+        outcome, _, _ = self.run_test({"returncode": 1, "stdout": "1 failing"})
+        self.assertFalse(outcome["passed"])
+        self.assertIn("1 failing", outcome["output"])
+        with self.assertRaises(preview.PreviewError):
+            self.run_test({"returncode": 125, "stderr": "docker: Error response from daemon: x"})
+
+    def test_a_timeout_is_a_failure_and_the_container_is_still_looked_for(self):
+        outcome, _, deployment = self.run_test({"returncode": -9, "timed_out": True})
+        self.assertFalse(outcome["passed"])
+        self.assertTrue(deployment._start_unconfirmed)
+
+
+class Agents:
+    def __init__(self):
+        self.calls = []
+
+    def respond(self, *args, **kwargs):
+        self.calls.append(args)
+        raise AssertionError("no model call expected")
+
+
+class GateTests(unittest.TestCase):
+    def factory(self, files, value):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        repo = init_repo(Path(temporary.name), files)
+        agents_ = Agents()
+        return workflow.Factory(repo, agents_, value), repo, agents_
+
+    def test_a_declared_test_command_must_be_designated_or_waived_before_model_calls(self):
+        package = {"package.json": json.dumps({"scripts": {"test": "node --test"}})}
+        factory, repo, agents_ = self.factory(package, recipe())
+        with self.assertRaises(workflow.RepositoryTestRequiredError):
+            factory.require_repository_test(repo.revision)
+        run_id = factory.new_run()
+        with self.assertRaises(workflow.RepositoryTestRequiredError):
+            factory.run_stage(run_id, "analyze")
+        self.assertEqual(agents_.calls, [])
+        self.assertEqual(factory.store.load(run_id)["stages"]["analyze"]["attempts"], 0)
+        for designation in ({"check_id": "repo-test"}, {"waive_reason": "needs a network service"}):
+            factory, repo, _ = self.factory(package, recipe(repository_test=designation))
+            factory.require_repository_test(repo.revision)
+        factory, repo, _ = self.factory(package, recipe(repository_test={"check_id": "accept"}))
+        with self.assertRaises(workflow.RepositoryTestRequiredError):
+            factory.require_repository_test(repo.revision)
+
+    def test_repositories_without_a_test_script_need_nothing(self):
+        placeholder = 'echo "Error: no test specified" && exit 1'
+        for files in ({"a.txt": "a"}, {"package.json": "{}"},
+                      {"package.json": json.dumps({"scripts": {"test": placeholder}})}):
+            factory, repo, _ = self.factory(files, recipe())
+            factory.require_repository_test(repo.revision)
+        factory, repo, _ = self.factory({"package.json": "not json"}, recipe())
+        with self.assertRaises(workflow.RepositoryTestRequiredError):
+            factory.require_repository_test(repo.revision)
+
+    def test_candidate_snapshot_applies_the_edits_to_the_pinned_base(self):
+        _, repo, _ = self.factory({"keep.txt": "old", "gone/only.txt": "x"}, None)
+        edits = branch.validate_edits(repo, repo.revision, [
+            {"path": "keep.txt", "content": "new"},
+            {"path": "gone/only.txt", "content": None},
+            {"path": "added/file.txt", "content": "added"},
+        ])
+        with tempfile.TemporaryDirectory() as temporary:
+            target = branch.export_candidate_snapshot(
+                repo, repo.revision, edits, Path(temporary).resolve() / "snapshot"
+            )
+            self.assertEqual((target / "keep.txt").read_text(), "new")
+            self.assertEqual((target / "added/file.txt").read_text(), "added")
+            self.assertFalse((target / "gone").exists())
+            preview._snapshot_path(target)
+
+
+class FakeDeployment:
+    """Stands for the container: answers from a queue and records each tree."""
+
+    results: list = []
+    trees: list = []
+
+    def __init__(self, snapshot, recipe, *, run_id=None):
+        self.snapshot = Path(snapshot)
+
+    image_id = "sha256:" + "0" * 64
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def run_test(self):
+        FakeDeployment.trees.append((self.snapshot / "index.html").read_text())
+        result = FakeDeployment.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return {"check_id": "html-structure", "passed": result, "exit_code": 0 if result else 1,
+                "timed_out": False, "output": "" if result else "OUTPUT_CANARY lobby test failed"}
+
+
+class ImplementStageTests(unittest.TestCase):
+    setUp = base.WorkflowTests.setUp
+    git = base.WorkflowTests.git
+    git_text = base.WorkflowTests.git_text
+    write_issue = base.WorkflowTests.write_issue
+
+    def prepared(self, *results, reviews=()):
+        (self.repo.root / "package.json").write_text('{"scripts": {"test": "node --test"}}')
+        self.git("add", "package.json")
+        self.git("commit", "-qm", "declare tests")
+        self.repo = Repository(self.repo.root)
+        value = base.recipe()
+        value["checks"][0]["argv"] = ["npm", "test"]
+        value["repository_test"] = {"check_id": "html-structure"}
+        model = repair.Agents("implement", reviews)
+        factory = workflow.Factory(self.repo, model, value)
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        factory.triage_issue_intake(run_id)
+        for stage in ("requirements", "spec"):
+            factory.run_stage(run_id, stage)
+        FakeDeployment.results = list(results)
+        FakeDeployment.trees = []
+        patcher = mock.patch.object(preview, "RepositoryTestDeployment", FakeDeployment)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return factory, model, run_id
+
+    @staticmethod
+    def calls(model, role):
+        return [call for call in model.calls if (call["stage"], call["role"]) == ("implement", role)]
+
+    def test_a_failed_test_skips_the_review_and_its_output_goes_to_the_next_worker(self):
+        factory, model, run_id = self.prepared(True, False, True)  # base, candidate 1, candidate 2
+        artifact = factory.run_stage(run_id, "implement")
+        record = factory.store.load(run_id)["stages"]["implement"]
+        self.assertEqual([item["status"] for item in record["history"]], ["failed", "passed"])
+        self.assertEqual(record["history"][0]["failure_class"], "repository_test_failed")
+        self.assertEqual(len(self.calls(model, "reviewer")), 1)
+        first, second = self.calls(model, "worker")
+        self.assertNotIn("repository_test_failure", first["data"])
+        given = second["data"]["repository_test_failure"]
+        self.assertEqual(given["failed_check_id"], "html-structure")
+        self.assertIn("OUTPUT_CANARY", given["output_tail"])
+        self.assertEqual(artifact["repository_test"], {"status": "passed", "check_id": "html-structure"})
+        self.assertNotIn("OUTPUT_CANARY", json.dumps(factory.store.load(run_id)))
+        self.assertNotIn("OUTPUT_CANARY", json.dumps(factory.status(run_id)))
+        self.assertNotIn("Checkout review", FakeDeployment.trees[0])  # the unchanged base
+        self.assertIn("Checkout review 1", FakeDeployment.trees[1])
+
+    def test_repair_stops_at_the_attempt_limit_without_a_review(self):
+        factory, model, run_id = self.prepared(True, False, False, False)
+        with self.assertRaises(AutoRepairStopped) as caught:
+            factory.run_stage(run_id, "implement")
+        self.assertEqual(caught.exception.code, "attempts_exhausted")
+        self.assertEqual(self.calls(model, "reviewer"), [])
+
+    def test_a_review_block_after_a_passing_test_is_still_a_block(self):
+        factory, model, run_id = self.prepared(True, True, False, True, reviews=["block"])
+        factory.run_stage(run_id, "implement")
+        history = factory.store.load(run_id)["stages"]["implement"]["history"]
+        self.assertEqual([item["status"] for item in history], ["blocked", "failed", "passed"])
+        third = self.calls(model, "worker")[2]["data"]
+        self.assertIn("repository_test_failure", third)
+        self.assertIn("rejected_attempt", third)
+
+    def test_a_failing_base_uses_no_attempt_and_no_model_call(self):
+        factory, model, run_id = self.prepared(False)
+        with self.assertRaises(workflow.RepositoryTestBaselineError):
+            factory.run_stage(run_id, "implement")
+        self.assertEqual(self.calls(model, "worker"), [])
+        self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["attempts"], 0)
+
+    def test_without_docker_nothing_passes(self):
+        factory, model, run_id = self.prepared(True, preview.PreviewError("local Docker Engine is unavailable"))
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        record = factory.store.load(run_id)["stages"]["implement"]
+        self.assertEqual((record["status"], record["attempts"]), ("failed", 1))
+        self.assertEqual(record["history"][0]["failure_class"], "repository_test_unavailable")
+        self.assertEqual(self.calls(model, "reviewer"), [])
+
+
+class RetryPolicyTests(unittest.TestCase):
+    def record(self, *classes):
+        history = [{"attempt": n, "status": "failed", "failure_class": c} for n, c in enumerate(classes, 1)]
+        return {"status": "failed", "attempts": len(history), "history": history}
+
+    def decide(self, record):
+        return retry_policy.auto_repair_decision(
+            record, max_attempts=3, last_review=None, deliverable=False, continued_from=None
+        )
+
+    def test_a_failed_repository_test_is_repaired_until_the_attempts_end(self):
+        self.assertEqual(self.decide(self.record("repository_test_failed")), ("continue", "test_failed"))
+        self.assertEqual(
+            self.decide(self.record("repository_test_failed", "model_timeout")), ("continue", "test_failed")
+        )
+        self.assertEqual(
+            self.decide(self.record(*["repository_test_failed"] * 3)), ("stop", "attempts_exhausted")
+        )
+        self.assertIsNone(self.decide(self.record("repository_test_unavailable")))
+        self.assertIsNone(self.decide(self.record("repository_test_failed", "edit_rejected")))
+
+
+class ClaudeEffortTests(unittest.TestCase):
+    def test_default_and_override(self):
+        with mock.patch.dict(os.environ, clear=False) as environment:
+            environment.pop("FACTORY_CLAUDE_EFFORT", None)
+            self.assertEqual(agents.ClaudeAgents(True).effort, "high")
+            environment["FACTORY_CLAUDE_EFFORT"] = "low"
+            self.assertEqual(agents.ClaudeAgents(True).effort, "low")
+            self.assertEqual(agents.CodexAgents(True).effort, "max")
+            environment["FACTORY_CLAUDE_EFFORT"] = "ultra"
+            with self.assertRaises(agents.AgentRuntimeError):
+                agents.ClaudeAgents(True)
+
+    def test_records_of_every_allowed_level_stay_readable(self):
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            record = runtime_profile.make_call_record(
+                stage="analyze", role="worker", executor_kind="claude-code", requested_effort=effort,
+                requested_timeout_seconds=60, effective_timeout_seconds=60, elapsed_ms=1, outcome="completed",
+            )
+            self.assertEqual(runtime_profile.validate_call_record(record)["requested"]["effort"], effort)
+        with self.assertRaises(runtime_profile.RuntimeProfileError):
+            runtime_profile.make_call_record(
+                stage="analyze", role="worker", executor_kind="codex-cli", requested_effort="high",
+                requested_timeout_seconds=60, effective_timeout_seconds=60, elapsed_ms=1, outcome="completed",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
