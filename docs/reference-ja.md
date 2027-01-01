@@ -19,7 +19,7 @@
 | `clarify` | 要件の質問を表示し、回答する |
 | `approval` / `expectations` | 人の承認 / 実装前の期待値の固定 |
 | `requirement-evidence` | `BLOCK` になった試行の要件案を読む |
-| `review-notes` | `requirements`・`spec`・`implement` が `BLOCK` になった理由と、次の試行で変わったことを読む |
+| `review-notes` | 各工程が `BLOCK` になった理由、その試行を実行した Factory の版、次の試行で変わったことを読む |
 | `serve` | 検証済みのプレビューを開く |
 | `graph` | ソースグラフの検索、書き出し、公開 |
 | `codekb` | CodeKBの下書き、表示、保存、鮮度の確認、検査 |
