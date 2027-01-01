@@ -6,7 +6,7 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 
 ## Commands
 
-`python3 plugins/factory/bin/factory <command> --help` shows the options. `start`, `stage`, `issue` and `queue add` repair a `BLOCK` of `requirements`, `spec` and `implement` by default, with up to three attempts per stage, each making separate worker and reviewer requests to the model, plus one [premise check](runtime-controls.md#premise-check) request before a third attempt that follows a review `BLOCK`; `--no-auto-repair` turns this off ([automatic repair](runtime-controls.md#automatic-repair)).
+`python3 plugins/factory/bin/factory <command> --help` shows the options. `start`, `stage`, `issue` and `queue add` repair a `BLOCK` of `requirements`, `spec` and `implement` by default, with up to three attempts per stage, each making separate worker and reviewer requests to the model, plus one [premise check](runtime-controls.md#premise-check) request before a third attempt that follows a review `BLOCK`; `--no-auto-repair` turns off the automatic repair only, not the premise check ([automatic repair](runtime-controls.md#automatic-repair)).
 
 | Command | What it does |
 | --- | --- |

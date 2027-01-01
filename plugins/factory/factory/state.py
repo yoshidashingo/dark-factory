@@ -3398,10 +3398,26 @@ class Store:
             db.execute(
                 f"CREATE TABLE IF NOT EXISTS {_PREMISE_TABLE} (stage TEXT NOT NULL, attempt INTEGER NOT NULL, "
                 "payload TEXT NOT NULL, PRIMARY KEY (stage, attempt))")
+            # An attempt that paused for a question gives its number to the next one: keep its sessions.
+            row = db.execute(
+                f"SELECT payload FROM {_PREMISE_TABLE} WHERE stage = ? AND attempt = ?", (stage, attempt)
+            ).fetchone()
+            if row is not None:
+                sessions = [*json.loads(row[0])["session_sha256"], *record["session_sha256"]]
+                record = {**record, "session_sha256": list(dict.fromkeys(sessions))}
             db.execute(
                 f"INSERT OR REPLACE INTO {_PREMISE_TABLE} VALUES (?, ?, ?)",
                 (stage, attempt, _json_text(record, sort_keys=True)))
             db.commit()
+
+    def premise_sessions(self, run_id: str) -> set[str]:
+        """Return the digests of every saved premise session. Empty when none can be read."""
+        try:
+            with closing(self._connect(run_id, read_only=True)) as db:
+                rows = db.execute(f"SELECT payload FROM {_PREMISE_TABLE}").fetchall()
+            return {item for row in rows for item in json.loads(row[0])["session_sha256"]}
+        except (OSError, StateError, sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
+            return set()
 
     def premise_check(self, run_id: str, stage: str) -> dict[str, Any] | None:
         """Return the latest premise check of a stage. Only for status, so an unreadable one is left out."""

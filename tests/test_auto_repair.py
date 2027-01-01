@@ -10,7 +10,7 @@ from contextlib import closing
 from unittest.mock import patch
 
 from factory import cli, expectations, interventions, issue_intake, state, workflow
-from factory.agents import AgentTimeoutError
+from factory.agents import AgentTimeoutError, AgentWireResponseContractError
 from factory.state import AutoRepairStopped, RetryReasonRequiredError, ReviewUnreadError, StateError
 from factory.workflow import Factory
 
@@ -462,10 +462,21 @@ class PremiseAgents(Agents):
     """Answer the premise request apart from the stage worker."""
 
     premise = None
+    reuse = False
+    question_id = None
 
     def respond(self, stage, role, instructions, data, schema):
         if schema is not workflow._PREMISE_SCHEMA:
-            return super().respond(stage, role, instructions, data, schema)
+            response, metadata = super().respond(stage, role, instructions, data, schema)
+            if role == "reviewer" and self.reuse and any(call["role"] == "premise" for call in self.calls):
+                metadata = {**metadata, "session_id": "premise-session"}
+            if role == "worker" and "read_paths" in schema["properties"]:
+                response.update(read_paths=[], search_terms=[])
+            if role == "worker" and self.question_id is not None and stage == "requirements":
+                response["clarification_resolutions"] = [{
+                    "question_id": self.question_id, "disposition": "applied",
+                    "requirement_ids": ["REQ-001"], "rationale": "Applied to the requirement."}]
+            return response, metadata
         self.calls.append({"stage": stage, "role": "premise", "data": data})
         answer = self.premise(data) if callable(self.premise) else self.premise
         if isinstance(answer, BaseException):
@@ -558,6 +569,82 @@ class PremiseCheckTests(unittest.TestCase):
                 self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
                 self.assertEqual(status["premise_check"],
                                  {"attempt": 3, "statement": statement, "verified": False})
+
+    def assert_reuse_refused(self, factory, run_id, stage):
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, stage)
+        record = self.record(factory, run_id, stage)
+        self.assertEqual(record["status"], "failed")
+        self.assertRegex(record["cause"]["message"], "reused|independent session")
+
+    def test_144_no_reviewer_may_answer_in_the_premise_session(self):
+        digest = hashlib.sha256(b"premise-session").hexdigest()
+        refused = AgentWireResponseContractError("Codex response did not match the response schema", session_sha256=digest)
+        for stage, premise in (
+            ("requirements", _answer()), ("spec", _answer()), ("implement", _answer()), ("spec", refused),
+        ):
+            with self.subTest(stage, answered=premise is not refused):
+                factory, agents, run_id = self.prepared(stage, ("block", "cleared", "pass"))
+                agents.premise, agents.reuse = premise, True
+                self.assert_reuse_refused(factory, run_id, stage)
+                self.assertEqual(self.record(factory, run_id, stage)["attempts"], 3)
+
+    def test_144_a_later_stage_and_a_new_process_refuse_the_premise_session(self):
+        factory, agents, run_id = self.run_three("requirements", _answer())
+        agents.stage, agents.reuse = "spec", True
+        self.assert_reuse_refused(Factory(self.repo, agents, base.recipe()), run_id, "spec")
+
+    def test_144_the_premise_session_is_refused_when_it_cannot_be_saved(self):
+        factory, agents, run_id = self.prepared("spec", ("block", "cleared", "pass"))
+        agents.premise, agents.reuse = _answer(), True
+        with patch.object(state.Store, "save_premise_check", side_effect=sqlite3.OperationalError("locked")):
+            self.assert_reuse_refused(factory, run_id, "spec")
+
+    def test_144_the_review_of_a_question_may_not_answer_in_the_premise_session(self):
+        factory, agents, run_id = self.prepared("requirements", ("block", "cleared"))
+        agents.premise, agents.reuse, agents.ask_on = _answer(), True, 3
+        self.assert_reuse_refused(factory, run_id, "requirements")
+
+    def test_144_a_statement_that_repeats_a_clarification_answer_is_not_kept(self):
+        answer = "Show the heading only after the customer confirms."
+        factory, agents, run_id = self.prepared("requirements", ("block", "cleared", "pass"))
+        agents.ask_on = 1
+        self.assertEqual(factory.run_stage(run_id, "requirements")["state"], "waiting_for_clarification")
+        current = factory.store.load(run_id)
+        agents.question_id = current["clarification"]["question"]["id"]
+        factory.store.record_clarification_answer(
+            run_id, agents.question_id, answer, workflow.build_clarification_binding(self.repo, run_id, current))
+        agents.premise = _answer(statement=answer)
+        factory.run_stage(run_id, "requirements")
+        status = factory.status(run_id)["stages"]["requirements"]
+        self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
+        self.assertEqual(status["premise_check"], {"attempt": 3, "statement": None, "verified": False})
+
+    def test_144_an_interrupt_of_the_premise_request_ends_the_attempt(self):
+        factory, agents, run_id = self.prepared("implement", ("block", "cleared"))
+        agents.premise = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            factory.run_stage(run_id, "implement")
+        record = self.record(factory, run_id, "implement")
+        self.assertEqual((record["status"], record["attempts"]), ("interrupted", 3))
+        self.assertEqual(len(self.calls(agents, "worker")), 2)
+
+    def test_144_a_workspace_run_keeps_the_premise_session_out_of_its_capped_list(self):
+        new_run = Factory.new_run
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                with patch.object(Factory, "new_run", lambda factory: new_run(factory, workspace=True)):
+                    factory, agents, run_id = self.prepared("implement", ("block", "cleared", "pass"))
+                agents.premise, agents.reuse = _answer(), reuse
+                if reuse:
+                    self.assert_reuse_refused(factory, run_id, "implement")
+                    continue
+                factory.run_stage(run_id, "implement")
+                status = factory.status(run_id)["stages"]["implement"]
+                self.assertEqual((status["status"], status["premise_check"]["verified"]), ("passed", True))
+                sessions = self.record(factory, run_id, "implement")["history"][-1]["workspace"]["worker_session_sha256"]
+                self.assertEqual(len(sessions), 1)
+                self.assertNotIn(hashlib.sha256(b"premise-session").hexdigest(), sessions)
 
     def test_144_a_record_that_cannot_be_saved_does_not_stop_the_attempt(self):
         with patch.object(state.Store, "save_premise_check", side_effect=sqlite3.OperationalError("locked")):

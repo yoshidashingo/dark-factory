@@ -5026,6 +5026,8 @@ class Factory:
         self._premise: ContextVar[dict[str, Any] | None] = ContextVar(
             f"factory_premise_{id(self)}", default=None
         )
+        # Premise sessions of each run, also kept when saving them fails. No reviewer may answer in one.
+        self._premise_sessions: dict[str, set[str]] = {}
         # The last review of the running attempt: "BLOCK", "unread" for an unknown verdict, "BLOCK unread" for a BLOCK
         # whose follow-up is unread, "interim" for a BLOCK that counts only if the last answer of its session cannot be
         # used, or None.
@@ -7495,10 +7497,15 @@ class Factory:
         held = self._premise.get()
         if held is not None:
             if "record" not in held:
-                held["record"] = self._ask_premise(stage, data, held["answers"], author_sink)
-                # Only a record for status: failing to save it must not fail the attempt.
+                # Not in the --workspace record: its session list is capped for the worker's own calls.
+                sessions: list[str] = []
+                held["record"] = self._ask_premise(stage, data, held["answers"], sessions.append)
+                self._premise_sessions.setdefault(held["run_id"], set()).update(sessions)
+                # Failing to save must not fail the attempt.
                 with suppress(Exception):
-                    self.store.save_premise_check(held["run_id"], stage, held["attempt"], held["record"])
+                    self.store.save_premise_check(
+                        held["run_id"], stage, held["attempt"],
+                        {**held["record"], "session_sha256": sessions})
             record = held["record"]
             if record["statement"] is not None:
                 instructions += _PREMISE_NOTE
@@ -7511,16 +7518,26 @@ class Factory:
         stage: str,
         data: dict[str, Any],
         answers: list[dict[str, Any]],
-        author_sink: Callable[[str], None] | None,
+        session_sink: Callable[[str], None],
     ) -> dict[str, Any]:
         """Ask what the two earlier attempts relied on. Any failure only leaves the premise unrecorded."""
         missing = {"statement": None, "verified": False}
         try:
             _assert_no_obvious_secret(data, f"{stage} premise payload")
-            response, metadata = self.agents.respond(
-                stage, "worker", _PREMISE_INSTRUCTIONS, data, _PREMISE_SCHEMA)
-            if author_sink is not None:
-                _note_author_sessions(author_sink, metadata)
+            try:
+                response, metadata = self.agents.respond(
+                    stage, "worker", _PREMISE_INSTRUCTIONS, data, _PREMISE_SCHEMA)
+            except Exception as exc:
+                # A refused answer has an author all the same.
+                blocks = (getattr(exc, "rejected_block", None), getattr(exc, "refused_block", None))
+                _note_author_sessions(
+                    session_sink,
+                    blocks[0][1] if blocks[0] is not None else None,
+                    blocks[1],
+                    observed=(*getattr(exc, "observed_session_sha256", ()), getattr(exc, "session_sha256", None)),
+                )
+                raise
+            _note_author_sessions(session_sink, metadata)
             statement = " ".join(response["statement"].split())[:500]
             if not statement or _premise_copies_review(data, statement):
                 return missing
@@ -7646,7 +7663,11 @@ class Factory:
                 raise
             raise ClarificationReviewBlockedError(_CLARIFICATION_BLOCKED) from exc
         worker_session = worker.get("session_id") if isinstance(worker, dict) else None
-        if not isinstance(worker_session, str) or reviewer["session_id"] == worker_session:
+        if (
+            not isinstance(worker_session, str)
+            or reviewer["session_id"] == worker_session
+            or _review_session_sha256(reviewer["session_id"]) in self._premise_session_hashes(binding["run_id"])
+        ):
             self._distrust_block()
             raise AgentError(
                 "Requirements clarification reviewer must use an independent session"
@@ -11175,6 +11196,9 @@ class Factory:
         if self._review_note.get() in {"BLOCK", "interim"}:
             self._review_note.set("unread")
 
+    def _premise_session_hashes(self, run_id: str) -> set[str]:
+        return self._premise_sessions.get(run_id, set()) | self.store.premise_sessions(run_id)
+
     def _assert_review_session_fresh(
         self,
         stage: str,
@@ -11200,6 +11224,7 @@ class Factory:
         prior_session_hashes.update(
             item for item in excluded_session_sha256 if isinstance(item, str)
         )
+        prior_session_hashes.update(self._premise_session_hashes(state["run_id"]))
         # Every --workspace worker session is an author's: also those of read rounds and of
         # attempts that were blocked or failed, which only the history keeps.
         records = [artifact.get("workspace") if stage == "implement" else None]
