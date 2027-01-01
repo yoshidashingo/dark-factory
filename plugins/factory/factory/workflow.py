@@ -4056,7 +4056,8 @@ def _add_workspace_sources(
                     if any("byte_limit" in item["omission_reason"] for item in omitted) or not omitted
                     else "unavailable"
                 )
-            elif sources._contains_obvious_secret(_json_text(candidate[-1:])):
+            # The added row can replace an earlier omission row, so it need not be the last one.
+            elif sources._contains_obvious_secret(_json_text([row for row in candidate if row.get("path") == path])):
                 reason = "secret_content"
             else:
                 view = candidate
@@ -4089,7 +4090,7 @@ def _workspace_search(
     for batch in batches:
         try:
             found = sources.git_run(
-                repo.root, "--literal-pathspecs", "grep", "-z", "-c", "-F", "-I", "--no-textconv",
+                repo.root, "--literal-pathspecs", "grep", "-z", "-c", "-F", "-a", "--no-textconv",
                 "--no-color", "--full-name", "-e", term, revision, "--", *batch, check=False,
             )
         except sources.SourceError:

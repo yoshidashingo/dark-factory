@@ -217,7 +217,7 @@ An attempt made by repair records `auto_repair` as its retry reason, which `--re
 
 ## Reading more files
 
-`--workspace` is chosen when `start`, `stage` or `queue add` creates a run, and stays with that run: retries, automatic repair and queue resume behave the same, and a saved run cannot gain it later. A run created with `--recover-from` needs the option again. Giving it for a saved run without it is refused before any model call. The model CLI still gets no tool. Instead, the `implement` worker may answer with an empty edit list and requests, and Factory calls it again with what it asked for.
+`--workspace` is chosen when `start`, `stage` or `queue add` creates a run, and stays with that run: retries, automatic repair and queue resume behave the same, and a saved run cannot gain it later. A run created with `--recover-from` needs the option again. The fresh run that Issue revalidation creates (`--create-run`, [details](issue-intake.md)) does not carry it either, and it cannot be added to that saved run: to read more files, start another run with `--workspace`. Giving it for a saved run without it is refused before any model call. The model CLI still gets no tool. Instead, the `implement` worker may answer with an empty edit list and requests, and Factory calls it again with what it asked for.
 
 - A request holds exact repository-relative paths (at most 8) and literal, case-sensitive search strings of 3 to 200 characters (at most 4). A search returns matching paths and counts, never text: at most 20 paths per string and 16,000 bytes in all.
 - A request beyond these numbers is not served. The worker is told how many paths and strings that was, and the record counts them as `request_limit`.

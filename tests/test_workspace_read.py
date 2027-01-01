@@ -391,6 +391,31 @@ class WorkspaceReadTests(unittest.TestCase):
         self.assertEqual(sorted(path for batch in batches for path in batch), sorted(metadata))
         self.assertTrue(all(sum(len(path) + 1 for path in batch) <= 16_000 for batch in batches))
 
+    def test_search_reads_a_file_that_git_attributes_call_binary(self):
+        _factory, _run_id = self.start([], extra={".gitattributes": f"{_LATE} binary\n".encode()})
+        blob = self.git_text("rev-parse", f"{self.revision}:{_LATE}")
+        metadata = {_LATE: {"path": _LATE, "blob": blob, "size": len(_LATE_TEXT)}}
+
+        result = workflow._workspace_search(self.repo, self.revision, metadata, "needle_term")
+
+        self.assertEqual(result["matches"], [{"path": _LATE, "count": 1}])
+
+    def test_the_row_that_is_screened_is_the_one_that_was_added(self):
+        # A path listed as left out gets its content in place, so its row is not the last one.
+        omitted = {"path": _LATE, "content": None}
+        other = {"path": "m00.txt", "content": "clean"}
+        added = {"path": _LATE, "content": "-----BEGIN RSA " + "PRIVATE KEY-----\n"}
+        _factory, _run_id = self.start([])
+        with patch.object(workflow, "_workspace_refusal", return_value=None), patch.object(
+            workflow, "_add_requested_sources", return_value=([added, other], [_LATE], [])
+        ):
+            view, accepted, refused = workflow._add_workspace_sources(
+                self.repo, self.revision, {"files": []}, [omitted, other], [_LATE]
+            )
+
+        self.assertEqual((view, accepted), ([omitted, other], []))
+        self.assertEqual(refused, [{"path": _LATE, "reason": "secret_content"}])
+
     def test_a_review_request_for_files_still_works_beside_what_the_worker_read(self):
         factory, run_id = self.start(
             [_ask(_LATE), _edit()], [retry._request("zz_other.txt"), retry._PASS],
