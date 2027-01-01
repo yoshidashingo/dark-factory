@@ -773,7 +773,7 @@ _TEST_COMMANDS = (
     ("pnpm", "run", "test"), ("yarn", "test"), ("yarn", "run", "test"),
 )
 _SCRIPT_TAIL_RE = re.compile(
-    r"(?:\A|&&|;|\n)[ \t]*(?:exec[ \t]+)?(?:"
+    r"(?:\A|&&|;|\n)[ \t]*(?:exec[ \t]+)?(?P<command>"
     + "|".join("[ \t]+".join(map(re.escape, command)) for command in _TEST_COMMANDS)
     + r")\s*\Z"
 )
@@ -801,7 +801,10 @@ def runs_test_command(argv: list[str]) -> bool:
     ):
         return False
     tail = _SCRIPT_TAIL_RE.search(argv[2])
-    return tail is not None and _SCRIPT_SKIP_RE.search(argv[2][:tail.start() + 1]) is None
+    if tail is None or _SCRIPT_SKIP_RE.search(argv[2][:tail.start() + 1]) is not None:
+        return False
+    # A "#" earlier on the command's own line can turn it into a comment.
+    return "#" not in argv[2][:tail.start("command")].rsplit("\n", 1)[-1]
 
 
 _PEM_KEY = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -814,11 +817,21 @@ _QUOTED_FIELD_RE = re.compile(
     r"(?i)[\"'](?:proxy-)?(?:authorization|(?:set-)?cookie|x-api-key|api[_-]?key|(?:access|refresh|auth)[_-]?token|"
     r"token|password|passwd|secret|client[_-]?secret)[\"']\s*[:=]"
 )
-_MULTILINE_CREDENTIAL_RE = re.compile(
-    r"(?i)\b(?:(?:proxy-)?authorization|(?:set-)?cookie|x-api-key|api[_-]?key|(?:access|refresh|auth)[_-]?token|"
-    r"token|password|passwd|secret|client[_-]?secret|credentials?|private[_-]?key)\b"
-    r"[\"']?[ \t]*[:=][ \t]*[\"'`(\[{]?[ \t]*\n\s*[^\n]*"
+# A credential name, also as the end of a longer one such as DATABASE_PASSWORD, and its assignment.
+_OUTPUT_ASSIGNMENT = (
+    r"(?<![A-Za-z0-9])(?:(?:proxy-)?authorization|(?:set-)?cookie|x-api-key|api[_-]?key|"
+    r"(?:access|refresh|auth)[_-]?token|token|password|passwd|secret|client[_-]?secret|credentials?|"
+    r"private[_-]?key)(?![A-Za-z0-9])[\"']?[ \t]*[:=][ \t]*"
 )
+# A YAML block scalar: its value is every indented line that follows.
+_BLOCK_SCALAR_CREDENTIAL_RE = re.compile(
+    rf"(?i){_OUTPUT_ASSIGNMENT}[|>][-+0-9]*[ \t]*(?:\n(?:[ \t]+[^\n]*)?)+"
+)
+_MULTILINE_CREDENTIAL_RE = re.compile(
+    rf"(?i){_OUTPUT_ASSIGNMENT}[\"'`(\[{{]?[ \t]*\n\s*[^\n]*"
+)
+# The same on one line, for the longer names that _SECRET_ASSIGNMENT_RE does not match.
+_PREFIXED_CREDENTIAL_RE = re.compile(rf"(?i)(?<=_){_OUTPUT_ASSIGNMENT}\S")
 _BARE_SCHEME_RE = re.compile(
     r"\b(?i:bearer|basic)\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=]|[A-Za-z]+[A-Z])[A-Za-z0-9._~+/=-]{8,}"
     r"|[A-Za-z0-9._~+/=-]{16,})"
@@ -845,7 +858,8 @@ def safe_output_tail(result: dict[str, Any]) -> str:
         text = "".join(c for c in text if c in "\t\n" or unicodedata.category(c)[0] != "C")
         text = _without_private_keys(text)
         # Before the lines are screened one by one: a value can be on the line after its name.
-        text = _MULTILINE_CREDENTIAL_RE.sub("[lines withheld: they look like a credential]", text)
+        for pattern in (_BLOCK_SCALAR_CREDENTIAL_RE, _MULTILINE_CREDENTIAL_RE):
+            text = pattern.sub("[lines withheld: they look like a credential]", text)
         lines = []
         for line in text.split("\n"):
             if (
@@ -855,6 +869,7 @@ def safe_output_tail(result: dict[str, Any]) -> str:
                 or "PRIVATE KEY-----" in line
                 or _KEY_BODY_LINE_RE.search(line)
                 or _QUOTED_FIELD_RE.search(line)
+                or _PREFIXED_CREDENTIAL_RE.search(line)
                 or _BARE_SCHEME_RE.search(line)
                 or any(token_re.search(line) for token_re in _TOKEN_RES)
                 or sources._contains_obvious_secret(line)
@@ -2561,6 +2576,10 @@ class RepositoryTestDeployment(PreviewDeployment):
                     output_limit=MAX_REPOSITORY_TEST_OUTPUT_BYTES,
                     keep_tail=True,
                 )
+            except PreviewError as exc:
+                # As for a preview: only a command that had started may still create the container.
+                self._start_unconfirmed = isinstance(exc, PreviewStoppedError) and exc.started
+                raise
             finally:
                 try:
                     created = cidfile.read_text(encoding="ascii").strip()
@@ -2585,7 +2604,7 @@ class RepositoryTestDeployment(PreviewDeployment):
             for count in _TEST_COUNT_RE.findall(_ANSI_RE.sub("", result.get(stream) or ""))
         ]
         output = safe_output_tail(result)
-        no_tests = bool(counts) and max(counts) == 0
+        no_tests = 0 in counts  # also when another suite of the same run reported some
         if no_tests:
             output += "\nFactory: the test command reported 0 tests, which is not a pass."
         return {

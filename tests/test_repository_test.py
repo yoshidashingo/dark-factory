@@ -6,16 +6,25 @@ import json
 import os
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import agents, branch, preview, retry_policy, runtime_profile, workflow
+from factory import agents, branch, preview, queue_dispatch, retry_policy, runtime_profile, workflow
 from factory.sources import Repository
 from factory.state import AutoRepairStopped, StateError
 
 import test_auto_repair as repair
 import test_workflow as base
+from test_branch import isolate_git_environment
+
+
+def setUpModule():
+    temporary = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temporary.cleanup)
+    module = types.SimpleNamespace(addCleanup=unittest.addModuleCleanup)
+    isolate_git_environment(module, Path(temporary.name))
 
 
 def recipe(**extra):
@@ -83,7 +92,7 @@ class RecipeTests(unittest.TestCase):
                      ["sh", "-c", "npm test; exit 0"], ["sh", "-c", "npm test -- one.mjs"],
                      ["sh", "-c", "exit 0\nnpm test"], ["sh", "-c", "true ||\nnpm test"],
                      ["sh", "-c", "cat <<E\nnpm test"], ["sh", "-c", "echo \\\nnpm test"],
-                     ["sh", "-c", "npm(){ :; }\nnpm test"]):
+                     ["sh", "-c", "npm(){ :; }\nnpm test"], ["sh", "-c", "true # setup; npm test"]):
             self.assertFalse(preview.runs_test_command(argv), argv)
 
     def test_output_tail_drops_credentials_and_control_characters(self):
@@ -176,6 +185,13 @@ class BypassTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertIsNotNone(self.reason("package.json", changed, base))
 
+    def test_slash_names_and_patterns_are_followed(self):
+        for call, name in (("npm run test/unit", "test/unit"), ("run-s test:*", "test:unit")):
+            scripts = {"test": call, name: "node --test"}
+            changed = json.dumps({"scripts": {**scripts, name: "true"}})
+            with self.subTest(call=call):
+                self.assertIsNotNone(self.reason("package.json", changed, {"scripts": scripts}))
+
     def test_hooks_of_a_called_script_are_followed_whatever_its_name(self):
         scripts = {"test": "npm run preflight", "preflight": "node --test", "prepreflight": "echo ok"}
         changed = json.dumps({"scripts": {**scripts, "prepreflight": "exit 1"}})
@@ -261,6 +277,27 @@ class OutputCredentialTests(unittest.TestCase):
         self.assertIn(plain, preview.safe_output_tail({"stdout": plain, "stderr": ""}))
 
 
+class NotStartedTests(unittest.TestCase):
+    def test_a_command_that_never_started_leaves_no_start_to_confirm(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment = preview.RepositoryTestDeployment(
+                Path(temporary), recipe(repository_test={"check_id": "repo-test"})
+            )
+            deployment.image_id = "sha256:" + "0" * 64
+
+            def docker(*args, **options):
+                raise preview.PreviewStoppedError("lost", started=False)
+
+            deployment._docker = docker
+            with self.assertRaises(preview.PreviewStoppedError):
+                deployment.run_test()
+        self.assertFalse(deployment._start_unconfirmed)
+
+    def test_one_suite_without_tests_fails_the_run(self):
+        outcome, _, _ = DockerRunTests.run_test(self, {"stdout": "# tests 4\n# tests 0\n"})
+        self.assertFalse(outcome["passed"])
+
+
 class TimedOutContainerTests(unittest.TestCase):
     def test_a_created_container_that_removed_itself_is_a_timeout_not_unavailable(self):
         value = recipe(repository_test={"check_id": "repo-test"})
@@ -286,7 +323,11 @@ class TimedOutContainerTests(unittest.TestCase):
 class MultilineCredentialTests(unittest.TestCase):
     def test_a_value_on_the_line_after_its_name_is_withheld(self):
         value = "hunter2" + "-value"
-        for text in (f'  "password":\n    "{value}",', f"token =\n{value}", f"secret: '\n{value}'"):
+        for text in (
+            f'  "password":\n    "{value}",', f"token =\n{value}", f"secret: '\n{value}'",
+            f"DATABASE_PASSWORD=\n  {value}", f"DATABASE_PASSWORD={value}", f"password: |\n  first\n  {value}",
+            f"API_KEY: >+\n\n    {value}",
+        ):
             self.assertNotIn(value, preview.safe_output_tail({"stdout": text, "stderr": ""}), text)
 
 
@@ -434,6 +475,24 @@ class ImplementStageTests(unittest.TestCase):
         self.assertNotIn("Checkout review", FakeDeployment.trees[0])  # the unchanged base
         self.assertIn("Checkout review 1", FakeDeployment.trees[1])
 
+    def test_a_summary_written_after_seeing_test_output_is_not_saved(self):
+        factory, model, run_id = self.prepared(True, False, True)
+        respond = model.respond
+
+        def echo(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if (stage, role) == ("implement", "worker") and "repository_test_failure" in data:
+                response = {**response, "summary": data["repository_test_failure"]["output_tail"]}
+            return response, metadata
+
+        model.respond = echo
+        artifact = factory.run_stage(run_id, "implement")
+        self.assertEqual(artifact["summary"], workflow.REVISED_AFTER_TEST_SUMMARY)
+        (review,) = self.calls(model, "reviewer")
+        for saved in (artifact, review["data"], factory.store.load(run_id), factory.status(run_id)):
+            self.assertNotIn("OUTPUT_CANARY", json.dumps(saved))
+        self.assertIn("it passed; artifact.repository_test", review["instructions"])
+
     def test_a_retry_is_given_the_named_tests_and_the_edited_files(self):
         (self.repo.root / "test").mkdir()
         (self.repo.root / "test/lobby.test.mjs").write_text("LOBBY_TEST\n")
@@ -544,6 +603,11 @@ class ClaudeEffortTests(unittest.TestCase):
             environment["FACTORY_CLAUDE_EFFORT"] = "ultra"
             with self.assertRaises(agents.AgentRuntimeError):
                 agents.ClaudeAgents(True)
+
+    def test_queue_run_refuses_a_wrong_effort_before_it_claims_anything(self):
+        with mock.patch.dict(os.environ, {"FACTORY_CLAUDE_EFFORT": "ultra"}):
+            with self.assertRaises(agents.AgentRuntimeError):
+                queue_dispatch.run(None, allow_model_data=True, agent_runtime="claude-code")
 
     def test_records_of_every_allowed_level_stay_readable(self):
         for effort in ("low", "medium", "high", "xhigh", "max"):

@@ -644,10 +644,14 @@ _TEST_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 # Any word of a test script that is also a script name counts as a call of it, whatever the flags around it.
-_SCRIPT_WORD_RE = re.compile(r"[\w:.-]+")
+_SCRIPT_WORD_RE = re.compile(r"[\w:./*-]+")
 # Source paths as test output prints them, and how many of the named test files a retry is given.
 _OUTPUT_PATH_RE = re.compile(r"[\w./@-]{1,512}\.(?:[cm]?[jt]sx?|py)\b")
 MAX_FAILED_TEST_SOURCES = 5
+# Saved instead of the summary of a worker that was shown repository test output.
+REVISED_AFTER_TEST_SUMMARY = (
+    "Revised after repository test output was given to the implement worker. The worker's summary is not saved."
+)
 
 
 def _package_scripts(content: str | None) -> dict[str, Any] | None:
@@ -694,10 +698,12 @@ def _test_bypass_reason(repo: Repository, revision: str, edits: list[dict[str, A
             pending.extend([(f"pre{name}", False), (f"post{name}", False)])
         for scripts in (before, after):
             if isinstance(scripts.get(name), str):
-                pending.extend(
-                    (found, True) for found in _SCRIPT_WORD_RE.findall(scripts[name])
-                    if found in before or found in after
-                )
+                for word in _SCRIPT_WORD_RE.findall(scripts[name]):
+                    # A word with "*" is a pattern over script names, as run-s and concurrently take them.
+                    pending.extend(
+                        (found, True) for found in {*before, *after}
+                        if found == word or "*" in word and fnmatch.fnmatchcase(found, word)
+                    )
     names = {name for name, _called in seen}
     differing = sorted(name for name in names if before.get(name) != after.get(name))
     if differing:
@@ -9060,7 +9066,8 @@ class Factory:
             for item in validated
         ]
         artifact = {
-            "summary": response["summary"],
+            # Test output must not be saved, and a worker that saw it can repeat it in any form.
+            "summary": response["summary"] if test_failure is None else REVISED_AFTER_TEST_SUMMARY,
             "base_revision": state["revision"],
             "graph_digest": graph_digest,
             "edit_digest": edit_digest,
@@ -12150,15 +12157,26 @@ class Factory:
             )
             if prerequisites.get("configured_acceptance_checks"):
                 ran_checks = _workspace_checks_ran(artifact)
-                review_scope += (
-                    (
-                        " Static checks were run while this candidate was written. Their results are not given "
-                        "to you, are not evidence for this review, and do not show that any check passes. No "
-                        "acceptance check or test has been executed at this implement stage, and execution "
-                        "results are not "
-                        if ran_checks
-                        else " No check or test has been executed at this implement stage, and execution results are not "
+                static = (
+                    " Static checks were run while this candidate was written. Their results are not given "
+                    "to you, are not evidence for this review, and do not show that any check passes."
+                ) if ran_checks else ""
+                if (artifact.get("repository_test") or {}).get("status") == "passed":
+                    executed = static + (
+                        " Factory ran the repository's test command on this candidate before this review, and it "
+                        "passed; artifact.repository_test records it. That run does not show that the tests are "
+                        "adequate, that any criterion is met or that any other check passes. No other check is "
+                        "reported to you, and execution results for them are not "
                     )
+                elif ran_checks:
+                    executed = static + (
+                        " No acceptance check or test has been executed at this implement stage, and execution "
+                        "results are not "
+                    )
+                else:
+                    executed = " No check or test has been executed at this implement stage, and execution results are not "
+                review_scope += (
+                    executed
                     + "expected. The later verify stage runs the recipe's configured checks and fails the run when "
                     "one fails. The absence of execution evidence, or a candidate statement that tests were not "
                     "run, is not by itself a reason to BLOCK, including for a criterion that requires tests or "

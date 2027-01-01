@@ -1816,6 +1816,14 @@ def _read_claude_events(raw: bytes, *, failed: bool = False, effort: str = CLAUD
     return metadata, None if result is None else result.get("structured_output")
 
 
+def claude_effort() -> str:
+    """The effort of every Claude Code call: the operator's override or the default."""
+    effort = os.environ.get(CLAUDE_EFFORT_VARIABLE) or CLAUDE_EFFORT
+    if effort not in CLAUDE_EFFORTS:
+        raise AgentRuntimeError(f"{CLAUDE_EFFORT_VARIABLE} must be one of {', '.join(CLAUDE_EFFORTS)}")
+    return effort
+
+
 class ClaudeAgents(CodexAgents):
     """Run the same isolated requests through ``claude -p`` instead of Codex."""
 
@@ -1832,12 +1840,7 @@ class ClaudeAgents(CodexAgents):
         timeout_overrides: dict[tuple[str, str], int] | None = None,
     ):
         super().__init__(allow_model_data, timeout_overrides=timeout_overrides)
-        effort = os.environ.get(CLAUDE_EFFORT_VARIABLE) or CLAUDE_EFFORT
-        if effort not in CLAUDE_EFFORTS:
-            raise AgentRuntimeError(
-                f"{CLAUDE_EFFORT_VARIABLE} must be one of {', '.join(CLAUDE_EFFORTS)}"
-            )
-        self.effort = effort
+        self.effort = claude_effort()
 
     def _execute(
         self,
