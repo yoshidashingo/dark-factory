@@ -734,7 +734,7 @@ class AnalysisEvidenceRetryTests(unittest.TestCase):
         def script(data: dict[str, Any], call: int):
             response = _review_response(
                 "BLOCK", "insufficient_context", [_catalog(data)[0]["id"]])
-            response["evidence"] = response["evidence"] * 13
+            response["evidence"] = response["evidence"] * (workflow.MAX_REQUIREMENTS + 1)
             return response, f"broken-request-{call}"
 
         agent = ScriptedReviewer(script)

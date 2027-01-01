@@ -28,8 +28,8 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | `analyze` | プログラム | 固定したコミット | ファイルの抜粋とパスの検査結果 | 名前か内容が認証情報の検査に当たるファイルがないこと |
 | `graph` | プログラム | `analyze` の結果 | ソースグラフ | |
-| `requirements` | モデル | Issue、分析、グラフ | 要件（`REQ-001` など）。不明点があれば質問 | Issueが結び付き、`adopt` 判定があること |
-| `spec` | モデル | 要件、レシピの検査の一覧 | 仕様と受け入れ条件 | |
+| `requirements` | モデル | Issue、分析、グラフ | 要件（`REQ-001` など、最大24件）。不明点があれば質問 | Issueが結び付き、`adopt` 判定があること |
+| `spec` | モデル | 要件、レシピの検査の一覧 | 仕様と受け入れ条件（最大40件） | |
 | `implement` | モデル | 要件、仕様、ソース | 変更案と変更リスクの評価 | 仕様のときと同じレシピ |
 | `preview` | プログラム | 変更案、レシピ | レビュー用ブランチとDockerでの起動確認 | レシピ。高リスクは人のロールバック承認。`unknown` は承認があってもここで停止 |
 | `verify` | プログラム | プレビュー、レシピ | 検査の実行結果 | 設定した検査がすべて成功 |
@@ -236,7 +236,7 @@ jobs:
       - name: Warn when the CodeKB needs attention
         continue-on-error: true
         run: |
-          git clone --depth 1 --branch v0.18.3 \
+          git clone --depth 1 --branch v0.18.4 \
             https://github.com/yoshidashingo/factory.git "$RUNNER_TEMP/factory" ||
             { echo "::warning::CodeKB: check_failed"; exit 0; }
           message="$(FACTORY="$RUNNER_TEMP/factory" sh scripts/codekb-status.sh .)" ||

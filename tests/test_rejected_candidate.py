@@ -188,7 +188,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
                 self.edit_response(content=f"{_CANDIDATE}\n"),
                 self.edit_response(content="Second revision.\n"),
             ],
-            [_block(evidence=["DROPPED_CANARY_187"] * 13), _PASS],
+            [_block(evidence=["DROPPED_CANARY_187"] * (workflow.MAX_REQUIREMENTS + 1)), _PASS],
         )
         self.retry(factory, run_id)
         rejected = self.rejected(factory)

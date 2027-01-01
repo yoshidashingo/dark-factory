@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterator
 
 from . import clarification, codekb_draft, expectations, interventions, retry_policy, self_host as _self_host, sources, storage
 from .agents import STOP_REQUESTED, UNREAD_NOT_SETTLED
+from .clarification import MAX_CRITERIA, MAX_REQUIREMENTS
 from .retry_policy import FAILED_AFTER_BLOCK, INTERRUPTED_AFTER_BLOCK, REVIEW_UNREAD, ended_after_block
 
 
@@ -150,16 +151,16 @@ REQUIREMENT_REPAIR_GAP_KINDS = frozenset(
         "ambiguous_requirement",
     }
 )
-MAX_REQUIREMENT_REPAIR_FINDINGS = 10
+MAX_REQUIREMENT_REPAIR_FINDINGS = MAX_REQUIREMENTS
 MAX_REQUIREMENT_EVIDENCE_IDS = 128
-MAX_REQUIREMENT_EVIDENCE_ROWS = 12
+MAX_REQUIREMENT_EVIDENCE_ROWS = MAX_REQUIREMENTS
 MAX_REQUIREMENT_EVIDENCE_TEXT_BYTES = 4_096
 _REQUIREMENT_REPAIR_HISTORY_FIELD = "requirement_repair"
 _REQUIREMENT_EVIDENCE_TABLE = "requirement_candidate_evidence"
 # What an implement BLOCK rejected, kept only for the next implementation attempt.
 _IMPLEMENT_REJECTION_TABLE = "implement_rejected_candidate"
-# The review's own items and its answers about earlier findings.
-MAX_IMPLEMENT_FINDINGS = 32
+# The review's own items and its answers about earlier findings (at most 20).
+MAX_IMPLEMENT_FINDINGS = MAX_REQUIREMENTS + 20
 MAX_IMPLEMENT_FINDING_BYTES = 2_000
 MAX_IMPLEMENT_CANDIDATE_FILES = 12
 MAX_IMPLEMENT_CANDIDATE_BYTES = 256_000
@@ -201,10 +202,13 @@ _STAGE_LEASE_SECONDS = 180
 _STAGE_HEARTBEAT_SECONDS = 30
 _MAX_RENEWAL_FAILURES = 10_000
 _MAX_REVIEW_IDS = retry_policy.SAVED_ID_LIMIT
-# Current maximum is 133: 100 configured checks, 20 acceptance criteria,
-# 3 categories, 2 verification checks, and 8 scoped checks. Keep a bounded
-# round-number headroom while preserving every emitted check identifier.
-MAX_REVIEW_CHECK_IDS = 256
+# Current maximum is 264 (verify): 100 configured checks, 98 regression reruns,
+# 40 acceptance criteria, 10 business rules, 8 scoped checks, 3 categories and
+# 5 identity checks. Keep headroom so every emitted check identifier is saved.
+MAX_REVIEW_CHECK_IDS = 320
+# The reviewer's ID list is cut to this size. It stays at 256: the cut is part of a
+# saved graph recheck, and older versions refuse a longer list.
+MAX_FEEDBACK_REGISTRY_IDS = 256
 _REVIEW_FEEDBACK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _REVIEW_CHECK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,79}\Z")
 _REVIEW_HISTORY_FIELDS = frozenset(
@@ -604,7 +608,7 @@ def public_implement_diagnostic(
     rows = {}
     for position, row in enumerate(mapping["requirements"], 1):
         if (
-            position > 20 or not isinstance(row, dict)
+            position > MAX_CRITERIA or not isinstance(row, dict)
             or not isinstance(row.get("criterion_id"), str)
             or not _SPEC_CRITERION_ID_RE.fullmatch(row["criterion_id"]) or row["criterion_id"] in rows
             or not isinstance(row.get("requirement_id"), str)
@@ -1159,9 +1163,9 @@ def spec_acceptance_mapping_projection(
     recipe_digest = spec_artifact.get("recipe_digest")
     if (
         not isinstance(raw_requirements, list)
-        or not 1 <= len(raw_requirements) <= 12
+        or not 1 <= len(raw_requirements) <= MAX_REQUIREMENTS
         or not isinstance(raw_criteria, list)
-        or not 1 <= len(raw_criteria) <= 20
+        or not 1 <= len(raw_criteria) <= MAX_CRITERIA
         or not isinstance(raw_checks, list)
         or len(raw_checks) > 100
         or not isinstance(mapping_status, str)
@@ -1290,7 +1294,7 @@ def _spec_repair_projection_rows(
         or len(checks) != len(set(checks))
         or checks != sorted(checks)
         or not isinstance(rows, list)
-        or not 1 <= len(rows) <= 20
+        or not 1 <= len(rows) <= MAX_CRITERIA
     ):
         return None
     available_checks = set(checks)
@@ -1744,11 +1748,11 @@ def _validate_blocked_spec_mapping_projection(
     raw_rows = value.get("requirements")
     if (
         not isinstance(raw_requirements, list)
-        or not 1 <= len(raw_requirements) <= 12
+        or not 1 <= len(raw_requirements) <= MAX_REQUIREMENTS
         or not isinstance(raw_checks, list)
         or len(raw_checks) > 100
         or not isinstance(raw_rows, list)
-        or not 1 <= len(raw_rows) <= 20
+        or not 1 <= len(raw_rows) <= MAX_CRITERIA
     ):
         raise StateError("Blocked specification mapping projection is unbounded")
     requirement_ids: list[str] = []
@@ -2073,7 +2077,7 @@ def _bounded_check_ids(value: Any, label: str, *, limit: int = _MAX_REVIEW_IDS) 
 
 
 def _feedback_registry_record(value: Any, stage: str) -> list[dict[str, str]]:
-    if not isinstance(value, list) or len(value) > MAX_REVIEW_CHECK_IDS:
+    if not isinstance(value, list) or len(value) > MAX_FEEDBACK_REGISTRY_IDS:
         raise StateError(f"Feedback registry is invalid for stage {stage}")
     result: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()

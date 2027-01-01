@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from factory import agents as agent_module
-from factory import cli, delivery, issue_intake, knowledge, preview, workflow
+from factory import cli, delivery, improvements, issue_intake, knowledge, preview, workflow
 from factory import self_host
 from factory import runtime_profile
 from factory.agents import AgentError, AgentResponseContractError, AgentTimeoutError, AgentWireResponseContractError, CodexAgents
@@ -289,6 +289,91 @@ class FixtureAgents:
                 metadata,
             )
         raise AssertionError(f"Unexpected worker stage: {stage}")
+
+
+class ManyRequirementAgents(FixtureAgents):
+    """Return a synthetic requirement set and criteria set of a chosen size."""
+
+    def __init__(self, requirements=24, criteria=40, *, block_once=None):
+        super().__init__(block_once=block_once)
+        self.requirement_count = requirements
+        self.criteria_count = criteria
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if role == "worker" and stage in {"requirements", "spec"}:
+            # A blocked candidate cannot be submitted again unchanged.
+            response["summary"] += f" Candidate {metadata['session_id']}."
+        if role == "worker" and stage == "requirements":
+            base = response["requirements"][0]
+            response["requirements"] = [
+                {**base, "id": f"REQ-{index:03d}", "text": f"Synthetic numbered item {index}."}
+                for index in range(1, self.requirement_count + 1)
+            ]
+        if role == "worker" and stage == "spec":
+            base = response["criteria"][0]
+            response["criteria"] = [
+                {
+                    **base,
+                    "id": f"AC-{index:03d}",
+                    "requirement_id": f"REQ-{(index - 1) % self.requirement_count + 1:03d}",
+                }
+                for index in range(1, self.criteria_count + 1)
+            ]
+        return response, metadata
+
+
+class QuotingReviewAgents(FixtureAgents):
+    """Block the first requirements candidate with chosen quotes and reason."""
+
+    def __init__(self, quotes=(), reason="requirement_mismatch"):
+        super().__init__(block_once={"requirements"})
+        self.quotes, self.reason = quotes, reason
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "worker":
+            response["requirements"][0]["text"] = (
+                "Synthetic candidate sentence that only the blocked attempt ever held."
+            )
+        if stage == "requirements" and role == "reviewer" and response.get("verdict") == "BLOCK":
+            response["reason_code"] = self.reason
+            response["repair_findings"] = [
+                {
+                    "requirement_id": None,
+                    "evidence_id": None,
+                    "gap_kind": "missing_behavior",
+                    "issue_quote": quote,
+                    "explanation": f"Synthetic gap {index}.",
+                }
+                for index, quote in enumerate(self.quotes, start=1)
+            ]
+        return response, metadata
+
+
+class ManyFeedbackAgents(ManyRequirementAgents):
+    """A requirements reviewer that names more candidate IDs than a review keeps."""
+
+    def __init__(self, verdict="BLOCK", named=12):
+        super().__init__(12, 12, block_once={"requirements"} if verdict == "BLOCK" else None)
+        self.verdict, self.named = verdict, named
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "reviewer" and response["verdict"] == self.verdict:
+            response["feedback_ids"] = [f"REQ-{index:03d}" for index in range(1, self.named + 1)]
+            if self.verdict == "BLOCK":
+                response["repair_findings"] = [
+                    {
+                        "requirement_id": requirement_id,
+                        "evidence_id": None,
+                        "gap_kind": "incorrect_behavior",
+                        "issue_quote": None,
+                        "explanation": f"Synthetic gap at {requirement_id}.",
+                    }
+                    for requirement_id in ("REQ-001", "REQ-011", "REQ-012")
+                ]
+        return response, metadata
 
 
 class GraphReviewSequenceAgents(FixtureAgents):
@@ -1707,7 +1792,7 @@ class WorkflowTests(unittest.TestCase):
         first, second = value["attempts"]
         self.assertEqual((first["stage"], first["attempt"]), ("requirements", 1))
         self.assertEqual(first["reason_code"], "requirement_mismatch")
-        self.assertEqual((first["requirement_count"], first["requirement_limit"]), (12, 12))
+        self.assertEqual((first["requirement_count"], first["requirement_limit"]), (12, 24))
         self.assertIn("SYNTHETIC_REASON_1", first["reviewer_notes"][0])
         self.assertEqual(
             [
@@ -1786,7 +1871,7 @@ class WorkflowTests(unittest.TestCase):
             def respond(self, stage, role, instructions, data, schema):
                 response, metadata = super().respond(stage, role, instructions, data, schema)
                 if stage == "requirements" and role == "reviewer" and len(self.requirement_worker_calls) == 2:
-                    response["evidence"] = ["Synthetic."] * 13
+                    response["evidence"] = ["Synthetic."] * (workflow.MAX_REQUIREMENTS + 1)
                 return response, metadata
 
         factory, run_id = self._blocked_missing_item_run(
@@ -1807,12 +1892,67 @@ class WorkflowTests(unittest.TestCase):
         gap = lambda quote: {
             "gap_kind": "missing_behavior",
             "quote": quote,
-            "location": workflow._issue_quote_location(quote, issue, []),
+            "location": workflow._issue_quote_location(quote, issue, {}),
         }
         self.assertFalse(state_module._same_gap(gap("Keep rule alpha."), gap("Keep rule beta.")))
         self.assertTrue(state_module._same_gap(gap("Keep rule alpha."), gap("rule alpha.")))
         anchorless = {"gap_kind": "missing_behavior", "quote": None, "location": None}
         self.assertFalse(state_module._same_gap(anchorless, dict(anchorless)))
+
+    def test_review_notes_locate_quotes_only_in_the_text_the_reviewer_was_given(self):
+        tail = "Acceptance: keep the final checkout confirmation visible."
+        agents = QuotingReviewAgents(("UNSELECTED_MIDDLE_MARKER", tail, "SELECTED_HEAD_MARKER"))
+        prepared = self._adopt_long_issue_with_selected_input(agents)
+        factory, run_id = prepared["factory"], prepared["run_id"]
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        findings = factory.store.review_notes_report(run_id)[0]["findings"]
+        self.assertEqual(
+            [item["quote_status"] for item in findings], ["not_found", "verified", "verified"]
+        )
+        body = prepared["body"]
+        self.assertEqual(findings[1]["location"]["char_start"], prepared["tail_start"])
+        self.assertEqual(
+            findings[1]["location"]["line_start"], body.count("\n", 0, prepared["tail_start"]) + 1
+        )
+
+    def test_private_text_guard_covers_the_candidate_kept_in_review_notes(self):
+        agents = QuotingReviewAgents(reason="other")
+        factory = Factory(self.repo, agents, recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        rows = factory.store.review_notes_report(run_id)[0]["requirements"]
+        state = factory.store.load(run_id)
+        self.assertIsNone(state["stages"]["requirements"].get("artifact"))
+        copied = "Synthetic copy: " + rows[0]["text"]
+        self.assertGreaterEqual(len(rows[0]["text"]), 40)
+        self.assertTrue(improvements._copies_private_text(factory.store, state, [copied]))
+
+    def test_a_block_naming_more_ids_than_are_kept_keeps_its_findings(self):
+        factory = Factory(self.repo, ManyFeedbackAgents(), recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        entry = factory.store.load(run_id)["stages"]["requirements"]["history"][0]
+        self.assertEqual(entry["reason_code"], "requirement_mismatch")
+        self.assertEqual(entry["feedback_ids"], [f"REQ-{index:03d}" for index in range(1, 11)])
+        # IDs past the kept ten are removed from the rows, and equal rows are kept once.
+        self.assertEqual(
+            [row["requirement_id"] for row in entry["requirement_repair"]["findings"]],
+            ["REQ-001", None],
+        )
+        notes = factory.store.review_notes_report(run_id)[0]
+        self.assertTrue(notes["available"])
+        self.assertEqual(len(notes["findings"]), 3)
+
+    def test_a_pass_naming_more_ids_than_are_kept_is_still_refused(self):
+        factory = Factory(self.repo, ManyFeedbackAgents("PASS"), recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "failed"):
+            factory.run_stage(run_id, "requirements")
+        stage = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(stage["status"], "failed")
 
     def test_review_notes_keeps_japanese_spacing_and_neutralizes_controls(self):
         shown = cli._terminal_safe_value({"quote": "要件\u3000一覧\u00a0表\r\n次\u009b\u202e"})
@@ -3444,6 +3584,80 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads(asset.read_text())["through"], "report")
         self.assertIn("codekb/issues/issue-7.json", self.git_text("diff", "--cached", "--name-only").splitlines())
 
+    def _run_to_requirements(self, factory):
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        return run_id
+
+    def test_full_run_carries_the_largest_requirement_and_criteria_sets(self):
+        agents = ManyRequirementAgents(workflow.MAX_REQUIREMENTS, workflow.MAX_CRITERIA)
+        factory = Factory(self.repo, agents, recipe())
+        with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
+            run_id = self._run_to_requirements(factory)
+            for stage in STAGES[2:]:
+                factory.run_stage(run_id, stage)
+        state = factory.store.load(run_id)
+        self.assertEqual(
+            {stage: state["stages"][stage]["status"] for stage in STAGES},
+            {stage: "passed" for stage in STAGES},
+        )
+        self.assertEqual(len(state["stages"]["requirements"]["artifact"]["requirements"]), 24)
+        self.assertEqual(len(state["stages"]["spec"]["artifact"]["criteria"]), 40)
+        status = cli._safe_status(factory.status(run_id))
+        self.assertEqual(status["stages"]["report"]["status"], "passed")
+        self.assertIsNotNone(status.get("acceptance_mapping"))
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        asset = json.loads((self.repo_root / factory.materialize_issue(run_id)).read_text())
+        self.assertEqual(len(asset["requirements"]), 24)
+        worker = next(
+            call for call in agents.calls
+            if call["stage"] == "requirements" and call["role"] == "worker"
+        )
+        self.assertIn("every numbered item", worker["instructions"])
+        self.assertIn("at most 24 requirements", " ".join(worker["instructions"].split()))
+
+    def test_one_requirement_or_criterion_over_the_limit_is_refused(self):
+        for requirements, criteria, stage in ((25, 25, "requirements"), (24, 41, "spec")):
+            with self.subTest(stage=stage):
+                factory = Factory(self.repo, ManyRequirementAgents(requirements, criteria), recipe())
+                run_id = self._run_to_requirements(factory)
+                if stage == "spec":
+                    factory.run_stage(run_id, "requirements")
+                with self.assertRaisesRegex(StateError, "schema"):
+                    factory.run_stage(run_id, stage)
+
+    def test_blocked_large_sets_keep_their_repair_data(self):
+        agents = ManyRequirementAgents(24, 40, block_once={"requirements", "spec"})
+        factory = Factory(self.repo, agents, recipe())
+        run_id = self._run_to_requirements(factory)
+        with self.assertRaisesRegex(StateError, "blocked"):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        factory.run_stage(run_id, "requirements", retry_reason="review_feedback_applied")
+        with self.assertRaisesRegex(StateError, "blocked"):
+            factory.run_stage(run_id, "spec", auto_repair=False)
+        status = cli._safe_status(factory.status(run_id))
+        self.assertEqual(status["stages"]["spec"]["status"], "blocked")
+        attempts = factory.store.review_notes_report(run_id)
+        self.assertEqual(
+            [(item["stage"], item["available"]) for item in attempts],
+            [("requirements", True), ("spec", True)],
+        )
+        self.assertEqual(attempts[0]["requirement_count"], 24)
+        factory.run_stage(run_id, "spec", retry_reason="review_feedback_applied")
+        self.assertEqual(factory.status(run_id)["stages"]["spec"]["status"], "passed")
+
+    def test_automatic_repair_completes_large_sets(self):
+        agents = ManyRequirementAgents(24, 40, block_once={"requirements", "spec"})
+        factory = Factory(self.repo, agents, recipe())
+        run_id = self._run_to_requirements(factory)
+        for stage in ("requirements", "spec"):
+            factory.run_stage(run_id, stage)
+            saved = factory.store.load(run_id)["stages"][stage]
+            self.assertEqual((saved["status"], saved["attempts"]), ("passed", 2))
+
     def test_full_reviewed_run_saves_safe_report_and_serves_verified_snapshot(self):
         run_id = self.factory.new_run()
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
@@ -4230,7 +4444,7 @@ class WorkflowTests(unittest.TestCase):
         graph = workflow.sources.build_graph(
             workflow.sources.analyze(self.repo, self.repo.revision)
         )
-        self.assertGreater(len(graph["edges"]), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertGreater(len(graph["edges"]), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         return graph
 
     def test_feedback_registry_under_the_cap_matches_the_older_bytes(self):
@@ -4245,11 +4459,11 @@ class WorkflowTests(unittest.TestCase):
             workflow._canonical_digest(registry),
             "56b94af2fdea56166c91812da07fb6fee174cc9739b11cec22fdea2006344116",
         )
-        full = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 31)
-        self.assertEqual(len(self._graph_registry(full)), workflow.MAX_REVIEW_CHECK_IDS)
+        full = self._registry_graph(workflow.MAX_FEEDBACK_REGISTRY_IDS - 31)
+        self.assertEqual(len(self._graph_registry(full)), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         self.assertEqual(self._graph_registry(full), self._graph_registry(full, older=True))
-        over = self._registry_graph(workflow.MAX_REVIEW_CHECK_IDS - 30)
-        self.assertEqual(len(self._graph_registry(over)), workflow.MAX_REVIEW_CHECK_IDS)
+        over = self._registry_graph(workflow.MAX_FEEDBACK_REGISTRY_IDS - 30)
+        self.assertEqual(len(self._graph_registry(over)), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         self.assertNotEqual(self._graph_registry(over), self._graph_registry(over, older=True))
 
     def test_feedback_registry_over_the_cap_keeps_checks_requirements_and_shown_graph_ids(self):
@@ -4265,7 +4479,7 @@ class WorkflowTests(unittest.TestCase):
         checks = [{"id": "graph_revision"}, {"id": "test:unit"}]
         registry = self._graph_registry(graph, state=state, checks=checks)
         self.assertEqual(state_module._feedback_registry_record(registry, "graph"), registry)
-        self.assertEqual(len(registry), workflow.MAX_REVIEW_CHECK_IDS)
+        self.assertEqual(len(registry), workflow.MAX_FEEDBACK_REGISTRY_IDS)
         ids = {item["id"] for item in registry}
         summary = workflow._review_summary("graph", graph)
         self.assertTrue(summary["edges"]["items"])

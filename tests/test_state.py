@@ -33,6 +33,7 @@ from factory.state import (
     spec_repair_context,
 )
 from factory import risk
+from factory.clarification import MAX_REQUIREMENTS
 from factory.self_host import issue_digest
 
 
@@ -1774,6 +1775,23 @@ class ScopeDiagnosticSafetyTests(unittest.TestCase):
         with self.assertRaises(StateError):
             Store._record_attempt(state, "analyze", "failed", failure_class="issue_scope_incomplete",
                                   scope_diagnostic=self.diagnostic())
+
+    def test_review_notes_keep_every_item_of_the_largest_review(self):
+        # One evidence item per requirement, and an answer for each of 20 earlier IDs.
+        items = [f"item {index}" for index in range(MAX_REQUIREMENTS + 20)]
+        self.assertEqual(state_module._bounded_review_texts(items), items)
+
+    def test_attempt_record_keeps_every_check_of_the_largest_verification(self):
+        # 3 category, 40 coverage, 100 configured, 4 identity and 1 regression binding rows,
+        # 98 regression reruns (a recipe also needs a static and a red_team check),
+        # 10 business rules and 8 scoped identity rows.
+        identifiers = [f"check-{index}" for index in range(3 + 40 + 100 + 4 + 1 + 98 + 10 + 8)]
+        record = state_module._review_attempt_record({
+            "verdict": "PASS", "reviewer_verdict": "PASS", "checks_verdict": "PASS",
+            "stop_source": "none", "reason_code": "none", "reviewer_feedback_ids": [],
+            "checks": [{"id": identifier, "passed": True} for identifier in identifiers],
+        }, "verify")
+        self.assertEqual(record["emitted_check_ids"], identifiers)
 
 
 if __name__ == "__main__":

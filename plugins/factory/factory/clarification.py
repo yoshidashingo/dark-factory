@@ -18,6 +18,9 @@ from . import sources
 
 MAX_QUESTIONS = 6
 MAX_ANSWER_CHARS = 2_000
+# One run carries at most this many requirements and acceptance criteria.
+MAX_REQUIREMENTS = 24
+MAX_CRITERIA = 40
 MAX_EVIDENCE_RECORDS = 32
 MAX_REVIEW_EXCERPT_CHARS = 600
 _RUN_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
@@ -683,7 +686,7 @@ def validate_resolutions(value: Any, answers: list[dict[str, Any]]) -> list[dict
             or question_id in seen
             or disposition not in _RESOLUTION_DISPOSITIONS
             or not isinstance(requirement_ids, list)
-            or len(requirement_ids) > 12
+            or len(requirement_ids) > MAX_REQUIREMENTS
             or any(
                 not isinstance(identifier, str)
                 or not re.fullmatch(r"REQ-[0-9]{3}", identifier)
@@ -753,7 +756,7 @@ def validate_candidate(value: Any, evidence_ids: set[str]) -> dict[str, Any]:
         raise ClarificationError("Saved requirements candidate schema is invalid")
     summary = _text(value.get("summary"), "Requirements summary", 1_000)
     requirements = value.get("requirements")
-    if not isinstance(requirements, list) or not 1 <= len(requirements) <= 12:
+    if not isinstance(requirements, list) or not 1 <= len(requirements) <= MAX_REQUIREMENTS:
         raise ClarificationError("Saved requirements candidate is invalid")
     normalized_requirements: list[dict[str, Any]] = []
     requirement_ids: set[str] = set()

@@ -1502,10 +1502,10 @@ class ReviewReasonContractTests(unittest.TestCase):
                 list(requirement_ids),
             )
             self.assertEqual(
-                repair_agent.inputs[0]["acceptance_criteria_budget"]["candidate_maximum"], 20
+                repair_agent.inputs[0]["acceptance_criteria_budget"]["candidate_maximum"], 40
             )
             self.assertIn("retry_missing_requirement_ids", repair_agent.instructions[0])
-            self.assertEqual(repair_agent.schemas[0]["properties"]["criteria"]["maxItems"], 20)
+            self.assertEqual(repair_agent.schemas[0]["properties"]["criteria"]["maxItems"], 40)
             self.assertIn("every approved requirement", repair_agent.instructions[-1])
             self.assertEqual(repaired["reviews"]["spec"]["verdict"], "PASS")
             self.assertNotEqual(
@@ -2111,12 +2111,12 @@ class ReviewReasonContractTests(unittest.TestCase):
             self.assertEqual(
                 agent.inputs[0]["acceptance_criteria_budget"],
                 {
-                    "total_maximum": 20,
+                    "total_maximum": 40,
                     "reserved_business_rule_criteria": 1,
-                    "candidate_maximum": 19,
+                    "candidate_maximum": 39,
                 },
             )
-            self.assertEqual(agent.schemas[0]["properties"]["criteria"]["maxItems"], 19)
+            self.assertEqual(agent.schemas[0]["properties"]["criteria"]["maxItems"], 39)
             self.assertEqual(
                 agent.inputs[0]["coverage_checklist"][0]["reserved_criterion_id"],
                 "AC-990",
