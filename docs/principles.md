@@ -213,6 +213,7 @@ In all eight stages, a reviewer in a session separate from the author's gives th
 
 - A blocked artifact is not reviewed again unless its content changes. The only exception is the single repeat review of the analysis described in chapter 10. This prevents repeating the review until it passes.
 - The stage does not pass until the next reviewer finds every earlier finding with a recorded ID to be cleared.
+- A reviewer is asked to report every shortfall it finds in one review. At `implement`, behavior that existed before the change is not a reason to block unless a requirement or acceptance criterion asks for it. Security, secret and authentication problems, unsafe edits and regressions still block.
 - If one check fails, the run does not continue even when the reviewer passes it.
 
 <!-- -->

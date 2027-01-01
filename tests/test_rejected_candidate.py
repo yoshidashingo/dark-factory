@@ -127,10 +127,16 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
         self.assertNotIn(_REWRITE, self.calls(factory, "worker")[1]["instructions"])
 
-        reviewer = self.calls(factory, "reviewer")[1]
+        first, reviewer = self.calls(factory, "reviewer")
         shown = json.dumps(reviewer["data"]) + reviewer["instructions"]
         for hidden in ("FINDING_CANARY_187", _CANDIDATE, "rejected_attempt"):
             self.assertNotIn(hidden, shown)
+        for call in (first, reviewer):
+            self.assertIn("do not stop at the first one", call["instructions"])
+            self.assertIn("is not a reason to BLOCK, unless", call["instructions"])
+            self.assertIn("This exception never covers security", call["instructions"])
+        self.assertNotIn("Check the prior feedback IDs first", first["instructions"])
+        self.assertIn("Check the prior feedback IDs first", reviewer["instructions"])
 
     @stops_at_a_block
     def test_stored_text_stays_out_of_state_and_status(self):
