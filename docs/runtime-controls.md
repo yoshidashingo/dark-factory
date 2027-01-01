@@ -142,7 +142,9 @@ factory stage requirements --repo . --run <RUN_ID> --retry-reason review_feedbac
 
 This also holds after a later attempt failed or was interrupted: the earlier `BLOCK` stays in force and Factory keeps the review branch. One limit remains for runs blocked by an earlier release, which dated the review commit with the current time. If that release already removed the review branch, the rebuilt commit differs and the unchanged content can be reviewed once more.
 
-The report is generated from the saved run, so it normally cannot change after a `BLOCK`. Versions up to 0.14 did not say that the implementation worker wrote the change summary before verification. If that summary said that the checks had not run yet, the reviewer could block the report with `report_mismatch` although the checks passed later. The report now states who wrote the text and when, so it differs from the blocked one. Continue such a run with the same recipe and options, and the reason above:
+The report is generated from the saved run, so after a `BLOCK` a rerun by the same Factory version builds the same report. It is refused without another review, with or without `--retry-reason`, and still uses one of the stage's three attempts. The refusal changes no earlier stage or review branch. `stop_gate.next_action` in `status` says so: read the reason code and feedback IDs in `status` and start a new run. A rerun is reviewed only when the installed Factory version builds the report text differently from the blocked one. A version that only changes what the report reviewer is told does not, so a run blocked by 0.18.6 or earlier with the current report text cannot pass the report after an upgrade.
+
+One earlier change did alter the text. Versions up to 0.14 did not say that the implementation worker wrote the change summary before verification. If that summary said that the checks had not run yet, the reviewer could block the report with `report_mismatch` although the checks passed later. The report now states who wrote the text and when, so it differs from the blocked one. Continue such a run with the same recipe and options, and the reason above:
 
 ```text
 factory stage report --repo . --run <RUN_ID> --recipe <RECIPE> --retry-reason review_feedback_applied --allow-model-data
@@ -155,6 +157,8 @@ Before you run it, look at `stages.report` in the output of `factory status`, an
 - `attempts` of `stages.report` is already 3: this run cannot continue. Start a new run.
 
 The report is reviewed again and can still be blocked, for example when the summary claims a result that the checks do not show.
+
+The report reviewer is told that the host generated the report from the saved run, and that check output, source file contents, and diffs are not given, so their absence is no reason to block. It compares the report with the approved specification and preview and the recorded verification and regression results, and still blocks a report that contradicts or omits them.
 
 Use `--events` to write content-free JSONL lifecycle events to stderr while the final command result remains one JSON object on stdout.
 

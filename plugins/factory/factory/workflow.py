@@ -11156,6 +11156,30 @@ class Factory:
                 "the file list or of the data behind a passed check is not by itself a reason to BLOCK. A failed "
                 "check, or a contradiction between the artifact and its prerequisites, is still a reason to BLOCK."
             )
+        elif stage == "report":
+            data["host_checks"] = [
+                {"id": item["id"], "passed": item["passed"]} for item in deterministic_checks
+            ]
+            review_scope = (
+                "Review boundary for the report: the host generated artifact.markdown from this run's recorded state; "
+                "no model writes it at this stage. The check results in its tables, in "
+                "prerequisites.verified_checks and in prerequisites.regression_results are the host's records of "
+                "checks it ran. Check output, source file contents and diffs are intentionally not given, so their "
+                "absence is not insufficient_context. The Change summary section is the implementation worker's own "
+                "text, as the section says; it needs no separate proof, but a claim in it that the recorded results "
+                "contradict is a report_mismatch. Compare the Verification table with verified_checks and the "
+                "regression table with regression_results. Regression checks are a separate rerun, so one check ID "
+                "can have another exit code or duration there. Other host records, such as the run ID, change risk, "
+                "unverified statements, condition and expectation results, review and stage history and the Limits "
+                "text, have no counterpart in the prerequisites; that alone is not a reason to BLOCK. An unverified "
+                "statement is deliberately not a requirement, so no criterion or check covers it. The host cuts a "
+                "long value at 1,000 characters, writes its line breaks as spaces and escapes the pipe character; "
+                "that is not a mismatch. host_checks gives the ID and result of each check the host computed on "
+                "this report; a failed check blocks the stage whatever your verdict is. BLOCK with report_mismatch "
+                "when the report contradicts approved_specification, approved_preview, verified_checks or "
+                "regression_results, or omits something they require, such as a criterion, its requirement or "
+                "check IDs, or a check result. PASS is not automatic."
+            )
         if stage == "requirements":
             review_scope += (
                 " For this requirements-stage review, `requirement_mismatch` describes a candidate that does "
@@ -11958,6 +11982,10 @@ class Factory:
                 ),
                 "verified_checks": _model_safe_check_results(
                     state["stages"]["verify"]["artifact"]["checks"]
+                ),
+                # The report tabulates this separate rerun too, so the reviewer can compare it.
+                "regression_results": _model_safe_check_results(
+                    (state["stages"]["verify"]["artifact"].get("regression_evidence") or {}).get("results")
                 ),
             }
         if stage == "graph":

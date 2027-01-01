@@ -251,6 +251,12 @@ _PREVIEW_CHECK_BLOCK_NEXT_ACTION = (
     "has been fixed, rerun this stage with the retry reason environment_recovered; an unchanged result is refused "
     "and still uses an attempt. Otherwise start a new run."
 )
+_REPORT_BLOCK_NEXT_ACTION = (
+    "This report was blocked. The report is rebuilt from the saved run, so a rerun normally gives the same report, "
+    "which is refused without a new review and still uses an attempt. Do not rerun it, unless the installed "
+    "Factory version builds the report text differently from the blocked one. Read the bounded review reason and "
+    "feedback IDs, then start a new run."
+)
 _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
     "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
     "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
@@ -2429,6 +2435,19 @@ def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> s
     return action
 
 
+def _report_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> str | None:
+    """Say that a rerun cannot help while the latest report attempts only repeat a BLOCK."""
+    stage = safe_stages.get("report") if isinstance(safe_stages, dict) else None
+    history = stage.get("history") if isinstance(stage, dict) else None
+    if not isinstance(history, list) or not history:
+        return None
+    # Any other later failure came from a rebuilt report that differs, so its own guidance stands.
+    latest = history[-1]
+    if latest.get("status") != "blocked" and latest.get("failure_class") != "blocked_artifact_replay":
+        return None
+    return _REPORT_BLOCK_NEXT_ACTION
+
+
 def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str, Any]) -> str | None:
     reason = safe_gate.get("reason")
     if reason == "fresh_spec_approval_required":
@@ -3479,6 +3498,10 @@ def _safe_status(value: Any) -> dict[str, Any]:
             preview_action = _preview_block_next_action(safe_gate, summary.get("stages"))
             if preview_action is not None:
                 safe_gate["next_action"] = preview_action
+        if stage == "report" and attempt_disposition == "retryable":
+            report_action = _report_block_next_action(safe_gate, summary.get("stages"))
+            if report_action is not None:
+                safe_gate["next_action"] = report_action
     # No stage of this run starts again, whatever a later attempt or another stage shows.
     if (
         isinstance(safe_gate, dict)

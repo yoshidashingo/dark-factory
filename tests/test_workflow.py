@@ -2898,6 +2898,82 @@ class WorkflowTests(unittest.TestCase):
             ["blocked", "failed", "passed"],
         )
 
+    def _blocked_report(self):
+        class ReportBlockAgents(FixtureAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if (stage, role) == ("report", "reviewer"):
+                    response.update(
+                        verdict="BLOCK", evidence=["The review-heading result cannot be confirmed."],
+                        reason_code="insufficient_context", feedback_ids=["review-heading"],
+                    )
+                return response, metadata
+
+        agents, run_id = self.run_to_verify("Changed the heading.", ReportBlockAgents())
+        with self.assertRaisesRegex(StateError, "blocked by review"):
+            self.factory.run_stage(run_id, "report")
+        return agents, run_id
+
+    def test_issue236_report_reviewer_is_told_what_the_host_generated_and_withheld(self):
+        agents, run_id = self.run_to_verify("Changed the heading.")
+        self.factory.run_stage(run_id, "report")
+        [review] = self._requests(agents, "report", "reviewer")
+        for text in (
+            "the host generated artifact.markdown from this run's recorded state",
+            "Check output, source file contents and diffs are intentionally not given",
+            "is not insufficient_context",
+            "implementation worker's own text",
+            "BLOCK with report_mismatch",
+            "PASS is not automatic",
+        ):
+            self.assertIn(text, review["instructions"])
+        self.assertEqual(
+            review["data"]["host_checks"], [{"id": "report_is_local_and_bounded", "passed": True}]
+        )
+
+    def test_issue236_report_reviewer_can_compare_the_regression_results(self):
+        agents, run_id = self.run_to_verify("Changed the heading.")
+        self.factory.run_stage(run_id, "report")
+        [review] = self._requests(agents, "report", "reviewer")
+        recorded = self.factory.store.get_artifact(run_id, "verify")["regression_evidence"]["results"]
+        shown = review["data"]["prerequisites"]["regression_results"]
+        self.assertTrue(shown)
+        markdown = review["data"]["artifact"]["markdown"]
+        for item, row in zip(shown, recorded, strict=True):
+            self.assertLessEqual(set(item), set(workflow._MODEL_CHECK_FIELDS))
+            self.assertIn(
+                f"| {row['id']} | PASS | {row['exit_code']} | {row['duration_seconds']} |", markdown
+            )
+            for key in ("id", "passed", "exit_code", "duration_seconds"):
+                self.assertEqual(item[key], row[key])
+
+    @stops_at_a_block
+    def test_issue236_blocked_report_cannot_be_rerun_and_status_says_so(self):
+        agents, run_id = self._blocked_report()
+        before = self.factory.store.load(run_id)
+        calls = len(agents.calls)
+
+        def next_action():
+            status, _text = self.cli_json(
+                self.factory, "status", "--repo", str(self.repo_root), "--run", run_id
+            )
+            return status["status"]["stop_gate"]["next_action"]
+
+        self.assertIn("Do not rerun it", next_action())
+        for reason in ("review_feedback_applied", "independent_evidence_added"):
+            with self.assertRaises(state_module.BlockedArtifactReplayError):
+                self.factory.run_stage(run_id, "report", retry_reason=reason)
+            self.assertEqual(len(agents.calls), calls)
+            if reason == "review_feedback_applied":
+                self.assertIn("Do not rerun it", next_action())
+        state = self.factory.store.load(run_id)
+        self.assertEqual(
+            [item["status"] for item in state["stages"]["report"]["history"]], ["blocked", "failed", "failed"]
+        )
+        for stage in ("implement", "preview", "verify"):
+            self.assertEqual(state["stages"][stage], before["stages"][stage])
+        self.assertFalse((self.factory.store.run_dir(run_id) / "report.md").exists())
+
     def test_passed_report_saved_without_the_dated_summary_stays_valid(self):
         _agents, run_id = self.run_to_verify("Changed the heading.")
         current = self.factory._report_markdown
