@@ -100,6 +100,9 @@ MAX_PRIOR_BLOCK_FEEDBACK_IDS = 20
 MAX_REVIEW_FEEDBACK_IDS = 10
 MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES = 48_000
 EVIDENCE_RETRY_AUDIT_PREFIX = "evidence_retry_audit_json:"
+# The implement audit names paths, not attempt-local IDs. Requested paths all come from one
+# catalog, and each is named at most twice, so any valid request fits.
+MAX_IMPLEMENT_RETRY_AUDIT_BYTES = 2 * MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES + 8_192
 LEARNED_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 MAX_REVIEW_FILES = 12
 MAX_REVIEW_EDGES = 24
@@ -3330,6 +3333,7 @@ def _source_context(
     declared_paths: set[str] | None = None,
     max_bytes: int = MAX_SOURCE_CONTEXT_JSON_BYTES,
     previous_ranking: bool = False,
+    only_preferred: bool = False,
 ) -> list[dict[str, Any]]:
     """Read complete selected files from the approved pinned Git revision.
 
@@ -3440,7 +3444,7 @@ def _source_context(
             raise WorkflowError("A preferred source path is absent from the pinned analysis")
         ordered_paths = [*preferred_paths]
         ordered_set = set(ordered_paths)
-        for item in ranked:
+        for item in [] if only_preferred else ranked:
             path = item["path"]
             if path not in ordered_set:
                 ordered_paths.append(path)
@@ -3689,6 +3693,8 @@ def _available_source_evidence(
     pinned_source_files: list[dict[str, Any]],
     *,
     allowed_paths: set[str] | None = None,
+    max_candidates: int = MAX_RETRY_EVIDENCE_CANDIDATES,
+    program_first: bool = False,
 ) -> list[dict[str, Any]]:
     analysis = artifact
     metadata = _analysis_file_metadata(analysis)
@@ -3705,6 +3711,8 @@ def _available_source_evidence(
             path = item.get("path")
             if isinstance(path, str) and path in metadata and path not in seen_content:
                 source_rows.append(metadata[path])
+        if program_first:
+            source_rows.sort(key=lambda item: not _is_program_source(item["path"]))
     else:
         for item in pinned_source_files:
             if not isinstance(item, dict):
@@ -3734,7 +3742,7 @@ def _available_source_evidence(
             raise WorkflowError("Source evidence catalog ID collision")
         candidate = {"id": identifier, **item}
         bounded = [*result, candidate]
-        if len(bounded) > MAX_RETRY_EVIDENCE_CANDIDATES:
+        if len(bounded) > max_candidates:
             break
         if (
             len(_json_text(bounded).encode("utf-8", "strict"))
@@ -3744,6 +3752,71 @@ def _available_source_evidence(
         result.append(candidate)
         seen_ids.add(identifier)
     return result
+
+
+def _add_requested_sources(
+    repo: Repository,
+    revision: str,
+    analysis: dict[str, Any],
+    base: list[dict[str, Any]],
+    paths: list[str],
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]]]:
+    """Add whole requested pinned files after ``base`` within its byte limit, displacing nothing.
+
+    Returns the new source list, the paths whose content it now holds, and why each other path was
+    left out. A path with no room even for an omission row is reported only in the last list.
+    """
+    result = list(base)
+    supplied: list[str] = []
+    omitted_paths: list[dict[str, str]] = []
+    metadata = _analysis_file_metadata(analysis)
+    for path in paths:
+        index = next((i for i, item in enumerate(result) if item.get("path") == path), None)
+        if path not in metadata or (index is not None and isinstance(result[index].get("content"), str)):
+            continue
+        omitted = {**metadata[path], "content": None}
+        try:
+            # The same pinned tree, blob, text and secret guards as for selected files.
+            row = _source_context(
+                repo, revision, analysis, None, preferred_paths=[path], only_preferred=True
+            )[0]
+        except Exception:
+            row = {**omitted, "omission_reason": "requested_source_file_unavailable"}
+        for choice in (
+            row,
+            {**omitted, "omission_reason": "requested_source_file_exceeds_serialized_context_byte_limit"},
+        ):
+            candidate = list(result)
+            if index is None:
+                candidate.append(choice)
+            else:
+                candidate[index] = choice
+            if len(_json_text(candidate).encode("utf-8", "strict")) <= MAX_SOURCE_CONTEXT_JSON_BYTES:
+                result = candidate
+                break
+        if isinstance(choice.get("content"), str):
+            supplied.append(path)
+        else:
+            omitted_paths.append({"path": path, "omission_reason": choice["omission_reason"]})
+    return result, supplied, omitted_paths
+
+
+def _earlier_supplied_paths(state: dict[str, Any]) -> list[str]:
+    """Return the files earlier implement reviews of this run were given on request."""
+    paths: list[str] = []
+    for record in state.get("evidence", []):
+        if not isinstance(record, dict) or record.get("stage") != "implement":
+            continue
+        for item in record.get("items", []):
+            if not isinstance(item, str) or not item.startswith(EVIDENCE_RETRY_AUDIT_PREFIX):
+                continue
+            try:
+                supplied = json.loads(item[len(EVIDENCE_RETRY_AUDIT_PREFIX):]).get("supplied_paths")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(supplied, list):
+                paths.extend(path for path in supplied if isinstance(path, str))
+    return list(dict.fromkeys(paths))
 
 
 def _bounded_scoped_review_context(
@@ -6894,11 +6967,13 @@ class Factory:
                     requests_files = (
                         stage == "analyze" and response.get("reason_code") == "insufficient_context"
                     )
+                    kept = response["feedback_ids"]
+                    if stage == "implement" and response.get("reason_code") == "insufficient_context":
+                        # Requirement IDs still count; only the over-long request is dropped.
+                        kept = [item for item in kept if not item.startswith("ev-")]
                     response = {
                         **response,
-                        "feedback_ids": (
-                            [] if requests_files else response["feedback_ids"][:MAX_REVIEW_FEEDBACK_IDS]
-                        ),
+                        "feedback_ids": [] if requests_files else kept[:MAX_REVIEW_FEEDBACK_IDS],
                     }
                 _assert_no_obvious_secret(response, f"{stage} {role} response")
                 if role == "reviewer":
@@ -7145,7 +7220,7 @@ class Factory:
             issue_context = copy.deepcopy(issue_binding["issue_context"])
         else:
             issue_context = _issue_context(issue, self._issue_intake_context(run_id, issue))
-        return issue_context, self._issue_source_context(
+        return issue_context, self._implement_source_context(
             run_id, state, issue_context, business_rule_bundle
         )
 
@@ -7851,6 +7926,22 @@ class Factory:
                 raise IssueScopeIncompleteError("context_limit", len(required), len(omitted), omitted)
         self._require_business_rule_source_context(context, business_rule_bundle)
         return context
+
+    def _implement_source_context(
+        self,
+        run_id: str,
+        state: dict[str, Any],
+        issue_context: dict[str, Any],
+        business_rule_bundle: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Add the files earlier implement reviews asked for; a scoped grant never widens."""
+        context = self._issue_source_context(run_id, state, issue_context, business_rule_bundle)
+        earlier = _earlier_supplied_paths(state)
+        if self._self_host_grant is not None or not earlier:
+            return context
+        return _add_requested_sources(
+            self.repo, state["revision"], state["stages"]["analyze"]["artifact"], context, earlier
+        )[0]
 
     def _scoped_source_context(
         self,
@@ -9648,6 +9739,13 @@ class Factory:
             stage, artifact, state, run_id, **review_kwargs
         )
         change_risk = artifact.get("change_risk") if stage == "implement" else None
+        # Implement only: the one follow-up for unseen files, and the view it was given.
+        follow_up: dict[str, Any] = {}
+        if stage == "implement":
+            review = self._implement_evidence_follow_up(
+                review, catalog, initial_sources, follow_up,
+                artifact, state, run_id, **review_kwargs
+            )
         if (
             isinstance(change_risk, dict)
             and change_risk.get("band") in {"high", "unknown"}
@@ -9655,12 +9753,23 @@ class Factory:
         ):
             first_record = self._change_risk_review_record(review)
             second_kwargs = {
-                "excluded_session_ids": (review["session_id"],),
+                "excluded_session_ids": (*follow_up.get("sessions", ()), review["session_id"]),
                 **review_kwargs,
             }
-            second, _catalog, _sources = self._review_once(
+            if "sources" in follow_up:
+                second_kwargs["source_files_override"] = follow_up["sources"]
+                second_kwargs["omitted_requested_source_files"] = follow_up["dropped"]
+                second_kwargs["include_evidence_catalog"] = False
+            second, second_catalog, second_sources = self._review_once(
                 stage, artifact, state, run_id, **second_kwargs
             )
+            if "sources" not in follow_up:
+                second = self._implement_evidence_follow_up(
+                    second, second_catalog, second_sources, follow_up,
+                    artifact, state, run_id,
+                    excluded_session_ids=second_kwargs["excluded_session_ids"],
+                    **review_kwargs
+                )
             second_record = self._change_risk_review_record(second)
             records = [first_record, second_record]
             second["change_risk_reviews"] = records
@@ -9671,6 +9780,15 @@ class Factory:
                 "change_risk_review_evidence_sha256:" + item["evidence_sha256"]
                 for item in records
             )
+            # The follow-up may have replaced the first review, which is not the one saved.
+            if "audit" in follow_up and "evidence_retry" not in second:
+                evidence.extend(
+                    item for item in review["evidence"]
+                    if item.startswith("prior_reviewer_session_sha256:") and item not in evidence
+                )
+                self._attach_evidence_retry_audit(
+                    second, follow_up["audit"], limit=MAX_IMPLEMENT_RETRY_AUDIT_BYTES
+                )
             review = second
         if stage != "analyze":
             return review
@@ -9726,33 +9844,19 @@ class Factory:
         if retry_sources is None or not included_ids:
             return self._attach_evidence_retry_audit(review, retry_audit)
 
-        try:
-            followup_session_hashes: list[str] = []
-            retried, _catalog, _sources = self._review_once(
-                stage,
-                artifact,
-                state,
-                run_id,
-                source_files_override=retry_sources,
-                displaced_source_files=displaced,
-                omitted_requested_source_files=omitted_requested,
-                include_evidence_catalog=False,
-                excluded_session_ids=(review["session_id"],),
-                session_digest_sink=followup_session_hashes,
-            )
-        except BaseException as exc:
-            # The BLOCK that asked for the follow-up stands, and an unread follow-up stops the run as well.
-            self._review_note.set("BLOCK unread" if self._note_after(exc) == "unread" else "BLOCK")
-            if not isinstance(exc, Exception):
-                raise
-            retry_audit["retry_status"] = "review_failed"
-            review["evidence"].extend(
-                "prior_reviewer_session_sha256:" + digest
-                for digest in dict.fromkeys(followup_session_hashes)
-                if _SHA256_RE.fullmatch(digest)
-                and "prior_reviewer_session_sha256:" + digest
-                not in review["evidence"]
-            )
+        retried = self._follow_up_review(
+            stage,
+            artifact,
+            state,
+            run_id,
+            review,
+            retry_audit,
+            source_files_override=retry_sources,
+            displaced_source_files=displaced,
+            omitted_requested_source_files=omitted_requested,
+            excluded_session_ids=(review["session_id"],),
+        )
+        if retried is None:
             return self._attach_evidence_retry_audit(review, retry_audit)
 
         retry_audit["retry_status"] = "reviewed"
@@ -9766,11 +9870,116 @@ class Factory:
             retried["evidence"].append(
                 LEARNED_PREFETCH_AUDIT_PREFIX + encoded_prefetch
             )
-        retried["evidence"].append(
-            "prior_reviewer_session_sha256:"
-            + retry_audit["initial"]["session_sha256"]
-        )
         return self._attach_evidence_retry_audit(retried, retry_audit)
+
+    def _follow_up_review(
+        self,
+        stage: str,
+        artifact: dict[str, Any],
+        state: dict[str, Any],
+        run_id: str | None,
+        review: dict[str, Any],
+        audit: dict[str, Any],
+        **review_kwargs: Any,
+    ) -> dict[str, Any] | None:
+        """Run the single follow-up review; return None when the BLOCK that asked for it stands."""
+        session_hashes: list[str] = []
+        try:
+            retried, _catalog, _sources = self._review_once(
+                stage,
+                artifact,
+                state,
+                run_id,
+                include_evidence_catalog=False,
+                follow_up=True,
+                session_digest_sink=session_hashes,
+                **review_kwargs,
+            )
+        except BaseException as exc:
+            # The BLOCK that asked for the follow-up stands, and an unread follow-up stops the run as well.
+            self._review_note.set("BLOCK unread" if self._note_after(exc) == "unread" else "BLOCK")
+            if not isinstance(exc, Exception):
+                raise
+            audit["retry_status"] = "review_failed"
+            review["evidence"].extend(
+                "prior_reviewer_session_sha256:" + digest
+                for digest in dict.fromkeys(session_hashes)
+                if _SHA256_RE.fullmatch(digest)
+                and "prior_reviewer_session_sha256:" + digest
+                not in review["evidence"]
+            )
+            return None
+        audit["retry_status"] = "reviewed"
+        audit["final"] = self._review_audit_projection(retried)
+        retried["evidence"].append(
+            "prior_reviewer_session_sha256:" + audit["initial"]["session_sha256"]
+        )
+        return retried
+
+    def _implement_evidence_follow_up(
+        self,
+        review: dict[str, Any],
+        catalog: list[dict[str, Any]],
+        initial_sources: list[dict[str, Any]],
+        follow_up: dict[str, Any],
+        artifact: dict[str, Any],
+        state: dict[str, Any],
+        run_id: str | None,
+        *,
+        excluded_session_ids: tuple[str, ...] = (),
+        **review_kwargs: Any,
+    ) -> dict[str, Any]:
+        """Give an implement review that BLOCKed for unseen files those files, once."""
+        request_ids = review.pop("requested_evidence_ids", [])
+        paths = {item["id"]: item["path"] for item in catalog}
+        if not (
+            review.get("verdict") == "BLOCK"
+            and review.get("reviewer_verdict") == "BLOCK"
+            and review.get("reason_code") == "insufficient_context"
+            and review.get("checks_verdict") == "PASS"
+            and review.get("checks")
+            and all(item.get("passed") is True for item in review["checks"])
+            and request_ids
+            and len(request_ids) == len(set(request_ids))
+            and all(identifier in paths for identifier in request_ids)
+        ):
+            return review
+        requested = [paths[identifier] for identifier in request_ids]
+        view, supplied, omitted = _add_requested_sources(
+            self.repo,
+            state["revision"],
+            state["stages"]["analyze"]["artifact"],
+            initial_sources,
+            requested,
+        )
+        audit = {
+            "initial": self._review_audit_projection(review),
+            "requested_paths": requested,
+            "supplied_paths": supplied,
+            "omitted": omitted,
+            "retry_status": "no_new_content",
+            "final": self._review_audit_projection(review),
+        }
+        follow_up["audit"] = audit
+        # Rows that did not fit the source list are still shown to the follow-up, beside it.
+        shown = {item.get("path") for item in view}
+        dropped = [item for item in omitted if item["path"] not in shown]
+        if supplied:
+            retried = self._follow_up_review(
+                "implement", artifact, state, run_id, review, audit,
+                source_files_override=view,
+                omitted_requested_source_files=dropped or None,
+                excluded_session_ids=(*excluded_session_ids, review["session_id"]),
+                **review_kwargs,
+            )
+            if retried is not None:
+                follow_up["sources"] = view
+                follow_up["dropped"] = dropped or None
+                follow_up["sessions"] = (review["session_id"],)
+                review = retried
+        return self._attach_evidence_retry_audit(
+            review, audit, limit=MAX_IMPLEMENT_RETRY_AUDIT_BYTES
+        )
 
     @staticmethod
     def _change_risk_review_record(review: dict[str, Any]) -> dict[str, str]:
@@ -9800,10 +10009,10 @@ class Factory:
 
     @staticmethod
     def _attach_evidence_retry_audit(
-        review: dict[str, Any], audit: dict[str, Any]
+        review: dict[str, Any], audit: dict[str, Any], *, limit: int = 4_096
     ) -> dict[str, Any]:
         encoded = _json_text(audit)
-        if len(encoded.encode("utf-8", "strict")) > 4_096:
+        if len(encoded.encode("utf-8", "strict")) > limit:
             raise WorkflowError("Evidence retry audit exceeds its serialized size limit")
         review["evidence_retry"] = audit
         evidence = review.get("evidence")
@@ -10386,6 +10595,7 @@ class Factory:
         displaced_source_files: list[dict[str, Any]] | None = None,
         omitted_requested_source_files: list[dict[str, Any]] | None = None,
         include_evidence_catalog: bool = True,
+        follow_up: bool = False,
         excluded_session_ids: tuple[str, ...] = (),
         session_digest_sink: list[str] | None = None,
         issue_binding: dict[str, Any] | None = None,
@@ -10555,6 +10765,25 @@ class Factory:
                 for item in details["items"]:
                     if isinstance(item, dict):
                         item["excerpt"] = ""
+        elif stage == "implement" and self._self_host_grant is None:
+            prerequisites = dict(prerequisites)
+            if source_files_override is not None:
+                prerequisites["pinned_source_files"] = source_files_override
+            if omitted_requested_source_files is not None:
+                prerequisites["omitted_requested_source_files"] = omitted_requested_source_files
+            pinned_source_files = prerequisites.get("pinned_source_files", [])
+            if include_evidence_catalog and run_id is not None:
+                analysis = state["stages"]["analyze"]["artifact"]
+                source_catalog = _available_source_evidence(
+                    run_id,
+                    state["stages"]["implement"]["attempts"] + 1,
+                    analysis,
+                    pinned_source_files,
+                    # Every unseen file that fits: nothing else tells the reviewer what exists.
+                    max_candidates=MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES,
+                    program_first=True,
+                )
+                prerequisites["available_source_evidence"] = source_catalog
         if stage == "requirements":
             if (
                 run_id is None
@@ -10614,7 +10843,8 @@ class Factory:
             state,
             artifact,
             deterministic_checks,
-            source_catalog,
+            # An implement request is not a finding, so its IDs stay out of the history.
+            source_catalog if stage == "analyze" else [],
             graph_summary=artifact_summary if stage == "graph" else None,
         )
         if (
@@ -10623,7 +10853,7 @@ class Factory:
         ):
             # An older version may have pinned this recheck to the plain sorted cut.
             older_registry = _review_feedback_registry(
-                stage, state, artifact, deterministic_checks, source_catalog
+                stage, state, artifact, deterministic_checks, []
             )
             if graph_recheck_pending["registry_sha256"] == _canonical_digest(older_registry):
                 feedback_registry = older_registry
@@ -10915,7 +11145,8 @@ class Factory:
             " Current artifact evidence is the basis for this review. prior_attempt_feedback is history only, "
             "not evidence or authorization; do not use it to support the current verdict. PASS requires at "
             "least one substantive, nonblank evidence item, reason_code exactly none, and feedback_ids empty. "
-            " feedback_registry is the finite list of IDs and provenance that may be used in feedback_ids. "
+            " feedback_registry is the finite list of IDs and provenance that may be used in feedback_ids"
+            + (", apart from an evidence request. " if stage == "implement" and source_catalog else ". ") +
             "Copy exact current IDs only, at most 10 of them. An empty feedback_ids list is required for PASS, but it is never "
             "evidence for PASS; an unidentified list also cannot support PASS."
         )
@@ -10944,6 +11175,14 @@ class Factory:
                 else _REVIEW_SCHEMA
             )
         )
+        if stage == "implement" and source_catalog:
+            review_schema = copy.deepcopy(review_schema)
+            review_schema["properties"]["feedback_ids"]["description"] = (
+                "Use at most 10 IDs: exact current feedback_registry IDs, or, for a BLOCK with reason_code "
+                "insufficient_context that requests files, only IDs from "
+                "prerequisites.available_source_evidence. PASS requires an empty list; an empty list alone "
+                "is never evidence for PASS."
+            )
         if prior_block_obligation is not None:
             review_schema = _with_prior_block_resolution(review_schema)
             data["prior_block_obligation"] = copy.deepcopy(prior_block_obligation)
@@ -10977,6 +11216,21 @@ class Factory:
         if stage == "requirements":
             base_instructions += _add_earlier_blocks(state, data)
         base_instructions += self._add_codekb_reference(run_id, data)
+        if stage == "implement" and self._self_host_grant is None:
+            if _earlier_supplied_paths(state) or source_files_override is not None:
+                base_instructions += (
+                    " pinned_source_files also holds, after the selection, unchanged pinned files that an "
+                    "implement review of this run asked for. Null content with omission_reason, and any file in "
+                    "omitted_requested_source_files, stays unseen."
+                )
+            if source_catalog:
+                base_instructions += (
+                    " One exception to the feedback_ids rule: when you BLOCK with reason_code "
+                    "insufficient_context because files you were not given are needed, you may request them. "
+                    "Then put only exact IDs copied from prerequisites.available_source_evidence, at most 10, "
+                    "into feedback_ids and nothing else, and name the unmet requirement or criterion IDs in "
+                    "evidence. Factory then runs one further independent review with those whole files added."
+                )
         prior_block_audit: dict[str, Any] | None = None
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
         graph_recheck_audit: dict[str, Any] | None = None
@@ -11022,7 +11276,7 @@ class Factory:
                     response, prior_block_obligation
                 )
             if response.get("rejected"):
-                if not include_evidence_catalog:
+                if follow_up:
                     # This follow-up fails, and the caller keeps the BLOCK that asked for it.
                     raise AgentResponseContractError("Evidence follow-up review broke its contract")
                 # Keep only IDs the host issued, and never answer a broken evidence request.
@@ -11095,6 +11349,12 @@ class Factory:
             not item.strip() for item in response["evidence"]
         ):
             raise AgentResponseContractError("Review evidence must be nonblank")
+        requested_evidence_ids = (
+            list(response["feedback_ids"])
+            if stage == "implement" and source_catalog
+            and response["verdict"] == "BLOCK" and not response.get("rejected")
+            else []
+        )
         valid_ids = [value for value in response["feedback_ids"] if _FEEDBACK_ID_RE.fullmatch(value)]
         if len(valid_ids) != len(response["feedback_ids"]):
             if response["verdict"] == "PASS":
@@ -11229,6 +11489,9 @@ class Factory:
             }
         if spec_repair_findings is not None:
             review["spec_repair_findings"] = spec_repair_findings
+        if requested_evidence_ids:
+            # _review takes this out again.
+            review["requested_evidence_ids"] = requested_evidence_ids
         # What a BLOCK that broke its contract wrote is dropped, as for every other use.
         reviewer_said: list[str] = []
         if response["verdict"] == "BLOCK" and not response.get("rejected"):
@@ -11384,7 +11647,7 @@ class Factory:
                     raise WorkflowError("Scoped implementation review is missing its approved source context")
                 if cached[0] != state["revision"]:
                     raise WorkflowError("Scoped implementation review context uses a different revision")
-            scoped_context = self._issue_source_context(
+            scoped_context = self._implement_source_context(
                 run_id or "", state, issue_context, business_rule_bundle
             )
             result = {
