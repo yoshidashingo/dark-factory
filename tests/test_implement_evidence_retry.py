@@ -253,6 +253,38 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
         artifact = {**artifact, "change_risk": {**artifact["change_risk"], "band": "high"}}
         return factory._review("implement", artifact, state, run_id)
 
+    def test_second_review_after_a_follow_up_records_a_contract_breaking_block(self):
+        factory, run_id = self.start([_request(_LATE), _PASS, {**_block([], "other"), "unexpected": 1}])
+        result = self.review_at_high_risk(factory, run_id)
+
+        self.assertEqual(result["verdict"], "BLOCK")
+        self.assertEqual([item["verdict"] for item in result["change_risk_reviews"]], ["PASS", "BLOCK"])
+        self.assertEqual(result["evidence_retry"]["supplied_paths"], [_LATE])
+
+    @stops_at_a_block
+    def test_an_over_long_request_retrieves_nothing(self):
+        def valid_then_junk(data):
+            ids = [item["id"] for item in data["prerequisites"]["available_source_evidence"]]
+            self.assertGreaterEqual(len(ids), 10)
+            return _block(ids[:10] + ["junk"])
+
+        self.extra = {f"n{number}.txt": b"Synthetic.\n" for number in range(6)}
+        factory, run_id = self.start([valid_then_junk, _PASS])
+        record = self.blocked(factory, run_id)
+        self.assertEqual(record["history"][-1]["status"], "blocked")
+        self.assertEqual(len(self.calls(factory, "reviewer")), 1)
+        self.assertEqual(self.audits(factory, run_id), [])
+
+    def test_request_rule_does_not_contradict_the_registry_rule(self):
+        factory, run_id = self.start([_PASS])
+        factory.run_stage(run_id, "implement")
+
+        [reviewer] = self.calls(factory, "reviewer")
+        description = reviewer["schema"]["properties"]["feedback_ids"]["description"]
+        self.assertIn("available_source_evidence", description)
+        self.assertNotIn("registry IDs only", description)
+        self.assertIn("apart from an evidence request", reviewer["instructions"])
+
     def test_high_change_risk_second_review_sees_the_same_files(self):
         cases = (([_request(_LATE), _PASS, _PASS], 2), ([_PASS, _request(_LATE), _PASS], 1))
         for reviews, view in cases:

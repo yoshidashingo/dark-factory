@@ -6962,11 +6962,13 @@ class Factory:
                     requests_files = (
                         stage == "analyze" and response.get("reason_code") == "insufficient_context"
                     )
+                    kept = response["feedback_ids"]
+                    if stage == "implement" and response.get("reason_code") == "insufficient_context":
+                        # Requirement IDs still count; only the over-long request is dropped.
+                        kept = [item for item in kept if not item.startswith("ev-")]
                     response = {
                         **response,
-                        "feedback_ids": (
-                            [] if requests_files else response["feedback_ids"][:MAX_REVIEW_FEEDBACK_IDS]
-                        ),
+                        "feedback_ids": [] if requests_files else kept[:MAX_REVIEW_FEEDBACK_IDS],
                     }
                 _assert_no_obvious_secret(response, f"{stage} {role} response")
                 if role == "reviewer":
@@ -9883,6 +9885,7 @@ class Factory:
                 state,
                 run_id,
                 include_evidence_catalog=False,
+                follow_up=True,
                 session_digest_sink=session_hashes,
                 **review_kwargs,
             )
@@ -10582,6 +10585,7 @@ class Factory:
         displaced_source_files: list[dict[str, Any]] | None = None,
         omitted_requested_source_files: list[dict[str, Any]] | None = None,
         include_evidence_catalog: bool = True,
+        follow_up: bool = False,
         excluded_session_ids: tuple[str, ...] = (),
         session_digest_sink: list[str] | None = None,
         issue_binding: dict[str, Any] | None = None,
@@ -11129,7 +11133,8 @@ class Factory:
             " Current artifact evidence is the basis for this review. prior_attempt_feedback is history only, "
             "not evidence or authorization; do not use it to support the current verdict. PASS requires at "
             "least one substantive, nonblank evidence item, reason_code exactly none, and feedback_ids empty. "
-            " feedback_registry is the finite list of IDs and provenance that may be used in feedback_ids. "
+            " feedback_registry is the finite list of IDs and provenance that may be used in feedback_ids"
+            + (", apart from an evidence request. " if stage == "implement" and source_catalog else ". ") +
             "Copy exact current IDs only, at most 10 of them. An empty feedback_ids list is required for PASS, but it is never "
             "evidence for PASS; an unidentified list also cannot support PASS."
         )
@@ -11158,6 +11163,14 @@ class Factory:
                 else _REVIEW_SCHEMA
             )
         )
+        if stage == "implement" and source_catalog:
+            review_schema = copy.deepcopy(review_schema)
+            review_schema["properties"]["feedback_ids"]["description"] = (
+                "Use at most 10 IDs: exact current feedback_registry IDs, or, for a BLOCK with reason_code "
+                "insufficient_context that requests files, only IDs from "
+                "prerequisites.available_source_evidence. PASS requires an empty list; an empty list alone "
+                "is never evidence for PASS."
+            )
         if prior_block_obligation is not None:
             review_schema = _with_prior_block_resolution(review_schema)
             data["prior_block_obligation"] = copy.deepcopy(prior_block_obligation)
@@ -11250,7 +11263,7 @@ class Factory:
                     response, prior_block_obligation
                 )
             if response.get("rejected"):
-                if not include_evidence_catalog:
+                if follow_up:
                     # This follow-up fails, and the caller keeps the BLOCK that asked for it.
                     raise AgentResponseContractError("Evidence follow-up review broke its contract")
                 # Keep only IDs the host issued, and never answer a broken evidence request.
