@@ -1238,10 +1238,13 @@ def _issue_quote_location(
     return None
 
 
-# Hex runs that are not part of a longer word, date, time or version number.
-_COMMIT_ID_RE = re.compile(
-    r"(?<![0-9A-Za-z])(?<![0-9][-./:])[0-9A-Fa-f]{4,64}(?![0-9A-Za-z])(?![-./:][0-9])"
-)
+# Hex runs that are not part of a longer word.
+_COMMIT_ID_RE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{4,64}(?![0-9A-Za-z])")
+# A digit run joined to another one is part of a date, time or version number.
+_NUMBER_BEFORE_RE = re.compile(r"(?<![0-9A-Za-z])[0-9]+[-./:]\Z")
+_NUMBER_AFTER_RE = re.compile(r"[-./:][0-9]+(?![0-9A-Za-z])")
+# Two IDs written together, as in a range or a pair.
+_COMMIT_JOINS = frozenset({"-", "/", ":", ".", "..", "..."})
 # Text right before a token that says it names a commit, and text that continues a list of them.
 _COMMIT_KEYWORD_RE = re.compile(
     r"(?:(?<![A-Za-z])(?:commits?|sha(?:-?1)?|revision|rev|hash)|コミット|基点|リビジョン)"
@@ -1274,13 +1277,18 @@ def _start_point_commits(repo: Repository, base: str, quote: str) -> list[dict[s
         token = match.group().lower()
         digit = any(character.isdigit() for character in token)
         letter = any(character.isalpha() for character in token)
+        if not letter and (
+            _NUMBER_BEFORE_RE.search(quote[:match.start()]) or _NUMBER_AFTER_RE.match(quote, match.end())
+        ):
+            continue
+        joined = previous_end is not None and quote[previous_end:match.start()] in _COMMIT_JOINS
         shaped = len(token) in (40, 64) or (len(token) >= 7 and digit and letter)
         named = _COMMIT_KEYWORD_RE.search(quote[:match.start()]) is not None
         listed = previous_end is not None and _COMMIT_LIST_RE.match(
             quote[previous_end:match.start()]
         ) is not None
         # Later in a list, short words such as "face" and dates are not read as commits.
-        required = named or shaped or (
+        required = named or shaped or joined or (
             listed and (digit and letter or len(token) >= 7 and not _DATE_NUMBER_RE.match(token))
         )
         if not (required or listed or len(token) >= 7):
@@ -1394,6 +1402,8 @@ def _validated_requirement_repair_findings(
         and isinstance(item.get("id"), str)
         and re.fullmatch(r"evc-[0-9a-f]{32}", item["id"])
     }
+    # A listed statement is not a requirement, and its ID would make the normalizer drop every row.
+    unverified_ids = {item["id"] for item in artifact.get("unverified_statements") or []}
     if isinstance(raw_findings, list):
         # The content-free rows of two missing items can be identical. Keep one of them,
         # because the normalizer refuses duplicates and would drop every finding.
@@ -1401,6 +1411,8 @@ def _validated_requirement_repair_findings(
         for item in raw_findings:
             if isinstance(item, dict):
                 item = {key: value for key, value in item.items() if key not in {"issue_quote", "explanation"}}
+                if item.get("requirement_id") in unverified_ids:
+                    item["requirement_id"] = None
             if item not in rows:
                 rows.append(item)
         raw_findings = rows
@@ -11282,11 +11294,11 @@ class Factory:
         unverified_ids: set[str] = set()
         if stage == "requirements":
             review_scope += (
-                " BLOCK with requirement_mismatch a candidate requirement whose truth cannot be determined from "
-                "candidate files, changed paths, configured checks or host-verified facts, such as which files "
-                "the author may read, how the author goes about the work or which commit to start from: it "
-                "belongs in unverified_statements, not in requirements. Leaving a directory unchanged or adding "
-                "tests is checkable and stays a requirement."
+                " BLOCK with requirement_mismatch a candidate requirement that only says which files the author "
+                "may read, how the author goes about the work or which commit to start from: it belongs in "
+                "unverified_statements, not in requirements. This applies to those three kinds only. Anything "
+                "about behavior, changed files or tests stays a requirement even when no configured check can "
+                "run it."
             )
             unverified_ids = {item["id"] for item in artifact.get("unverified_statements") or []}
             if unverified_ids:
@@ -11714,7 +11726,7 @@ class Factory:
             approved = set(response.get("approved_unverified_statement_ids", []))
             reviewer_said = [
                 *(
-                    f"Host record of the blocked unverified_statements: {item['id']}, {item['kind']}, "
+                    f"Host record of the listed unverified_statements: {item['id']}, {item['kind']}, "
                     f"{'approved' if item['id'] in approved else 'not approved'} by the reviewer: "
                     f"{item['issue_quote']}"
                     for item in artifact["unverified_statements"]

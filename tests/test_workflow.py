@@ -873,6 +873,65 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(StateError, "start point named in the issue"):
                     factory.run_stage(run_id, "requirements")
 
+    def test_issue226_joined_commit_ids_are_all_checked(self):
+        head = self.git_text("rev-parse", "HEAD")[:10]
+        tree = self.git_text("rev-parse", "HEAD^{tree}")
+        side = self.git_text("commit-tree", tree, "-m", "synthetic side commit")[:10]
+        lines = [
+            f"Start from commits {first}{mark}{second}."
+            for mark in ("/", "-", ":", ".", "..", "...")
+            for first, second in ((head, side), (side, head))
+        ]
+        lines += [
+            f"Start from commits {head}-deadbeef.",
+            f"Start from commits {head}:beef.",
+            f"Start from commits {head}/1234567.",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                factory, run_id = self._start_point(line)
+                with self.assertRaisesRegex(StateError, "start point named in the issue"):
+                    factory.run_stage(run_id, "requirements")
+
+    def test_issue226_dates_versions_and_words_beside_joined_text_are_not_commits(self):
+        head = self.git_text("rev-parse", "HEAD")[:10]
+        for line in (
+            f"Start from commit {head} as of 2027-01-15, 2027/01/15, 15.01.2027 or 12:3456.",
+            f"Start from commits {head} and added tests.",
+        ):
+            with self.subTest(line=line):
+                factory, run_id = self._start_point(line)
+                [statement] = factory.run_stage(run_id, "requirements")["unverified_statements"]
+                self.assertEqual(len(statement["commits"]), 1)
+
+    def test_issue226_a_finding_on_a_listed_statement_keeps_the_other_findings(self):
+        class Finding(UnverifiedStatementAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == "reviewer":
+                    response.update(
+                        verdict="BLOCK", reason_code="requirement_mismatch",
+                        feedback_ids=["REQ-001", "UNV-001"], approved_unverified_statement_ids=[],
+                        repair_findings=[
+                            {"requirement_id": identifier, "evidence_id": None, "gap_kind": kind,
+                             "issue_quote": None, "explanation": None}
+                            for identifier, kind in (
+                                ("REQ-001", "incorrect_behavior"), ("UNV-001", "missing_behavior"),
+                            )
+                        ],
+                    )
+                return response, metadata
+
+        factory, run_id = self._unverified_run(Finding(), _SCOPE_LINE)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        entry = factory.store.load(run_id)["stages"]["requirements"]["history"][-1]
+        findings = factory.store.requirement_repair_context(run_id, entry)["findings"]
+        self.assertEqual(
+            sorted((item["requirement_id"] or "", item["gap_kind"]) for item in findings),
+            [("", "missing_behavior"), ("REQ-001", "incorrect_behavior")],
+        )
+
     def test_issue226_a_git_failure_is_not_a_start_point_mismatch(self):
         line = f"Start from commit {self.git_text('rev-parse', 'HEAD')}."
         real = workflow.sources.git_run
@@ -925,7 +984,13 @@ class WorkflowTests(unittest.TestCase):
         factory, run_id = self._requirements_ready(self.agent)
         factory.run_stage(run_id, "requirements")
         [review] = self._requests(self.agent, "requirements", "reviewer")
-        self.assertIn("BLOCK with requirement_mismatch a candidate requirement whose truth", review["instructions"])
+        for part in (
+            "BLOCK with requirement_mismatch a candidate requirement that only says which files",
+            "how the author goes about the work",
+            "which commit to start from",
+            "stays a requirement even when no configured check can run it",
+        ):
+            self.assertIn(part, review["instructions"])
 
     def test_issue226_comment_statements_are_told_apart(self):
         location = {"source": "issue_comment", "comment_id": 42, "line_start": 1, "line_end": 1}
