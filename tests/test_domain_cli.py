@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-FACTORY = Path(os.environ.get("FACTORY_BIN", ROOT / "plugins/factory/bin/factory"))
+FACTORY = Path(os.environ.get("FACTORY_BIN", ROOT / "plugins/factory/launcher/factory"))
 
 # Stands in for a person at a terminal: the prompt is shown on one pipe and the
 # code is typed back on another. Everything else is the shipped CLI.
@@ -197,7 +197,7 @@ class DomainCliTests(unittest.TestCase):
         shutil.copytree(FACTORY.resolve().parents[1], plugin, ignore=shutil.ignore_patterns("__pycache__"))
         repository = root / "注文 アプリ"
         subprocess.run(["git", "clone", "-q", str(self.repo), str(repository)], check=True)
-        result = subprocess.run([sys.executable, "-B", str(plugin / "bin/factory"), "domain", "show",
+        result = subprocess.run([sys.executable, "-B", str(plugin / "launcher/factory"), "domain", "show",
                                  "--repo", str(repository)], capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["nodes"], [])

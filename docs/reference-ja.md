@@ -6,7 +6,7 @@
 
 ## コマンド一覧
 
-`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。 `start`、`stage`、`issue`、`queue add` は、`requirements`、`spec`、`implement` の `BLOCK` を既定で自動で直します。1つの工程で最大3回の試行があり、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` で止められます（[自動の修正](runtime-controls.md#automatic-repair)）。
+`python3 plugins/factory/launcher/factory <コマンド> --help` で引数を確認できます。 `start`、`stage`、`issue`、`queue add` は、`requirements`、`spec`、`implement` の `BLOCK` を既定で自動で直します。1つの工程で最大3回の試行があり、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` で止められます（[自動の修正](runtime-controls.md#automatic-repair)）。
 
 | コマンド | すること |
 | --- | --- |
@@ -199,7 +199,7 @@ Claude Codeの更新コマンドは、版番号が変わったときだけプラ
 `codekb/` のコミット対象をコミットすると、リポジトリを読める人は誰でも内容を見られます。コミットする前に確認してください。コミットしたメタデータは参照用で、runの承認には使えません。次のコマンドで検索できます。
 
 ```sh
-python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+python3 plugins/factory/launcher/factory assets show --repo /path/to/application --term src
 ```
 
 0.17.0以前の保存先（`.dark-factory/` と Gitディレクトリの `dark-factory/`）があるリポジトリでは、最初に一度 `factory storage migrate --repo /path/to/application` を実行してください。`git clean -fdx` は非公開の記録を削除します。詳しくは[互換性](compatibility.md#保存先の統合0171)を参照してください。
@@ -209,7 +209,7 @@ python3 plugins/factory/bin/factory assets show --repo /path/to/application --te
 | 場所 | 内容 |
 | --- | --- |
 | [`plugins/factory/factory/`](../plugins/factory/factory) | 本体のPythonパッケージ |
-| [`plugins/factory/bin/factory`](../plugins/factory/bin/factory) | コマンドラインの入口 |
+| [`plugins/factory/launcher/factory`](../plugins/factory/launcher/factory) | コマンドラインの入口 |
 | [`plugins/factory/skills/`](../plugins/factory/skills) | Claude CodeとCodexから使うスキル。OpenCode用スキルの生成元 |
 | [`scripts/`](../scripts) | 事前診断、レシピ確認、配布物の作成などの補助ツール |
 | [`tests/`](../tests) | テスト |

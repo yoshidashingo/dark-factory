@@ -56,7 +56,7 @@ Codex CLI、macOS、WSL、Python 3.14 以降では、この手順を確かめて
 mkdir trial
 cd trial
 git clone https://github.com/yoshidashingo/factory.git
-F="$PWD/factory/plugins/factory/bin/factory"
+F="$PWD/factory/plugins/factory/launcher/factory"
 python3 "$F" workflow
 ```
 

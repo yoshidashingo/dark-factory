@@ -14,7 +14,7 @@ from unittest.mock import patch
 from factory import domain_knowledge, knowledge_trace, sources
 from factory.sources import Repository
 
-FACTORY = Path(__file__).resolve().parents[1] / "plugins/factory/bin/factory"
+FACTORY = Path(__file__).resolve().parents[1] / "plugins/factory/launcher/factory"
 ORDERS = "def confirm(order):\n    order.state = 'fixed'\n    return order\n"
 BILLING = "def confirm(bill):\n    bill.closed = True\n    return bill\n"
 API = "from orders import confirm\n\n\ndef post_order(order):\n    return confirm(order)\n"

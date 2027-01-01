@@ -365,7 +365,7 @@ def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
     match = re.fullmatch(
         rf"---\nname: {re.escape(skill)}\ndescription: ([^\n]+)\n---\n(.*)", text, re.DOTALL
     )
-    if not match or not match[1].strip() or "OpenCode" not in match[2] or "../../bin/factory" not in match[2]:
+    if not match or not match[1].strip() or "OpenCode" not in match[2] or "../../launcher/factory" not in match[2]:
         raise SmokeError(f"Invalid OpenCode skill format or launcher: {skill}")
     # The skill API returns the entire body following the frontmatter line.
     return match[1].strip(), match[2]
@@ -402,7 +402,7 @@ def _inspect_contents(
         "plugins/factory/factory/issue_refine.py",
         "plugins/factory/factory/queue_dispatch.py",
         "plugins/factory/factory/risk.py",
-        "plugins/factory/bin/factory",
+        "plugins/factory/launcher/factory",
         "plugins/factory/factory/__init__.py",
         "plugins/factory/factory/__main__.py",
         *skill_paths,
@@ -444,8 +444,8 @@ def _inspect_contents(
     )
     if not python_modules:
         raise SmokeError("ZIP has no Factory Python modules")
-    launcher = contents["plugins/factory/bin/factory"]
-    launcher_mode = modes["plugins/factory/bin/factory"]
+    launcher = contents["plugins/factory/launcher/factory"]
+    launcher_mode = modes["plugins/factory/launcher/factory"]
     if launcher_mode != "100755" or not launcher.startswith(b"#!"):
         raise SmokeError("Factory launcher must be an executable script")
     for skill in skills:
@@ -730,7 +730,7 @@ def _find_installed_plugin(
         if manifest.get("name") != "factory" or manifest.get("version") != version:
             continue
         plugin_root = manifest_path.parent.parent if manifest_path.parent.name == ".claude-plugin" else manifest_path.parent
-        if (plugin_root / "plugins/factory/bin/factory").exists():
+        if (plugin_root / "plugins/factory/launcher/factory").exists():
             # A repository-root manifest is not the loaded plugin root.
             continue
         skills = {path.parent.name for path in plugin_root.glob("skills/*/SKILL.md")}
@@ -830,7 +830,7 @@ def _verify_installed_runner(
     cwd: Path,
 ) -> dict[str, Any]:
     byte_count = _verify_loaded_payload(package, plugin_root)
-    launcher = plugin_root / "bin/factory"
+    launcher = plugin_root / "launcher/factory"
     # Windows cannot start a script by its shebang line.
     command = [str(launcher)] if os.name == "posix" else [sys.executable, "-I", "-S", "-B", str(launcher)]
     help_result = _run([*command, "--help"], env, cwd)

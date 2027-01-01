@@ -98,10 +98,10 @@ flowchart LR
 ```
 
 ```sh
-python3 plugins/factory/bin/factory codekb draft \
+python3 plugins/factory/launcher/factory codekb draft \
   --repo /path/to/application --language en --allow-model-data
-python3 plugins/factory/bin/factory codekb show --repo /path/to/application --draft DRAFT_ID
-python3 plugins/factory/bin/factory codekb save \
+python3 plugins/factory/launcher/factory codekb show --repo /path/to/application --draft DRAFT_ID
+python3 plugins/factory/launcher/factory codekb save \
   --repo /path/to/application --draft DRAFT_ID --approve DIGEST
 ```
 
@@ -140,7 +140,7 @@ Save it as `scripts/codekb-status.sh` in your application.
 #!/bin/sh
 # scripts/codekb-status.sh: prints one line only when the CodeKB needs attention. Never fails.
 for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
-  factory="$root/plugins/factory/bin/factory"
+  factory="$root/plugins/factory/launcher/factory"
   [ -n "$root" ] && [ -f "$factory" ] && break
 done
 [ -f "$factory" ] || exit 0

@@ -98,10 +98,10 @@ flowchart LR
 ```
 
 ```sh
-python3 plugins/factory/bin/factory codekb draft \
+python3 plugins/factory/launcher/factory codekb draft \
   --repo /path/to/application --language ja --allow-model-data
-python3 plugins/factory/bin/factory codekb show --repo /path/to/application --draft DRAFT_ID
-python3 plugins/factory/bin/factory codekb save \
+python3 plugins/factory/launcher/factory codekb show --repo /path/to/application --draft DRAFT_ID
+python3 plugins/factory/launcher/factory codekb save \
   --repo /path/to/application --draft DRAFT_ID --approve DIGEST
 ```
 
@@ -140,7 +140,7 @@ python3 plugins/factory/bin/factory codekb save \
 #!/bin/sh
 # scripts/codekb-status.sh: CodeKBの確認が必要なときだけ1行表示する。失敗させない。
 for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
-  factory="$root/plugins/factory/bin/factory"
+  factory="$root/plugins/factory/launcher/factory"
   [ -n "$root" ] && [ -f "$factory" ] && break
 done
 [ -f "$factory" ] || exit 0

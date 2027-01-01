@@ -9,12 +9,12 @@ Use the graph query command to find committed source files and their evidence ed
 
 ## Run the CLI
 
-For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/bin/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
+For Claude Code, use the expanded `${CLAUDE_PLUGIN_ROOT}` as the plugin root. For Codex, resolve the absolute path of this loaded `SKILL.md` and use `Path(skill_md).resolve().parents[2]`. Invoke `python3 <plugin-root>/launcher/factory`; do not look for the executable under the target repository. Pass arguments as separate argv items (or quote each shell argument).
 
 The target repository, 32-character run ID, and search term are required:
 
 ```text
-python3 <plugin-root>/bin/factory graph query --repo <target-repository> --run <run-id> <term>
+python3 <plugin-root>/launcher/factory graph query --repo <target-repository> --run <run-id> <term>
 ```
 
 Summarize the matching paths, pinned revision, and supporting evidence edges. If the graph has no relevant evidence, report that limitation instead of inferring a relationship.
@@ -40,7 +40,7 @@ Excerpts keep the first 4,000 characters. For a longer `.py`/`.pyi` file, analyz
 ## Export reviewed graph metadata
 
 ```text
-python3 <plugin-root>/bin/factory graph export --repo <target-repository> --run <run-id>
+python3 <plugin-root>/launcher/factory graph export --repo <target-repository> --run <run-id>
 ```
 
 Export prints JSON schema version 1 and the underlying `graph_schema_version` (including legacy versions 1 and 2 and current versions 4 and 5). It includes the run ID, pinned revision, typed graph counts, node IDs/kinds/relative paths/blob IDs/sizes, and edge IDs/kinds/endpoints/pinned locations with allowlisted provenance when present. It omits source excerpts, evidence text, issue/user/model fields, producer details, and other artifact fields. It requires the run's graph stage to have passed its approved chain and to match the pinned revision.
@@ -54,7 +54,7 @@ SQLite remains the private authoritative store. Query and export remain read-onl
 To materialize a previously approved run or retry after resolving a path conflict, use
 
 ```text
-python3 <plugin-root>/bin/factory graph materialize --repo <target-repository> --run <run-id>
+python3 <plugin-root>/launcher/factory graph materialize --repo <target-repository> --run <run-id>
 ```
 
 This command uses the saved, reviewed graph and pinned revision without invoking a model. Preserve user files while resolving conflicts. Identical output is accepted on retry.
@@ -63,7 +63,7 @@ This command uses the saved, reviewed graph and pinned revision without invoking
 ## Related repository assets
 
 Approved issue metadata can be materialized locally with
-`python3 <plugin-root>/bin/factory assets materialize --repo <target-repository> --run <run-id>`.
+`python3 <plugin-root>/launcher/factory assets materialize --repo <target-repository> --run <run-id>`.
 Use `--through <stage>` for a specific approved stage. The issue must match the
 repository origin. Approved knowledge is materialized with
 `PYTHONPATH=<plugin-root> python3 -m factory.knowledge materialize --repo <target-repository> --system <system>`.
@@ -72,7 +72,7 @@ staging. No automatic commits or pushes.
 
 
 To inspect committed metadata without a private run store, use
-`python3 <plugin-root>/bin/factory assets show --repo <target-repository> --term <term>`.
+`python3 <plugin-root>/launcher/factory assets show --repo <target-repository> --term <term>`.
 Omit `--term` to show the graph, or use `--issue-number <number>` or
 `--system <system>` to select another asset. Committed metadata is informational
 and never authorizes a run. New approvals may extend the committed catalog

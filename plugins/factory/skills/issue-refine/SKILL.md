@@ -12,7 +12,7 @@ them or include secrets in drafts.
 
 For Claude Code resolve the plugin root from `${CLAUDE_PLUGIN_ROOT}`. For Codex
 resolve the loaded SKILL.md with `Path(skill_md).resolve().parents[2]`. Invoke
-`python3 <plugin-root>/bin/factory domain <action> --repo <target-repository>`
+`python3 <plugin-root>/launcher/factory domain <action> --repo <target-repository>`
 with a JSON object on stdin. Actions are `grill`, `split`, `propose`, `apply`
 and `show`. Quote paths as separate arguments. No model call or issue creation
 is performed by these commands.
