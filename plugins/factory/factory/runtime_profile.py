@@ -24,7 +24,7 @@ _MODEL = "codex-default"
 # Requested by earlier releases, so that their saved runs stay readable.
 _EARLIER_MODELS = ("gpt-6-luna",)
 # The default effort of every Codex call; FACTORY_CODEX_EFFORT overrides it.
-_EFFORT = "max"
+_EFFORT = "high"
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CODEX_EFFORT_VARIABLE = "FACTORY_CODEX_EFFORT"
 _CODEX_VERSION = "0.162.1"

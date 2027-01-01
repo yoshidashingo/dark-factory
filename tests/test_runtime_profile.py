@@ -30,7 +30,7 @@ class RuntimeProfileTests(unittest.TestCase):
         record = self.record(requested_timeout_seconds=240, effective_timeout_seconds=240)
         self.assertEqual(record["requested"], {
             "model": "codex-default",
-            "effort": "max",
+            "effort": "high",
             "timeout_seconds": 240,
         })
         self.assertEqual(record["effective"], {"timeout_seconds": 240})
@@ -52,7 +52,7 @@ class RuntimeProfileTests(unittest.TestCase):
     def test_unavailable_provider_observations_are_not_filled_from_requested_values(self):
         record = self.record()
         self.assertEqual(record["requested"]["model"], "codex-default")
-        self.assertEqual(record["requested"]["effort"], "max")
+        self.assertEqual(record["requested"]["effort"], "high")
         self.assertEqual(record["observed"]["provider_model"], {
             "status": "unobserved", "value": None, "source": None
         })
@@ -119,6 +119,11 @@ class RuntimeProfileTests(unittest.TestCase):
                 Store._validate_runtime_history([record], record["stage"])
         with self.assertRaises(RuntimeProfileError):
             self.record(requested_effort="minimal")
+
+    def test_a_run_recorded_at_max_stays_readable_after_it_resumes_at_the_default(self):
+        history = [self.record(requested_effort="max"), self.record()]
+        self.assertEqual([item["requested"]["effort"] for item in history], ["max", "high"])
+        Store._validate_runtime_history(history, "analyze")
 
     def test_records_of_earlier_codex_releases_stay_readable(self):
         earlier = self.record(requested_model="gpt-6-luna")
