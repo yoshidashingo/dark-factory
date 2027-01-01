@@ -20,6 +20,7 @@ _CANDIDATE = "REJECTED_CANDIDATE_CANARY_187"
 _PREMISE = "question the assumption behind the current approach"
 _KEEP = "Start from the candidate shown in rejected_attempt"
 _REWRITE = "names with omission_reason are not shown"
+_LIMIT = "evidence takes at most 24 items of at most 500 characters each"
 
 
 class _BlockingAgents(refusal._QueueAgents):
@@ -127,10 +128,33 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
         self.assertNotIn(_REWRITE, self.calls(factory, "worker")[1]["instructions"])
 
-        reviewer = self.calls(factory, "reviewer")[1]
+        first, reviewer = self.calls(factory, "reviewer")
         shown = json.dumps(reviewer["data"]) + reviewer["instructions"]
         for hidden in ("FINDING_CANARY_187", _CANDIDATE, "rejected_attempt"):
             self.assertNotIn(hidden, shown)
+        for call in (first, reviewer):
+            self.assertIn("do not stop at the first one", call["instructions"])
+            for text in (
+                "Do this for every requirement and acceptance criterion, and name each unmet case.",
+                _LIMIT,
+                "is not a reason to BLOCK, unless a requirement or acceptance criterion asks for that "
+                "behavior to change, or requires something that it does not meet.",
+                "the candidate does not implement, or whose required test is missing or wrong in the "
+                "candidate, is still a reason to BLOCK.",
+                "This exception never covers security",
+                "anything the candidate breaks or makes worse.",
+            ):
+                self.assertIn(text, call["instructions"])
+        [spec] = [
+            call["instructions"] for call in factory.agents.calls
+            if (call["stage"], call["role"]) == ("spec", "reviewer")
+        ]
+        self.assertIn("Report every shortfall you can find in this one review", spec)
+        self.assertIn(_LIMIT, spec)
+        self.assertNotIn("is not a reason to BLOCK, unless", spec)
+        self.assertNotIn("This exception never covers", spec)
+        self.assertNotIn("Check the prior feedback IDs first", first["instructions"])
+        self.assertIn("Check the prior feedback IDs first", reviewer["instructions"])
 
     @stops_at_a_block
     def test_stored_text_stays_out_of_state_and_status(self):
@@ -233,6 +257,9 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         instructions = self.worker_instructions(factory)[1]
         self.assertIn(_KEEP, instructions)
         self.assertIn(_REWRITE, instructions)
+        # A file without supplied content cannot be rewritten, so the worker is not asked to.
+        self.assertIn("those whose content source_files gives", instructions)
+        self.assertIn("Do not guess content you have not seen.", instructions)
 
     @stops_at_a_block
     def test_missing_or_changed_record_is_left_out_and_does_not_stop_the_retry(self):

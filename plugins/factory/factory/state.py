@@ -165,6 +165,8 @@ _REQUIREMENT_REPAIR_HISTORY_FIELD = "requirement_repair"
 _REQUIREMENT_EVIDENCE_TABLE = "requirement_candidate_evidence"
 # What an implement BLOCK rejected, kept only for the next implementation attempt.
 _IMPLEMENT_REJECTION_TABLE = "implement_rejected_candidate"
+# What a worker said its earlier attempts relied on. Outside the state, so that older builds still read the run.
+_PREMISE_TABLE = "premise_checks"
 # The review's own items and its answers about earlier findings (at most 20).
 MAX_IMPLEMENT_FINDINGS = MAX_REQUIREMENTS + 20
 MAX_IMPLEMENT_FINDING_BYTES = 2_000
@@ -3389,6 +3391,51 @@ class Store:
         ):
             raise StateError("Saved implement rejection does not match its attempt")
         return record
+
+    def save_premise_check(self, run_id: str, stage: str, attempt: int, record: dict[str, Any]) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                f"CREATE TABLE IF NOT EXISTS {_PREMISE_TABLE} (stage TEXT NOT NULL, attempt INTEGER NOT NULL, "
+                "payload TEXT NOT NULL, PRIMARY KEY (stage, attempt))")
+            # An attempt that paused for a question gives its number to the next one: keep its sessions.
+            row = db.execute(
+                f"SELECT payload FROM {_PREMISE_TABLE} WHERE stage = ? AND attempt = ?", (stage, attempt)
+            ).fetchone()
+            if row is not None:
+                sessions = [*json.loads(row[0])["session_sha256"], *record["session_sha256"]]
+                record = {**record, "session_sha256": list(dict.fromkeys(sessions))}
+            db.execute(
+                f"INSERT OR REPLACE INTO {_PREMISE_TABLE} VALUES (?, ?, ?)",
+                (stage, attempt, _json_text(record, sort_keys=True)))
+            db.commit()
+
+    def premise_sessions(self, run_id: str) -> set[str]:
+        """Return the digests of every saved premise session. Empty when none can be read."""
+        try:
+            with closing(self._connect(run_id, read_only=True)) as db:
+                rows = db.execute(f"SELECT payload FROM {_PREMISE_TABLE}").fetchall()
+            return {item for row in rows for item in json.loads(row[0])["session_sha256"]}
+        except (OSError, StateError, sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
+            return set()
+
+    def premise_check(self, run_id: str, stage: str) -> dict[str, Any] | None:
+        """Return the latest premise check of a stage. Only for status, so an unreadable one is left out."""
+        try:
+            with closing(self._connect(run_id, read_only=True)) as db:
+                row = db.execute(
+                    f"SELECT attempt, payload FROM {_PREMISE_TABLE} WHERE stage = ? ORDER BY attempt DESC",
+                    (stage,),
+                ).fetchone()
+            if row is None:
+                return None
+            value = json.loads(row[1])
+            statement = value["statement"]
+            if statement is not None and not isinstance(statement, str):
+                return None
+            return {"attempt": row[0], "statement": statement, "verified": value["verified"] is True}
+        except (OSError, StateError, sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
+            return None
 
     def implement_rejection(self, run_id: str, attempt: int) -> dict[str, Any] | None:
         """Read what one blocked implement attempt rejected.
