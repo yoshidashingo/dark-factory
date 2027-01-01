@@ -2948,6 +2948,9 @@ class WorkflowTests(unittest.TestCase):
             for key in ("id", "passed", "exit_code", "duration_seconds"):
                 self.assertEqual(item[key], row[key])
 
+    def _report_notes_pointer(self, run_id):
+        return f'`factory review-notes --repo "<REPO>" --run "{run_id}"`'
+
     @stops_at_a_block
     def test_issue236_blocked_report_cannot_be_rerun_and_status_says_so(self):
         agents, run_id = self._blocked_report()
@@ -2962,12 +2965,19 @@ class WorkflowTests(unittest.TestCase):
 
         self.assertIn("Do not rerun it", next_action())
         self.assertNotIn("failed_check_ids", next_action())
+        self.assertEqual(next_action().count(self._report_notes_pointer(run_id)), 1)
         for reason in ("review_feedback_applied", "independent_evidence_added"):
             with self.assertRaises(state_module.BlockedArtifactReplayError):
                 self.factory.run_stage(run_id, "report", retry_reason=reason)
             self.assertEqual(len(agents.calls), calls)
+            # Kept after the replay refusal, and once the attempt limit is reached.
             if reason == "review_feedback_applied":
                 self.assertIn("Do not rerun it", next_action())
+            self.assertEqual(next_action().count(self._report_notes_pointer(run_id)), 1)
+        [item] = self.factory.store.review_notes_report(run_id)
+        self.assertEqual(
+            (item["stage"], item["reviewer_notes"]), ("report", ["The review-heading result cannot be confirmed."])
+        )
         state = self.factory.store.load(run_id)
         self.assertEqual(
             [item["status"] for item in state["stages"]["report"]["history"]], ["blocked", "failed", "failed"]
@@ -2984,7 +2994,9 @@ class WorkflowTests(unittest.TestCase):
         latest = self.factory.store.load(run_id)["stages"]["report"]["history"][-1]
         self.assertEqual(latest["status"], "failed")
         self.assertNotEqual(latest.get("failure_class"), "blocked_artifact_replay")
-        self.assertIn("Do not rerun it", self._safe_status(self.factory, run_id)["stop_gate"]["next_action"])
+        action = self._safe_status(self.factory, run_id)["stop_gate"]["next_action"]
+        self.assertIn("Do not rerun it", action)
+        self.assertEqual(action.count(self._report_notes_pointer(run_id)), 1)
 
     @stops_at_a_block
     def test_issue236_report_guidance_stands_after_a_later_interrupt(self):
@@ -2996,6 +3008,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(gate["status"], "interrupted")
         self.assertIn("process has stopped", gate["next_action"])
         self.assertIn("Do not rerun it", gate["next_action"])
+        self.assertIn(self._report_notes_pointer(run_id), gate["next_action"])
 
     @stops_at_a_block
     def test_issue236_report_guidance_stands_after_a_lost_stage_owner(self):
@@ -3018,6 +3031,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(observed["expired"]["reason"], "stage_lease_expired")
         self.assertIn("process has stopped", observed["expired"]["next_action"])
         self.assertIn("Do not rerun it", observed["expired"]["next_action"])
+        self.assertNotIn("review-notes", observed["live"].get("next_action", ""))
+        self.assertIn(self._report_notes_pointer(run_id), observed["expired"]["next_action"])
 
     @stops_at_a_block
     def test_issue236_report_blocked_by_a_host_check_points_to_the_failed_checks(self):
@@ -3033,6 +3048,10 @@ class WorkflowTests(unittest.TestCase):
         action = self._safe_status(self.factory, run_id)["stop_gate"]["next_action"]
         self.assertIn("Do not rerun it", action)
         self.assertIn("failed_check_ids", action)
+        # The reviewer passed, so there is no reviewer text to point at.
+        self.assertNotIn("review-notes", action)
+        [item] = self.factory.store.review_notes_report(run_id)
+        self.assertEqual((item["available"], item["stop_source"]), (False, "deterministic_only"))
 
     def test_passed_report_saved_without_the_dated_summary_stays_valid(self):
         _agents, run_id = self.run_to_verify("Changed the heading.")
