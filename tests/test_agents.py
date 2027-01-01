@@ -1,5 +1,6 @@
 import argparse
 import io
+import hashlib
 import json
 import os
 import signal
@@ -575,6 +576,30 @@ class CodexAgentsTests(unittest.TestCase):
         self.assertEqual(passed_env["CODEX_HOME"], str(Path(self.home.name) / ".codex"))
         for secret_name in ("OPENAI_API_KEY", "AWS_SECRET_" "ACCESS_KEY", "GITHUB_TOKEN"):
             self.assertNotIn(secret_name, passed_env)
+
+    def test_a_failed_call_names_the_session_it_had(self):
+        expected = (hashlib.sha256(b"session-123").hexdigest(),)
+        started = json.dumps({"type": "thread.started", "thread_id": "session-123"}).encode() + b"\n"
+        cut = started + b'{"type":"item.sta'
+        stopped, late = KeyboardInterrupt(), agents.AgentTimeoutError("timed out")
+        stopped.received = late.received = cut
+        stopped.unread_output = False  # _run_bounded sets both
+        cases = {
+            "no response file": (AgentError, {"return_value": (0, started + b'{"type":"turn.completed"}\n', b"")}),
+            "timeout": (agents.AgentTimeoutError, {"side_effect": late}),
+            "interrupt": (KeyboardInterrupt, {"side_effect": stopped}),
+        }
+        for name, (error, outcome) in cases.items():
+            with self.subTest(name), patch.object(agents, "_run_bounded", **outcome):
+                with self.assertRaises(error) as caught:
+                    CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
+                self.assertEqual(caught.exception.observed_session_sha256, expected)
+        # Not an AgentError and not an interrupt: the events were read all the same.
+        with patch.object(agents, "_run_bounded", return_value=(0, started, b"")), patch.object(
+            agents, "_read_events", side_effect=OSError("synthetic")
+        ), self.assertRaises(OSError) as caught:
+            CodexAgents(True).respond("analyze", "worker", "Do the work.", {}, self.schema)
+        self.assertEqual(caught.exception.observed_session_sha256, expected)
 
     def test_model_data_is_disabled_by_default_and_before_cli_discovery(self):
         with patch.object(agents.shutil, "which") as which, patch.object(
@@ -1629,6 +1654,14 @@ class ClaudeAgentsTests(unittest.TestCase):
         self.assertEqual(caught.exception.runtime_record["observed"]["outcome"], "timed_out")
         self.assertEqual(
             caught.exception.runtime_record["observed"]["executor"]["kind"], "claude-code"
+        )
+
+    def test_a_failed_call_names_the_session_it_had(self):
+        self.put("exit", "1")
+        with self.assertRaises(agents.AgentError) as caught:
+            self.respond()
+        self.assertEqual(
+            caught.exception.observed_session_sha256, (hashlib.sha256(b"session-1").hexdigest(),)
         )
 
     def test_a_block_received_before_a_timeout_or_a_stop_is_named(self):

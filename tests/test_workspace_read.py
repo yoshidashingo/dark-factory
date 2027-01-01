@@ -11,6 +11,7 @@ from unittest.mock import patch
 import test_implement_evidence_retry as retry
 import test_worker_refusal as refusal
 from factory import cli, queue_dispatch, workflow
+from factory.agents import AgentError, AgentWireResponseContractError
 from factory import state as state_module
 from factory.state import StateError
 
@@ -277,6 +278,46 @@ class WorkspaceReadTests(unittest.TestCase):
             factory.run_stage(run_id, "implement")
         self.assert_reuse_refused(factory, run_id)
         self.assertEqual(len(self.history(factory, run_id)), 2)
+
+    def test_an_author_whose_answer_was_refused_cannot_review_a_retry(self):
+        # The answer fails its schema, so the call fails after the session already exists.
+        for name, workers in {"read round": [{"summary": "x"}], "proposal": [_ask(_LATE), {"summary": "x"}]}.items():
+            with self.subTest(name):
+                self.setUp()
+                factory, run_id = self.start([*workers, _edit()])
+                self.reuse_worker_session(factory, len(workers) - 1, 1)
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "implement")
+                self.assertEqual(
+                    len(self.history(factory, run_id)[0]["workspace"]["worker_session_sha256"]), len(workers)
+                )
+                self.assert_reuse_refused(factory, run_id)
+
+    def test_an_author_named_only_by_a_failed_call_cannot_review_a_retry(self):
+        digest = workflow._review_session_sha256("failed-author")
+        wire = AgentWireResponseContractError("Codex response was not valid JSON", session_sha256=digest)
+        observed, stopped = AgentError("Codex request timed out"), KeyboardInterrupt()
+        observed.observed_session_sha256 = stopped.observed_session_sha256 = (digest,)
+        refused = AgentError("Codex response exceeded the configured limit")
+        refused.refused_block = {"session_id": "failed-author"}
+        for name, error in {"wire": wire, "observed": observed, "interrupt": stopped, "block": refused}.items():
+            with self.subTest(name):
+                self.setUp()
+                factory, run_id = self.start([_ask(_LATE), error, _edit()])
+                respond = factory.agents.respond
+
+                def reuse(stage, role, instructions, data, schema):
+                    response, metadata = respond(stage, role, instructions, data, schema)
+                    if stage == "implement" and role == "reviewer":
+                        metadata = {"session_id": "failed-author"}
+                    return response, metadata
+
+                factory.agents.respond = reuse
+                with self.assertRaises(KeyboardInterrupt if error is stopped else StateError):
+                    factory.run_stage(run_id, "implement")
+                self.assertIn(digest, self.history(factory, run_id)[0]["workspace"]["worker_session_sha256"])
+                if error is not stopped:
+                    self.assert_reuse_refused(factory, run_id)
 
     def test_a_retry_gets_the_files_that_a_review_was_given_on_request(self):
         # The selection is close to its byte limit, so the requested file does not fit in it.

@@ -19,11 +19,11 @@ import time
 import unicodedata
 import uuid
 from array import array
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from collections import Counter
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from . import branch, clarification, codekb_draft, conditions, delivery, evidence_learning, expectations, issue_intake, knowledge, preview, risk, runtime_auth, self_host, sources
@@ -3788,6 +3788,18 @@ def _review_session_sha256(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8", "strict")).hexdigest()
 
 
+def _note_author_sessions(sink: Callable[[str], None], *metadata: Any, observed: Any = ()) -> None:
+    """Give ``sink`` the digest of every session identity that a worker call showed, valid answer or not."""
+    digests = [item for item in observed if isinstance(item, str) and _SHA256_RE.fullmatch(item)]
+    for item in metadata:
+        session_id = item.get("session_id") if isinstance(item, dict) else None
+        if isinstance(session_id, str) and session_id:
+            with suppress(UnicodeError):  # no review can be saved with such an ID
+                digests.append(_review_session_sha256(session_id))
+    for digest in dict.fromkeys(digests):
+        sink(digest)
+
+
 def _source_evidence_id(
     run_id: str, artifact_sha256: str, attempt: int, path: str, blob: str
 ) -> str:
@@ -7221,6 +7233,7 @@ class Factory:
         *,
         session_digest_sink: list[str] | None = None,
         capture_failed_session: bool = False,
+        author_sink: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         _assert_no_obvious_secret(data, f"{stage} {role} payload")
         block: dict[str, Any] | None = None
@@ -7239,6 +7252,19 @@ class Factory:
                     self._review_note.set("BLOCK")
                 elif not getattr(exc, "unread_output", False):
                     self._review_note.set(earlier)
+            if author_sink is not None:
+                blocks = (getattr(exc, "rejected_block", None), getattr(exc, "refused_block", None))
+                # A failure to save must not replace an interrupt.
+                with suppress(Exception) if not isinstance(exc, Exception) else nullcontext():
+                    _note_author_sessions(
+                        author_sink,
+                        blocks[0][1] if blocks[0] is not None else None,
+                        blocks[1],
+                        observed=(
+                            *getattr(exc, "observed_session_sha256", ()),
+                            getattr(exc, "session_sha256", None),
+                        ),
+                    )
             if not isinstance(exc, Exception):
                 raise  # an interrupt ends the attempt, even if it carries a BLOCK
             rejected = getattr(exc, "rejected_block", None)
@@ -7263,6 +7289,9 @@ class Factory:
             if block is None:
                 self._capture_runtime_call(getattr(exc, "runtime_record", None), stage)
                 raise
+        if author_sink is not None:
+            # Before anything is checked: a refused answer has an author all the same.
+            _note_author_sessions(author_sink, metadata)
         if role == "reviewer":
             blocked = block is not None or (isinstance(response, dict) and response.get("verdict") == "BLOCK")
             interim = block is None and not blocked and interim_block(metadata)
@@ -7350,8 +7379,10 @@ class Factory:
         instructions: str,
         data: dict[str, Any],
         schema: dict[str, Any],
+        *,
+        author_sink: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        return self._respond(stage, "worker", instructions, data, schema)
+        return self._respond(stage, "worker", instructions, data, schema, author_sink=author_sink)
 
     def _review_clarification_candidate(
         self,
@@ -8469,6 +8500,15 @@ class Factory:
         rounds = term_count = 0
         holder = self._workspace_attempt.get() or {}
         persist = holder.get("persist", lambda _record: None)
+        record: dict[str, Any] = {}
+
+        def note_author(digest: str) -> None:
+            # No later review of this run may answer in an author's session.
+            if digest not in sessions:
+                sessions.append(digest)
+                record["worker_session_sha256"] = list(sessions)
+                persist(record)
+
         while True:
             counts = Counter(item["reason"] for item in refused)
             if any(over_limit.values()):
@@ -8500,11 +8540,8 @@ class Factory:
                 instructions + (_WORKSPACE_FINAL_INSTRUCTIONS if final else _WORKSPACE_REQUEST_INSTRUCTIONS),
                 data,
                 _IMPLEMENT_SCHEMA if final else _WORKSPACE_IMPLEMENT_SCHEMA,
+                author_sink=note_author,
             )
-            # Also saved: no later review of this run may answer in an author's session.
-            sessions.append(_review_session_sha256(worker["session_id"]))
-            record["worker_session_sha256"] = list(sessions)
-            persist(record)
             if final or response["edits"]:
                 return response, worker, record
             paths = list(dict.fromkeys(response["read_paths"]))

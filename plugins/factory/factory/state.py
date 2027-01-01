@@ -1873,6 +1873,7 @@ MAX_WORKSPACE_TERMS_PER_ROUND = 4
 MAX_WORKSPACE_ADDED_BYTES = 128_000
 _WORKSPACE_RECORD_VERSION = 1
 _MAX_WORKSPACE_RECORD_PATHS = 256
+_MAX_FAILED_CALL_SESSIONS = 4  # agents.MAX_OBSERVED_SESSIONS
 WORKSPACE_REFUSAL_REASONS = (
     "invalid_path",
     "sensitive_path",
@@ -1913,8 +1914,8 @@ def workspace_record_valid(value: Any) -> bool:
             reason in WORKSPACE_REFUSAL_REASONS and type(count) is int and count > 0
             for reason, count in refused.items()
         )
-        # The read rounds and the proposal: every worker session of the attempt.
-        and isinstance(sessions, list) and len(sessions) <= MAX_WORKSPACE_ROUNDS + 1
+        # Every worker session of the attempt: one per call, and a broken last call may show more.
+        and isinstance(sessions, list) and len(sessions) <= MAX_WORKSPACE_ROUNDS + _MAX_FAILED_CALL_SESSIONS
         and all(isinstance(item, str) and _SHA256_RE.fullmatch(item) for item in sessions)
     )
 
