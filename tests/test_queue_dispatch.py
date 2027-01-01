@@ -118,6 +118,18 @@ class QueueDispatchTests(unittest.TestCase):
         self.assertEqual(limits, [{key: 7200}, {}])
         self.assertEqual(self.stored_config(entry["queue_id"]), config)
 
+    def test_unknown_codex_effort_stops_before_an_entry_is_claimed(self):
+        self.add(1)
+        with patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": "hgih"}), patch.object(queue, "_execute") as execute:
+            with self.assertRaisesRegex(ValueError, "FACTORY_CODEX_EFFORT"):
+                queue.run(self.repo, allow_model_data=True, agent_runtime="codex")
+            row = queue.list_items(self.repo)[0]
+            self.assertEqual((row["status"], row["attempts"]), ("queued", 0))
+            execute.assert_not_called()
+            # Claude Code calls do not read the Codex variable.
+            queue.run(self.repo, allow_model_data=True, agent_runtime="claude-code")
+            execute.assert_called_once()
+
     def stored_config(self, queue_id):
         with closing(self.store._connect()) as db:
             return db.execute("SELECT config FROM intake_dispatch WHERE queue_id=?", (queue_id,)).fetchone()[0]

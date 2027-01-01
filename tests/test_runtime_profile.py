@@ -8,6 +8,7 @@ from factory.runtime_profile import (
     validate_call_record,
     validate_timeout_overrides,
 )
+from factory.state import Store
 
 
 class RuntimeProfileTests(unittest.TestCase):
@@ -109,6 +110,15 @@ class RuntimeProfileTests(unittest.TestCase):
         for value in cases:
             with self.subTest(value=value), self.assertRaises(RuntimeProfileError):
                 validate_call_record(value)
+
+    def test_codex_records_accept_the_overridable_efforts_and_state_loads_them(self):
+        for effort in ("low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                record = self.record(requested_effort=effort)
+                self.assertEqual(record["requested"]["effort"], effort)
+                Store._validate_runtime_history([record], record["stage"])
+        with self.assertRaises(RuntimeProfileError):
+            self.record(requested_effort="minimal")
 
     def test_records_of_earlier_codex_releases_stay_readable(self):
         earlier = self.record(requested_model="gpt-6-luna")

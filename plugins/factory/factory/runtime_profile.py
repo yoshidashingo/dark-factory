@@ -23,7 +23,10 @@ _ROLES = frozenset({"worker", "reviewer"})
 _MODEL = "codex-default"
 # Requested by earlier releases, so that their saved runs stay readable.
 _EARLIER_MODELS = ("gpt-6-luna",)
+# The default effort of every Codex call; FACTORY_CODEX_EFFORT overrides it.
 _EFFORT = "max"
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_EFFORT_VARIABLE = "FACTORY_CODEX_EFFORT"
 _CODEX_VERSION = "0.162.1"
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 DEFAULT_TIMEOUT_SECONDS = 1_800
@@ -74,6 +77,7 @@ _EXECUTORS = {
     "codex-cli": _Executor(
         _MODEL, _EFFORT, lambda value: value == _CODEX_VERSION,
         "codex --version", "codex JSONL events", lambda value: True, _EARLIER_MODELS,
+        other_efforts=CODEX_EFFORTS,
     ),
     "claude-code": _Executor(
         CLAUDE_MODEL, CLAUDE_EFFORT, claude_version_supported,

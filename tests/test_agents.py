@@ -476,6 +476,47 @@ class CodexAgentsTests(unittest.TestCase):
 
         return factory, instances
 
+    def test_effort_override_reaches_the_cli_the_records_and_the_draft_identity(self):
+        jobs: dict[str, set[str]] = {}
+        for value, expected in (("", "max"), *((item, item) for item in ("low", "medium", "high", "xhigh", "max"))):
+            for role in ("worker", "reviewer"):
+                with self.subTest(value=value, role=role):
+                    factory, instances = self.fake_process()
+                    with patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": value}), \
+                            patch.object(agents.subprocess, "Popen", side_effect=factory):
+                        adapter = CodexAgents(True)
+                        _response, metadata = adapter.respond("verify", role, "Check.", {}, self.schema)
+                    self.assertIn(f'model_reasoning_effort="{expected}"', instances[0].argv)
+                    jobs.setdefault(expected, set()).add(codekb_draft._job({}, "en", adapter, None))
+                    self.assertEqual(metadata["requested_effort"], expected)
+                    self.assertEqual(metadata["runtime_record"]["requested"]["effort"], expected)
+        # One draft identity per effort, so a draft of another effort is not resumed.
+        self.assertEqual([len(found) for found in jobs.values()], [1] * 5)
+        self.assertEqual(len(set().union(*jobs.values())), 5)
+
+    def test_failed_call_records_the_effort_that_was_requested(self):
+        factory, _instances = self.fake_process(returncode=1)
+        with patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": "high"}), \
+                patch.object(agents.subprocess, "Popen", side_effect=factory), \
+                self.assertRaises(agents.AgentError) as raised:
+            CodexAgents(True).respond("verify", "worker", "Check.", {}, self.schema)
+        self.assertEqual(raised.exception.runtime_record["requested"]["effort"], "high")
+
+    def test_unknown_effort_stops_before_a_model_call_and_claude_ignores_it(self):
+        for value in ("minimal", "HIGH", " high", "ultra"):
+            with self.subTest(value=value), patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": value}):
+                with patch.object(agents.subprocess, "Popen") as popen, \
+                        self.assertRaisesRegex(agents.AgentRuntimeError, "FACTORY_CODEX_EFFORT"):
+                    CodexAgents(True)
+                popen.assert_not_called()
+                self.assertEqual(agents.ClaudeAgents(True).effort, "high")  # ignores the Codex variable
+                # Without consent no model is asked, so commands such as status still work.
+                self.assertEqual(CodexAgents(False).effort, "max")
+                cli._factory(
+                    cli.build_parser().parse_args(["status", "--repo", ".", "--run", "0" * 32]), object(), None,
+                    lambda *_built: None,
+                )
+
     def test_request_is_opt_in_role_isolated_and_uses_fixed_restricted_cli(self):
         factory, instances = self.fake_process()
         with patch.object(agents.subprocess, "Popen", side_effect=factory) as popen:

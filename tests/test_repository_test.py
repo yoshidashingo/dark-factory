@@ -533,9 +533,27 @@ class ImplementStageTests(unittest.TestCase):
         factory.run_stage(run_id, "implement")
         history = factory.store.load(run_id)["stages"]["implement"]["history"]
         self.assertEqual([item["status"] for item in history], ["blocked", "failed", "passed"])
-        third = self.calls(model, "worker")[2]["data"]
-        self.assertIn("repository_test_failure", third)
-        self.assertIn("rejected_attempt", third)
+        third = self.calls(model, "worker")[2]
+        self.assertIn("candidate", third["data"]["repository_test_failure"])
+        # Only the findings of the older blocked candidate stay, and nothing says to start from it.
+        self.assertNotIn("candidate", third["data"]["rejected_attempt"])
+        self.assertTrue(third["data"]["rejected_attempt"]["reviewer_findings"])
+        self.assertIn("older than the one in repository_test_failure", third["instructions"])
+        self.assertNotIn("Start from the candidate shown in rejected_attempt", third["instructions"])
+        self.assertIn("Start from it:", third["instructions"])
+        second = self.calls(model, "worker")[1]
+        self.assertIn("Start from the candidate shown in rejected_attempt", second["instructions"])
+
+    def test_a_failure_without_its_candidate_is_not_paired_with_an_older_one(self):
+        factory, model, run_id = self.prepared(True, True, False, True, reviews=["block"])
+        saved = factory.store.implement_test_failure
+        older = lambda *args: {k: v for k, v in saved(*args).items() if k != "edits"}
+        with mock.patch.object(factory.store, "implement_test_failure", older):
+            factory.run_stage(run_id, "implement")
+        third = self.calls(model, "worker")[2]
+        self.assertNotIn("candidate", third["data"]["repository_test_failure"])
+        self.assertNotIn("candidate", third["data"]["rejected_attempt"])
+        self.assertNotIn("Start from", third["instructions"])
 
     def test_a_failing_base_uses_no_attempt_and_no_model_call(self):
         factory, model, run_id = self.prepared(False)
@@ -618,7 +636,7 @@ class ClaudeEffortTests(unittest.TestCase):
             self.assertEqual(runtime_profile.validate_call_record(record)["requested"]["effort"], effort)
         with self.assertRaises(runtime_profile.RuntimeProfileError):
             runtime_profile.make_call_record(
-                stage="analyze", role="worker", executor_kind="codex-cli", requested_effort="high",
+                stage="analyze", role="worker", executor_kind="codex-cli", requested_effort="ultra",
                 requested_timeout_seconds=60, effective_timeout_seconds=60, elapsed_ms=1, outcome="completed",
             )
 

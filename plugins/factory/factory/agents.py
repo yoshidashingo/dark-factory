@@ -33,6 +33,8 @@ from .runtime_profile import (
     CLAUDE_EFFORT,
     CLAUDE_EFFORT_VARIABLE,
     CLAUDE_EFFORTS,
+    CODEX_EFFORT_VARIABLE,
+    CODEX_EFFORTS,
     CLAUDE_MODEL,
     DEFAULT_TIMEOUT_SECONDS,
     MAX_TIMEOUT_SECONDS,
@@ -795,7 +797,8 @@ def _ends_with_pass(messages: list[Any], schema: dict[str, Any]) -> bool:
 
 
 def _note_refused_codex_block(
-    exc: BaseException, received: bytes, output_path: Path | None, schema: dict[str, Any]
+    exc: BaseException, received: bytes, output_path: Path | None, schema: dict[str, Any],
+    effort: str = EFFORT,
 ) -> None:
     """Attach a BLOCK that Codex gave before its call failed, or mark the answer as unread.
 
@@ -810,7 +813,7 @@ def _note_refused_codex_block(
         exc.unread_output = True
     try:
         try:
-            metadata = _read_events(events, failed=True)
+            metadata = _read_events(events, failed=True, effort=effort)
         except AgentError:
             if any(_forbidden_event(_decode_json(line)) for line in events.splitlines()):
                 return
@@ -829,7 +832,7 @@ def _note_refused_codex_block(
         exc.unread_output = True  # Codex finished, but its answer is nowhere.
 
 
-def _read_events(raw: bytes, *, failed: bool = False) -> dict[str, Any]:
+def _read_events(raw: bytes, *, failed: bool = False, effort: str = EFFORT) -> dict[str, Any]:
     """Return session metadata. ``failed`` reads a session that may not have completed a turn."""
     if not raw or len(raw) > MAX_EVENT_BYTES:
         raise AgentError("Codex returned invalid session events")
@@ -891,7 +894,7 @@ def _read_events(raw: bytes, *, failed: bool = False) -> dict[str, Any]:
     result = {
         "session_id": session_id,
         "requested_model": MODEL,
-        "requested_effort": EFFORT,
+        "requested_effort": effort,
     }
     result["provider_model_status"] = "observed" if provider_model is not None else "unobserved"
     result["provider_model"] = provider_model
@@ -1237,6 +1240,9 @@ class CodexAgents:
         except RuntimeProfileError as exc:
             raise AgentError("Runtime timeout overrides are invalid") from exc
         self.allow_model_data = allow_model_data
+        # Without consent no model is asked. ClaudeAgents inherits this method and must not read it.
+        if allow_model_data and self.executor_kind == CodexAgents.executor_kind:
+            self.effort = resolve_codex_effort()
 
     def respond(
         self,
@@ -1338,7 +1344,7 @@ class CodexAgents:
                     "-C",
                     str(directory),
                     "-c",
-                    'model_reasoning_effort="max"',
+                    f'model_reasoning_effort="{self.effort}"',
                     "-c",
                     'approval_policy="never"',
                     "-c",
@@ -1360,12 +1366,13 @@ class CodexAgents:
                         request=request,
                         timeout_seconds=float(timeout_seconds),
                     )
-                    metadata = _read_events(event_bytes)
+                    metadata = _read_events(event_bytes, effort=self.effort)
                 except AgentError as exc:
-                    _note_refused_codex_block(exc, exc.received or event_bytes, output_path, schema)
+                    _note_refused_codex_block(exc, exc.received or event_bytes, output_path, schema, self.effort)
                     raise
                 except (KeyboardInterrupt, SystemExit) as exc:
-                    _note_refused_codex_block(exc, _stopped_output(exc, event_bytes), output_path, schema)
+                    _note_refused_codex_block(
+                        exc, _stopped_output(exc, event_bytes), output_path, schema, self.effort)
                     raise
                 session_sha256: str | None = None
                 try:
@@ -1442,6 +1449,7 @@ class CodexAgents:
                 metadata["runtime_record"] = make_call_record(
                     stage=stage,
                     role=role,
+                    requested_effort=self.effort,
                     requested_timeout_seconds=timeout_seconds,
                     effective_timeout_seconds=timeout_seconds,
                     elapsed_ms=_elapsed_ms(call_started),
@@ -1461,7 +1469,8 @@ class CodexAgents:
                 _note_observed_sessions(exc, event_bytes)
             # The answer is also in the events, so one after the call needs no response file.
             if call_started is not None and getattr(exc, "refused_block", None) is None:
-                _note_refused_codex_block(exc, _stopped_output(exc, event_bytes), output_path, schema)
+                _note_refused_codex_block(
+                    exc, _stopped_output(exc, event_bytes), output_path, schema, self.effort)
                 if response is not None and _refuses(response, schema):
                     exc.refused_block = metadata
             elif call_started is None:
@@ -1471,7 +1480,7 @@ class CodexAgents:
             if call_started is not None:
                 _note_observed_sessions(exc, event_bytes)
             if call_started is not None and exc.refused_block is None and not contradicted:
-                _note_refused_codex_block(exc, exc.received or event_bytes, None, schema)
+                _note_refused_codex_block(exc, exc.received or event_bytes, None, schema, self.effort)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )
@@ -1978,6 +1987,17 @@ def environment_agent_runtime() -> str | None:
     """Return the first non-empty runtime choice of the environment."""
 
     return next((value for name in AGENT_RUNTIME_VARIABLES if (value := os.environ.get(name))), None)
+
+
+def resolve_codex_effort() -> str:
+    """Return the effort of Codex calls: the environment's, or the default."""
+
+    effort = os.environ.get(CODEX_EFFORT_VARIABLE) or EFFORT
+    if effort not in CODEX_EFFORTS:
+        raise AgentRuntimeError(
+            f"{CODEX_EFFORT_VARIABLE} must be one of {', '.join(CODEX_EFFORTS)}"
+        )
+    return effort
 
 
 def resolve_agent_runtime(runtime: str | None) -> str:

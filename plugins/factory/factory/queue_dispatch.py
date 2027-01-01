@@ -448,13 +448,16 @@ def _handle_exception(store, item, repo):
 def run(repo, *, allow_model_data=False, batch=1, parallel_width=1, agent_runtime=None, agent_timeout=()):
     if allow_model_data is not True:
         raise intake.IssueIntakeError("queue run requires explicit model-data consent")
-    from .agents import claude_effort, resolve_agent_runtime
+    from .agents import claude_effort, resolve_agent_runtime, resolve_codex_effort
     from .cli import _timeout_overrides
     from .runtime_profile import validate_timeout_overrides
 
-    # Refuse an unknown runtime, effort or a wrong timeout before an entry is claimed.
-    if resolve_agent_runtime(agent_runtime) == "claude-code":
+    # Refuse an unknown runtime or effort, or a wrong timeout, before an entry is claimed.
+    runtime = resolve_agent_runtime(agent_runtime)
+    if runtime == "claude-code":
         claude_effort()
+    elif runtime == "codex":
+        resolve_codex_effort()
     validate_timeout_overrides(_timeout_overrides(agent_timeout))
     if type(batch) is not int or not 1 <= batch <= 64:
         raise intake.IssueIntakeError("queue batch must be from one through sixty-four")
