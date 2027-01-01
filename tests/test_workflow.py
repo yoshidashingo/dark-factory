@@ -2925,6 +2925,7 @@ class WorkflowTests(unittest.TestCase):
             "implementation worker's own text",
             "BLOCK with report_mismatch",
             "PASS is not automatic",
+            "missing only because the host cut a long value is not an omission",
         ):
             self.assertIn(text, review["instructions"])
         self.assertEqual(
@@ -2960,6 +2961,7 @@ class WorkflowTests(unittest.TestCase):
             return status["status"]["stop_gate"]["next_action"]
 
         self.assertIn("Do not rerun it", next_action())
+        self.assertNotIn("failed_check_ids", next_action())
         for reason in ("review_feedback_applied", "independent_evidence_added"):
             with self.assertRaises(state_module.BlockedArtifactReplayError):
                 self.factory.run_stage(run_id, "report", retry_reason=reason)
@@ -2973,6 +2975,64 @@ class WorkflowTests(unittest.TestCase):
         for stage in ("implement", "preview", "verify"):
             self.assertEqual(state["stages"][stage], before["stages"][stage])
         self.assertFalse((self.factory.store.run_dir(run_id) / "report.md").exists())
+
+    @stops_at_a_block
+    def test_issue236_report_guidance_stands_after_a_later_failed_attempt(self):
+        agents, run_id = self._blocked_report()
+        with self.assertRaises(StateError):
+            Factory(self.repo, agents, None).run_stage(run_id, "report", retry_reason="review_feedback_applied")
+        latest = self.factory.store.load(run_id)["stages"]["report"]["history"][-1]
+        self.assertEqual(latest["status"], "failed")
+        self.assertNotEqual(latest.get("failure_class"), "blocked_artifact_replay")
+        self.assertIn("Do not rerun it", self._safe_status(self.factory, run_id)["stop_gate"]["next_action"])
+
+    @stops_at_a_block
+    def test_issue236_report_guidance_stands_after_a_later_interrupt(self):
+        _agents, run_id = self._blocked_report()
+        with patch.object(self.factory, "_report_markdown", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.factory.run_stage(run_id, "report", retry_reason="review_feedback_applied")
+        gate = self._safe_status(self.factory, run_id)["stop_gate"]
+        self.assertEqual(gate["status"], "interrupted")
+        self.assertIn("process has stopped", gate["next_action"])
+        self.assertIn("Do not rerun it", gate["next_action"])
+
+    @stops_at_a_block
+    def test_issue236_report_guidance_stands_after_a_lost_stage_owner(self):
+        _agents, run_id = self._blocked_report()
+        current = self.factory._report_markdown
+        observed = {}
+
+        def markdown(*arguments):
+            record = self.factory.store.load(run_id)["stages"]["report"]
+            observed["live"] = self._safe_status(self.factory, run_id)["stop_gate"]
+            expired = record["active_lease"]["expires_at_ms"] / 1_000 + 1
+            with patch("factory.workflow.time.time", return_value=expired):
+                observed["expired"] = self._safe_status(self.factory, run_id)["stop_gate"]
+            return current(*arguments)
+
+        with patch.object(self.factory, "_report_markdown", markdown):
+            with self.assertRaises(state_module.BlockedArtifactReplayError):
+                self.factory.run_stage(run_id, "report", retry_reason="review_feedback_applied")
+        self.assertNotIn("Do not rerun it", observed["live"].get("next_action", ""))
+        self.assertEqual(observed["expired"]["reason"], "stage_lease_expired")
+        self.assertIn("process has stopped", observed["expired"]["next_action"])
+        self.assertIn("Do not rerun it", observed["expired"]["next_action"])
+
+    @stops_at_a_block
+    def test_issue236_report_blocked_by_a_host_check_points_to_the_failed_checks(self):
+        _agents, run_id = self.run_to_verify("Changed the heading.")
+        current = self.factory._stage_checks
+
+        def checks(*arguments):
+            return [{**item, "passed": False} for item in current(*arguments)]
+
+        with patch.object(self.factory, "_stage_checks", checks):
+            with self.assertRaisesRegex(StateError, "blocked by review"):
+                self.factory.run_stage(run_id, "report")
+        action = self._safe_status(self.factory, run_id)["stop_gate"]["next_action"]
+        self.assertIn("Do not rerun it", action)
+        self.assertIn("failed_check_ids", action)
 
     def test_passed_report_saved_without_the_dated_summary_stays_valid(self):
         _agents, run_id = self.run_to_verify("Changed the heading.")

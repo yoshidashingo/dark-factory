@@ -2436,16 +2436,24 @@ def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> s
 
 
 def _report_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> str | None:
-    """Say that a rerun cannot help while the latest report attempts only repeat a BLOCK."""
+    """Say that a rerun cannot help while a report BLOCK is in force."""
     stage = safe_stages.get("report") if isinstance(safe_stages, dict) else None
     history = stage.get("history") if isinstance(stage, dict) else None
     if not isinstance(history, list) or not history:
         return None
-    # Any other later failure came from a rebuilt report that differs, so its own guidance stands.
-    latest = history[-1]
-    if latest.get("status") != "blocked" and latest.get("failure_class") != "blocked_artifact_replay":
+    # A live owner is still working, so there is nothing to say about a rerun yet.
+    if safe_gate.get("status") == "running" and safe_gate.get("reason") != "stage_lease_expired":
         return None
-    return _REPORT_BLOCK_NEXT_ACTION
+    # A later failure, interrupt or lost owner leaves the earlier BLOCK in force.
+    block = next((entry for entry in reversed(history) if entry.get("status") == "blocked"), None)
+    if block is None:
+        return None
+    action = _REPORT_BLOCK_NEXT_ACTION
+    if block.get("stop_source") in {"deterministic_only", "both"}:
+        action = f"{action} A host check failed, so read failed_check_ids too."
+    if safe_gate.get("status") in {"interrupted", "running"}:
+        action = f"{_INTERRUPTED_PROCESS_GUIDANCE} {action}"
+    return action
 
 
 def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str, Any]) -> str | None:
@@ -3492,13 +3500,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
         lease_expired_with_attempts_left = (
             safe_gate.get("reason") == "stage_lease_expired"
             and isinstance(summary.get("stages"), dict)
-            and len((summary["stages"].get("preview") or {}).get("history") or []) < MAX_STAGE_ATTEMPTS
+            and len((summary["stages"].get(stage) or {}).get("history") or []) < MAX_STAGE_ATTEMPTS
         )
         if stage == "preview" and (attempt_disposition == "retryable" or lease_expired_with_attempts_left):
             preview_action = _preview_block_next_action(safe_gate, summary.get("stages"))
             if preview_action is not None:
                 safe_gate["next_action"] = preview_action
-        if stage == "report" and attempt_disposition == "retryable":
+        if stage == "report" and (attempt_disposition == "retryable" or lease_expired_with_attempts_left):
             report_action = _report_block_next_action(safe_gate, summary.get("stages"))
             if report_action is not None:
                 safe_gate["next_action"] = report_action
