@@ -613,8 +613,18 @@ class MissingItemAgents(FixtureAgents):
         return review, metadata
 
 
+def skips_premise_check(test):
+    """Keep the extra premise request (#144) away from fakes that count or queue worker calls."""
+    if not getattr(test, "asks_premise", False):
+        patcher = patch.object(
+            workflow.Factory, "_ask_premise", return_value={"statement": None, "verified": False})
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
+        skips_premise_check(self)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)

@@ -24,7 +24,7 @@ from factory.state import (
     StateError,
     spec_acceptance_mapping_projection,
 )
-from test_workflow import stops_at_a_block
+from test_workflow import skips_premise_check, stops_at_a_block
 
 
 _ISSUE = {
@@ -552,6 +552,7 @@ def _seeded_artifact(
 
 class SpecRepairWorkflowContractTests(unittest.TestCase):
     def setUp(self) -> None:
+        skips_premise_check(self)
         self.recipe_digest = "a" * 64
         self.requirements = {"requirements": [{"id": "REQ-001", "text": "A visible result."}]}
         self.artifact = {
@@ -876,6 +877,9 @@ class SpecRepairWorkflowContractTests(unittest.TestCase):
 
 
 class ReviewReasonContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        skips_premise_check(self)
+
     def _factory(self, repo: Repository, verdict: str, reason_code: str):
         agent = FixedReviewAgent(verdict, reason_code)
         return workflow.Factory(repo, agent, _recipe()), agent

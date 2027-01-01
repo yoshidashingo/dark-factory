@@ -544,6 +544,37 @@ class ImplementStageTests(unittest.TestCase):
         second = self.calls(model, "worker")[1]
         self.assertIn("Start from the candidate shown in rejected_attempt", second["instructions"])
 
+    def test_the_premise_counts_a_failed_test_only_as_a_used_attempt(self):
+        for name, results, reviews, asked in (
+            ("two test failures", (True, False, False, True), (), 0),
+            ("a block and a test failure", (True, True, False, True), ["block"], 1),
+        ):
+            with self.subTest(name):
+                self.tearDown()
+                self.doCleanups()
+                self.asks_premise = True
+                self.setUp()
+                factory, model, run_id = self.prepared(*results, reviews=reviews)
+                respond = model.respond
+                premises = []
+
+                def answer(stage, role, instructions, data, schema):
+                    if schema is not workflow._PREMISE_SCHEMA:
+                        return respond(stage, role, instructions, data, schema)
+                    premises.append(data)
+                    statement = data["repository_test_failure"]["output_tail"]
+                    return ({"statement": statement, "path": "issue", "quote": ""},
+                            {"session_id": "premise-session", "executor_kind": "fixture"})
+
+                model.respond = answer
+                factory.run_stage(run_id, "implement")
+                self.assertEqual(len(premises), asked)
+                third = self.calls(model, "worker")[2]
+                self.assertEqual("premise_check" in third["data"], bool(asked))
+                for saved in (factory.store.load(run_id), factory.status(run_id),
+                              factory.store.premise_check(run_id, "implement")):
+                    self.assertNotIn("OUTPUT_CANARY", json.dumps(saved))
+
     def test_a_failure_without_its_candidate_is_not_paired_with_an_older_one(self):
         factory, model, run_id = self.prepared(True, True, False, True, reviews=["block"])
         saved = factory.store.implement_test_failure

@@ -10,7 +10,7 @@ from factory import workflow
 from factory.state import StateError
 
 import test_worker_refusal as refusal
-from test_workflow import stops_at_a_block
+from test_workflow import skips_premise_check, stops_at_a_block
 
 
 _LATE = "zz_late.txt"
@@ -79,6 +79,7 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
     git_text = refusal.WorkerRefusalTests.git_text
 
     def setUp(self):
+        skips_premise_check(self)
         refusal.WorkerRefusalTests.setUp(self)
         self.extra: dict[str, bytes] = {}
 

@@ -443,7 +443,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 | 機能 | すること | 詳しく |
 | --- | --- | --- |
 | エージェントから使うスキル | Claude Code、Codex、OpenCodeから、8つのスキルで `factory` コマンドを呼び出します。モデルを使う工程は、Codex CLIかClaude Codeで動きます。 | [Claude CodeとCodex](#claude-codeやcodexから使う)、[OpenCode](#opencode) |
-| モデルの実行環境 | Codex CLI（既定）かClaude Codeを選びます。工程ごとの制限時間も変えられます。Codexのeffortは`FACTORY_CODEX_EFFORT`で変えられます（既定は`high`。この変数がない版（0.18.6まで）は、`max`以外で記録したrunを読めません。runのすべてのコマンドに`FACTORY_CODEX_EFFORT=max`を付けると、読めるままにできます）。 | [モデルの実行環境](docs/runtime-controls.md#agent-runtime)（英語） |
+| モデルの実行環境 | Codex CLI（既定）かClaude Codeを選びます。工程ごとの制限時間も変えられます。Codexのeffortは`FACTORY_CODEX_EFFORT`で変えられます（既定は`high`。この変数がない版（0.18.6まで）は、`max`以外で記録したrunを読めません。runのすべてのコマンドに`FACTORY_CODEX_EFFORT=max`を付けると、この理由はなくなります。0.17.2までの版は`codex-default`の記録も読めません）。 | [モデルの実行環境](docs/runtime-controls.md#agent-runtime)（英語） |
 | CodeKB | リポジトリを説明する9つの文書を作り、レビューして保存します。コードとの乖離も検知できます。 | [概要と乖離検知](docs/features-ja.md#codekb)、[CodeKB](docs/codekb.md) |
 | 依頼の分割とドメイン知識 | 根拠のある用語や規則を保存し、依頼を依存関係のあるIssueの案に分けます。GitHubには何も作りません。 | [ドメイン知識](docs/domain-workflow.md) |
 | ローカルのキュー | 複数のIssueを依存関係の順に処理します。止まったrunは確認のために保留し、関係のないIssueの処理は続けます。モデルへの送信の同意と人の承認は、通常どおり必要です。 | [自動処理](docs/issue-intake.md#automatic-dispatch)（英語） |
