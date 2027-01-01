@@ -92,6 +92,8 @@ For two of the reasons that stop `implement`, `stages.implement.diagnostic` in `
 
 It never shows the content or paths of the proposed edits. See [retry reviews](runtime-controls.md#retry-reviews).
 
+After one review `BLOCK` of `implement`, the next worker is told to start from the rejected candidate and keep the parts the findings do not implicate; after two, to question the approach instead.
+
 ## Doctor and recipe check tools
 
 `factory_doctor.py` (the doctor) and `factory_recipe_check.py` (the recipe check) are in these places.

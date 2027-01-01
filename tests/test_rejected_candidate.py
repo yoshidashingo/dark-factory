@@ -18,6 +18,7 @@ from test_workflow import stops_at_a_block
 _FINDING = "REQ-001 is unmet: FINDING_CANARY_187 keeps no boundary line."
 _CANDIDATE = "REJECTED_CANDIDATE_CANARY_187"
 _PREMISE = "question the assumption behind the current approach"
+_KEEP = "Start from the candidate shown in rejected_attempt"
 
 
 class _BlockingAgents(refusal._QueueAgents):
@@ -121,6 +122,8 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertIn(f"+{_CANDIDATE}", item["diff"])
         self.assertIn("-Approved pinned source.", item["diff"])
         self.assertIn("rejected_attempt", self.calls(factory, "worker")[1]["instructions"])
+        self.assertNotIn(_KEEP, self.calls(factory, "worker")[0]["instructions"])
+        self.assertIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
 
         reviewer = self.calls(factory, "reviewer")[1]
         shown = json.dumps(reviewer["data"]) + reviewer["instructions"]
@@ -196,6 +199,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertNotIn("reviewer_findings", rejected)
         self.assertIn(_CANDIDATE, rejected["candidate"][0]["diff"])
         self.assertNotIn("DROPPED_CANARY_187", json.dumps(rejected))
+        self.assertNotIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
 
     @stops_at_a_block
     def test_oversized_candidate_file_is_named_but_not_sent(self):
@@ -210,6 +214,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
             rejected["candidate"], [{"path": "README.md", "omission_reason": "size_limit"}]
         )
         self.assertEqual(rejected["reviewer_findings"], [_FINDING])
+        self.assertNotIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
 
     @stops_at_a_block
     def test_missing_or_changed_record_is_left_out_and_does_not_stop_the_retry(self):
@@ -254,6 +259,7 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertEqual(rejected["failed_check_ids"], ["gate-187"])
         self.assertNotIn("reviewer_findings", rejected)
         self.assertIn(_CANDIDATE, rejected["candidate"][0]["diff"])
+        self.assertNotIn(_KEEP, self.calls(factory, "worker")[1]["instructions"])
 
     def worker_instructions(self, factory):
         return [call["instructions"] for call in self.calls(factory, "worker")]
@@ -279,6 +285,8 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         self.assertNotIn(_PREMISE, first)
         self.assertNotIn(_PREMISE, second)
         self.assertIn(_PREMISE, third)
+        self.assertIn(_KEEP, second)
+        self.assertNotIn(_KEEP, third)
 
     @stops_at_a_block
     def test_gate_only_block_does_not_count_toward_the_premise_check(self):
