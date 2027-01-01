@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -45,6 +46,10 @@ _SAVED_REASON_CODES = RETRY_REASON_CODES | {AUTO_REPAIR_REASON}
 _AUTO_REPAIR_TABLE = "auto_repair_decisions"
 # Every failed check ID of a BLOCK whose list in the history is cut off. Older versions ignore it.
 _BLOCKED_CHECKS_TABLE = "blocked_failed_checks"
+# Which Factory ran each attempt. Older versions ignore it, and attempts they made have no row.
+_ATTEMPT_FACTORY_TABLE = "attempt_factory_versions"
+UNKNOWN_FACTORY_VERSION = "unknown"
+_FACTORY_VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,63}\Z")
 _AUTO_REPAIR_STOPS = {
     "attempts_exhausted": "the attempt limit was reached",
     "interrupted": "an attempt was interrupted",
@@ -171,9 +176,9 @@ MAX_IMPLEMENT_CANDIDATE_BYTES = 256_000
 _TEST_FAILURE_TABLE = "implement_test_failure"
 # The image and recipe with which the repository test passed on the unchanged base.
 _TEST_BASELINE_TABLE = "repository_test_baseline"
-# Why a requirements or spec attempt was blocked, for the operator and the next requirements worker.
+# Why an attempt of any stage but implement was blocked, for the operator. Only the requirements
+# and spec workers receive it on a retry.
 _REVIEW_NOTES_TABLE = "blocked_review_notes"
-_REVIEW_NOTES_STAGES = ("requirements", "spec")
 MAX_REVIEW_QUOTE_CHARS = 300
 MAX_REVIEW_EXPLANATION_CHARS = 500
 SPEC_REPAIR_GAP_KINDS = (
@@ -956,6 +961,26 @@ def _implement_rejection_record(
     return {**record, "record_sha256": _digest(record)}
 
 
+@functools.cache
+def _factory_version() -> tuple[str, str]:
+    """Return the version of this Factory and a digest of its modules, once per process. Never raises."""
+    package = Path(__file__).parent
+    version = digest = UNKNOWN_FACTORY_VERSION
+    try:
+        saved = json.loads((package.parent / "plugin.json").read_text(encoding="utf-8"))["version"]
+        if _FACTORY_VERSION_RE.fullmatch(saved):
+            version = saved
+    except Exception:
+        pass
+    try:
+        digest = _digest({
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in package.glob("*.py")
+        })
+    except Exception:
+        pass
+    return version, digest
+
+
 def _bounded_review_texts(value: Any) -> list[str]:
     texts: list[str] = []
     for item in value if isinstance(value, list) else []:
@@ -981,7 +1006,7 @@ def _review_notes_record(
     artifact: Any,
     notes: Any,
 ) -> dict[str, Any]:
-    """Bound and screen why one requirements or spec attempt was blocked."""
+    """Bound and screen why one attempt was blocked."""
     notes = notes if isinstance(notes, dict) else {}
     findings: list[dict[str, Any]] = []
     raw = notes.get("findings")
@@ -3363,7 +3388,7 @@ class Store:
     def review_notes_report(
         self, run_id: str, *, self_host: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:
-        """Explain every blocked requirements, spec and implement attempt, only for a local read."""
+        """Explain every blocked attempt, only for a local read."""
         self._assert_private_run_storage(run_id)
         unreadable = (StateError, sqlite3.Error, TypeError, KeyError, ValueError, RecursionError)
         report: list[dict[str, Any]] = []
@@ -3372,7 +3397,8 @@ class Store:
             state = self._read_state(db, run_id)
             self._validate_state(state, run_id)
             self._check_self_host_scope(state, self_host)
-            for stage in (*_REVIEW_NOTES_STAGES, "implement"):
+            versions = self._read_attempt_factory(db)
+            for stage in STAGES:
                 stage_record = state["stages"][stage]
                 attempts: list[dict[str, Any]] = []
                 for entry in stage_record.get("history", []):
@@ -3394,6 +3420,9 @@ class Store:
                             key: _copy_json(entry.get(key))
                             for key in ("reason_code", "stop_source", "failed_check_ids", "feedback_ids")
                         }
+                    )
+                    item["factory_version"], item["factory_source_sha256"] = versions.get(
+                        (stage, entry["attempt"], entry.get("started_at_ms")), (UNKNOWN_FACTORY_VERSION,) * 2
                     )
                     item.update({"available": False, "reviewer_notes": [], "findings": []})
                     try:
@@ -4099,6 +4128,7 @@ class Store:
                         self._record_failure(state, stage, exc)
                         self._write_state(db, state)
                         db.commit()
+                        self._save_attempt_factory(db, stage, state["stages"][stage]["history"][-1])
                         self._emit_event(event_sink, run_id, stage, state["stages"][stage]["attempts"], "failed")
                         raise
 
@@ -4119,6 +4149,7 @@ class Store:
                             state["stages"][stage]["history"][-1]["started_at_ms"], "continue", decision[1])
                     db.commit()
                     unsaved.attempt = attempt
+                    self._save_attempt_factory(db, stage, state["stages"][stage]["history"][-1])
                 except Exception:
                     if db.in_transaction:
                         db.rollback()
@@ -4528,6 +4559,34 @@ class Store:
         ):
             return None
         return set(failed)
+
+    @staticmethod
+    def _save_attempt_factory(db: sqlite3.Connection, stage: str, entry: dict[str, Any]) -> None:
+        """Record which Factory runs an attempt that is already saved. A failure here never stops the stage."""
+        try:
+            with db:
+                db.execute(
+                    f"CREATE TABLE IF NOT EXISTS {_ATTEMPT_FACTORY_TABLE} (stage TEXT NOT NULL, "
+                    "attempt INTEGER NOT NULL, started_at_ms INTEGER, version TEXT NOT NULL, "
+                    "source_sha256 TEXT NOT NULL, PRIMARY KEY (stage, attempt))")
+                # A clarification pause takes its attempt back, so the number can come again.
+                db.execute(
+                    f"INSERT OR REPLACE INTO {_ATTEMPT_FACTORY_TABLE} VALUES (?, ?, ?, ?, ?)",
+                    (stage, entry["attempt"], entry.get("started_at_ms"), *_factory_version()))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _read_attempt_factory(db: sqlite3.Connection) -> dict[tuple[str, int, int | None], tuple[str, str]]:
+        """Map (stage, attempt, start time) to the recorded version and digest. Empty for an older run."""
+        try:
+            return {
+                tuple(row[:3]): (row[3], row[4]) for row in db.execute(
+                    "SELECT stage, attempt, started_at_ms, version, source_sha256 "
+                    f"FROM {_ATTEMPT_FACTORY_TABLE}")
+            }
+        except sqlite3.Error:
+            return {}
 
     @staticmethod
     def _has_auto_repair_table(db: sqlite3.Connection) -> bool:
@@ -5085,7 +5144,7 @@ class Store:
                         "(attempt, payload) VALUES (?, ?)",
                         (entry["attempt"], _json_text(rejection, sort_keys=True)),
                     )
-                if stage in _REVIEW_NOTES_STAGES and blocked:
+                if stage != "implement" and blocked:
                     notes_record = _review_notes_record(
                         run_id=run_id,
                         revision=state["revision"],

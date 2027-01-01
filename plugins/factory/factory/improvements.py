@@ -89,7 +89,9 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
                     except unreadable:
                         if not partial:
                             raise
-            for stage in ("requirements", "spec"):
+            for stage in STAGES:
+                if stage == "implement":
+                    continue  # Kept in its own table, below.
                 for entry in state["stages"][stage]["history"]:
                     if entry.get("status") == "blocked":
                         try:
