@@ -814,7 +814,8 @@ _QUOTED_FIELD_RE = re.compile(
     r"token|password|passwd|secret|client[_-]?secret)[\"']\s*[:=]"
 )
 _BARE_SCHEME_RE = re.compile(
-    r"\b(?i:bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=]|[A-Za-z]+[A-Z])[A-Za-z0-9._~+/=-]{8,}"
+    r"\b(?i:bearer|basic)\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=]|[A-Za-z]+[A-Z])[A-Za-z0-9._~+/=-]{8,}"
+    r"|[A-Za-z0-9._~+/=-]{16,})"
 )
 # A line that is only a long base64 run: key material whose markers were cut off.
 _KEY_BODY_LINE_RE = re.compile(r"\A\s*[A-Za-z0-9+/]{40,}={0,2}\s*\Z")

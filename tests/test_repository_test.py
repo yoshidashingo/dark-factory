@@ -255,6 +255,8 @@ class OutputCredentialTests(unittest.TestCase):
         for line in (f'  "Authorization": "Bearer {value}",', f"  'set-cookie': 'sid={value}'",
                      f"sent Bearer {value}", f"sent basic {value}="):
             self.assertNotIn(value, preview.safe_output_tail({"stdout": line, "stderr": ""}), line)
+        letters = "abcdefgh" + "ijklmnop"
+        self.assertNotIn(letters, preview.safe_output_tail({"stdout": f"Bearer {letters}", "stderr": ""}))
         plain = "a basic functionality test of the bearer endpoint"
         self.assertIn(plain, preview.safe_output_tail({"stdout": plain, "stderr": ""}))
 
@@ -393,11 +395,24 @@ class ImplementStageTests(unittest.TestCase):
         given = second["data"]["repository_test_failure"]
         self.assertEqual(given["failed_check_id"], "html-structure")
         self.assertIn("OUTPUT_CANARY", given["output_tail"])
+        (kept,) = [item for item in given["candidate"] if item["path"] == "index.html"]
+        self.assertIn("Checkout review 1", kept.get("diff", kept.get("content", "")))
+        self.assertIn("repository_test_failure.candidate", second["instructions"])
         self.assertEqual(artifact["repository_test"], {"status": "passed", "check_id": "html-structure"})
         self.assertNotIn("OUTPUT_CANARY", json.dumps(factory.store.load(run_id)))
         self.assertNotIn("OUTPUT_CANARY", json.dumps(factory.status(run_id)))
         self.assertNotIn("Checkout review", FakeDeployment.trees[0])  # the unchanged base
         self.assertIn("Checkout review 1", FakeDeployment.trees[1])
+
+    def test_a_failure_saved_without_the_candidate_still_loads(self):
+        factory, model, run_id = self.prepared(True, False, True)
+        saved = factory.store.implement_test_failure
+        older = lambda *args: {k: v for k, v in saved(*args).items() if k != "edits"}
+        with mock.patch.object(factory.store, "implement_test_failure", older):
+            factory.run_stage(run_id, "implement")
+        given = self.calls(model, "worker")[1]["data"]["repository_test_failure"]
+        self.assertNotIn("candidate", given)
+        self.assertIn("OUTPUT_CANARY", given["output_tail"])
 
     def test_repair_stops_at_the_attempt_limit_without_a_review(self):
         factory, model, run_id = self.prepared(True, False, False, False)

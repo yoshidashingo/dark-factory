@@ -916,6 +916,22 @@ def _requirement_candidate_rows(artifact: Any) -> list[dict[str, str]]:
     return rows
 
 
+def _bounded_candidate_edits(raw: Any) -> list[dict[str, Any]]:
+    """The files of a candidate that is not applied, within the limits of what is kept of one."""
+    edits: list[dict[str, Any]] = []
+    total_bytes = 0
+    for item in raw if isinstance(raw, list) else []:
+        path = item.get("path") if isinstance(item, dict) else None
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(path, str) or not (content is None or isinstance(content, str)):
+            continue
+        total_bytes += len((content or "").encode("utf-8", "replace"))
+        if len(edits) == MAX_IMPLEMENT_CANDIDATE_FILES or total_bytes > MAX_IMPLEMENT_CANDIDATE_BYTES:
+            break
+        edits.append({"path": path, "content": content})
+    return edits
+
+
 def _implement_rejection_record(
     *,
     run_id: str,
@@ -937,18 +953,7 @@ def _implement_rejection_record(
             continue
         if size <= MAX_IMPLEMENT_FINDING_BYTES and not sources._contains_obvious_secret(item):
             texts.append(item)
-    edits: list[dict[str, Any]] = []
-    raw = artifact.get("edits") if isinstance(artifact, dict) else None
-    total_bytes = 0
-    for item in raw if isinstance(raw, list) else []:
-        path = item.get("path") if isinstance(item, dict) else None
-        content = item.get("content") if isinstance(item, dict) else None
-        if not isinstance(path, str) or not (content is None or isinstance(content, str)):
-            continue
-        total_bytes += len((content or "").encode("utf-8", "replace"))
-        if len(edits) == MAX_IMPLEMENT_CANDIDATE_FILES or total_bytes > MAX_IMPLEMENT_CANDIDATE_BYTES:
-            break
-        edits.append({"path": path, "content": content})
+    edits = _bounded_candidate_edits(artifact.get("edits") if isinstance(artifact, dict) else None)
     record = {
         "run_id": run_id,
         "revision": revision,
@@ -5028,7 +5033,10 @@ class Store:
                     )
                     db.execute(
                         f"INSERT OR REPLACE INTO {_TEST_FAILURE_TABLE} VALUES (?, ?)",
-                        (entry["attempt"], _json_text(test_failure, sort_keys=True)),
+                        (entry["attempt"], _json_text(
+                            {**test_failure, "edits": _bounded_candidate_edits(test_failure.get("edits"))},
+                            sort_keys=True,
+                        )),
                     )
                 if stage == "implement" and failure_class == "edit_rejected":
                     refusal = _bound_edit_refusal(state, entry, getattr(exc, "edit_refusal", None))
