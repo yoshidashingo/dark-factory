@@ -19,7 +19,7 @@ python3 <plugin-root>/launcher/factory graph query --repo <target-repository> --
 
 Summarize the matching paths, pinned revision, and supporting evidence edges. If the graph has no relevant evidence, report that limitation instead of inferring a relationship.
 
-If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.
+If a command stops with `storage_migration_required`, explain that the repository still has the storage layout of 0.17.0 or earlier. Run `python3 <plugin-root>/launcher/factory storage migrate --repo <target-repository>` only when the user asks for it; it moves the files to `codekb/` and stages them without committing.
 
 ## Provenance and graph versions
 
