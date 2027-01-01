@@ -942,7 +942,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     review_notes = commands.add_parser(
         "review-notes",
-        help="read why each requirements, spec, and implement attempt was blocked, from local storage",
+        help="read why each attempt was blocked, from local storage",
     )
     _add_repo(review_notes)
     _add_run(review_notes)

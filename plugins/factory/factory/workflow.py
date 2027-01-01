@@ -11714,6 +11714,12 @@ class Factory:
             )
             reviewer_said = [
                 *response["evidence"],
+                # Only a graph recheck has these.
+                *(
+                    f"{item['id']} {item['disposition']}: {item['evidence']}"
+                    for item in response.get("rechecked_feedback", [])
+                    if item["disposition"] != "cleared"
+                ),
                 *(
                     f"{item['id']} {item['disposition']}: {item['evidence']}"
                     for item in answers
@@ -11735,7 +11741,7 @@ class Factory:
             ]
         if stage == "implement" and response["verdict"] == "BLOCK" and not response.get("rejected"):
             review["implement_findings"] = reviewer_said
-        if stage in {"requirements", "spec"} and verdict == "BLOCK":
+        if stage != "implement" and verdict == "BLOCK":
             review["review_notes"] = {
                 "input_sha256": (
                     issue_binding.get("input_sha256") if isinstance(issue_binding, dict) else None
