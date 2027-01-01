@@ -23,7 +23,10 @@ _ROLES = frozenset({"worker", "reviewer"})
 _MODEL = "codex-default"
 # Requested by earlier releases, so that their saved runs stay readable.
 _EARLIER_MODELS = ("gpt-6-luna",)
+# The default effort of every Codex call; FACTORY_CODEX_EFFORT overrides it.
 _EFFORT = "max"
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_EFFORT_VARIABLE = "FACTORY_CODEX_EFFORT"
 _CODEX_VERSION = "0.162.1"
 _VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 DEFAULT_TIMEOUT_SECONDS = 1_800
@@ -62,6 +65,8 @@ class _Executor(NamedTuple):
     provider_source: str
     provider_model_supported: Callable[[Any], bool]
     earlier_models: tuple[str, ...] = ()
+    # Other effort levels a record may have requested; ``effort`` is the default.
+    other_efforts: tuple[str, ...] = ()
 
 
 # Each executor has one fixed set of values, so a record cannot mix two of them.
@@ -69,6 +74,7 @@ _EXECUTORS = {
     "codex-cli": _Executor(
         _MODEL, _EFFORT, lambda value: value == _CODEX_VERSION,
         "codex --version", "codex JSONL events", lambda value: True, _EARLIER_MODELS,
+        other_efforts=CODEX_EFFORTS,
     ),
     "claude-code": _Executor(
         CLAUDE_MODEL, CLAUDE_EFFORT, claude_version_supported,
@@ -170,7 +176,7 @@ def validate_call_record(value: Any, *, stage: str | None = None) -> dict[str, A
         or not isinstance(requested.get("model"), str)
         or requested.get("model") not in (profile.model, *profile.earlier_models)
         or not isinstance(requested.get("effort"), str)
-        or requested.get("effort") != profile.effort
+        or requested.get("effort") not in (profile.effort, *profile.other_efforts)
         or type(requested.get("timeout_seconds")) is not int
         or not 1 <= requested["timeout_seconds"] <= MAX_TIMEOUT_SECONDS
     ):

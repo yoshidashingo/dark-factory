@@ -8763,6 +8763,22 @@ class Factory:
                 "against source_files and the approved specification, and change the approach if it does not "
                 "hold."
             )
+        elif (
+            # Only a review BLOCK saves findings, not a gate alone or a broken response.
+            rejected is not None
+            and rejected.get("reviewer_findings")
+            and any("omission_reason" not in item for item in rejected["candidate"])
+        ):
+            instructions += (
+                " Start from the candidate shown in rejected_attempt and keep the parts of it that "
+                "reviewer_findings do not implicate. Still return the complete edit list against "
+                "source_files, including the kept parts."
+            )
+            if any("omission_reason" in item for item in rejected["candidate"]):
+                instructions += (
+                    " Files that candidate names with omission_reason are not shown: write their changes "
+                    "again from source_files and include them in the edit list."
+                )
         if business_rule_bundle is not None:
             worker_data["business_rule_plans"] = business_rule_bundle
         if self._self_host_grant is not None:
