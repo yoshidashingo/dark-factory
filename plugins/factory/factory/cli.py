@@ -55,6 +55,9 @@ from .runtime_profile import (
 from .sources import Repository
 from .clarification import MAX_CRITERIA, MAX_REQUIREMENTS
 from .state import (
+    MAX_WORKSPACE_ADDED_BYTES,
+    MAX_WORKSPACE_ROUNDS,
+    WORKSPACE_REFUSAL_REASONS,
     FAILURE_CLASS_CODES,
     snapshot_capacity_record,
     MAX_REQUIREMENT_EVIDENCE_IDS,
@@ -675,13 +678,23 @@ def _add_auto_repair(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_workspace(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--workspace",
+        action="store_true",
+        help="create a run whose implement worker may ask for more files of the pinned commit, which are "
+        "then sent to the configured model as well; fixed for the life of the run, and off by default",
+    )
+
+
 def _add_consent(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-model-data",
         action="store_true",
         required=True,
         help="explicitly permit sending bounded stage data to the configured model; with automatic "
-        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests; "
+        "a run created with --workspace also sends more files that the implement worker asks for",
     )
 
 
@@ -832,6 +845,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_add.add_argument("--rerun", action="store_true")
     queue_add.add_argument("--max-attempts", type=int, default=3)
     _add_auto_repair(queue_add)
+    _add_workspace(queue_add)
     queue_list = queue_actions.add_parser("list", help="show local dispatch status")
     _add_repo(queue_list)
     queue_run = queue_actions.add_parser("run", help="dispatch a finite local batch")
@@ -874,6 +888,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_holdout_scenario(start)
     start.add_argument("--through", choices=STAGES, help="run through this stage (inclusive)")
     _add_auto_repair(start)
+    _add_workspace(start)
     _add_consent(start)
 
     stage = commands.add_parser("stage", help="run one stage directly on a gated run")
@@ -891,6 +906,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(RETRY_REASON_CODES),
         help="fixed operator rationale required after a prior BLOCK and changed artifact",
     )
+    _add_workspace(stage)
     _add_consent(stage)
 
     issue = commands.add_parser("issue", help="bind one issue and resume the workflow")
@@ -909,7 +925,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-model-data",
         action="store_true",
         help="explicitly permit sending bounded stage data to the configured model; with automatic "
-        "repair a stage gets up to three attempts, each making separate worker and reviewer requests",
+        "repair a stage gets up to three attempts, each making separate worker and reviewer requests; "
+        "a run created with --workspace also sends more files that the implement worker asks for",
     )
 
     issue_release = commands.add_parser(
@@ -2442,6 +2459,39 @@ def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str,
     return risk_action
 
 
+_WORKSPACE_NOT_CHOSEN = (
+    "--workspace applies only when a run is created, and this run was created without it. "
+    "Start a new run with --workspace, or leave the option out to continue this one."
+)
+
+
+class _WorkspaceNotChosenError(ValueError):
+    pass
+
+
+def _safe_history_workspace(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep the paths and counts of one attempt's read rounds; never file contents."""
+    record = entry.get("workspace")
+    if not isinstance(record, dict):
+        return None
+    paths, refused = record.get("supplied_paths"), record.get("refused")
+    counts = {
+        key: record.get(key) for key in ("read_rounds", "added_bytes", "search_term_count")
+    }
+    if not isinstance(paths, list) or not isinstance(refused, dict) or any(
+        type(value) is not int or value < 0 for value in counts.values()
+    ):
+        return None
+    return {
+        **counts,
+        "supplied_paths": [path for path in paths[:256] if _safe_status_path(path)],
+        "refused": {
+            reason: refused[reason] for reason in WORKSPACE_REFUSAL_REASONS
+            if type(refused.get(reason)) is int
+        },
+    }
+
+
 def _safe_status(value: Any) -> dict[str, Any]:
     """Whitelist status metadata; never expose artifacts, issue bodies, or excerpts."""
     from .workflow import (
@@ -2998,6 +3048,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
                     runtime_records = project_call_records(entry.get("runtime"), stage=name)
                     if runtime_records:
                         safe_attempt["runtime"] = runtime_records
+                    workspace_record = _safe_history_workspace(entry)
+                    if workspace_record is not None:
+                        safe_attempt["workspace"] = workspace_record
                     prior_block = entry.get("prior_block")
                     if isinstance(prior_block, dict):
                         prior_attempt = prior_block.get("attempt")
@@ -3190,6 +3243,11 @@ def _safe_status(value: Any) -> dict[str, Any]:
             summary["recovery"] = recovery
     if "codekb_reference" in value:
         summary["codekb_reference"] = codekb_draft.reference_status(value["codekb_reference"])
+    if value.get("workspace"):
+        summary["workspace"] = {
+            "max_read_rounds": MAX_WORKSPACE_ROUNDS,
+            "max_added_bytes": MAX_WORKSPACE_ADDED_BYTES,
+        }
     unverified = clarification.public_unverified_statements(value.get("unverified_statements"))
     if unverified:
         summary["unverified_statements"] = unverified
@@ -4385,6 +4443,7 @@ def _dispatch(
                     repo, args.issue, through=args.through, recipe=args.recipe,
                     fixture=args.issue_fixture, depends_on=args.depends_on,
                     rerun=args.rerun, max_attempts=args.max_attempts, auto_repair=args.auto_repair,
+                    workspace=args.workspace,
                 )
             elif args.queue_action == "list":
                 result = queue_dispatch.list_items(repo)
@@ -4627,6 +4686,10 @@ def _dispatch(
             self_host=scoped_grant,
             holdout_scenario=holdout_scenario,
         )
+        # The choice is fixed when a run is created; a saved run keeps the one it has.
+        workspace = {"workspace": True} if getattr(args, "workspace", False) else {}
+        if workspace and run_id is not None and "workspace" not in Store(repo.state_dir).load(run_id):
+            raise _WorkspaceNotChosenError(_WORKSPACE_NOT_CHOSEN)
         saved_run = run_id or getattr(args, "recover_from", None)
         if saved_run is not None and getattr(args, "allow_model_data", False):
             store = getattr(factory, "store", None)
@@ -4648,9 +4711,9 @@ def _dispatch(
                     # Before a run exists, so that nothing has to be started again.
                     require(repo.revision)
                 if recovery_from is None:
-                    run_id = factory.new_run()
+                    run_id = factory.new_run(**workspace)
                 else:
-                    run_id = factory.new_run(recovery_from=recovery_from)
+                    run_id = factory.new_run(recovery_from=recovery_from, **workspace)
                 run_initialized = True
                 bound_before = False
             else:
@@ -4747,7 +4810,7 @@ def _dispatch(
 
         if args.command == "stage":
             if run_id is None:
-                run_id = factory.new_run()
+                run_id = factory.new_run(**workspace)
             current_stage = args.phase
             pending_clarification = Store(repo.state_dir).load(run_id).get("clarification")
             # Direct stage runs pass the same issue decision gate as start/issue
@@ -5147,6 +5210,10 @@ def _dispatch(
             })
         if isinstance(exc, AgentRuntimeError):
             diagnostic.update({"error": "agent_runtime_unavailable", "message": f"{exc}."})
+        if isinstance(exc, _WorkspaceNotChosenError):
+            diagnostic.update(
+                {"reason_code": "workspace_not_chosen_at_creation", "message": _WORKSPACE_NOT_CHOSEN}
+            )
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
             # The message and the advice are fixed sentences without run data.
             diagnostic["message"] = f"{exc}."

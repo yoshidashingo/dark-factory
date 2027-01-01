@@ -125,7 +125,7 @@ A run uses its starting commit to the end. When `main` advances, the source the 
 
 Factory builds a source graph of the dependencies between files from the pinned commit. Each edge has a commit, a file, a line, and whether it was read directly from the code (`EXTRACTED`) or estimated (`INFERRED`). A program builds the graph. It contains no description written by a model.
 
-A stage gives the model at most 8 files and 256,000 bytes in total. Files are chosen in order of how closely they relate to the request. When fewer than four of them are program source, documents are replaced by source files. For each of those 8 files that does not fit in the byte limit, Factory tells the model the name and the reason. This keeps a model that read only a part from judging as if it had read everything. A file written in the Issue by its path from the repository root, enclosed in backticks (for example, `src/price.py`), is chosen first, but the run does not stop if that file does not fit. A range written as a directory such as `src/` or a glob such as `src/**/*.py` stops the run unless all of it can be given.
+A stage gives the model at most 8 files and 256,000 bytes in total. Files are chosen in order of how closely they relate to the request. When fewer than four of them are program source, documents are replaced by source files. For each of those 8 files that does not fit in the byte limit, Factory tells the model the name and the reason. This keeps a model that read only a part from judging as if it had read everything. A file written in the Issue by its path from the repository root, enclosed in backticks (for example, `src/price.py`), is chosen first, but the run does not stop if that file does not fit. A range written as a directory such as `src/` or a glob such as `src/**/*.py` stops the run unless all of it can be given. A run created with `--workspace` also gives the `implement` stage the files that the worker asks for, within a further fixed limit (chapter 18).
 
 - **Source**:
   - Definitions and references come from [SCIP](https://github.com/scip-code/scip) (#13, #14). Ranking files and choosing only what fits in a fixed budget comes from the [Aider repo map](https://aider.chat/2023/10/22/repomap.html) (#10). In the cited 2023 article, Aider ranks by importance computed from the dependencies between files. Factory ranks by how closely a file relates to the request.
@@ -186,6 +186,8 @@ The model gets no tool to write files and no tool to run commands. Factory accep
 - One that contains content matching a credential format
 
 <!-- -->
+
+In a run created with `--workspace`, the `implement` worker may answer with read requests instead of a proposal. The model still gets no tool: Factory reads the pinned commit, checks each file, and calls the model again a fixed number of times.
 
 - **Source**: [git apply](https://git-scm.com/docs/git-apply), which does not apply a change that does not match the original (#11). The list of rejected paths is our own decision. It closes the gaps that independent reviews found (#62, #63, #70, #74).
 - **In the code**: [`agents.py`](../plugins/factory/factory/agents.py), [`branch.py`](../plugins/factory/factory/branch.py), [Agent runtime](runtime-controls.md#agent-runtime). With Codex, Factory confirms that the tools are disabled before it sends data. With Claude Code, it starts a session without tools and rejects the response if a tool was used.
@@ -313,6 +315,8 @@ Data sent to an external model cannot be taken back. Factory sends it only when 
 - Its content matches a known credential format
 
 From GitHub, Factory reads only the Issue you name and the comments you select.
+
+A run created with `--workspace` sends more: the pinned files that the `implement` worker asks for (up to 128,000 bytes on top of the selected files) and the paths where its search strings occur. The reviewer receives the same added files. The same name and content checks apply to each ([reading more files](runtime-controls.md#reading-more-files)).
 
 - **Source**: our own decision. Recognizing credentials by their format comes from [GitHub secret scanning](https://docs.github.com/en/code-security/concepts/secret-security/about-secret-scanning) (#1).
 - **In the code**: [`sources.py`](../plugins/factory/factory/sources.py), [Files that stop source analysis](runtime-controls.md#files-that-stop-source-analysis).

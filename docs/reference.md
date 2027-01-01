@@ -31,6 +31,8 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 | `delivery` | Delivery receipts |
 | `self-host` | Inspect the self-host runner |
 
+`start`, `stage` and `queue add` accept `--workspace` when they create a run. The `implement` worker of that run may ask for more files of the pinned commit and for the places where a literal string occurs, and what it receives is also sent to the model ([reading more files](runtime-controls.md#reading-more-files)). It is off by default, is fixed for the life of the run, and cannot be added to a saved run or used with a self-host grant.
+
 ## Error and stop codes
 
 These are the main codes. A command error appears in `reason_code` or `error`; a stopped run shows `stop_gate.reason` in `status`. When the output has a `next_action`, follow it.

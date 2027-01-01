@@ -80,7 +80,10 @@ class RecipeTests(unittest.TestCase):
             self.assertTrue(preview.runs_test_command(argv), argv)
         for argv in (["npm", "run", "lint"], ["node", "--test", "test/a.mjs"], ["echo", "npm", "test"],
                      ["sh", "-c", "echo npm test"], ["sh", "-c", "npm test || true"],
-                     ["sh", "-c", "npm test; exit 0"], ["sh", "-c", "npm test -- one.mjs"]):
+                     ["sh", "-c", "npm test; exit 0"], ["sh", "-c", "npm test -- one.mjs"],
+                     ["sh", "-c", "exit 0\nnpm test"], ["sh", "-c", "true ||\nnpm test"],
+                     ["sh", "-c", "cat <<E\nnpm test"], ["sh", "-c", "echo \\\nnpm test"],
+                     ["sh", "-c", "npm(){ :; }\nnpm test"]):
             self.assertFalse(preview.runs_test_command(argv), argv)
 
     def test_output_tail_drops_credentials_and_control_characters(self):
@@ -135,6 +138,54 @@ class DockerRunTests(unittest.TestCase):
         outcome, _, deployment = self.run_test({"returncode": -9, "timed_out": True})
         self.assertFalse(outcome["passed"])
         self.assertTrue(deployment._start_unconfirmed)
+
+
+    def test_zero_reported_tests_is_not_a_pass(self):
+        outcome, _, _ = self.run_test({"stdout": "\u2139 tests 0\n\u2139 pass 0\n"})
+        self.assertFalse(outcome["passed"])
+        self.assertIn("0 tests", outcome["output"])
+        outcome, _, _ = self.run_test({"stdout": "# tests 3\n"})
+        self.assertEqual((outcome["passed"], outcome["reported_tests"]), (True, 3))
+
+    def test_the_container_has_the_owner_labels_of_its_run(self):
+        value = recipe(repository_test={"check_id": "repo-test"})
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment = preview.RepositoryTestDeployment(Path(temporary), value, run_id="a" * 32)
+            deployment.image_id = "sha256:" + "0" * 64
+            seen = []
+            deployment._docker = lambda *args, **options: seen.append(args) or {
+                "returncode": 0, "timed_out": False, "stdout": "", "stderr": ""}
+            with mock.patch.object(preview.time, "time", return_value=1000):
+                deployment.run_test()
+        self.assertIn("dark-factory.run_id=" + "a" * 32, seen[0])
+        self.assertIn(f"dark-factory.expires_at={1000 + value['checks'][0].get('timeout_seconds', deployment.recipe['checks'][0]['timeout_seconds'])}", seen[0])
+
+
+class BypassTests(unittest.TestCase):
+    PACKAGE = {"scripts": {"test": "npm run unit", "unit": "node --test", "build": "x"}}
+
+    def reason(self, path, content):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = init_repo(Path(temporary), {
+                "package.json": json.dumps(self.PACKAGE), "test/a.test.mjs": "x", "src/a.js": "x",
+            })
+            return workflow._test_bypass_reason(repo, repo.revision, [{"path": path, "content": content}])
+
+    def test_changes_that_would_skip_the_tests_are_refused(self):
+        def package(**scripts):
+            return json.dumps({"scripts": {**self.PACKAGE["scripts"], **scripts}})
+
+        for path, content in (
+            ("package.json", package(test="true")), ("package.json", package(pretest="exit 0")),
+            ("package.json", package(posttest="true")), ("package.json", package(unit="true")),
+            ("package.json", "not json"), ("package.json", None), (".npmrc", "script-shell=/bin/true"),
+            ("test/a.test.mjs", None),
+        ):
+            self.assertIsNotNone(self.reason(path, content), (path, content))
+        for path, content in (
+            ("package.json", package(build="y")), ("src/a.js", None), ("test/a.test.mjs", "changed"),
+        ):
+            self.assertIsNone(self.reason(path, content), (path, content))
 
 
 class Agents:
@@ -238,6 +289,7 @@ class ImplementStageTests(unittest.TestCase):
         value = base.recipe()
         value["checks"][0]["argv"] = ["npm", "test"]
         value["repository_test"] = {"check_id": "html-structure"}
+        self.assertTrue(preview.runs_test_command(value["checks"][0]["argv"]))
         model = repair.Agents("implement", reviews)
         factory = workflow.Factory(self.repo, model, value)
         run_id = factory.new_run()
@@ -298,6 +350,22 @@ class ImplementStageTests(unittest.TestCase):
             factory.run_stage(run_id, "implement")
         self.assertEqual(self.calls(model, "worker"), [])
         self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["attempts"], 0)
+
+    def test_a_candidate_that_changes_the_test_script_is_not_run_or_reviewed(self):
+        factory, model, run_id = self.prepared(True)
+        with mock.patch.object(workflow, "_test_bypass_reason", return_value="BYPASS_REASON"):
+            with self.assertRaises(AutoRepairStopped):
+                factory.run_stage(run_id, "implement")
+        self.assertEqual(self.calls(model, "reviewer"), [])
+        self.assertEqual(len(FakeDeployment.trees), 1)  # only the base
+        second = self.calls(model, "worker")[1]["data"]["repository_test_failure"]
+        self.assertEqual(second["output_tail"], "BYPASS_REASON")
+
+    def test_the_reviewer_sees_the_repository_test_result(self):
+        factory, model, run_id = self.prepared(True, True)
+        factory.run_stage(run_id, "implement")
+        (review,) = self.calls(model, "reviewer")
+        self.assertEqual(review["data"]["artifact"]["repository_test"]["status"], "passed")
 
     def test_without_docker_nothing_passes(self):
         factory, model, run_id = self.prepared(True, preview.PreviewError("local Docker Engine is unavailable"))

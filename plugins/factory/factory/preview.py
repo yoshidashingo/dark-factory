@@ -764,6 +764,12 @@ _SCRIPT_TAIL_RE = re.compile(
 )
 
 
+# Before the final command, these can end the script with success without reaching it.
+_SCRIPT_SKIP_RE = re.compile(r"\|\||<<|\\\n|\(\s*\)|\b(?:exit|exec|return|trap|alias|function)\b")
+# The summary that node --test prints.
+_TEST_COUNT_RE = re.compile(r"^(?:#|\u2139) tests (\d{1,9})[ \t\r]*$", re.MULTILINE)
+
+
 def runs_test_command(argv: list[str]) -> bool:
     """Whether a check's exit status is that of the repository's test command.
 
@@ -773,12 +779,14 @@ def runs_test_command(argv: list[str]) -> bool:
     """
     if tuple(argv) in _TEST_COMMANDS:
         return True
-    return (
+    if not (
         len(argv) == 3
         and argv[0] in {"sh", "bash", "/bin/sh", "/bin/bash"}
         and argv[1] in {"-c", "-ec", "-euc"}
-        and _SCRIPT_TAIL_RE.search(argv[2]) is not None
-    )
+    ):
+        return False
+    tail = _SCRIPT_TAIL_RE.search(argv[2])
+    return tail is not None and _SCRIPT_SKIP_RE.search(argv[2][:tail.start() + 1]) is None
 
 
 def safe_output_tail(result: dict[str, Any]) -> str:
@@ -2259,6 +2267,15 @@ class RepositoryTestDeployment(PreviewDeployment):
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
             f"--entrypoint={check['argv'][0]}",
+        ]
+        # The same owner labels as a preview, so that a container left by a killed process is found.
+        if self.run_id is not None:
+            self.expires_at = int(time.time()) + check["timeout_seconds"]
+            command += [
+                "--label", f"dark-factory.run_id={self.run_id}",
+                "--label", f"dark-factory.expires_at={self.expires_at}",
+            ]
+        command += [
             self.image_id,
             *check["argv"][1:],
         ]
@@ -2280,12 +2297,21 @@ class RepositoryTestDeployment(PreviewDeployment):
             ):
                 raise PreviewError("Docker could not run the repository test")
             self._start_unconfirmed = False
+        counts = [
+            int(count) for stream in ("stdout", "stderr")
+            for count in _TEST_COUNT_RE.findall(result.get(stream) or "")
+        ]
+        output = safe_output_tail(result)
+        no_tests = bool(counts) and max(counts) == 0
+        if no_tests:
+            output += "\nFactory: the test command reported 0 tests, which is not a pass."
         return {
             "check_id": check_id,
-            "passed": code == 0 and not result["timed_out"],
+            "passed": code == 0 and not result["timed_out"] and not no_tests,
             "exit_code": code,
             "timed_out": result["timed_out"],
-            "output": safe_output_tail(result),
+            "reported_tests": max(counts) if counts else None,
+            "output": output,
         }
 
 
