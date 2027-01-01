@@ -144,6 +144,8 @@ class DockerRunTests(unittest.TestCase):
         outcome, _, _ = self.run_test({"stdout": "\u2139 tests 0\n\u2139 pass 0\n"})
         self.assertFalse(outcome["passed"])
         self.assertIn("0 tests", outcome["output"])
+        outcome, _, _ = self.run_test({"stdout": "\x1b[34m\u2139 tests 0\x1b[39m\n"})
+        self.assertFalse(outcome["passed"])
         outcome, _, _ = self.run_test({"stdout": "# tests 3\n"})
         self.assertEqual((outcome["passed"], outcome["reported_tests"]), (True, 3))
 
@@ -174,6 +176,16 @@ class BypassTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertIsNotNone(self.reason("package.json", changed, base))
 
+    def test_hooks_of_a_called_script_are_followed_whatever_its_name(self):
+        scripts = {"test": "npm run preflight", "preflight": "node --test", "prepreflight": "echo ok"}
+        changed = json.dumps({"scripts": {**scripts, "prepreflight": "exit 1"}})
+        self.assertIsNotNone(self.reason("package.json", changed, {"scripts": scripts}))
+
+    def test_node_test_dash_filenames_are_test_files(self):
+        for path in ("test-login.js", "src/test-a.mjs", "lib/test-b.cjs"):
+            self.assertIsNotNone(workflow._TEST_FILE_RE.search(path), path)
+        self.assertIsNone(workflow._TEST_FILE_RE.search("src/latest-news.js"))
+
     def reason(self, path, content, package=None):
         with tempfile.TemporaryDirectory() as temporary:
             repo = init_repo(Path(temporary), {
@@ -196,6 +208,55 @@ class BypassTests(unittest.TestCase):
             ("package.json", package(build="y")), ("src/a.js", None), ("test/a.test.mjs", "changed"),
         ):
             self.assertIsNone(self.reason(path, content), (path, content))
+
+
+class SubsetRecipeTests(unittest.TestCase):
+    def test_a_designation_goes_with_its_check_and_operator_recipes_stay_strict(self):
+        value = recipe(repository_test={"check_id": "repo-test"})
+        value["checks"][0]["timeout_seconds"] = 900
+        full = preview.normalize_recipe(value)
+        without = preview.normalize_recipe(preview.subset_recipe(full, full["checks"][1:]))
+        self.assertNotIn("repository_test", without)
+        kept = preview.normalize_recipe(preview.subset_recipe(full, full["checks"][:1]))
+        self.assertEqual(kept["repository_test"], {"check_id": "repo-test"})
+        waived = preview.normalize_recipe(recipe(repository_test={"waive_reason": "x"}))
+        self.assertEqual(
+            preview.subset_recipe(waived, waived["checks"][:1])["repository_test"], {"waive_reason": "x"}
+        )
+        with self.assertRaises(preview.PreviewError):
+            preview.normalize_recipe(dict(full, checks=full["checks"][1:]))
+
+
+class PrivateKeyTailTests(unittest.TestCase):
+    # Built in pieces so that this file does not look like it holds a key.
+    BEGIN, END = ("-----" + word + " RSA PRIVATE" + " KEY-----" for word in ("BEGIN", "END"))
+    BODY = "\n".join(["Qm9keU1hcmtlcg" * 4] * 3) + "\nc2hvcnRUYWls"
+
+    def tail(self, text):
+        return preview.safe_output_tail({"stdout": text, "stderr": ""})
+
+    def test_a_key_with_a_truncated_marker_does_not_survive(self):
+        for text in (
+            f"{self.BODY}\n{self.END}\nafter",  # BEGIN cut off
+            f"before\n{self.BEGIN}\n{self.BODY}",  # stopped before END
+            self.BODY,  # both cut off
+            f"log: x\n{self.END}\nafter",
+        ):
+            tail = self.tail(text)
+            self.assertNotIn("Qm9keU1hcmtlcg", tail, text)
+        self.assertIn("after", self.tail(f"{self.BODY}\n{self.END}\nafter"))
+        self.assertNotIn("c2hvcnRUYWls", self.tail(f"{self.BODY}\n{self.END}\nafter"))
+        self.assertIn("before", self.tail(f"before\n{self.BEGIN}\n{self.BODY}"))
+
+
+class OutputCredentialTests(unittest.TestCase):
+    def test_quoted_fields_and_bare_schemes_are_withheld(self):
+        value = "abc123" + "DEF456ghi"
+        for line in (f'  "Authorization": "Bearer {value}",', f"  'set-cookie': 'sid={value}'",
+                     f"sent Bearer {value}", f"sent basic {value}="):
+            self.assertNotIn(value, preview.safe_output_tail({"stdout": line, "stderr": ""}), line)
+        plain = "a basic functionality test of the bearer endpoint"
+        self.assertIn(plain, preview.safe_output_tail({"stdout": plain, "stderr": ""}))
 
 
 class Agents:

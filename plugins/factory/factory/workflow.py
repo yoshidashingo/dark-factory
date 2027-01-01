@@ -632,7 +632,7 @@ def _declares_test_command(repo: Repository, revision: str) -> bool:
 # Names that node --test, Jest, Vitest, Mocha or pytest would commonly run as tests.
 _TEST_FILE_RE = re.compile(
     r"(?:\A|/)(?:test|tests|__tests__|spec|specs)/.*\.(?:[cm]?[jt]sx?|py)\Z"
-    r"|(?:\A|/)(?:[^/]*[._-](?:test|spec)|test)\.[cm]?[jt]sx?\Z"
+    r"|(?:\A|/)(?:[^/]*[._-](?:test|spec)|test|test-[^/]*)\.[cm]?[jt]sx?\Z"
     r"|(?:\A|/)(?:test_[^/]*|[^/]*_test)\.py\Z",
     re.IGNORECASE,
 )
@@ -671,19 +671,24 @@ def _test_bypass_reason(repo: Repository, revision: str, edits: list[dict[str, A
     before, after = _package_scripts(base), _package_scripts(changed["package.json"])
     if before is None or after is None:
         return "package.json cannot be read, so its test scripts cannot be compared with the pinned base."
-    names, pending = set(), ["test"]
+    # The bool says whether npm would also run that name's pre and post hooks: it does for a
+    # script that is called by name, whatever the name starts with, and not for a hook itself.
+    seen, pending = set(), [("test", True)]
     while pending:
-        name = pending.pop()
-        if name in names:
+        item = pending.pop()
+        if item in seen:
             continue
-        names.add(name)
-        pending.extend([f"pre{name}", f"post{name}"] if not name.startswith(("pre", "post")) else [])
+        seen.add(item)
+        name, called = item
+        if called:
+            pending.extend([(f"pre{name}", False), (f"post{name}", False)])
         for scripts in (before, after):
             if isinstance(scripts.get(name), str):
                 pending.extend(
-                    found for found in _SCRIPT_WORD_RE.findall(scripts[name])
+                    (found, True) for found in _SCRIPT_WORD_RE.findall(scripts[name])
                     if found in before or found in after
                 )
+    names = {name for name, _called in seen}
     differing = sorted(name for name in names if before.get(name) != after.get(name))
     if differing:
         return (
@@ -5441,7 +5446,7 @@ class Factory:
             return unknown, None
         runtime_recipe = preview.normalize_recipe(dict(recipe, image=image_id))
         baseline_runtime_recipe = preview.normalize_recipe(
-            dict(runtime_recipe, checks=[dict(item) for item in selected])
+            preview.subset_recipe(runtime_recipe, selected)
         )
         expected_candidate_runtime = _canonical_digest(runtime_recipe)
         expected_baseline_runtime = _canonical_digest(baseline_runtime_recipe)
@@ -9899,15 +9904,12 @@ class Factory:
         if not selected:
             return evidence
 
-        baseline_recipe = dict(
-            runtime_recipe,
-            checks=[dict(item) for item in selected],
-        )
+        baseline_recipe = preview.subset_recipe(runtime_recipe, selected)
         normalized_baseline_recipe = preview.normalize_recipe(baseline_recipe)
         if (
             any(
-                runtime_recipe[key] != normalized_baseline_recipe[key]
-                for key in runtime_recipe
+                baseline_recipe[key] != normalized_baseline_recipe[key]
+                for key in baseline_recipe
                 if key != "checks"
             )
             or normalized_baseline_recipe["checks"]
@@ -10118,10 +10120,7 @@ class Factory:
             and type(item.get("passed")) is bool
         }
         expected_baseline_recipe = preview.normalize_recipe(
-            dict(
-                expected_candidate_recipe,
-                checks=[dict(item) for item in selected],
-            )
+            preview.subset_recipe(expected_candidate_recipe, selected)
         )
         if safe.get("baseline_runtime_recipe_sha256") != _canonical_digest(
             expected_baseline_recipe

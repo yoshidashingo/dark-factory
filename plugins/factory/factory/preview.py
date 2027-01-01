@@ -753,6 +753,19 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
     }
 
 
+def subset_recipe(recipe: dict[str, Any], checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The recipe with only some of its checks, for a run that Factory itself selects.
+
+    A test designation goes with its check. Operator recipes are never rewritten,
+    so a designation that names no check is still refused there.
+    """
+    subset = dict(recipe, checks=[dict(item) for item in checks])
+    designated = (subset.get("repository_test") or {}).get("check_id")
+    if designated is not None and designated not in {item["id"] for item in checks}:
+        del subset["repository_test"]
+    return subset
+
+
 _TEST_COMMANDS = (
     ("npm", "test"), ("npm", "run", "test"), ("node", "--run", "test"), ("pnpm", "test"),
     ("pnpm", "run", "test"), ("yarn", "test"), ("yarn", "run", "test"),
@@ -789,20 +802,51 @@ def runs_test_command(argv: list[str]) -> bool:
     return tail is not None and _SCRIPT_SKIP_RE.search(argv[2][:tail.start() + 1]) is None
 
 
+_PEM_KEY = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_BLOCK_RE = re.compile(f"-----BEGIN {_PEM_KEY}.*?-----END {_PEM_KEY}", re.DOTALL)
+_PEM_BEGIN_RE = re.compile(f"-----BEGIN {_PEM_KEY}")
+_PEM_END_RE = re.compile(f"-----END {_PEM_KEY}")
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Forms that test output prints and the assignment patterns miss: a quoted field
+# name, and a scheme with its token but no field name.
+_QUOTED_FIELD_RE = re.compile(
+    r"(?i)[\"'](?:proxy-)?(?:authorization|(?:set-)?cookie|x-api-key|api[_-]?key|(?:access|refresh|auth)[_-]?token|"
+    r"token|password|passwd|secret|client[_-]?secret)[\"']\s*[:=]"
+)
+_BARE_SCHEME_RE = re.compile(
+    r"\b(?i:bearer|basic)\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=]|[A-Za-z]+[A-Z])[A-Za-z0-9._~+/=-]{8,}"
+)
+# A line that is only a long base64 run: key material whose markers were cut off.
+_KEY_BODY_LINE_RE = re.compile(r"\A\s*[A-Za-z0-9+/]{40,}={0,2}\s*\Z")
+
+
+def _without_private_keys(text: str) -> str:
+    """Remove private keys, including one whose other marker was truncated away."""
+    text = _PEM_BLOCK_RE.sub("[redacted]", text)
+    ends = list(_PEM_END_RE.finditer(text))
+    if ends:
+        text = "[redacted]" + text[ends[-1].end():]
+    begin = _PEM_BEGIN_RE.search(text)
+    return text if begin is None else text[:begin.start()] + "[redacted]"
+
+
 def safe_output_tail(result: dict[str, Any]) -> str:
     """Bounded, secret-filtered tail of a check's output. It stays untrusted data."""
     parts = []
     for stream in ("stdout", "stderr"):
-        text = _PRIVATE_KEY_RE.sub("[redacted]", result.get(stream) or "")
-        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+        text = _ANSI_RE.sub("", result.get(stream) or "")
+        text = "".join(c for c in text if c in "\t\n" or unicodedata.category(c)[0] != "C")
+        text = _without_private_keys(text)
         lines = []
         for line in text.split("\n"):
-            line = "".join(c for c in line if c == "\t" or unicodedata.category(c)[0] != "C")
             if (
                 _SECRET_ASSIGNMENT_RE.search(line)
                 or _AUTH_CREDENTIAL_RE.search(line)
                 or _URL_CREDENTIAL_RE.search(line)
                 or "PRIVATE KEY-----" in line
+                or _KEY_BODY_LINE_RE.search(line)
+                or _QUOTED_FIELD_RE.search(line)
+                or _BARE_SCHEME_RE.search(line)
                 or any(token_re.search(line) for token_re in _TOKEN_RES)
                 or sources._contains_obvious_secret(line)
             ):
@@ -2299,7 +2343,8 @@ class RepositoryTestDeployment(PreviewDeployment):
             self._start_unconfirmed = False
         counts = [
             int(count) for stream in ("stdout", "stderr")
-            for count in _TEST_COUNT_RE.findall(result.get(stream) or "")
+            # Colored output puts escape sequences around the summary.
+            for count in _TEST_COUNT_RE.findall(_ANSI_RE.sub("", result.get(stream) or ""))
         ]
         output = safe_output_tail(result)
         no_tests = bool(counts) and max(counts) == 0
