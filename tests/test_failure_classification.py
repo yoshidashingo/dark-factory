@@ -137,6 +137,7 @@ class FailureClassificationTests(unittest.TestCase):
                 workflow.RequirementEvidencePathMismatchError,
                 "requirement_evidence_path_mismatch",
             ),
+            (workflow.StartPointMismatchError, "start_point_mismatch"),
             (workflow.ClarificationReviewBlockedError, "unknown"),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
@@ -178,7 +179,9 @@ class FailureClassificationTests(unittest.TestCase):
                     )
                 elif error_type in {BlockedArtifactReplayError, RetryReasonRequiredError}:
                     error = error_type("a" * 64, "b" * 64)
-                elif error_type is workflow.RequirementEvidencePathMismatchError:
+                elif error_type in {
+                    workflow.RequirementEvidencePathMismatchError, workflow.StartPointMismatchError,
+                }:
                     error = error_type()
                 else:
                     error = error_type(RAW)

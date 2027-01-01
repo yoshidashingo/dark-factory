@@ -83,6 +83,7 @@ class E2EFixtureAgents:
                     "open_questions": [],
                     "assumptions": [],
                     "clarification_resolutions": [],
+                    "unverified_statements": [],
                 },
                 metadata,
             )
@@ -962,7 +963,7 @@ class QueueAcceptanceAgents:
             return {"summary": "Update the checkout heading.",
                     "requirements": [{"id": "REQ-001", "text": "Update the checkout heading.",
                                       "source": "issue", "evidence_paths": ["index.html"]}],
-                    "open_questions": [], "assumptions": [], "clarification_resolutions": []}, meta
+                    "open_questions": [], "assumptions": [], "clarification_resolutions": [], "unverified_statements": []}, meta
         raise AssertionError(f"Unexpected worker stage {stage}")
 
 

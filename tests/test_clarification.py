@@ -220,6 +220,7 @@ class ClarificationAgents:
                             }
                         ],
                         "clarification_resolutions": [],
+                        "unverified_statements": [],
                     },
                     metadata,
                 )
@@ -368,7 +369,32 @@ class ClarificationAgents:
             "open_questions": questions,
             "assumptions": [],
             "clarification_resolutions": resolutions or [],
+            "unverified_statements": [],
         }
+
+
+class UnverifiedCandidateTests(unittest.TestCase):
+    def test_issue226_saved_candidate_keeps_unverified_statements(self):
+        evidence_id = "evc-" + "0" * 32
+        candidate = {
+            key: value
+            for key, value in ClarificationAgents._requirements_response(
+                [ClarificationAgents._behavior_question(evidence_id)]
+            ).items()
+            if key != "unverified_statements"
+        }
+        self.assertNotIn(
+            "unverified_statements", clarification.validate_candidate(candidate, {evidence_id})
+        )
+        statements = [{"id": "UNV-001", "kind": "reading_scope", "issue_quote": "Read only index.html."}]
+        saved = clarification.validate_candidate(
+            {**candidate, "unverified_statements": statements}, {evidence_id}
+        )
+        self.assertEqual(saved["unverified_statements"], statements)
+        with self.assertRaises(clarification.ClarificationError):
+            clarification.validate_candidate(
+                {**candidate, "unverified_statements": [{**statements[0], "kind": "behavior"}]}, {evidence_id}
+            )
 
 
 class ClarificationCLITests(unittest.TestCase):

@@ -181,6 +181,16 @@ For each blocked `requirements`, `spec`, and `implement` attempt, the command sh
 
 The text comes from the run's private storage. `status` and the report do not show it. It is model output about untrusted data, so treat it as data, not instructions. Attempts saved by releases before 0.18.3 show `available: false` for `requirements` and `spec`. A retried `requirements` worker receives the same findings, the verified quotes, and the previous candidate as `previous_review`.
 
+## Unverified statements
+
+Some Issue lines cannot be shown to be true by the candidate files, changed paths, configured checks, or facts the host verifies. The `requirements` worker keeps such a line out of the requirements and lists it in `unverified_statements`, with one of three kinds: `reading_scope` (which files the author may read), `work_procedure` (how the author goes about the work), or `start_point` (the commit to start from). It never becomes a requirement or an acceptance criterion. Anything about behavior, changed files, tests, or checks stays a requirement.
+
+Factory looks each quote up in the Issue title, body, and selected comments and refuses the attempt if it is not there. The independent requirements reviewer must approve every listed item, or the attempt cannot pass. Whether a line really is of that sort is the judgement of these two models; the host cannot check it. The `spec` and `implement` reviewers are told not to block because a listed line is not covered or has no evidence. Nothing else is relaxed.
+
+For `start_point`, the host resolves every commit ID in the quote and checks with `git merge-base --is-ancestor` that it is the run's base commit or an ancestor of it, then records the number of commits between them. If it is not, or the quote names no commit that resolves, the attempt fails at `requirements` with `start_point_mismatch`, before `implement`.
+
+`status` shows `unverified_statements` with the ID, kind, status (`unverified`, or `verified` for a checked start point), and the Issue lines, never the text. The report shows the same in the section "Unverified statements". A run without such a line has neither, and its later requests are unchanged.
+
 ## Automatic repair
 
 After a `BLOCK` of `requirements`, `spec` or `implement`, Factory repairs and reviews again in the same command. This is the default of `start`, `stage`, `issue` and `queue`. The limit stays three attempts per stage, counted over retries, resumes and repairs, and every attempt makes separate worker and reviewer requests with stage data to the model of the selected runtime, so the consent given with `--allow-model-data` covers up to three such attempts per stage. Verdict rules, `prior_block_obligation`, the refusal of an unchanged artifact and every approval stay as they are. An approval, hold or clarification that changed between two attempts stops before the next one.

@@ -3190,6 +3190,9 @@ def _safe_status(value: Any) -> dict[str, Any]:
             summary["recovery"] = recovery
     if "codekb_reference" in value:
         summary["codekb_reference"] = codekb_draft.reference_status(value["codekb_reference"])
+    unverified = clarification.public_unverified_statements(value.get("unverified_statements"))
+    if unverified:
+        summary["unverified_statements"] = unverified
 
     safe_gate = summary.get("stop_gate")
     if isinstance(safe_gate, dict):
@@ -3413,6 +3416,13 @@ def _safe_status(value: Any) -> dict[str, Any]:
                                 "Requirements evidence did not match the pinned source evidence. Correct the "
                                 "reference using saved bounded diagnostics before an explicit retry; do not resend "
                                 "the unchanged requirements request."
+                            )
+                        elif failure_class == "start_point_mismatch":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "The start point named in the Issue is not in this run's base commit, or names "
+                                "no commit that can be resolved. Correct the Issue, or check out a commit that "
+                                "contains the start point, and start a new run."
                             )
                         elif latest_attempt.get("clarification_review_blocked"):
                             safe_gate["guidance_code"] = "clarification_review_blocked"
