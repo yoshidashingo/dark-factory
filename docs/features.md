@@ -141,6 +141,7 @@ Save it as `scripts/codekb-status.sh` in your application.
 # scripts/codekb-status.sh: prints one line only when the CodeKB needs attention. Never fails.
 for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
   factory="$root/plugins/factory/launcher/factory"
+  [ -f "$factory" ] || factory="$root/plugins/factory/bin/factory"  # 0.18.7 and earlier
   [ -n "$root" ] && [ -f "$factory" ] && break
 done
 [ -f "$factory" ] || exit 0

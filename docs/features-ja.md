@@ -141,6 +141,7 @@ python3 plugins/factory/launcher/factory codekb save \
 # scripts/codekb-status.sh: CodeKBの確認が必要なときだけ1行表示する。失敗させない。
 for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
   factory="$root/plugins/factory/launcher/factory"
+  [ -f "$factory" ] || factory="$root/plugins/factory/bin/factory"  # 0.18.7 and earlier
   [ -n "$root" ] && [ -f "$factory" ] && break
 done
 [ -f "$factory" ] || exit 0
