@@ -163,7 +163,10 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
             self.assertNotIn(_LATER, _sources(call))
         # Files of both earlier attempts stay.
         for call in (workers[2], reviewers[4]):
-            self.assertEqual(list(_sources(call))[-2:], [_LATE, _LATER])
+            rows = _sources(call)
+            self.assertEqual(list(rows)[-2:], [_LATE, _LATER])
+            self.assertEqual(rows[_LATE]["content"], "LATE_CONTENT\n")
+            self.assertEqual(rows[_LATER]["content"], "LATER_CONTENT\n")
         self.assertEqual(len(reviewers), 5)
 
     @stops_at_a_block
@@ -235,9 +238,13 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
         first, second = self.calls(factory, "reviewer")
         after = _sources(second)
         self.assertEqual(after[_LATE]["content"], "LATE_CONTENT\n")
-        for name in [name for name in after if name in ("zz_binary.txt", "zz_secret.txt", "zz_huge.txt")]:
-            self.assertIsNone(after[name]["content"])
-            self.assertTrue(after[name]["omission_reason"])
+        self.assertIsNone(after["zz_huge.txt"]["content"])
+        self.assertTrue(after["zz_huge.txt"]["omission_reason"])
+        # Binary and secret files are never offered, so they cannot be requested.
+        self.assertFalse({"zz_binary.txt", "zz_secret.txt"} & (set(offered) | set(after)))
+        [omitted] = self.audits(factory, run_id)[0]["omitted"]
+        self.assertEqual(omitted["path"], "zz_huge.txt")
+        self.assertTrue(omitted["omission_reason"])
         self.assertNotIn(secret, json.dumps(second["data"]))
         self.assertLessEqual(
             len(workflow._json_text(second["data"]["prerequisites"]["pinned_source_files"]).encode()),
@@ -252,6 +259,58 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
         artifact = factory._implement(state, run_id)
         artifact = {**artifact, "change_risk": {**artifact["change_risk"], "band": "high"}}
         return factory._review("implement", artifact, state, run_id)
+
+    def test_a_requested_file_with_no_room_for_a_row_is_still_reported(self):
+        # Measure the selection, then fill the limit up to a margin that holds one small file.
+        self.extra = {"m06.txt": b"x" * 200_000}
+        factory, run_id = self.start([_PASS])
+        factory.run_stage(run_id, "implement")
+        [probe] = self.calls(factory, "reviewer")
+        rows = probe["data"]["prerequisites"]["pinned_source_files"]
+        room = workflow.MAX_SOURCE_CONTEXT_JSON_BYTES - len(workflow._json_text(rows).encode())
+        row = {"path": _LATE, "blob": "0" * 40, "size": 13, "content": "LATE_CONTENT\n"}
+        margin = len(workflow._json_text([row]).encode()) + 20
+        self.extra = {"m06.txt": b"x" * (200_000 + room - margin)}
+
+        factory, run_id = self.start([_request(_LATE, _LATER), _PASS])
+        factory.run_stage(run_id, "implement")
+
+        data = self.calls(factory, "reviewer")[1]["data"]["prerequisites"]
+        paths = [row["path"] for row in data["pinned_source_files"]]
+        self.assertIn(_LATE, paths)
+        self.assertNotIn(_LATER, paths)
+        self.assertLessEqual(
+            len(workflow._json_text(data["pinned_source_files"]).encode()), workflow.MAX_SOURCE_CONTEXT_JSON_BYTES
+        )
+        [dropped] = data["omitted_requested_source_files"]
+        self.assertEqual(dropped["path"], _LATER)
+        self.assertTrue(dropped["omission_reason"])
+        self.assertEqual(self.audits(factory, run_id)[0]["omitted"], [dropped])
+
+    @stops_at_a_block
+    def test_omission_reasons_are_recorded_when_nothing_is_supplied(self):
+        self.extra = {"zz_huge.txt": b"x" * 255_990 + b"\n"}
+        factory, run_id = self.start([_request("zz_huge.txt")])
+        self.blocked(factory, run_id)
+
+        self.assertEqual(len(self.calls(factory, "reviewer")), 1)
+        [audit] = self.audits(factory, run_id)
+        self.assertEqual(audit["retry_status"], "no_new_content")
+        self.assertEqual([item["path"] for item in audit["omitted"]], ["zz_huge.txt"])
+        self.assertTrue(audit["omitted"][0]["omission_reason"])
+
+    def test_long_paths_do_not_refuse_a_valid_request(self):
+        names = [f"{'z' * 200}/{'y' * 200}/long_file_{number:011d}.txt" for number in range(10)]
+        self.assertEqual({len(name) for name in names}, {427})
+        (self.repo_root / names[0]).parent.mkdir(parents=True)
+        self.extra = {name: b"LONG\n" for name in names}
+        factory, run_id = self.start([_request(*names), _PASS])
+        factory.run_stage(run_id, "implement")
+
+        self.assertEqual(len(self.calls(factory, "reviewer")), 2)
+        [audit] = self.audits(factory, run_id)
+        self.assertEqual(audit["requested_paths"], names)
+        self.assertEqual(audit["supplied_paths"], names)
 
     def test_second_review_after_a_follow_up_records_a_contract_breaking_block(self):
         factory, run_id = self.start([_request(_LATE), _PASS, {**_block([], "other"), "unexpected": 1}])

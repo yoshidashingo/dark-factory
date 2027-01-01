@@ -100,8 +100,9 @@ MAX_PRIOR_BLOCK_FEEDBACK_IDS = 20
 MAX_REVIEW_FEEDBACK_IDS = 10
 MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES = 48_000
 EVIDENCE_RETRY_AUDIT_PREFIX = "evidence_retry_audit_json:"
-# The implement audit names paths, not attempt-local IDs, so it needs more room.
-MAX_IMPLEMENT_RETRY_AUDIT_BYTES = 16_384
+# The implement audit names paths, not attempt-local IDs. Requested paths all come from one
+# catalog, and each is named at most twice, so any valid request fits.
+MAX_IMPLEMENT_RETRY_AUDIT_BYTES = 2 * MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES + 8_192
 LEARNED_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 MAX_REVIEW_FILES = 12
 MAX_REVIEW_EDGES = 24
@@ -3759,13 +3760,15 @@ def _add_requested_sources(
     analysis: dict[str, Any],
     base: list[dict[str, Any]],
     paths: list[str],
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]]]:
     """Add whole requested pinned files after ``base`` within its byte limit, displacing nothing.
 
-    Returns the new source list and the paths whose content it now holds.
+    Returns the new source list, the paths whose content it now holds, and why each other path was
+    left out. A path with no room even for an omission row is reported only in the last list.
     """
     result = list(base)
     supplied: list[str] = []
+    omitted_paths: list[dict[str, str]] = []
     metadata = _analysis_file_metadata(analysis)
     for path in paths:
         index = next((i for i, item in enumerate(result) if item.get("path") == path), None)
@@ -3790,10 +3793,12 @@ def _add_requested_sources(
                 candidate[index] = choice
             if len(_json_text(candidate).encode("utf-8", "strict")) <= MAX_SOURCE_CONTEXT_JSON_BYTES:
                 result = candidate
-                if isinstance(choice.get("content"), str):
-                    supplied.append(path)
                 break
-    return result, supplied
+        if isinstance(choice.get("content"), str):
+            supplied.append(path)
+        else:
+            omitted_paths.append({"path": path, "omission_reason": choice["omission_reason"]})
+    return result, supplied, omitted_paths
 
 
 def _earlier_supplied_paths(state: dict[str, Any]) -> list[str]:
@@ -9753,6 +9758,7 @@ class Factory:
             }
             if "sources" in follow_up:
                 second_kwargs["source_files_override"] = follow_up["sources"]
+                second_kwargs["omitted_requested_source_files"] = follow_up["dropped"]
                 second_kwargs["include_evidence_catalog"] = False
             second, second_catalog, second_sources = self._review_once(
                 stage, artifact, state, run_id, **second_kwargs
@@ -9939,9 +9945,7 @@ class Factory:
         ):
             return review
         requested = [paths[identifier] for identifier in request_ids]
-        if len(_json_text(requested).encode("utf-8", "strict")) > MAX_IMPLEMENT_RETRY_AUDIT_BYTES // 4:
-            return review
-        view, supplied = _add_requested_sources(
+        view, supplied, omitted = _add_requested_sources(
             self.repo,
             state["revision"],
             state["stages"]["analyze"]["artifact"],
@@ -9952,19 +9956,25 @@ class Factory:
             "initial": self._review_audit_projection(review),
             "requested_paths": requested,
             "supplied_paths": supplied,
+            "omitted": omitted,
             "retry_status": "no_new_content",
             "final": self._review_audit_projection(review),
         }
         follow_up["audit"] = audit
+        # Rows that did not fit the source list are still shown to the follow-up, beside it.
+        shown = {item.get("path") for item in view}
+        dropped = [item for item in omitted if item["path"] not in shown]
         if supplied:
             retried = self._follow_up_review(
                 "implement", artifact, state, run_id, review, audit,
                 source_files_override=view,
+                omitted_requested_source_files=dropped or None,
                 excluded_session_ids=(*excluded_session_ids, review["session_id"]),
                 **review_kwargs,
             )
             if retried is not None:
                 follow_up["sources"] = view
+                follow_up["dropped"] = dropped or None
                 follow_up["sessions"] = (review["session_id"],)
                 review = retried
         return self._attach_evidence_retry_audit(
@@ -10759,6 +10769,8 @@ class Factory:
             prerequisites = dict(prerequisites)
             if source_files_override is not None:
                 prerequisites["pinned_source_files"] = source_files_override
+            if omitted_requested_source_files is not None:
+                prerequisites["omitted_requested_source_files"] = omitted_requested_source_files
             pinned_source_files = prerequisites.get("pinned_source_files", [])
             if include_evidence_catalog and run_id is not None:
                 analysis = state["stages"]["analyze"]["artifact"]
@@ -11208,7 +11220,8 @@ class Factory:
             if _earlier_supplied_paths(state) or source_files_override is not None:
                 base_instructions += (
                     " pinned_source_files also holds, after the selection, unchanged pinned files that an "
-                    "implement review of this run asked for. Null content with omission_reason stays unseen."
+                    "implement review of this run asked for. Null content with omission_reason, and any file in "
+                    "omitted_requested_source_files, stays unseen."
                 )
             if source_catalog:
                 base_instructions += (
