@@ -187,7 +187,7 @@ The model gets no tool to write files and no tool to run commands. Factory accep
 
 <!-- -->
 
-In a run created with `--workspace`, the `implement` worker may answer with read requests instead of a proposal. The model still gets no tool: Factory reads the pinned commit, checks each file, and calls the model again a fixed number of times.
+In a run created with `--workspace`, the `implement` worker may answer with read requests instead of a proposal. The model still gets no tool: Factory reads the pinned commit, checks each file, and calls the model again a fixed number of times. It can also run the recipe's static checks on the proposal, of any change-risk band, before review, in a container without network that only waits, and hand parts of the output of failed checks back for a fixed number of fixes. The model chooses no command, and the output decides no pass ([static checks before review](runtime-controls.md#static-checks-before-review)).
 
 - **Source**: [git apply](https://git-scm.com/docs/git-apply), which does not apply a change that does not match the original (#11). The list of rejected paths is our own decision. It closes the gaps that independent reviews found (#62, #63, #70, #74).
 - **In the code**: [`agents.py`](../plugins/factory/factory/agents.py), [`branch.py`](../plugins/factory/factory/branch.py), [Agent runtime](runtime-controls.md#agent-runtime). With Codex, Factory confirms that the tools are disabled before it sends data. With Claude Code, it starts a session without tools and rejects the response if a tool was used.
@@ -316,7 +316,7 @@ Data sent to an external model cannot be taken back. Factory sends it only when 
 
 From GitHub, Factory reads only the Issue you name and the comments you select.
 
-A run created with `--workspace` sends more: the pinned files that the `implement` worker asks for (up to 128,000 bytes on top of the selected files) and the paths where its search strings occur. The reviewer receives the same added files. The same name and content checks apply to each ([reading more files](runtime-controls.md#reading-more-files)).
+A run created with `--workspace` sends more: the pinned files that the `implement` worker asks for (up to 128,000 bytes on top of the selected files) and the paths where its search strings occur. The reviewer receives the same added files. The same name and content checks apply to each ([reading more files](runtime-controls.md#reading-more-files)). It also sends the `implement` worker parts of the output of the recipe's static checks that failed on its proposal, whatever its change risk. The output can show lines of any file of the pinned commit. The summary of a proposal that the worker makes after seeing it is not saved. A stream with content matching a credential format is not sent ([static checks before review](runtime-controls.md#static-checks-before-review)).
 
 - **Source**: our own decision. Recognizing credentials by their format comes from [GitHub secret scanning](https://docs.github.com/en/code-security/concepts/secret-security/about-secret-scanning) (#1).
 - **In the code**: [`sources.py`](../plugins/factory/factory/sources.py), [Files that stop source analysis](runtime-controls.md#files-that-stop-source-analysis).

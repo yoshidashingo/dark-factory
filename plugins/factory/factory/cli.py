@@ -56,7 +56,10 @@ from .sources import Repository
 from .clarification import MAX_CRITERIA, MAX_REQUIREMENTS
 from .state import (
     MAX_WORKSPACE_ADDED_BYTES,
+    MAX_WORKSPACE_CHECK_SECONDS,
+    MAX_WORKSPACE_FIX_ROUNDS,
     MAX_WORKSPACE_ROUNDS,
+    workspace_checks_valid,
     WORKSPACE_REFUSAL_REASONS,
     FAILURE_CLASS_CODES,
     snapshot_capacity_record,
@@ -688,8 +691,10 @@ def _add_workspace(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--workspace",
         action="store_true",
-        help="create a run whose implement worker may ask for more files of the pinned commit, which are "
-        "then sent to the configured model as well; fixed for the life of the run, and off by default",
+        help="create a run whose implement worker may ask for more files of the pinned commit, and whose "
+        "candidates, of any change risk, get the recipe's static checks run on them before review in a local "
+        "container without network; the files and bounded check output are sent to the configured model "
+        "as well; fixed for the life of the run, and off by default",
     )
 
 
@@ -700,7 +705,9 @@ def _add_consent(parser: argparse.ArgumentParser) -> None:
         required=True,
         help="explicitly permit sending bounded stage data to the configured model; with automatic "
         "repair a stage gets up to three attempts, each making separate worker and reviewer requests; "
-        "a run created with --workspace also sends more files that the implement worker asks for",
+        "a run created with --workspace also sends more files that the implement worker asks for, and runs "
+        "the recipe's static checks on unreviewed code, of any change risk, in a local container and sends "
+        "their bounded output",
     )
 
 
@@ -932,7 +939,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly permit sending bounded stage data to the configured model; with automatic "
         "repair a stage gets up to three attempts, each making separate worker and reviewer requests; "
-        "a run created with --workspace also sends more files that the implement worker asks for",
+        "a run created with --workspace also sends more files that the implement worker asks for, and runs "
+        "the recipe's static checks on unreviewed code, of any change risk, in a local container and sends "
+        "their bounded output",
     )
 
     issue_release = commands.add_parser(
@@ -2511,7 +2520,7 @@ class _WorkspaceNotChosenError(ValueError):
 
 
 def _safe_history_workspace(entry: dict[str, Any]) -> dict[str, Any] | None:
-    """Keep the paths and counts of one attempt's read rounds; never file contents."""
+    """Keep the paths, counts and exit codes of one attempt; never file contents or check output."""
     record = entry.get("workspace")
     if not isinstance(record, dict):
         return None
@@ -2523,8 +2532,10 @@ def _safe_history_workspace(entry: dict[str, Any]) -> dict[str, Any] | None:
         type(value) is not int or value < 0 for value in counts.values()
     ):
         return None
+    checks = record.get("checks")
     return {
         **counts,
+        **({"checks": checks} if workspace_checks_valid(checks) else {}),
         "supplied_paths": [path for path in paths[:256] if _safe_status_path(path)],
         "refused": {
             reason: refused[reason] for reason in WORKSPACE_REFUSAL_REASONS
@@ -3288,6 +3299,8 @@ def _safe_status(value: Any) -> dict[str, Any]:
         summary["workspace"] = {
             "max_read_rounds": MAX_WORKSPACE_ROUNDS,
             "max_added_bytes": MAX_WORKSPACE_ADDED_BYTES,
+            "max_fix_rounds": MAX_WORKSPACE_FIX_ROUNDS,
+            "max_check_seconds": MAX_WORKSPACE_CHECK_SECONDS,
         }
     unverified = clarification.public_unverified_statements(value.get("unverified_statements"))
     if unverified:
@@ -4719,6 +4732,7 @@ def _dispatch(
         # The choice is fixed when a run is created; a saved run keeps the one it has.
         workspace = {"workspace": True} if getattr(args, "workspace", False) else {}
         if workspace and run_id is not None and "workspace" not in Store(repo.state_dir).load(run_id):
+            run_initialized = True  # the saved run exists, so this is not a failed creation
             raise _WorkspaceNotChosenError(_WORKSPACE_NOT_CHOSEN)
         saved_run = run_id or getattr(args, "recover_from", None)
         if saved_run is not None and getattr(args, "allow_model_data", False):

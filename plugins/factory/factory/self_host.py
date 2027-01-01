@@ -270,6 +270,7 @@ _VERIFICATION_PATHS = frozenset(
         "tests/test_worker_refusal.py",
         "tests/test_workflow.py",
         "tests/test_workflow_definition.py",
+        "tests/test_workspace_checks.py",
         "tests/test_workspace_read.py",
     }
 )
