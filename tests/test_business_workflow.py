@@ -146,6 +146,7 @@ class _Worker:
                     "open_questions": [],
                     "assumptions": [],
                     "clarification_resolutions": [],
+                    "unverified_statements": [],
                 },
                 metadata,
             )

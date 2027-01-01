@@ -69,6 +69,7 @@ FAILURE_CLASS_CODES = frozenset(
         "blocked_artifact_replay",
         "retry_reason_required",
         "requirement_evidence_path_mismatch",
+        "start_point_mismatch",
         "issue_scope_incomplete",
         "unknown_check_id",
         "unknown",

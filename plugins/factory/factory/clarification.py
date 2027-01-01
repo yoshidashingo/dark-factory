@@ -35,6 +35,11 @@ _EVIDENCE_SOURCES = frozenset(
     {"issue_title", "issue_body", "issue_comment", "repository_file"}
 )
 _RESOLUTION_DISPOSITIONS = frozenset({"applied", "not_applicable"})
+# Issue passages that no candidate file, changed path, check or host fact can show to be true.
+UNVERIFIED_KINDS = ("reading_scope", "work_procedure", "start_point")
+MAX_UNVERIFIED_STATEMENTS = 8
+_UNVERIFIED_ID_RE = re.compile(r"UNV-[0-9]{3}\Z")
+_UNVERIFIED_SOURCES = ("issue_title", "issue_body", "issue_comment")
 
 
 class ClarificationError(ValueError):
@@ -748,10 +753,45 @@ def make_pending_record(
     }
 
 
+def public_unverified_statements(value: Any) -> list[dict[str, Any]]:
+    """Rebuild saved statements from IDs, fixed codes and positions; never their text."""
+    result: list[dict[str, Any]] = []
+    for item in value if isinstance(value, list) else []:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not _UNVERIFIED_ID_RE.fullmatch(item["id"])
+            or item.get("kind") not in UNVERIFIED_KINDS
+        ):
+            continue
+        row: dict[str, Any] = {"id": item["id"], "kind": item["kind"], "status": "unverified"}
+        # A saved statement keeps its position under "location"; a projected row is flat.
+        place = item.get("location") if isinstance(item.get("location"), dict) else item
+        if place.get("source") in _UNVERIFIED_SOURCES:
+            row["source"] = place["source"]
+        if row.get("source") == "issue_comment" and type(place.get("comment_id")) is int:
+            row["comment_id"] = place["comment_id"]
+        for key in ("line_start", "line_end"):
+            if type(place.get(key)) is int:
+                row[key] = place[key]
+        commits = [
+            {"commit": entry["commit"], "commits_between": entry["commits_between"]}
+            for entry in (item.get("commits") if isinstance(item.get("commits"), list) else [])
+            if isinstance(entry, dict)
+            and isinstance(entry.get("commit"), str)
+            and _OID_RE.fullmatch(entry["commit"])
+            and type(entry.get("commits_between")) is int
+        ]
+        if item["kind"] == "start_point" and commits:
+            row.update(status="verified", commits=commits)
+        result.append(row)
+    return result
+
+
 def validate_candidate(value: Any, evidence_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ClarificationError("Saved requirements candidate is invalid")
-    allowed = {"summary", "requirements", "open_questions", "assumptions", "clarification_resolutions"}
+    allowed = {"summary", "requirements", "open_questions", "assumptions", "clarification_resolutions", "unverified_statements"}
     if not set(value).issubset(allowed) or not {"summary", "requirements", "open_questions"}.issubset(value):
         raise ClarificationError("Saved requirements candidate schema is invalid")
     summary = _text(value.get("summary"), "Requirements summary", 1_000)
@@ -791,7 +831,16 @@ def validate_candidate(value: Any, evidence_ids: set[str]) -> dict[str, Any]:
     # Resolutions are bound against prior answers during record validation.
     if not isinstance(resolutions, list) or len(resolutions) > MAX_QUESTIONS:
         raise ClarificationError("Saved clarification resolutions are invalid")
+    unverified = value.get("unverified_statements", [])
+    if (
+        not isinstance(unverified, list)
+        or len(unverified) > MAX_UNVERIFIED_STATEMENTS
+        or len(public_unverified_statements(unverified)) != len(unverified)
+        or any(not isinstance(item.get("issue_quote"), str) for item in unverified)
+    ):
+        raise ClarificationError("Saved unverified statements are invalid")
     return {
+        **({"unverified_statements": unverified} if unverified else {}),
         "summary": summary,
         "requirements": normalized_requirements,
         "open_questions": normalized_questions,

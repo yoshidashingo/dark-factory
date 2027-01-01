@@ -459,6 +459,18 @@ class IssueScopeIncompleteError(WorkflowError):
         }
 
 
+class StartPointMismatchError(WorkflowError):
+    """The issue names a start point that the pinned base does not contain."""
+
+    factory_failure_class = "start_point_mismatch"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The start point named in the issue is not the base commit of this run or one of its "
+            "ancestors, or it names no commit that can be resolved"
+        )
+
+
 class RequirementEvidencePathMismatchError(WorkflowError):
     """A requirement cites a path outside the approved pinned source context."""
 
@@ -472,7 +484,8 @@ def _keeps_its_own_notice(error: BaseException | None) -> bool:
     """Whether the CLI says something of its own about this error, which repair must not replace."""
     while error is not None:
         if isinstance(error, (
-                ReviewUnreadError, issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError)) \
+                ReviewUnreadError, issue_intake.UnreadDecisionError, issue_intake.UnfinishedChangeError,
+                StartPointMismatchError)) \
                 or getattr(error, "unsaved_result", False) is True:
             return True
         error = error.__cause__
@@ -748,7 +761,8 @@ def _review_feedback_registry(
             if isinstance(item, dict):
                 add(item.get("id"), "approved_requirement")
     if stage == "requirements":
-        for item in artifact.get("requirements", []):
+        # Listed statements are candidate items too, so that a BLOCK on one reaches the retry.
+        for item in [*artifact.get("requirements", []), *artifact.get("unverified_statements", [])]:
             if isinstance(item, dict):
                 add(item.get("id"), "candidate_requirement")
 
@@ -838,7 +852,7 @@ def _normalize_candidate_requirement_feedback_ids(
     counts: dict[str, int] = {}
     requirements = artifact.get("requirements")
     if isinstance(requirements, list):
-        for item in requirements:
+        for item in [*requirements, *artifact.get("unverified_statements", [])]:
             identifier = item.get("id") if isinstance(item, dict) else None
             if isinstance(identifier, str) and _FEEDBACK_ID_RE.fullmatch(identifier):
                 counts[identifier] = counts.get(identifier, 0) + 1
@@ -982,6 +996,15 @@ _REQUIREMENTS_SCHEMA = _object(
                 }
             ),
             clarification.MAX_QUESTIONS,
+        ),
+        "unverified_statements": _array(
+            _object(
+                {
+                    "kind": {"type": "string", "enum": list(clarification.UNVERIFIED_KINDS)},
+                    "issue_quote": _string(MAX_REVIEW_QUOTE_CHARS, min_length=1),
+                }
+            ),
+            clarification.MAX_UNVERIFIED_STATEMENTS,
         ),
     }
 )
@@ -1215,6 +1238,105 @@ def _issue_quote_location(
     return None
 
 
+# Hex runs that are not part of a longer word.
+_COMMIT_ID_RE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{4,64}(?![0-9A-Za-z])")
+# A digit run joined to another one is part of a date, time or version number.
+_NUMBER_BEFORE_RE = re.compile(r"(?<![0-9A-Za-z])[0-9]+[-./:]\Z")
+_NUMBER_AFTER_RE = re.compile(r"[-./:][0-9]+(?![0-9A-Za-z])")
+# Two IDs written together, as in a range or a pair.
+_COMMIT_JOINS = frozenset({"-", "/", ":", ".", "..", "..."})
+# Text right before a token that says it names a commit, and text that continues a list of them.
+_COMMIT_KEYWORD_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:commits?|sha(?:-?1)?|revision|rev|hash)|コミット|基点|リビジョン)"
+    r"(?:[ \t]*(?:id|hash|sha)(?![A-Za-z]))?[\s:=#(（「『\"'`]*(?:は|の)?[\s:=#(（「『\"'`]*\Z",
+    re.IGNORECASE,
+)
+_COMMIT_LIST_RE = re.compile(
+    r"[\s`\"')）」』]*(?:(?:,\s*)?(?:and|or)(?![A-Za-z])|,|、|と|および|及び|&|/|\.{2,3})[\s`\"'(（「『]*\Z",
+    re.IGNORECASE,
+)
+_DATE_NUMBER_RE = re.compile(r"(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])\Z")
+
+
+def _start_point_commits(repo: Repository, base: str, quote: str) -> list[dict[str, Any]]:
+    """Check that every commit the passage names is the base commit or one of its ancestors.
+
+    A token names a commit when a word such as "commit" precedes it, when it continues
+    such a list, or when its shape or the repository says so. Other numbers are left alone.
+    """
+
+    def git(expected: tuple[int, ...], *args: str) -> subprocess.CompletedProcess[bytes]:
+        result = sources.git_run(repo.root, "--no-replace-objects", *args, check=False)
+        if result.returncode not in expected:
+            raise sources.SourceError("Git could not check the start point named in the issue")
+        return result
+
+    commits: dict[str, int] = {}
+    previous_end: int | None = None  # where the last commit reference ended
+    for match in _COMMIT_ID_RE.finditer(quote):
+        token = match.group().lower()
+        digit = any(character.isdigit() for character in token)
+        letter = any(character.isalpha() for character in token)
+        if not letter and (
+            _NUMBER_BEFORE_RE.search(quote[:match.start()]) or _NUMBER_AFTER_RE.match(quote, match.end())
+        ):
+            continue
+        joined = previous_end is not None and quote[previous_end:match.start()] in _COMMIT_JOINS
+        shaped = len(token) in (40, 64) or (len(token) >= 7 and digit and letter)
+        named = _COMMIT_KEYWORD_RE.search(quote[:match.start()]) is not None
+        listed = previous_end is not None and _COMMIT_LIST_RE.match(
+            quote[previous_end:match.start()]
+        ) is not None
+        # Later in a list, short words such as "face" and dates are not read as commits.
+        required = named or shaped or joined or (
+            listed and (digit and letter or len(token) >= 7 and not _DATE_NUMBER_RE.match(token))
+        )
+        if not (required or listed or len(token) >= 7):
+            continue
+        # rev-parse exits 1 for a name that is absent, ambiguous or not a commit.
+        found = git((0, 1), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{token}^{{commit}}")
+        commit = found.stdout.decode("ascii", "replace").strip()
+        if found.returncode != 0 or not commit.startswith(token):
+            if required:
+                raise StartPointMismatchError()
+            continue
+        if git((0, 1), "merge-base", "--is-ancestor", commit, base).returncode != 0:
+            raise StartPointMismatchError()
+        commits[commit] = int(git((0,), "rev-list", "--count", base, f"^{commit}").stdout)
+        previous_end = match.end()
+    if not commits:
+        raise StartPointMismatchError()
+    return [{"commit": commit, "commits_between": count} for commit, count in commits.items()]
+
+
+def _unverified_statements(
+    raw: list[dict[str, Any]],
+    repo: Repository,
+    base: str,
+    issue: dict[str, Any],
+    intake_context: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Keep only statements whose passage is in the issue, and check each start point."""
+    result: list[dict[str, Any]] = []
+    for index, item in enumerate(raw, start=1):
+        quote = item["issue_quote"]
+        location = _issue_quote_location(quote, issue, intake_context)
+        if location is None:
+            raise AgentResponseContractError(
+                "requirements worker quoted an unverified statement that is not in the issue"
+            )
+        statement = {
+            "id": f"UNV-{index:03d}",
+            "kind": item["kind"],
+            "issue_quote": quote,
+            "location": location,
+        }
+        if item["kind"] == "start_point":
+            statement["commits"] = _start_point_commits(repo, base, quote)
+        result.append(statement)
+    return result
+
+
 def _requirement_review_note_findings(
     raw: Any,
     artifact: dict[str, Any],
@@ -1280,6 +1402,8 @@ def _validated_requirement_repair_findings(
         and isinstance(item.get("id"), str)
         and re.fullmatch(r"evc-[0-9a-f]{32}", item["id"])
     }
+    # A listed statement is not a requirement, and its ID would make the normalizer drop every row.
+    unverified_ids = {item["id"] for item in artifact.get("unverified_statements") or []}
     if isinstance(raw_findings, list):
         # The content-free rows of two missing items can be identical. Keep one of them,
         # because the normalizer refuses duplicates and would drop every finding.
@@ -1287,6 +1411,8 @@ def _validated_requirement_repair_findings(
         for item in raw_findings:
             if isinstance(item, dict):
                 item = {key: value for key, value in item.items() if key not in {"issue_quote", "explanation"}}
+                if item.get("requirement_id") in unverified_ids:
+                    item["requirement_id"] = None
             if item not in rows:
                 rows.append(item)
         raw_findings = rows
@@ -4349,6 +4475,8 @@ def _review_summary(
         }
         if isinstance(artifact.get("business_rule_bundle"), dict):
             summary["business_rule_bundle"] = artifact["business_rule_bundle"]
+        if artifact.get("unverified_statements"):
+            summary["unverified_statements"] = artifact["unverified_statements"]
         return summary
     if stage == "spec":
         summary = {
@@ -6059,6 +6187,13 @@ class Factory:
             diagnostic = verified_implement_diagnostic(state, stages["implement"], acceptance_mapping)
             if diagnostic is not None:
                 stages["implement"]["diagnostic"] = diagnostic
+        requirements_record = state["stages"]["requirements"]
+        if requirements_record.get("status") == "passed":
+            unverified = clarification.public_unverified_statements(
+                (requirements_record.get("artifact") or {}).get("unverified_statements")
+            )
+            if unverified:
+                result["unverified_statements"] = unverified
         if "snapshot_preflight" in state:
             result["snapshot_preflight"] = state["snapshot_preflight"]
         if spec_diagnostics is not None:
@@ -7395,6 +7530,17 @@ class Factory:
             "related items into one requirement that keeps each of their conditions."
         )
         requirements_instructions += (
+            " One exception: put a statement whose truth cannot be determined from candidate files, changed "
+            "paths, configured checks or host-verified facts in unverified_statements, not in requirements. "
+            "Its kind is reading_scope (which files the author may read), work_procedure (how the author goes "
+            "about the work) or start_point (the commit to start from, only when the passage names a commit "
+            "ID). Everything about behavior, changed files, tests or checks stays a requirement, for example "
+            "leaving a directory unchanged or adding tests. When one passage holds both, keep the checkable "
+            "part as a requirement and quote only the rest. Copy issue_quote exactly from one contiguous place "
+            f"of the issue title, body or a selected comment, at most {MAX_REVIEW_QUOTE_CHARS} characters. "
+            "Return unverified_statements as an empty array when there are none."
+        )
+        requirements_instructions += (
             " Ask only when an important behavior, acceptance condition, product permission, or contradiction "
             "is unresolved. Record minor uncertainty as an assumption with a reason and issued evidence IDs; "
             "return assumptions as an empty array when there are none. Return clarification_resolutions as an "
@@ -7487,6 +7633,10 @@ class Factory:
                         "evidence_paths": [origin_path],
                     }
                 )
+        unverified = _unverified_statements(
+            response["unverified_statements"], self.repo, state["revision"], issue, intake_context
+        )
+        kept_unverified = {"unverified_statements": unverified} if unverified else {}
         evidence_ids = {item["id"] for item in issued_evidence}
         try:
             open_questions = [
@@ -7515,6 +7665,7 @@ class Factory:
                 "open_questions": open_questions,
                 "assumptions": assumptions,
                 "clarification_resolutions": dispositions,
+                **kept_unverified,
             }
             self._review_clarification_candidate(
                 binding=binding,
@@ -7541,6 +7692,7 @@ class Factory:
                 "open_questions": [],
                 "assumptions": assumptions,
                 "clarification_resolutions": dispositions,
+                **kept_unverified,
             }
             self._review_clarification_candidate(
                 binding=binding,
@@ -7576,6 +7728,7 @@ class Factory:
             "assumptions": assumptions,
             "clarification_resolutions": resolution_ledger,
             "agent": worker,
+            **kept_unverified,
         }
         if business_rule_bundle is not None:
             artifact["business_rule_bundle"] = business_rule_bundle
@@ -7723,6 +7876,12 @@ class Factory:
             "Consider a narrowly scoped Lean formalization and record a decision, property, "
             "scope, and rationale; do not claim that a proof was run."
         )
+        if requirements.get("unverified_statements"):
+            spec_data["requirements"]["unverified_statements"] = requirements["unverified_statements"]
+            spec_instructions += (
+                " requirements.unverified_statements lists issue passages that are not requirements. Write no "
+                "criterion for them and add none of them as a condition of another criterion."
+            )
         if previous_review is not None:
             spec_data["previous_review"] = previous_review
             spec_instructions += (
@@ -11132,6 +11291,44 @@ class Factory:
                     "file; null content with omission_reason, including entries in "
                     "prerequisites.omitted_requested_source_files, remains unseen and must not be inferred."
                 )
+        unverified_ids: set[str] = set()
+        if stage == "requirements":
+            review_scope += (
+                " BLOCK with requirement_mismatch a candidate requirement that only says which files the author "
+                "may read, how the author goes about the work or which commit to start from: it belongs in "
+                "unverified_statements, not in requirements. This applies to those three kinds only. Anything "
+                "about behavior, changed files or tests stays a requirement even when no configured check can "
+                "run it."
+            )
+            unverified_ids = {item["id"] for item in artifact.get("unverified_statements") or []}
+            if unverified_ids:
+                review_scope += (
+                    " artifact.unverified_statements lists issue passages that the worker kept out of the "
+                    "requirements because their truth cannot be determined from candidate files, changed "
+                    "paths, configured checks or host-verified facts. Judge each one. Copy its id into "
+                    "approved_unverified_statement_ids only when the whole passage is of that sort and of "
+                    "its kind. BLOCK with requirement_mismatch for a passage that says anything about "
+                    "behavior, changed files, tests or checks. An approved passage is not a missing "
+                    "requirement. PASS requires every listed id to be approved. For a start_point, the host "
+                    "has checked only that the listed commits are in the pinned base. The listed ids are also "
+                    "in feedback_registry: put the id of each one you do not approve in feedback_ids."
+                )
+        elif stage in {"spec", "implement"} and (
+            prerequisites.get("approved_requirements", {}).get("unverified_statements")
+        ):
+            review_scope += (
+                " prerequisites.approved_requirements.unverified_statements lists issue passages about the "
+                "files read, the work procedure or the start point. They are not requirements or acceptance "
+                "criteria. Do not BLOCK because a listed passage is not covered, is not satisfied or has no "
+                "evidence. Nothing else is relaxed: judge every requirement, criterion and behavior as before."
+            )
+        elif stage == "preview" and prerequisites.get("unverified_statements"):
+            review_scope += (
+                " prerequisites.unverified_statements lists issue passages about the files read, the work "
+                "procedure or the start point. They are not requirements or acceptance criteria. Do not BLOCK "
+                "because a listed passage is not covered, is not satisfied or has no evidence. Nothing else is "
+                "relaxed."
+            )
         if business_rule_bundle is not None:
             review_scope += (
                 " business_rule_bundle is the exact current typed plan set with issue scope, rule/fact and "
@@ -11175,6 +11372,15 @@ class Factory:
                 else _REVIEW_SCHEMA
             )
         )
+        if unverified_ids:
+            review_schema = _object(
+                {
+                    **review_schema["properties"],
+                    "approved_unverified_statement_ids": _array(
+                        _string(16), clarification.MAX_UNVERIFIED_STATEMENTS
+                    ),
+                }
+            )
         if stage == "implement" and source_catalog:
             review_schema = copy.deepcopy(review_schema)
             review_schema["properties"]["feedback_ids"]["description"] = (
@@ -11349,6 +11555,14 @@ class Factory:
             not item.strip() for item in response["evidence"]
         ):
             raise AgentResponseContractError("Review evidence must be nonblank")
+        if (
+            response["verdict"] == "PASS"
+            and unverified_ids
+            and set(response["approved_unverified_statement_ids"]) != unverified_ids
+        ):
+            raise AgentResponseContractError(
+                "Passing requirements review must approve every unverified statement"
+            )
         requested_evidence_ids = (
             list(response["feedback_ids"])
             if stage == "implement" and source_catalog
@@ -11507,6 +11721,18 @@ class Factory:
                 ),
             ]
         # The state store takes both of these out again before it saves the review.
+        if stage == "requirements" and reviewer_said and artifact.get("unverified_statements"):
+            # The worker does not know the IDs, so the host says which passage each one was.
+            approved = set(response.get("approved_unverified_statement_ids", []))
+            reviewer_said = [
+                *(
+                    f"Host record of the listed unverified_statements: {item['id']}, {item['kind']}, "
+                    f"{'approved' if item['id'] in approved else 'not approved'} by the reviewer: "
+                    f"{item['issue_quote']}"
+                    for item in artifact["unverified_statements"]
+                ),
+                *reviewer_said,
+            ]
         if stage == "implement" and response["verdict"] == "BLOCK" and not response.get("rejected"):
             review["implement_findings"] = reviewer_said
         if stage in {"requirements", "spec"} and verdict == "BLOCK":
@@ -11673,9 +11899,11 @@ class Factory:
             )
             if total_bytes > MAX_REVIEW_EDIT_BYTES:
                 raise WorkflowError("Approved implementation exceeds the preview review context limit")
+            unverified = state["stages"]["requirements"]["artifact"].get("unverified_statements")
             return {
                 "approved_implementation": _review_summary("implement", implementation),
                 "issue": issue_context,
+                **({"unverified_statements": unverified} if unverified else {}),
             }
         if stage == "verify":
             pinned = state["stages"]["preview"]["artifact"]
@@ -12419,6 +12647,36 @@ class Factory:
                 f"| {_markdown_cell(criterion['id'])} | {_markdown_cell(criterion['requirement_id'])} | "
                 f"{_markdown_cell(', '.join(criterion['check_ids']) or 'unmapped')} |"
             )
+        unverified = clarification.public_unverified_statements(
+            state["stages"]["requirements"]["artifact"].get("unverified_statements")
+        )
+        if unverified:
+            lines.extend(
+                [
+                    "",
+                    "## Unverified statements (未確認)",
+                    "",
+                    "These Issue passages are not requirements or acceptance criteria. The reviews did not check "
+                    "that they were followed. The text is not copied here; see the Issue at the given lines.",
+                    "",
+                    "| ID | Kind | Issue lines | Status |",
+                    "|---|---|---|---|",
+                ]
+            )
+            for item in unverified:
+                status = "未確認 (unverified)"
+                if item["status"] == "verified":
+                    status = "verified by the host: " + ", ".join(
+                        f"{entry['commit']} is in the base commit, {entry['commits_between']} commits before it"
+                        for entry in item["commits"]
+                    )
+                source = item.get("source", "unknown")
+                if "comment_id" in item:
+                    source += f" {item['comment_id']}"
+                lines.append(
+                    f"| {item['id']} | {item['kind']} | {source} "
+                    f"{item.get('line_start', '?')}-{item.get('line_end', '?')} | {status} |"
+                )
         lines.extend(
             [
                 "",

@@ -254,6 +254,7 @@ class FixtureAgents:
                     "open_questions": [],
                     "assumptions": [],
                     "clarification_resolutions": [],
+                    "unverified_statements": [],
                 },
                 metadata,
             )
@@ -452,6 +453,29 @@ class RequirementRepairAgents(FixtureAgents):
             if "prior_block_resolution" in schema.get("properties", {}):
                 review["prior_block_resolution"] = _prior_block_resolution(data, "BLOCK")
             return review, metadata
+        return response, metadata
+
+
+_SCOPE_LINE = "Read only index.html while you work."
+
+
+class UnverifiedStatementAgents(FixtureAgents):
+    """Keep chosen synthetic passages out of the requirements."""
+
+    def __init__(self, statements=(("reading_scope", _SCOPE_LINE),), approve=True):
+        super().__init__()
+        self.statements, self.approve = statements, approve
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage == "requirements" and role == "worker":
+            response["unverified_statements"] = [
+                {"kind": kind, "issue_quote": quote} for kind, quote in self.statements
+            ]
+        if role == "reviewer" and "approved_unverified_statement_ids" in schema.get("properties", {}):
+            response["approved_unverified_statement_ids"] = (
+                [f"UNV-{index:03d}" for index in range(1, len(self.statements) + 1)] if self.approve else []
+            )
         return response, metadata
 
 
@@ -722,6 +746,258 @@ class WorkflowTests(unittest.TestCase):
 
     def _review_data(self, stage):
         return [call["data"] for call in self.agent.calls if (call["stage"], call["role"]) == (stage, "reviewer")]
+
+    def _unverified_run(self, agents, *lines):
+        self.write_issue(body="\n".join(["Please change the checkout heading.", *lines]))
+        factory, run_id = self._requirements_ready(agents)
+        return factory, run_id
+
+    def _requests(self, agents, stage, role):
+        return [call for call in agents.calls if (call["stage"], call["role"]) == (stage, role)]
+
+    def test_issue226_unverified_statement_is_listed_apart_and_not_blockable_downstream(self):
+        agents = UnverifiedStatementAgents()
+        factory, run_id = self._unverified_run(agents, _SCOPE_LINE)
+        artifact = factory.run_stage(run_id, "requirements")
+        self.assertEqual([item["id"] for item in artifact["requirements"]], ["REQ-001"])
+        self.assertEqual(
+            [(item["id"], item["kind"], item["location"]["line_start"]) for item in artifact["unverified_statements"]],
+            [("UNV-001", "reading_scope", 2)],
+        )
+        factory.run_stage(run_id, "spec")
+        factory.run_stage(run_id, "implement")
+        [worker] = self._requests(agents, "spec", "worker")
+        self.assertIn("Write no criterion for them", worker["instructions"])
+        self.assertEqual(worker["data"]["requirements"]["unverified_statements"][0]["issue_quote"], _SCOPE_LINE)
+        for stage in ("spec", "implement"):
+            [review] = self._requests(agents, stage, "reviewer")
+            listed = review["data"]["prerequisites"]["approved_requirements"]["unverified_statements"]
+            self.assertEqual([item["issue_quote"] for item in listed], [_SCOPE_LINE])
+            self.assertIn("Do not BLOCK because a listed passage", review["instructions"])
+        status = self._safe_status(factory, run_id)
+        self.assertEqual(
+            status["unverified_statements"],
+            [{"id": "UNV-001", "kind": "reading_scope", "status": "unverified",
+              "source": "issue_body", "line_start": 2, "line_end": 2}],
+        )
+        self.assertNotIn(_SCOPE_LINE, json.dumps(status))
+
+    def test_issue226_without_statements_downstream_requests_are_unchanged(self):
+        factory, run_id = self._requirements_ready(self.agent)
+        artifact = factory.run_stage(run_id, "requirements")
+        factory.run_stage(run_id, "spec")
+        self.assertNotIn("unverified_statements", artifact)
+        self.assertNotIn("unverified_statements", factory.status(run_id))
+        for call in self.agent.calls:
+            if call["stage"] == "spec":
+                self.assertNotIn("unverified_statement", call["instructions"])
+            if call["stage"] == "spec" or (call["stage"], call["role"]) == ("requirements", "reviewer"):
+                self.assertNotIn("unverified_statement", json.dumps([call["data"], call["schema"]]))
+
+    def test_issue226_statement_must_quote_the_issue_and_be_approved(self):
+        for agents, lines in (
+            (UnverifiedStatementAgents((("work_procedure", "Words the issue never says."),)), ()),
+            (UnverifiedStatementAgents(approve=False), (_SCOPE_LINE,)),
+        ):
+            with self.subTest(lines=lines):
+                factory, run_id = self._unverified_run(agents, *lines)
+                with self.assertRaises(StateError):
+                    factory.run_stage(run_id, "requirements", auto_repair=False)
+                record = factory.store.load(run_id)["stages"]["requirements"]
+                self.assertEqual(
+                    (record["status"], record["history"][-1]["failure_class"]),
+                    ("failed", "response_contract"),
+                )
+
+    def test_issue226_start_point_in_the_base_is_verified_with_its_distance(self):
+        old = self.git_text("rev-parse", "HEAD")
+        (self.repo_root / "README.md").write_text("A second synthetic commit.\n", encoding="utf-8")
+        self.git("commit", "-am", "second fixture")
+        self.repo = Repository(self.repo_root)
+        line = f"Start from commit {old[:10]}."
+        factory, run_id = self._unverified_run(UnverifiedStatementAgents((("start_point", line),)), line)
+        artifact = factory.run_stage(run_id, "requirements")
+        self.assertEqual(
+            artifact["unverified_statements"][0]["commits"], [{"commit": old, "commits_between": 1}]
+        )
+        [row] = self._safe_status(factory, run_id)["unverified_statements"]
+        self.assertEqual((row["status"], row["commits"][0]["commit"]), ("verified", old))
+
+    def test_issue226_start_point_outside_the_base_stops_at_requirements(self):
+        tree = self.git_text("rev-parse", "HEAD^{tree}")
+        side = self.git_text("commit-tree", tree, "-m", "synthetic side commit")
+        for line in (f"Start from commit {side}.", "Start from commit 0000000000.", "Start from the old release."):
+            with self.subTest(line=line):
+                agents = UnverifiedStatementAgents((("start_point", line),))
+                factory, run_id = self._unverified_run(agents, line)
+                with self.assertRaisesRegex(StateError, "start point named in the issue"):
+                    factory.run_stage(run_id, "requirements")
+                record = factory.store.load(run_id)["stages"]["requirements"]
+                self.assertEqual(record["history"][-1]["failure_class"], "start_point_mismatch")
+                self.assertEqual(self._requests(agents, "requirements", "reviewer"), [])
+                gate = self._safe_status(factory, run_id)["stop_gate"]
+                self.assertEqual(gate["guidance_code"], "start_point_mismatch")
+
+    def _start_point(self, line):
+        agents = UnverifiedStatementAgents((("start_point", line),))
+        factory, run_id = self._unverified_run(agents, line)
+        return factory, run_id
+
+    def test_issue226_dates_and_numbers_beside_a_start_commit_are_not_commits(self):
+        head = self.git_text("rev-parse", "HEAD")
+        for line in (
+            f"Start from commit {head[:10]} (baseline dated 20270115).",
+            f"Start from {head[:10]}, measured 2027-01-15 with 12345678 rows, and added tests.",
+            f"Start from commit {head[:10]} and 20270115 is the baseline date.",
+            f"Start from commit {head[:4]}.",
+            f"基点はコミット {head[:4]} です。",
+            f"Start from {head}.",
+        ):
+            with self.subTest(line=line):
+                factory, run_id = self._start_point(line)
+                [statement] = factory.run_stage(run_id, "requirements")["unverified_statements"]
+                self.assertEqual(statement["commits"], [{"commit": head, "commits_between": 0}])
+
+    def test_issue226_every_unresolved_commit_reference_stops_the_run(self):
+        head = self.git_text("rev-parse", "HEAD")[:10]
+        for line in (
+            f"Start from commits {head} and deadbeef.",
+            f"Start from {head} and deadbeef.",
+            "Start from commit deadbeef.",
+            "Start from commit 2027.",
+            f"Start from commits {head}, 1234567.",
+            f"Start from {head} or abc1234.",
+        ):
+            with self.subTest(line=line):
+                factory, run_id = self._start_point(line)
+                with self.assertRaisesRegex(StateError, "start point named in the issue"):
+                    factory.run_stage(run_id, "requirements")
+
+    def test_issue226_joined_commit_ids_are_all_checked(self):
+        head = self.git_text("rev-parse", "HEAD")[:10]
+        tree = self.git_text("rev-parse", "HEAD^{tree}")
+        side = self.git_text("commit-tree", tree, "-m", "synthetic side commit")[:10]
+        lines = [
+            f"Start from commits {first}{mark}{second}."
+            for mark in ("/", "-", ":", ".", "..", "...")
+            for first, second in ((head, side), (side, head))
+        ]
+        lines += [
+            f"Start from commits {head}-deadbeef.",
+            f"Start from commits {head}:beef.",
+            f"Start from commits {head}/1234567.",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                factory, run_id = self._start_point(line)
+                with self.assertRaisesRegex(StateError, "start point named in the issue"):
+                    factory.run_stage(run_id, "requirements")
+
+    def test_issue226_dates_versions_and_words_beside_joined_text_are_not_commits(self):
+        head = self.git_text("rev-parse", "HEAD")[:10]
+        for line in (
+            f"Start from commit {head} as of 2027-01-15, 2027/01/15, 15.01.2027 or 12:3456.",
+            f"Start from commits {head} and added tests.",
+        ):
+            with self.subTest(line=line):
+                factory, run_id = self._start_point(line)
+                [statement] = factory.run_stage(run_id, "requirements")["unverified_statements"]
+                self.assertEqual(len(statement["commits"]), 1)
+
+    def test_issue226_a_finding_on_a_listed_statement_keeps_the_other_findings(self):
+        class Finding(UnverifiedStatementAgents):
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == "reviewer":
+                    response.update(
+                        verdict="BLOCK", reason_code="requirement_mismatch",
+                        feedback_ids=["REQ-001", "UNV-001"], approved_unverified_statement_ids=[],
+                        repair_findings=[
+                            {"requirement_id": identifier, "evidence_id": None, "gap_kind": kind,
+                             "issue_quote": None, "explanation": None}
+                            for identifier, kind in (
+                                ("REQ-001", "incorrect_behavior"), ("UNV-001", "missing_behavior"),
+                            )
+                        ],
+                    )
+                return response, metadata
+
+        factory, run_id = self._unverified_run(Finding(), _SCOPE_LINE)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        entry = factory.store.load(run_id)["stages"]["requirements"]["history"][-1]
+        findings = factory.store.requirement_repair_context(run_id, entry)["findings"]
+        self.assertEqual(
+            sorted((item["requirement_id"] or "", item["gap_kind"]) for item in findings),
+            [("", "missing_behavior"), ("REQ-001", "incorrect_behavior")],
+        )
+
+    def test_issue226_a_git_failure_is_not_a_start_point_mismatch(self):
+        line = f"Start from commit {self.git_text('rev-parse', 'HEAD')}."
+        real = workflow.sources.git_run
+        for command in ("rev-parse", "merge-base", "rev-list"):
+            with self.subTest(command=command):
+                factory, run_id = self._start_point(line)
+
+                def broken(root, *args, **kwargs):
+                    if args[:2] == ("--no-replace-objects", command):
+                        return subprocess.CompletedProcess(args, 128, b"", b"fatal: synthetic")
+                    return real(root, *args, **kwargs)
+
+                with patch("factory.workflow.sources.git_run", broken):
+                    with self.assertRaisesRegex(StateError, "Git could not check the start point"):
+                        factory.run_stage(run_id, "requirements")
+                history = factory.store.load(run_id)["stages"]["requirements"]["history"]
+                self.assertEqual(history[-1]["failure_class"], "unknown")
+
+    def test_issue226_blocked_unverified_statement_reaches_the_retry(self):
+        class Rejecting(UnverifiedStatementAgents):
+            reviews = 0
+
+            def respond(self, stage, role, instructions, data, schema):
+                response, metadata = super().respond(stage, role, instructions, data, schema)
+                if stage == "requirements" and role == "worker":
+                    response["summary"] += f" Candidate {metadata['session_id']}."
+                if stage == "requirements" and role == "reviewer":
+                    self.reviews += 1
+                    if self.reviews == 1:
+                        response.update(
+                            verdict="BLOCK", reason_code="requirement_mismatch",
+                            feedback_ids=["UNV-001"], approved_unverified_statement_ids=[],
+                        )
+                    elif "prior_block_resolution" in response:
+                        response["prior_block_resolution"] = _prior_block_resolution(data, "PASS")
+                return response, metadata
+
+        agents = Rejecting()
+        factory, run_id = self._unverified_run(agents, _SCOPE_LINE)
+        factory.run_stage(run_id, "requirements")
+        _first, second = self._requests(agents, "requirements", "worker")
+        self.assertEqual(second["data"]["prior_attempt_feedback"]["feedback_ids"], ["UNV-001"])
+        note = second["data"]["previous_review"]["reviewer_notes"][0]
+        for part in ("UNV-001", "reading_scope", "not approved", _SCOPE_LINE):
+            self.assertIn(part, note)
+        review = self._requests(agents, "requirements", "reviewer")[-1]
+        self.assertEqual(review["data"]["prior_block_obligation"]["feedback_ids"], ["UNV-001"])
+
+    def test_issue226_requirements_reviewer_is_told_to_block_an_unverifiable_requirement(self):
+        factory, run_id = self._requirements_ready(self.agent)
+        factory.run_stage(run_id, "requirements")
+        [review] = self._requests(self.agent, "requirements", "reviewer")
+        for part in (
+            "BLOCK with requirement_mismatch a candidate requirement that only says which files",
+            "how the author goes about the work",
+            "which commit to start from",
+            "stays a requirement even when no configured check can run it",
+        ):
+            self.assertIn(part, review["instructions"])
+
+    def test_issue226_comment_statements_are_told_apart(self):
+        location = {"source": "issue_comment", "comment_id": 42, "line_start": 1, "line_end": 1}
+        saved = {"id": "UNV-001", "kind": "reading_scope", "location": location}
+        [row] = workflow.clarification.public_unverified_statements([saved])
+        self.assertEqual(row["comment_id"], 42)
+        self.assertEqual(workflow.clarification.public_unverified_statements([row]), [row])
 
     def test_a_block_received_before_an_interrupt_binds_the_next_review(self):
         for stage in ("analyze", "requirements"):
@@ -2552,8 +2828,8 @@ class WorkflowTests(unittest.TestCase):
         "verification stages ran. The recorded check results are in the Verification section."
     )
 
-    def run_to_verify(self, summary):
-        agents = FixtureAgents()
+    def run_to_verify(self, summary, agents=None):
+        agents = agents or FixtureAgents()
         original = agents.respond
 
         def respond(stage, role, *arguments):
@@ -2586,6 +2862,19 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(review["data"]["artifact"]["markdown"], markdown)
                 self.assertTrue(review["data"]["prerequisites"]["verified_checks"])
+
+    def test_issue226_report_marks_unverified_statements_without_their_text(self):
+        self.write_issue(body=f"Please change the checkout heading.\n{_SCOPE_LINE}")
+        agents, run_id = self.run_to_verify("Changed the heading.", UnverifiedStatementAgents())
+        [preview_review] = self._requests(agents, "preview", "reviewer")
+        listed = preview_review["data"]["prerequisites"]["unverified_statements"]
+        self.assertEqual([item["issue_quote"] for item in listed], [_SCOPE_LINE])
+        self.assertIn("Do not BLOCK because a listed passage", preview_review["instructions"])
+        self.factory.run_stage(run_id, "report")
+        markdown = self.factory.store.get_artifact(run_id, "report")["markdown"]
+        self.assertIn("## Unverified statements (未確認)", markdown)
+        self.assertIn("| UNV-001 | reading_scope | issue_body 2-2 | 未確認 (unverified) |", markdown)
+        self.assertNotIn(_SCOPE_LINE, markdown)
 
     def test_report_blocked_before_the_summary_was_dated_can_be_reviewed_again(self):
         agents, run_id = self.run_to_verify("Changed the heading. The checks were not run.")
