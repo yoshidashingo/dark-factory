@@ -85,7 +85,7 @@ Factoryの実行で指定するモデル（[対応表](runtime-controls.md#agent
   {"id": "codex-default", "reviewer_model": "gpt-6-luna", "reviewer_effort": "max"}]}
 ```
 
-`claude-default`と`codex-default`は、Factoryの2つの実行方式がレビュアーに指定する設定です。最初の計画は既定と異なるモデルと推論設定を指定していたため、結果を記録・確認する前に中止し、この計画に置き換えました。
+`claude-default`と`codex-default`は、この計画を作った時点で、Factoryの2つの実行方式がレビュアーに指定していた設定です（その後、CodexとClaude Codeの推論設定の既定は、どちらも`high`に変わりました）。最初の計画は既定と異なるモデルと推論設定を指定していたため、結果を記録・確認する前に中止し、この計画に置き換えました。
 
 条件はすべての構成で同じです。空の作業フォルダー、道具なし、設定の読み込みなし、1入力1sessionとし、レビュアーには要件、パス、変更前後のコードだけを渡します。推論設定の実測値はCLIが返さないため、`null`と記録します。
 

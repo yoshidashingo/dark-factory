@@ -617,7 +617,7 @@ class ClaudeEffortTests(unittest.TestCase):
             self.assertEqual(agents.ClaudeAgents(True).effort, "high")
             environment["FACTORY_CLAUDE_EFFORT"] = "low"
             self.assertEqual(agents.ClaudeAgents(True).effort, "low")
-            self.assertEqual(agents.CodexAgents(True).effort, "max")
+            self.assertEqual(agents.CodexAgents(True).effort, "high")
             environment["FACTORY_CLAUDE_EFFORT"] = "ultra"
             with self.assertRaises(agents.AgentRuntimeError):
                 agents.ClaudeAgents(True)
