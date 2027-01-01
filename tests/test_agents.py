@@ -478,7 +478,7 @@ class CodexAgentsTests(unittest.TestCase):
 
     def test_effort_override_reaches_the_cli_the_records_and_the_draft_identity(self):
         jobs: dict[str, set[str]] = {}
-        for value, expected in (("", "max"), *((item, item) for item in ("low", "medium", "high", "xhigh", "max"))):
+        for value, expected in (("", "high"), *((item, item) for item in ("low", "medium", "high", "xhigh", "max"))):
             for role in ("worker", "reviewer"):
                 with self.subTest(value=value, role=role):
                     factory, instances = self.fake_process()
@@ -511,7 +511,7 @@ class CodexAgentsTests(unittest.TestCase):
                 popen.assert_not_called()
                 self.assertEqual(agents.ClaudeAgents(True).effort, "max")
                 # Without consent no model is asked, so commands such as status still work.
-                self.assertEqual(CodexAgents(False).effort, "max")
+                self.assertEqual(CodexAgents(False).effort, "high")
                 cli._factory(
                     cli.build_parser().parse_args(["status", "--repo", ".", "--run", "0" * 32]), object(), None,
                     lambda *_built: None,
@@ -537,7 +537,7 @@ class CodexAgentsTests(unittest.TestCase):
             {
                 "session_id": "session-123",
                 "requested_model": "codex-default",
-                "requested_effort": "max",
+                "requested_effort": "high",
                 "provider_model_status": "unobserved",
                 "provider_model": None,
                 "provider_model_source": None,
@@ -549,7 +549,7 @@ class CodexAgentsTests(unittest.TestCase):
                     "role": "reviewer",
                     "requested": {
                         "model": "codex-default",
-                        "effort": "max",
+                        "effort": "high",
                         "timeout_seconds": 1800,
                     },
                     "effective": {"timeout_seconds": 1800},
@@ -587,7 +587,7 @@ class CodexAgentsTests(unittest.TestCase):
         self.assertIn("read-only", argv)
         self.assertNotIn("-m", argv)
         self.assertNotIn("--model", argv)
-        self.assertIn('model_reasoning_effort="max"', argv)
+        self.assertIn('model_reasoning_effort="high"', argv)
         self.assertIn('approval_policy="never"', argv)
         self.assertIn("agents.enabled=false", argv)
         self.assertIn("mcp_servers={}", argv)

@@ -47,7 +47,7 @@ from .runtime_profile import (
 
 # Recorded as the requested model: no -m is passed, so the pinned Codex CLI picks its default.
 MODEL = "codex-default"
-EFFORT = "max"
+EFFORT = "high"
 DEFAULT_TIMEOUT = float(DEFAULT_TIMEOUT_SECONDS)
 MIN_TIMEOUT = MIN_TIMEOUT_SECONDS
 MAX_TIMEOUT = MAX_TIMEOUT_SECONDS
