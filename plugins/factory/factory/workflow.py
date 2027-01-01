@@ -12103,20 +12103,21 @@ class Factory:
             "Return PASS only when current evidence supports the exact stage artifact. Use concise "
             "evidence that refers to IDs, digests, or checks rather than quoting input text. "
             f"{review_scope} {_review_reason_guidance(stage)}"
-            " Report every shortfall you can find in this one review: do not stop at the first one."
+            " Report every shortfall you can find in this one review: do not stop at the first one. "
+            f"evidence takes at most {MAX_REQUIREMENTS} items of at most 500 characters each, and a longer "
+            "answer is dropped, so group several shortfalls into one item when needed."
         )
         if stage == "implement":
             base_instructions += (
                 " For BLOCK, make each evidence item name the unmet requirement or criterion ID and say "
                 "in your own words what is missing or wrong in the candidate."
-                " Do this for every requirement and acceptance criterion, and name each unmet case. evidence takes "
-                f"at most {MAX_REQUIREMENTS} items of at most 500 characters each, and a longer answer is "
-                "dropped, so group cases into one item when needed, and name every unmet ID there even when "
-                "feedback_ids cannot hold them all."
+                " Do this for every requirement and acceptance criterion, and name each unmet case. Name every "
+                "unmet ID in evidence even when feedback_ids cannot hold them all."
                 " pinned_source_files is the code before the change. Behavior that it already has and the "
                 "candidate leaves as it is is not a reason to BLOCK, unless a requirement or acceptance "
-                "criterion explicitly asks for it; one that is not implemented or not tested is still a reason "
-                "to BLOCK. This exception never covers security, secret or authentication problems, unsafe "
+                "criterion asks for that behavior to change, or requires something that it does not meet. A "
+                "requirement or criterion that the candidate does not implement, or whose required test is "
+                "missing or wrong in the candidate, is still a reason to BLOCK. This exception never covers security, secret or authentication problems, unsafe "
                 "edits, or anything the candidate breaks or makes worse."
             )
         elif stage in {"requirements", "spec"}:
