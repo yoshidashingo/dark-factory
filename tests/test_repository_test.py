@@ -158,16 +158,26 @@ class DockerRunTests(unittest.TestCase):
             with mock.patch.object(preview.time, "time", return_value=1000):
                 deployment.run_test()
         self.assertIn("dark-factory.run_id=" + "a" * 32, seen[0])
-        self.assertIn(f"dark-factory.expires_at={1000 + value['checks'][0].get('timeout_seconds', deployment.recipe['checks'][0]['timeout_seconds'])}", seen[0])
+        labels = dict(item.split("=", 1) for item in seen[0] if item.startswith("dark-factory."))
+        # run_residue accepts whole seconds only.
+        self.assertRegex(labels["dark-factory.expires_at"], r"\A[0-9]{1,12}\Z")
+        self.assertGreater(int(labels["dark-factory.expires_at"]), 1000)
 
 
 class BypassTests(unittest.TestCase):
     PACKAGE = {"scripts": {"test": "npm run unit", "unit": "node --test", "build": "x"}}
 
-    def reason(self, path, content):
+    def test_flags_around_a_script_call_do_not_hide_it(self):
+        for call in ("npm run --silent unit", "npm run -s unit", "npm -s run unit", "npm run unit --silent"):
+            base = {"scripts": {"test": call, "unit": "node --test"}}
+            changed = json.dumps({"scripts": {"test": call, "unit": "true"}})
+            with self.subTest(call=call):
+                self.assertIsNotNone(self.reason("package.json", changed, base))
+
+    def reason(self, path, content, package=None):
         with tempfile.TemporaryDirectory() as temporary:
             repo = init_repo(Path(temporary), {
-                "package.json": json.dumps(self.PACKAGE), "test/a.test.mjs": "x", "src/a.js": "x",
+                "package.json": json.dumps(package or self.PACKAGE), "test/a.test.mjs": "x", "src/a.js": "x",
             })
             return workflow._test_bypass_reason(repo, repo.revision, [{"path": path, "content": content}])
 

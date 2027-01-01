@@ -2270,7 +2270,7 @@ class RepositoryTestDeployment(PreviewDeployment):
         ]
         # The same owner labels as a preview, so that a container left by a killed process is found.
         if self.run_id is not None:
-            self.expires_at = int(time.time()) + check["timeout_seconds"]
+            self.expires_at = int(time.time()) + math.ceil(check["timeout_seconds"])
             command += [
                 "--label", f"dark-factory.run_id={self.run_id}",
                 "--label", f"dark-factory.expires_at={self.expires_at}",

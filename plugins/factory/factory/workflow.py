@@ -636,7 +636,8 @@ _TEST_FILE_RE = re.compile(
     r"|(?:\A|/)(?:test_[^/]*|[^/]*_test)\.py\Z",
     re.IGNORECASE,
 )
-_SCRIPT_REFERENCE_RE = re.compile(r"\b(?:npm|pnpm|yarn|node)\s+(?:run(?:-script)?\s+|--run\s+)?([\w:.-]+)")
+# Any word of a test script that is also a script name counts as a call of it, whatever the flags around it.
+_SCRIPT_WORD_RE = re.compile(r"[\w:.-]+")
 
 
 def _package_scripts(content: str | None) -> dict[str, Any] | None:
@@ -680,7 +681,7 @@ def _test_bypass_reason(repo: Repository, revision: str, edits: list[dict[str, A
         for scripts in (before, after):
             if isinstance(scripts.get(name), str):
                 pending.extend(
-                    found for found in _SCRIPT_REFERENCE_RE.findall(scripts[name])
+                    found for found in _SCRIPT_WORD_RE.findall(scripts[name])
                     if found in before or found in after
                 )
     differing = sorted(name for name in names if before.get(name) != after.get(name))
