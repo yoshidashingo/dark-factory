@@ -40,7 +40,7 @@ def _file_binding(path, repo_root):
     return {"path": str(p), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _config(repo, through, recipe, fixture, depends_on, auto_repair=True):
+def _config(repo, through, recipe, fixture, depends_on, auto_repair=True, workspace=False):
     if through not in STAGES[STAGES.index("requirements"):]:
         raise intake.IssueIntakeError("queue target must be requirements or later")
     if STAGES.index(through) >= STAGES.index("preview") and recipe is None:
@@ -53,13 +53,19 @@ def _config(repo, through, recipe, fixture, depends_on, auto_repair=True):
               "fixture": _file_binding(fixture, repo.root), "depends_on": deps}
     # Always saved. An entry from before this setting has none, and stays without repair.
     config["auto_repair"] = bool(auto_repair)
+    # Saved only when chosen, so that other entries keep the same saved settings. The version
+    # changes too: an earlier dispatcher would ignore the key and run without it, and it refuses
+    # a version it does not know.
+    if workspace:
+        config["workspace"] = True
+        config["version"] = 2
     return config
 
 
 def add(repo, issue, *, through="requirements", recipe=None, fixture=None,
-        depends_on=(), rerun=False, max_attempts=3, auto_repair=True):
+        depends_on=(), rerun=False, max_attempts=3, auto_repair=True, workspace=False):
     issue = intake.normalize_issue_id(issue)
-    config = _config(repo, through, recipe, fixture, depends_on, auto_repair)
+    config = _config(repo, through, recipe, fixture, depends_on, auto_repair, workspace)
     if issue in config["depends_on"]:
         raise intake.IssueIntakeError("queue item cannot depend on itself")
     store = intake.IssueIntakeStore(repo.state_dir)
@@ -69,7 +75,8 @@ def add(repo, issue, *, through="requirements", recipe=None, fixture=None,
 
 
 def _binding_matches(config, repo):
-    if config.get("version") != 1 or config.get("base") != repo.revision:
+    version = 2 if config.get("workspace") is True else 1
+    if config.get("version") != version or config.get("base") != repo.revision:
         return False
     # Require the same checkout as well as the same committed revision.
     if config.get("repo") != str(repo.root):
@@ -361,7 +368,7 @@ def _execute(repo, item, store, agent_runtime=None, agent_timeout=()):
             _update(store, item, "held", "agent_runtime_choice_required")
             return
     if run_id is None:
-        run_id = factory.new_run()
+        run_id = factory.new_run(**({"workspace": True} if config.get("workspace") is True else {}))
         _update(store, item, "claimed", "running", run_id=run_id)
         item["run_id"] = run_id
         factory.run_stage(run_id, "analyze")
