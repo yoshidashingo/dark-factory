@@ -8891,8 +8891,9 @@ class Factory:
             )
             if any("omission_reason" in item for item in rejected["candidate"]):
                 instructions += (
-                    " Files that candidate names with omission_reason are not shown: write their changes "
-                    "again from source_files and include them in the edit list."
+                    " Files that candidate names with omission_reason are not shown. Write again the changes of "
+                    "those whose content source_files gives, from source_files, and include them in the edit "
+                    "list. Do not guess content you have not seen."
                 )
         if business_rule_bundle is not None:
             worker_data["business_rule_plans"] = business_rule_bundle
