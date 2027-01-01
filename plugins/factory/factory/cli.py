@@ -254,6 +254,12 @@ _PREVIEW_CHECK_BLOCK_NEXT_ACTION = (
     "has been fixed, rerun this stage with the retry reason environment_recovered; an unchanged result is refused "
     "and still uses an attempt. Otherwise start a new run."
 )
+_REPORT_BLOCK_NEXT_ACTION = (
+    "This report was blocked. The report is rebuilt from the saved run, so a rerun normally gives the same report, "
+    "which is refused without a new review and still uses an attempt. Do not rerun it, unless the installed "
+    "Factory version builds the report text differently from the blocked one. Read the bounded review reason and "
+    "feedback IDs, then start a new run."
+)
 _UNIDENTIFIED_ANALYZE_BLOCK_NEXT_ACTION = (
     "Independent analysis review blocked this run. The saved review does not identify a specific cause. "
     "Keep this run stopped and have an operator inspect the pinned analysis or obtain independent evidence. "
@@ -2446,6 +2452,41 @@ def _preview_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> s
     return action
 
 
+def _report_block_next_action(safe_gate: dict[str, Any], safe_stages: Any) -> str | None:
+    """Say that a rerun cannot help while a report BLOCK is in force."""
+    stage = safe_stages.get("report") if isinstance(safe_stages, dict) else None
+    history = stage.get("history") if isinstance(stage, dict) else None
+    if not isinstance(history, list) or not history:
+        return None
+    # A live owner is still working, so there is nothing to say about a rerun yet.
+    if safe_gate.get("status") == "running" and safe_gate.get("reason") != "stage_lease_expired":
+        return None
+    # A later failure, interrupt or lost owner leaves the earlier BLOCK in force.
+    block = next((entry for entry in reversed(history) if entry.get("status") == "blocked"), None)
+    if block is None:
+        return None
+    action = _REPORT_BLOCK_NEXT_ACTION
+    if block.get("stop_source") in {"deterministic_only", "both"}:
+        action = f"{action} A host check failed, so read failed_check_ids too."
+    if safe_gate.get("status") in {"interrupted", "running"}:
+        action = f"{_INTERRUPTED_PROCESS_GUIDANCE} {action}"
+    return action
+
+
+def _report_has_reviewer_text(safe_gate: dict[str, Any], safe_stages: Any) -> bool:
+    """Tell whether review-notes has something to show for the report BLOCK in force."""
+    stage = safe_stages.get("report") if isinstance(safe_stages, dict) else None
+    history = stage.get("history") if isinstance(stage, dict) else None
+    if not isinstance(history, list):
+        return False
+    # A live owner is still working, so leave its status alone.
+    if safe_gate.get("status") == "running" and safe_gate.get("reason") != "stage_lease_expired":
+        return False
+    block = next((entry for entry in reversed(history) if entry.get("status") == "blocked"), None)
+    # After a host check alone, the reviewer passed and no text was saved.
+    return block is not None and block.get("stop_source") in {"reviewer_only", "both"}
+
+
 def _stopped_gate_recovery_guidance(safe_gate: dict[str, Any], status: dict[str, Any]) -> str | None:
     reason = safe_gate.get("reason")
     if reason == "fresh_spec_approval_required":
@@ -3546,18 +3587,27 @@ def _safe_status(value: Any) -> dict[str, Any]:
         lease_expired_with_attempts_left = (
             safe_gate.get("reason") == "stage_lease_expired"
             and isinstance(summary.get("stages"), dict)
-            and len((summary["stages"].get("preview") or {}).get("history") or []) < MAX_STAGE_ATTEMPTS
+            and len((summary["stages"].get(stage) or {}).get("history") or []) < MAX_STAGE_ATTEMPTS
         )
         if stage == "preview" and (attempt_disposition == "retryable" or lease_expired_with_attempts_left):
             preview_action = _preview_block_next_action(safe_gate, summary.get("stages"))
             if preview_action is not None:
                 safe_gate["next_action"] = preview_action
+        if stage == "report" and (attempt_disposition == "retryable" or lease_expired_with_attempts_left):
+            report_action = _report_block_next_action(safe_gate, summary.get("stages"))
+            if report_action is not None:
+                safe_gate["next_action"] = report_action
     # No stage of this run starts again, whatever a later attempt or another stage shows.
     if (
         isinstance(safe_gate, dict)
-        and safe_gate.get("stage") in {"spec", "implement"}
-        and safe_gate.get("status") == "blocked"
-        and str(safe_gate.get("reason")).endswith("review_blocked")
+        and (
+            safe_gate.get("stage") in {"spec", "implement"}
+            and safe_gate.get("status") == "blocked"
+            and str(safe_gate.get("reason")).endswith("review_blocked")
+            # A report BLOCK stays in force after a later attempt fails or is interrupted.
+            or safe_gate.get("stage") == "report"
+            and _report_has_reviewer_text(safe_gate, summary.get("stages"))
+        )
         and isinstance(summary.get("run_id"), str)
     ):
         safe_gate["next_action"] = " ".join(filter(None, [
