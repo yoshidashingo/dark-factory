@@ -4133,6 +4133,21 @@ def _workspace_search(
     }
 
 
+def _workspace_checks_ran(artifact: dict[str, Any]) -> bool:
+    """Tell whether a static check is known to have run while this candidate was written."""
+    note = (artifact.get("workspace") or {}).get("checks")
+    if not note:
+        return False
+    if note["fix_rounds"]:
+        return True
+    # A stopped container also gives exit codes, which say nothing about a check.
+    return note["stop_reason"] != "container_unavailable" and any(
+        item["timed_out"]
+        or (item["exit_code"] is not None and 0 <= item["exit_code"] and item["exit_code"] not in (125, 126, 127))
+        for run in note["runs"] for item in run
+    )
+
+
 def _workspace_earlier_paths(state: dict[str, Any]) -> list[str]:
     """Return the files earlier implement workers of this run were given on request."""
     return list(dict.fromkeys(
@@ -8933,9 +8948,10 @@ class Factory:
         def finish(reason: str) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
             note["stop_reason"] = reason
             persist(record)
-            # Check output must not be saved, also not as a quotation in the summary.
-            if preview.quotes_output(response["summary"], shown):
-                return {**response, "summary": preview.WITHHELD_SUMMARY}, worker, validated
+            # Check output must not be saved. A later proposal can repeat any part of it in its
+            # summary, in any form, so no such summary is kept.
+            if response is not first:
+                return {**response, "summary": preview.REVISED_SUMMARY}, worker, validated
             return response, worker, validated
 
         def note_author(digest: str) -> None:
@@ -8944,7 +8960,7 @@ class Factory:
                 record["worker_session_sha256"] = [*sessions, digest]
                 persist(record)
 
-        shown: list[str] = []
+        first = response  # the only proposal made without check output
         if recipe is None:
             return finish("no_recipe")
         if not checks:
@@ -8990,7 +9006,6 @@ class Factory:
                 return finish("fix_rejected")
             note["fix_rounds"] += 1
             persist(record)
-            shown.extend(outcome.shown)
             fixed, fixer = self._worker(
                 "implement",
                 instructions + _WORKSPACE_FIX_INSTRUCTIONS,
@@ -11798,7 +11813,7 @@ class Factory:
                 "its visible path, format, and properties."
             )
             if prerequisites.get("configured_acceptance_checks"):
-                ran_checks = bool(((artifact.get("workspace") or {}).get("checks") or {}).get("runs"))
+                ran_checks = _workspace_checks_ran(artifact)
                 review_scope += (
                     (
                         " Static checks were run while this candidate was written. Their results are not given "

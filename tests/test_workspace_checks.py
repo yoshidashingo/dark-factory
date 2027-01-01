@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -379,16 +380,57 @@ class WorkspaceCheckTests(unittest.TestCase):
         )
         self.assertEqual(outcome.failures[-1]["stdout_omitted"], "size_limit")
 
-    def test_a_summary_that_quotes_the_output_is_withheld(self):
-        self.docker(_result(1, _OUTPUT), _result(0))
-        quoting = read._edit("Fixed.\n", request_round=False)
-        quoting["summary"] = f"Fixed this: {_OUTPUT}"
-        factory, run_id = self.implement([read._edit("Broken.\n"), quoting])
-        self.assert_not_saved(factory, run_id)
-        self.assertEqual(
-            factory.store.load(run_id)["stages"]["implement"]["artifact"]["summary"],
-            preview.WITHHELD_SUMMARY,
-        )
+    def test_no_summary_made_after_check_output_is_saved(self):
+        short = "AssertionError: 1 != 2"
+        for name, later in {
+            "fixed": [_result(0)],
+            "second fix dropped": [_result(1, short)],
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                self.docker(_result(1, short), *later)
+                fix = read._edit("Fixed.\n", request_round=False)
+                fix["summary"] = f"Fixed {short}"
+                workers = [read._edit("Broken.\n"), fix]
+                if name == "second fix dropped":
+                    workers.append({**fix, "summary": f"Again {short}"})
+                factory, run_id = self.implement(workers)
+                self.assert_not_saved(factory, run_id, short)
+                self.assertEqual(
+                    factory.store.load(run_id)["stages"]["implement"]["artifact"]["summary"],
+                    preview.REVISED_SUMMARY,
+                )
+
+    def test_the_first_summary_is_kept_when_its_candidate_goes_to_review(self):
+        self.docker(_result(1, "x"))
+        factory, run_id = self.implement([read._edit(), read._edit(request_round=False)])
+        artifact = factory.store.load(run_id)["stages"]["implement"]["artifact"]
+        self.assertEqual(artifact["summary"], "fixture")
+
+    def test_screening_a_crafted_output_stays_fast(self):
+        text = ("a." * 32_768)
+        started = time.monotonic()
+        self.assertIsNotNone(preview._excerpt(text, True))
+        self.assertLess(time.monotonic() - started, 5)  # the quadratic URL rule took over 20 seconds
+        self.assertIsNone(preview._excerpt("see https://user:pw@example.invalid/x", False))
+
+    def test_checks_that_could_not_run_are_not_reported_as_run(self):
+        self.docker(_result(127))
+        factory, run_id = self.implement([read._edit()])
+        self.assertFalse(self.record(factory, run_id)["final_candidate_checked"])
+        [review] = self.calls(factory, "reviewer")
+        self.assertIn("No check or test has been executed", review["instructions"])
+        self.assertNotIn("Static checks were run", review["instructions"])
+
+    def test_failures_found_before_the_time_limit_are_not_sent(self):
+        recipe = refusal._RECIPE
+        recipe["checks"].append({"id": "lint2", "category": "static", "description": "Lint.", "argv": _LINT})
+        fake = self.docker(_result(1, _OUTPUT), _result(-9, timed_out=True))
+        with patch.object(workflow, "MAX_WORKSPACE_CHECK_SECONDS", 20):
+            factory, run_id = self.implement([read._edit()])
+        self.assertEqual(fake.checks, [])
+        self.assertEqual(len(self.calls(factory, "worker")), 1)
+        self.assertEqual(self.record(factory, run_id)["stop_reason"], "time_limit")
 
     def test_a_fix_that_fails_the_edit_checks_keeps_the_checked_candidate(self):
         for name, fix, reason in (

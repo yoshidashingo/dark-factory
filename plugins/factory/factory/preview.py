@@ -2106,8 +2106,12 @@ MAX_CHECK_CAPTURE_BYTES = 64 * 1024
 # Sent to the worker per stream of one check, and for one run in all.
 MAX_CHECK_STREAM_BYTES = 4_000
 MAX_CHECK_FEEDBACK_JSON_BYTES = 16_000
-WITHHELD_SUMMARY = "The summary was withheld because it quoted check output."
-_MIN_QUOTE_CHARS = 24
+# Saved instead of the summary of any proposal made after the worker was shown check output.
+REVISED_SUMMARY = (
+    "Revised after static check output was given to the implement worker. The worker's summary is not saved."
+)
+# Matches all that _URL_CREDENTIAL_RE matches, in linear time: a crafted output must not stall the screening.
+_URL_USERINFO_RE = re.compile(r"://[^/@\s]*@")
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
 # Docker or the shell could not run the command: not a fault that the candidate can fix.
 _NOT_RUN_EXIT_CODES = frozenset({125, 126, 127})
@@ -2117,9 +2121,8 @@ _NOT_RUN_EXIT_CODES = frozenset({125, 126, 127})
 class CandidateCheckOutcome:
     results: list[dict[str, Any]] = field(default_factory=list)  # may be saved
     failures: list[dict[str, Any]] = field(default_factory=list)  # only for the worker
-    shown: list[str] = field(default_factory=list)  # output text in ``failures``
     stop_reason: str | None = None
-    complete: bool = False  # every selected check gave a result
+    complete: bool = False  # every selected check ran
     unavailable: bool = False
 
 
@@ -2130,7 +2133,7 @@ def _excerpt(text: str, truncated: bool) -> str | None:
         if char in "\n\t" or not unicodedata.category(char).startswith("C")
     )
     # Screened whole and before cutting, also with color codes removed: a cut or a code can hide a match.
-    for candidate in (text, cleaned):
+    for candidate in dict.fromkeys((text, cleaned)):
         escaped = json.dumps(candidate, ensure_ascii=False)
         if (
             sources._contains_obvious_secret(candidate)
@@ -2138,7 +2141,7 @@ def _excerpt(text: str, truncated: bool) -> str | None:
             or _PRIVATE_KEY_RE.search(candidate)
             or _SECRET_ASSIGNMENT_RE.search(candidate)
             or _AUTH_CREDENTIAL_RE.search(candidate)
-            or _URL_CREDENTIAL_RE.search(candidate)
+            or _URL_USERINFO_RE.search(candidate)
             or any(pattern.search(candidate) for pattern in _TOKEN_RES)
         ):
             return None
@@ -2151,14 +2154,6 @@ def _excerpt(text: str, truncated: bool) -> str | None:
     return (
         raw[:head].decode("utf-8", "ignore") + "\n[...]\n"
         + raw[-(MAX_CHECK_STREAM_BYTES - head):].decode("utf-8", "ignore")
-    )
-
-
-def quotes_output(text: str, shown: list[str]) -> bool:
-    """Tell whether ``text`` repeats a longer line of the output that was sent."""
-    return any(
-        len(line.strip()) >= _MIN_QUOTE_CHARS and line.strip() in text
-        for output in shown for line in output.splitlines()
     )
 
 
@@ -2186,7 +2181,6 @@ def _add_failure(outcome: CandidateCheckOutcome, check_id: str, result: dict[str
         item[stream] = excerpt
         if truncated or len(excerpt) < len(result.get(stream) or ""):
             item[f"{stream}_truncated"] = True
-        outcome.shown.append(excerpt)
     outcome.failures.append(item)
 
 
@@ -2270,7 +2264,7 @@ def _run_in(
         outcome.stop_reason = "container_unavailable"
         outcome.failures.clear()
         return
-    outcome.complete = True
+    outcome.complete = not outcome.unavailable
 
 
 def run_residue(run_id: str) -> dict[str, Any]:

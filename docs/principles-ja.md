@@ -316,7 +316,7 @@ Git、SQLite、Dockerの動作は、Leanのモデルに入っていません。�
 
 GitHubから読むのは、指定したIssueと、選んだコメントだけです。
 
-`--workspace` を付けて作ったrunは、より多くを送ります。`implement` の作業役が要求した固定コミットのファイル（選んだファイルとは別に最大128,000バイト）と、検索した文字列があるパスです。レビュアーにも同じ追加ファイルを渡します。どれにも同じ名前と内容の検査をかけます（[追加のファイルの読み取り](runtime-controls.md#reading-more-files)）。変更案で失敗したrecipeの静的検査の出力の一部も、変更リスクにかかわらず、`implement` の作業役に送ります。出力には、固定コミットのどのファイルの行も現れることがあります。認証情報の形式に一致する内容を含む出力は送りません（[レビュー前の静的検査](runtime-controls.md#static-checks-before-review)）。
+`--workspace` を付けて作ったrunは、より多くを送ります。`implement` の作業役が要求した固定コミットのファイル（選んだファイルとは別に最大128,000バイト）と、検索した文字列があるパスです。レビュアーにも同じ追加ファイルを渡します。どれにも同じ名前と内容の検査をかけます（[追加のファイルの読み取り](runtime-controls.md#reading-more-files)）。変更案で失敗したrecipeの静的検査の出力の一部も、変更リスクにかかわらず、`implement` の作業役に送ります。出力には、固定コミットのどのファイルの行も現れることがあります。出力を見た作業役がそのあと作った変更案の要約は保存しません。認証情報の形式に一致する内容を含む出力は送りません（[レビュー前の静的検査](runtime-controls.md#static-checks-before-review)）。
 
 - **出どころ**: 独自の判断。認証情報を形式で見分ける方法は、[GitHubのシークレットスキャン](https://docs.github.com/en/code-security/concepts/secret-security/about-secret-scanning)から取り入れました（#1）。
 - **実装**: [`sources.py`](../plugins/factory/factory/sources.py)、[分析が止まるファイル](runtime-controls.md#files-that-stop-source-analysis)。
