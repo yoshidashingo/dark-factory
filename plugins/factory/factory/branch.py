@@ -1077,35 +1077,39 @@ def export_candidate_snapshot(
     edits: list[dict[str, Any]],
     destination: Path,
 ) -> Path:
-    """Export the pinned commit and apply already validated edits, without any ref.
+    """Export a pinned commit with validated edits on top, without a branch or a Git object.
 
-    ``edits`` must be the result of ``validate_edits`` for this revision.
+    ``edits`` must be what ``validate_edits`` returned for this revision.
     """
     target = export_revision_snapshot(repo, revision, destination)
-    try:
-        for item in edits:
-            if item["content"] is None:
-                path = target.joinpath(*item["path"].split("/"))
-                path.unlink()
-                for parent in path.parents:
-                    if parent == target or any(parent.iterdir()):
-                        break
-                    parent.rmdir()
-        for item in edits:
-            if item["content"] is None:
-                continue
-            path = target.joinpath(*item["path"].split("/"))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            for parent in path.parents:
-                if parent == target:
-                    break
-                os.chmod(parent, 0o755)
-            path.write_bytes(item["content"].encode("utf-8"))
-            os.chmod(path, 0o755 if item["mode"] == "100755" else 0o644)
-        return target
-    except BaseException:
-        shutil.rmtree(target, ignore_errors=True)
-        raise
+    # Deletions first: a file may become a directory, or the reverse.
+    for edit in edits:
+        if edit["content"] is not None:
+            continue
+        path = target.joinpath(*edit["path"].split("/"))
+        path.unlink()
+        parent = path.parent
+        while parent != target and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+    for edit in edits:
+        if edit["content"] is None:
+            continue
+        parts = edit["path"].split("/")
+        directory = target
+        for part in parts[:-1]:
+            directory = directory / part
+            if directory.is_symlink():
+                raise BranchError("Snapshot directory must not be a link")
+            directory.mkdir(exist_ok=True)
+            os.chmod(directory, 0o755)
+        path = directory / parts[-1]
+        path.unlink(missing_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as output:
+            output.write(edit["content"].encode("utf-8", "strict"))
+        os.chmod(path, 0o755 if edit["mode"] == "100755" else 0o644)
+    return target
 
 
 def _export_commit_snapshot(repo: Repository, commit: str, destination: Path) -> Path:

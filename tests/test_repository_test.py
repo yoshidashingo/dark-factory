@@ -261,6 +261,35 @@ class OutputCredentialTests(unittest.TestCase):
         self.assertIn(plain, preview.safe_output_tail({"stdout": plain, "stderr": ""}))
 
 
+class TimedOutContainerTests(unittest.TestCase):
+    def test_a_created_container_that_removed_itself_is_a_timeout_not_unavailable(self):
+        value = recipe(repository_test={"check_id": "repo-test"})
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment = preview.RepositoryTestDeployment(Path(temporary), value)
+            deployment.image_id = "sha256:" + "0" * 64
+
+            def docker(*args, **options):
+                if args[0] == "run":
+                    cidfile = next(a for a in args if a.startswith("--cidfile=")).split("=", 1)[1]
+                    Path(cidfile).write_text("c" * 64)
+                    return {"returncode": -9, "timed_out": True, "stdout": "", "stderr": ""}
+                gone = 0 if args[0] == "ps" else 1
+                return {"returncode": gone, "timed_out": False, "stdout": "", "stderr": ""}
+
+            deployment._docker = docker
+            deployment.context, deployment._docker_host, deployment._environment = "fake", "unix:///fake", {}
+            self.assertTrue(deployment.run_test()["timed_out"])
+            deployment.close()
+        self.assertEqual(deployment.cleanup_status["status"], "removed")
+
+
+class MultilineCredentialTests(unittest.TestCase):
+    def test_a_value_on_the_line_after_its_name_is_withheld(self):
+        value = "hunter2" + "-value"
+        for text in (f'  "password":\n    "{value}",', f"token =\n{value}", f"secret: '\n{value}'"):
+            self.assertNotIn(value, preview.safe_output_tail({"stdout": text, "stderr": ""}), text)
+
+
 class Agents:
     def __init__(self):
         self.calls = []
@@ -332,6 +361,7 @@ class FakeDeployment:
         self.snapshot = Path(snapshot)
 
     image_id = "sha256:" + "0" * 64
+    failure_output = "OUTPUT_CANARY lobby test failed"
 
     def __enter__(self):
         return self
@@ -345,7 +375,7 @@ class FakeDeployment:
         if isinstance(result, BaseException):
             raise result
         return {"check_id": "html-structure", "passed": result, "exit_code": 0 if result else 1,
-                "timed_out": False, "output": "" if result else "OUTPUT_CANARY lobby test failed"}
+                "timed_out": False, "output": "" if result else self.failure_output}
 
 
 class ImplementStageTests(unittest.TestCase):
@@ -403,6 +433,24 @@ class ImplementStageTests(unittest.TestCase):
         self.assertNotIn("OUTPUT_CANARY", json.dumps(factory.status(run_id)))
         self.assertNotIn("Checkout review", FakeDeployment.trees[0])  # the unchanged base
         self.assertIn("Checkout review 1", FakeDeployment.trees[1])
+
+    def test_a_retry_is_given_the_named_tests_and_the_edited_files(self):
+        (self.repo.root / "test").mkdir()
+        (self.repo.root / "test/lobby.test.mjs").write_text("LOBBY_TEST\n")
+        self.git("add", "test")
+        factory, model, run_id = self.prepared(True, False, True)
+        with mock.patch.object(FakeDeployment, "failure_output",
+                               "at file:///tmp/w/test/lobby.test.mjs:5:1 ../../etc/x.test.mjs test/absent.test.mjs"):
+            factory.run_stage(run_id, "implement")
+        first, second = self.calls(model, "worker")
+        paths = lambda call: {item["path"]: item.get("content") for item in call["data"]["source_files"]}
+        self.assertEqual(paths(second)["test/lobby.test.mjs"], "LOBBY_TEST\n")
+        self.assertNotIn("test/absent.test.mjs", paths(second))
+        self.assertIsInstance(paths(second)["index.html"], str)
+        (kept,) = [i for i in second["data"]["repository_test_failure"]["candidate"] if i["path"] == "index.html"]
+        self.assertIn("diff", kept)
+        (review,) = self.calls(model, "reviewer")
+        self.assertIn("LOBBY_TEST", json.dumps(review["data"]))
 
     def test_a_failure_saved_without_the_candidate_still_loads(self):
         factory, model, run_id = self.prepared(True, False, True)

@@ -1906,6 +1906,27 @@ MAX_WORKSPACE_ROUNDS = 3
 MAX_WORKSPACE_PATHS_PER_ROUND = 8
 MAX_WORKSPACE_TERMS_PER_ROUND = 4
 MAX_WORKSPACE_ADDED_BYTES = 128_000
+# Bounds of the static check runs of such a run. Also fixed before any model call.
+MAX_WORKSPACE_FIX_ROUNDS = 2
+MAX_WORKSPACE_CHECKS = 8
+MAX_WORKSPACE_CHECK_SECONDS = 300
+# Why the check runs of one attempt ended. None of these says that the candidate passed.
+WORKSPACE_CHECK_STOP_REASONS = (
+    "not_finished",
+    "no_recipe",
+    "no_static_checks",
+    "risk_band",
+    "snapshot_unavailable",
+    "container_unavailable",
+    "cleanup_unconfirmed",
+    "check_unavailable",
+    "no_failed_check",
+    "time_limit",
+    "round_limit",
+    "fix_rejected",
+    "no_change",
+)
+_WORKSPACE_CHECK_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 _WORKSPACE_RECORD_VERSION = 1
 _MAX_WORKSPACE_RECORD_PATHS = 256
 _MAX_FAILED_CALL_SESSIONS = 4  # agents.MAX_OBSERVED_SESSIONS
@@ -1922,12 +1943,40 @@ WORKSPACE_REFUSAL_REASONS = (
 )
 
 
+def workspace_checks_valid(value: Any) -> bool:
+    """Check the record of the static check runs: IDs, exit codes and counts, never output."""
+    if not isinstance(value, dict) or set(value) != {
+        "stop_reason", "fix_rounds", "final_candidate_checked", "checks_not_run", "runs",
+    }:
+        return False
+    runs = value["runs"]
+    return (
+        value["stop_reason"] in WORKSPACE_CHECK_STOP_REASONS
+        and type(value["fix_rounds"]) is int and 0 <= value["fix_rounds"] <= MAX_WORKSPACE_FIX_ROUNDS
+        and type(value["final_candidate_checked"]) is bool
+        and type(value["checks_not_run"]) is int and value["checks_not_run"] >= 0
+        and isinstance(runs, list) and len(runs) <= MAX_WORKSPACE_FIX_ROUNDS + 1
+        and all(
+            isinstance(run, list) and len(run) <= MAX_WORKSPACE_CHECKS
+            and all(
+                isinstance(item, dict) and set(item) == {"id", "exit_code", "timed_out"}
+                and isinstance(item["id"], str) and _WORKSPACE_CHECK_ID_RE.fullmatch(item["id"])
+                and (item["exit_code"] is None or type(item["exit_code"]) is int)
+                and type(item["timed_out"]) is bool
+                for item in run
+            )
+            for run in runs
+        )
+    )
+
+
 def workspace_record_valid(value: Any) -> bool:
     """Check the content-free record of the files one implement attempt was given."""
-    if not isinstance(value, dict) or set(value) != {
+    # "checks" is absent in a record of a build that only read files.
+    if not isinstance(value, dict) or set(value) - {"checks"} != {
         "rounds", "supplied_paths", "added_bytes", "search_term_count", "refused",
         "worker_session_sha256",
-    }:
+    } or ("checks" in value and not workspace_checks_valid(value["checks"])):
         return False
     rounds, paths, refused = value["rounds"], value["supplied_paths"], value["refused"]
     sessions = value["worker_session_sha256"]
@@ -1950,7 +1999,8 @@ def workspace_record_valid(value: Any) -> bool:
             for reason, count in refused.items()
         )
         # Every worker session of the attempt: one per call, and a broken last call may show more.
-        and isinstance(sessions, list) and len(sessions) <= MAX_WORKSPACE_ROUNDS + _MAX_FAILED_CALL_SESSIONS
+        and isinstance(sessions, list)
+        and len(sessions) <= MAX_WORKSPACE_ROUNDS + MAX_WORKSPACE_FIX_ROUNDS + _MAX_FAILED_CALL_SESSIONS
         and all(isinstance(item, str) and _SHA256_RE.fullmatch(item) for item in sessions)
     )
 
@@ -1960,6 +2010,7 @@ def public_workspace_record(value: Any) -> dict[str, Any] | None:
     if not workspace_record_valid(value):
         return None
     return {
+        **({"checks": _copy_json(value["checks"])} if "checks" in value else {}),
         "read_rounds": value["rounds"],
         "supplied_paths": list(value["supplied_paths"]),
         "added_bytes": value["added_bytes"],
