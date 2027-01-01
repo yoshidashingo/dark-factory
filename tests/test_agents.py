@@ -476,6 +476,37 @@ class CodexAgentsTests(unittest.TestCase):
 
         return factory, instances
 
+    def test_effort_override_reaches_the_cli_the_records_and_the_draft_identity(self):
+        for value, expected in (("", "max"), *((item, item) for item in ("low", "medium", "high", "xhigh", "max"))):
+            for role in ("worker", "reviewer"):
+                with self.subTest(value=value, role=role):
+                    factory, instances = self.fake_process()
+                    with patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": value}), \
+                            patch.object(agents.subprocess, "Popen", side_effect=factory):
+                        adapter = CodexAgents(True)
+                        _response, metadata = adapter.respond("verify", role, "Check.", {}, self.schema)
+                    self.assertIn(f'model_reasoning_effort="{expected}"', instances[0].argv)
+                    self.assertEqual(adapter.effort, expected)
+                    self.assertEqual(metadata["requested_effort"], expected)
+                    self.assertEqual(metadata["runtime_record"]["requested"]["effort"], expected)
+
+    def test_failed_call_records_the_effort_that_was_requested(self):
+        factory, _instances = self.fake_process(returncode=1)
+        with patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": "high"}), \
+                patch.object(agents.subprocess, "Popen", side_effect=factory), \
+                self.assertRaises(agents.AgentError) as raised:
+            CodexAgents(True).respond("verify", "worker", "Check.", {}, self.schema)
+        self.assertEqual(raised.exception.runtime_record["requested"]["effort"], "high")
+
+    def test_unknown_effort_stops_before_a_model_call_and_claude_ignores_it(self):
+        for value in ("minimal", "HIGH", " high", "ultra"):
+            with self.subTest(value=value), patch.dict(os.environ, {"FACTORY_CODEX_EFFORT": value}):
+                with patch.object(agents.subprocess, "Popen") as popen, \
+                        self.assertRaisesRegex(agents.AgentRuntimeError, "FACTORY_CODEX_EFFORT"):
+                    CodexAgents(True)
+                popen.assert_not_called()
+                self.assertEqual(agents.ClaudeAgents(True).effort, "max")
+
     def test_request_is_opt_in_role_isolated_and_uses_fixed_restricted_cli(self):
         factory, instances = self.fake_process()
         with patch.object(agents.subprocess, "Popen", side_effect=factory) as popen:
