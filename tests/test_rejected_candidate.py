@@ -233,6 +233,9 @@ class RejectedCandidateTests(refusal.WorkerRefusalTests):
         instructions = self.worker_instructions(factory)[1]
         self.assertIn(_KEEP, instructions)
         self.assertIn(_REWRITE, instructions)
+        # A file without supplied content cannot be rewritten, so the worker is not asked to.
+        self.assertIn("those whose content source_files gives", instructions)
+        self.assertIn("Do not guess content you have not seen.", instructions)
 
     @stops_at_a_block
     def test_missing_or_changed_record_is_left_out_and_does_not_stop_the_retry(self):

@@ -10,7 +10,7 @@ from contextlib import closing
 from unittest.mock import patch
 
 from factory import cli, expectations, interventions, issue_intake, state, workflow
-from factory.agents import AgentTimeoutError
+from factory.agents import AgentTimeoutError, AgentWireResponseContractError
 from factory.state import AutoRepairStopped, RetryReasonRequiredError, ReviewUnreadError, StateError
 from factory.workflow import Factory
 
@@ -92,7 +92,7 @@ class AutoRepairTests(unittest.TestCase):
 
     def prepared(self, stage, reviews=()):
         """Return a run that is ready for ``stage``, with the agents that answer it."""
-        agents = Agents(stage, reviews)
+        agents = getattr(self, "agents_class", Agents)(stage, reviews)
         factory = Factory(self.repo, agents, base.recipe())
         run_id = factory.new_run()
         factory.run_stage(run_id, "analyze")
@@ -456,6 +456,204 @@ class AutoRepairTests(unittest.TestCase):
         status = cli._safe_status(factory.status(run_id))
         self.assertEqual(
             status["stages"]["spec"]["history"][1]["regeneration"]["reason_code"], "auto_repair")
+
+
+class PremiseAgents(Agents):
+    """Answer the premise request apart from the stage worker."""
+
+    premise = None
+    reuse = False
+    question_id = None
+
+    def respond(self, stage, role, instructions, data, schema):
+        if schema is not workflow._PREMISE_SCHEMA:
+            response, metadata = super().respond(stage, role, instructions, data, schema)
+            if role == "reviewer" and self.reuse and any(call["role"] == "premise" for call in self.calls):
+                metadata = {**metadata, "session_id": "premise-session"}
+            if role == "worker" and "read_paths" in schema["properties"]:
+                response.update(read_paths=[], search_terms=[])
+            if role == "worker" and self.question_id is not None and stage == "requirements":
+                response["clarification_resolutions"] = [{
+                    "question_id": self.question_id, "disposition": "applied",
+                    "requirement_ids": ["REQ-001"], "rationale": "Applied to the requirement."}]
+            return response, metadata
+        self.calls.append({"stage": stage, "role": "premise", "data": data})
+        answer = self.premise(data) if callable(self.premise) else self.premise
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer, {"session_id": "premise-session", "executor_kind": "fixture"}
+
+
+def _answer(statement="The heading alone satisfies the request.", path="issue", quote=None):
+    def build(data):
+        return {"statement": statement, "path": path,
+                "quote": data["issue"]["title"] if quote is None else quote}
+    return build
+
+
+class PremiseCheckTests(unittest.TestCase):
+    """#144: before the third attempt of a stage, its worker states the premise of the first two."""
+
+    asks_premise = True
+    agents_class = PremiseAgents
+    setUp = base.WorkflowTests.setUp
+    git = base.WorkflowTests.git
+    git_text = base.WorkflowTests.git_text
+    write_issue = base.WorkflowTests.write_issue
+    prepared = AutoRepairTests.prepared
+    calls = AutoRepairTests.calls
+    record = staticmethod(AutoRepairTests.record)
+
+    def run_three(self, stage, premise):
+        factory, agents, run_id = self.prepared(stage, ("block", "cleared", "pass"))
+        agents.premise = premise
+        factory.run_stage(run_id, stage)
+        return factory, agents, run_id
+
+    def premise_calls(self, agents):
+        return [call for call in agents.calls if call["role"] == "premise"]
+
+    def test_144_the_premise_is_asked_only_after_a_review_block(self):
+        for name, timed_out, reviews, asked in (
+            ("two timeouts", (1, 2), (), 0),
+            ("a block and a timeout", (2,), ("block",), 1),
+        ):
+            with self.subTest(name):
+                factory, agents, run_id = self.prepared("implement", reviews)
+                agents.premise = _answer()
+                agents.worker_error = {number: AgentTimeoutError("synthetic") for number in timed_out}
+                factory.run_stage(run_id, "implement")
+                record = self.record(factory, run_id, "implement")
+                self.assertEqual((record["status"], record["attempts"]), ("passed", 3))
+                self.assertEqual(len(self.premise_calls(agents)), asked)
+
+
+    def test_144_the_third_attempt_records_the_premise_and_only_its_worker_sees_it(self):
+        for stage in ("requirements", "spec", "implement"):
+            with self.subTest(stage):
+                factory, agents, run_id = self.run_three(stage, _answer())
+                self.assertEqual(len(self.premise_calls(agents)), 1)
+                expected = {"attempt": 3, "statement": "The heading alone satisfies the request.", "verified": True}
+                status = factory.status(run_id)["stages"][stage]
+                self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
+                self.assertEqual(status["premise_check"], expected)
+                self.assertEqual(cli._safe_status(factory.status(run_id))["stages"][stage]["premise_check"], expected)
+                workers = self.calls(agents, "worker")
+                self.assertEqual(["premise_check" in call["data"] for call in workers], [False, False, True])
+                for call in self.calls(agents, "reviewer"):
+                    self.assertNotIn("heading alone satisfies", json.dumps(call["data"]))
+                # Older builds reject unknown state fields, so the record stays out of the state.
+                self.assertNotIn("premise", json.dumps(factory.store.load(run_id)))
+
+    def test_144_a_quote_of_a_supplied_source_line_is_verified(self):
+        def premise(data):
+            source = next(item for item in data["source_files"] if item["content"])
+            line = max(source["content"].splitlines(), key=len).strip()
+            return {"statement": "The page is the only file.", "path": source["path"], "quote": line}
+
+        factory, _agents, run_id = self.run_three("implement", premise)
+        self.assertTrue(factory.status(run_id)["stages"]["implement"]["premise_check"]["verified"])
+
+    def test_144_no_answer_to_the_premise_request_stops_the_attempt(self):
+        cases = {
+            "timeout": (AgentTimeoutError("implement", "worker", 1), None),
+            "wrong shape": ({"nothing": True}, None),
+            "missing quote": (_answer(quote="This line is in no supplied file."), "The heading alone satisfies the request."),
+            "secret": (_answer(statement="password = 'hunter2hunter2'"), None),
+            "reviewer text": (_answer(statement="REVIEW_NOTE_CANARY_214 the heading rule is missing."), None),
+        }
+        for name, (premise, statement) in cases.items():
+            with self.subTest(name):
+                factory, _agents, run_id = self.run_three("implement", premise)
+                status = factory.status(run_id)["stages"]["implement"]
+                self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
+                self.assertEqual(status["premise_check"],
+                                 {"attempt": 3, "statement": statement, "verified": False})
+
+    def assert_reuse_refused(self, factory, run_id, stage):
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, stage)
+        record = self.record(factory, run_id, stage)
+        self.assertEqual(record["status"], "failed")
+        self.assertRegex(record["cause"]["message"], "reused|independent session")
+
+    def test_144_no_reviewer_may_answer_in_the_premise_session(self):
+        digest = hashlib.sha256(b"premise-session").hexdigest()
+        refused = AgentWireResponseContractError("Codex response did not match the response schema", session_sha256=digest)
+        for stage, premise in (
+            ("requirements", _answer()), ("spec", _answer()), ("implement", _answer()), ("spec", refused),
+        ):
+            with self.subTest(stage, answered=premise is not refused):
+                factory, agents, run_id = self.prepared(stage, ("block", "cleared", "pass"))
+                agents.premise, agents.reuse = premise, True
+                self.assert_reuse_refused(factory, run_id, stage)
+                self.assertEqual(self.record(factory, run_id, stage)["attempts"], 3)
+
+    def test_144_a_later_stage_and_a_new_process_refuse_the_premise_session(self):
+        factory, agents, run_id = self.run_three("requirements", _answer())
+        agents.stage, agents.reuse = "spec", True
+        self.assert_reuse_refused(Factory(self.repo, agents, base.recipe()), run_id, "spec")
+
+    def test_144_the_premise_session_is_refused_when_it_cannot_be_saved(self):
+        factory, agents, run_id = self.prepared("spec", ("block", "cleared", "pass"))
+        agents.premise, agents.reuse = _answer(), True
+        with patch.object(state.Store, "save_premise_check", side_effect=sqlite3.OperationalError("locked")):
+            self.assert_reuse_refused(factory, run_id, "spec")
+
+    def test_144_the_review_of_a_question_may_not_answer_in_the_premise_session(self):
+        factory, agents, run_id = self.prepared("requirements", ("block", "cleared"))
+        agents.premise, agents.reuse, agents.ask_on = _answer(), True, 3
+        self.assert_reuse_refused(factory, run_id, "requirements")
+
+    def test_144_a_statement_that_repeats_a_clarification_answer_is_not_kept(self):
+        answer = "Show the heading only after the customer confirms."
+        factory, agents, run_id = self.prepared("requirements", ("block", "cleared", "pass"))
+        agents.ask_on = 1
+        self.assertEqual(factory.run_stage(run_id, "requirements")["state"], "waiting_for_clarification")
+        current = factory.store.load(run_id)
+        agents.question_id = current["clarification"]["question"]["id"]
+        factory.store.record_clarification_answer(
+            run_id, agents.question_id, answer, workflow.build_clarification_binding(self.repo, run_id, current))
+        agents.premise = _answer(statement=answer)
+        factory.run_stage(run_id, "requirements")
+        status = factory.status(run_id)["stages"]["requirements"]
+        self.assertEqual((status["status"], status["attempts"]), ("passed", 3))
+        self.assertEqual(status["premise_check"], {"attempt": 3, "statement": None, "verified": False})
+
+    def test_144_an_interrupt_of_the_premise_request_ends_the_attempt(self):
+        factory, agents, run_id = self.prepared("implement", ("block", "cleared"))
+        agents.premise = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            factory.run_stage(run_id, "implement")
+        record = self.record(factory, run_id, "implement")
+        self.assertEqual((record["status"], record["attempts"]), ("interrupted", 3))
+        self.assertEqual(len(self.calls(agents, "worker")), 2)
+
+    def test_144_a_workspace_run_keeps_the_premise_session_out_of_its_capped_list(self):
+        new_run = Factory.new_run
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                with patch.object(Factory, "new_run", lambda factory: new_run(factory, workspace=True)):
+                    factory, agents, run_id = self.prepared("implement", ("block", "cleared", "pass"))
+                agents.premise, agents.reuse = _answer(), reuse
+                if reuse:
+                    self.assert_reuse_refused(factory, run_id, "implement")
+                    continue
+                factory.run_stage(run_id, "implement")
+                status = factory.status(run_id)["stages"]["implement"]
+                self.assertEqual((status["status"], status["premise_check"]["verified"]), ("passed", True))
+                sessions = self.record(factory, run_id, "implement")["history"][-1]["workspace"]["worker_session_sha256"]
+                self.assertEqual(len(sessions), 1)
+                self.assertNotIn(hashlib.sha256(b"premise-session").hexdigest(), sessions)
+
+    def test_144_a_record_that_cannot_be_saved_does_not_stop_the_attempt(self):
+        with patch.object(state.Store, "save_premise_check", side_effect=sqlite3.OperationalError("locked")):
+            factory, agents, run_id = self.run_three("implement", _answer())
+        status = factory.status(run_id)["stages"]["implement"]
+        self.assertEqual(status["status"], "passed")
+        self.assertNotIn("premise_check", status)
+        with closing(sqlite3.connect(factory.store.run_dir(run_id) / state._DB_NAME)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='premise_checks'").fetchone())
 
 
 if __name__ == "__main__":

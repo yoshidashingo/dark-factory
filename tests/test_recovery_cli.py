@@ -15,7 +15,7 @@ from factory import cli
 from factory.state import MAX_STAGE_ATTEMPTS, STAGES
 from factory.workflow import Factory
 from test_analysis_full_source import _make_repo
-from test_workflow import FixtureAgents
+from test_workflow import FixtureAgents, skips_premise_check
 
 
 OLD_RUN_ID = "0123456789abcdef0123456789abcdef"
@@ -138,6 +138,7 @@ class _RequirementRetryAgents(FixtureAgents):
 
 class RecoveryCliTests(unittest.TestCase):
     def setUp(self):
+        skips_premise_check(self)
         self.factory = _Factory()
         self.builder_calls = []
 

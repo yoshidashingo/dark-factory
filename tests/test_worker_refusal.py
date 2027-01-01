@@ -13,6 +13,7 @@ from unittest.mock import patch
 from factory import cli, issue_intake, sources, workflow
 from factory.sources import Repository
 from factory.state import StateError
+from test_workflow import skips_premise_check
 
 
 _RECIPE = {
@@ -108,6 +109,7 @@ class _IssueAdoptionAgents:
 
 class WorkerRefusalTests(unittest.TestCase):
     def setUp(self):
+        skips_premise_check(self)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)

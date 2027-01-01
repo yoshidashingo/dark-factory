@@ -291,7 +291,8 @@ class AcceptanceContractWorkflowTests(unittest.TestCase):
             (decision["decision"], decision["status"], decision["review_verdict"]),
             ("adopt", "reviewed", "PASS"),
         )
-        state = self.make_state()
+        # A saved state always names its run; the review looks up that run's premise sessions.
+        state = {**self.make_state(), "run_id": run_id}
         spec = factory._spec(state, run_id=run_id)
         state["stages"]["spec"]["artifact"] = spec
         factory._review("spec", spec, state, run_id)

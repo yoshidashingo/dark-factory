@@ -6,7 +6,7 @@
 
 ## コマンド一覧
 
-`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。 `start`、`stage`、`issue`、`queue add` は、`requirements`、`spec`、`implement` の `BLOCK` を既定で自動で直します。1つの工程で最大3回の試行があり、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` で止められます（[自動の修正](runtime-controls.md#automatic-repair)）。
+`python3 plugins/factory/bin/factory <コマンド> --help` で引数を確認できます。 `start`、`stage`、`issue`、`queue add` は、`requirements`、`spec`、`implement` の `BLOCK` を既定で自動で直します。1つの工程で最大3回の試行があり、各回で作業役とレビュー役が別々にモデルへリクエストを送り、それまでにレビューが `BLOCK` にしていた場合は、3回目の前に[前提の確認](runtime-controls.md#premise-check)を1回送ります。`--no-auto-repair` で止められるのは自動の修正だけで、前提の確認は止まりません（[自動の修正](runtime-controls.md#automatic-repair)）。
 
 | コマンド | すること |
 | --- | --- |
