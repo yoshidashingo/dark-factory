@@ -1865,8 +1865,76 @@ _VOLATILE_ARTIFACT_KEYS = frozenset(
 _LEGACY_VOLATILE_ARTIFACT_KEYS = _VOLATILE_ARTIFACT_KEYS - {"duration_seconds"}
 
 
+# Bounds of the read round trips of a run created with --workspace. Fixed before any model call.
+MAX_WORKSPACE_ROUNDS = 3
+MAX_WORKSPACE_PATHS_PER_ROUND = 8
+MAX_WORKSPACE_TERMS_PER_ROUND = 4
+MAX_WORKSPACE_ADDED_BYTES = 128_000
+_WORKSPACE_RECORD_VERSION = 1
+_MAX_WORKSPACE_RECORD_PATHS = 256
+WORKSPACE_REFUSAL_REASONS = (
+    "invalid_path",
+    "sensitive_path",
+    "secret_content",
+    "not_utf8_text",
+    "not_in_pinned_text_files",
+    "unavailable",
+    "already_supplied",
+    "byte_limit",
+    "request_limit",
+)
+
+
+def workspace_record_valid(value: Any) -> bool:
+    """Check the content-free record of the files one implement attempt was given."""
+    if not isinstance(value, dict) or set(value) != {
+        "rounds", "supplied_paths", "added_bytes", "search_term_count", "refused",
+        "worker_session_sha256",
+    }:
+        return False
+    rounds, paths, refused = value["rounds"], value["supplied_paths"], value["refused"]
+    sessions = value["worker_session_sha256"]
+    return (
+        type(rounds) is int and 0 <= rounds <= MAX_WORKSPACE_ROUNDS
+        and isinstance(paths, list) and len(paths) <= _MAX_WORKSPACE_RECORD_PATHS
+        and all(
+            isinstance(path, str) and len(path) <= 1_024 and sources._safe_relative_path(path)
+            and not sources._is_sensitive_path(path)
+            for path in paths
+        )
+        and len(set(paths)) == len(paths)
+        and type(value["added_bytes"]) is int
+        and 0 <= value["added_bytes"] <= MAX_WORKSPACE_ADDED_BYTES
+        and type(value["search_term_count"]) is int
+        and 0 <= value["search_term_count"] <= MAX_WORKSPACE_ROUNDS * MAX_WORKSPACE_TERMS_PER_ROUND
+        and isinstance(refused, dict)
+        and all(
+            reason in WORKSPACE_REFUSAL_REASONS and type(count) is int and count > 0
+            for reason, count in refused.items()
+        )
+        and isinstance(sessions, list) and len(sessions) <= MAX_WORKSPACE_ROUNDS
+        and all(isinstance(item, str) and _SHA256_RE.fullmatch(item) for item in sessions)
+    )
+
+
+def public_workspace_record(value: Any) -> dict[str, Any] | None:
+    """Project a saved record for status: paths and counts, never contents or sessions."""
+    if not workspace_record_valid(value):
+        return None
+    return {
+        "read_rounds": value["rounds"],
+        "supplied_paths": list(value["supplied_paths"]),
+        "added_bytes": value["added_bytes"],
+        "search_term_count": value["search_term_count"],
+        "refused": dict(value["refused"]),
+    }
+
+
 def _stable_artifact_digest(value: Any, volatile: frozenset[str] = _VOLATILE_ARTIFACT_KEYS) -> str:
     """Hash artifact substance while excluding known execution metadata."""
+    if isinstance(value, dict) and "edit_digest" in value and "workspace" in value:
+        # What an implement worker read does not make the same edits a new candidate.
+        value = {key: item for key, item in value.items() if key != "workspace"}
     return _digest(_stable_artifact_value(value, volatile))
 
 
@@ -2717,6 +2785,7 @@ class Store:
         self_host: dict[str, Any] | None = None,
         recovery: dict[str, Any] | None = None,
         codekb_reference: dict[str, str] | None = None,
+        workspace: bool = False,
     ) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
@@ -2729,6 +2798,8 @@ class Store:
                 raise StateError(str(exc)) from exc
             if scope["base_revision"] != revision:
                 raise StateError("Self-host scope base does not match the run revision")
+        if workspace and scope is not None:
+            raise StateError("A self-host run cannot add files beyond its grant")
         storage.ensure_private(self.state_dir)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(8):
@@ -2762,6 +2833,8 @@ class Store:
                 state["recovery"] = provenance
             if codekb_reference is not None:
                 state["codekb_reference"] = codekb_reference
+            if workspace:
+                state["workspace"] = {"version": _WORKSPACE_RECORD_VERSION}
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -3948,6 +4021,7 @@ class Store:
         auto_deliverable_sha256: str | None = None,
         stage_retry: _StageRetry | None = None,
         codekb_use: dict[str, str] | None = None,
+        workspace_provider: Callable[[], dict[str, Any] | None] | None = None,
         review_note: Callable[[BaseException | None], str | None] = lambda _exc: None,
     ) -> dict[str, Any]:
         """Run one gated stage with a durable attempt record and fenced ownership.
@@ -4229,6 +4303,7 @@ class Store:
                             edit_digest=edit_digest,
                             regeneration=regeneration,
                             review_note=review_note(exc),
+                            workspace=None if workspace_provider is None else workspace_provider(),
                         )
                     except Exception:
                         if not interrupted:
@@ -4281,6 +4356,7 @@ class Store:
                 evidence_record,
                 regeneration,
                 review_note(None),
+                **({} if workspace_provider is None else {"workspace": workspace_provider()}),
                 # Passed only when there is something, which only an implement review gives.
                 **({} if findings is None else {"implement_findings": findings}),
                 **({} if notes is None else {"review_notes": notes}),
@@ -4764,6 +4840,7 @@ class Store:
         edit_digest: str | None = None,
         regeneration: dict[str, Any] | None = None,
         review_note: str | None = None,
+        workspace: dict[str, Any] | None = None,
     ) -> str | None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -4813,6 +4890,8 @@ class Store:
                         entry["reference_ids"] = refs
                 if runtime_records:
                     entry["runtime"] = runtime_records
+                if workspace is not None:
+                    entry["workspace"] = workspace
                 candidate_digest = artifact_digest or getattr(exc, "factory_artifact_sha256", None)
                 candidate_stable = stable_digest or getattr(
                     exc, "factory_stable_artifact_sha256", None
@@ -4885,6 +4964,7 @@ class Store:
         review_note: str | None = None,
         implement_findings: Any = None,
         review_notes: Any = None,
+        workspace: dict[str, Any] | None = None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -5060,6 +5140,8 @@ class Store:
                     self._save_blocked_checks(db, stage, entry, review_state["checks"])
                 if runtime_records:
                     entry["runtime"] = runtime_records
+                if workspace is not None:
+                    entry["workspace"] = workspace
                 record.pop("active_lease", None)
                 record["status"] = "blocked" if blocked else "passed"
                 state["checks"][stage] = _copy_json(review_state.get("checks", []))
@@ -5250,6 +5332,10 @@ class Store:
             required.add("codekb_reference")
             if not codekb_draft.valid_reference_record(state["codekb_reference"]):
                 raise StateError("CodeKB reference record is invalid")
+        if "workspace" in state:
+            required.add("workspace")
+            if state["workspace"] != {"version": _WORKSPACE_RECORD_VERSION} or version != _SCHEMA_VERSION:
+                raise StateError("Workspace run record is invalid")
         if "clarification" in state:
             required.add("clarification")
             self._validate_clarification_state(state, expected_run_id)
@@ -5644,6 +5730,13 @@ class Store:
                 if "runtime" in entry:
                     self._validate_runtime_history(entry["runtime"], stage)
                     allowed_history_keys.add("runtime")
+                if "workspace" in entry:
+                    if (
+                        stage != "implement" or "workspace" not in state
+                        or not workspace_record_valid(entry["workspace"])
+                    ):
+                        raise StateError(f"Invalid workspace record for stage {stage}")
+                    allowed_history_keys.add("workspace")
                 if "spec_mapping_projection" in entry:
                     if stage != "spec" or status != "blocked":
                         raise StateError(
