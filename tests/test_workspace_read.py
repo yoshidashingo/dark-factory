@@ -38,10 +38,11 @@ class WorkspaceReadTests(unittest.TestCase):
     def setUp(self):
         refusal.WorkerRefusalTests.setUp(self)
 
-    def start(self, workers, reviews=(retry._PASS,), *, workspace=True, extra=None):
+    def start(self, workers, reviews=(retry._PASS,), *, workspace=True, extra=None, dotenv=True):
         files = {f"m{number:02d}.txt": f"Synthetic note {number}.\n".encode() for number in range(12)}
         files[_LATE] = _LATE_TEXT.encode()
-        files[".env"] = b"ENV_CANARY=1\n"
+        if dotenv:
+            files[".env"] = b"ENV_CANARY=1\n"
         files.update(extra or {})
         for name, content in files.items():
             (self.repo_root / name).write_bytes(content)
@@ -85,7 +86,9 @@ class WorkspaceReadTests(unittest.TestCase):
         self.assertEqual(entry["workspace"]["supplied_paths"], [_LATE])
         self.assertNotIn("LATE_CONTENT", json.dumps(factory.store.load(run_id)["stages"]["implement"]["history"]))
         shown = cli._safe_status(factory.status(run_id))
-        self.assertEqual(shown["workspace"], {"max_read_rounds": 3, "max_added_bytes": 128_000})
+        self.assertEqual(shown["workspace"], {
+            "max_read_rounds": 3, "max_added_bytes": 128_000, "max_fix_rounds": 2, "max_check_seconds": 300,
+        })
         [attempt] = shown["stages"]["implement"]["history"]
         self.assertEqual(attempt["workspace"]["supplied_paths"], [_LATE])
         self.assertEqual(attempt["workspace"]["read_rounds"], 1)
@@ -320,7 +323,7 @@ class WorkspaceReadTests(unittest.TestCase):
                     self.assert_reuse_refused(factory, run_id)
 
     def test_a_retry_gets_the_files_that_a_review_was_given_on_request(self):
-        # The selection is close to its byte limit, so the requested file does not fit in it.
+        # The selection is close to its byte limit; the requested file still fits in what is left.
         filler = {f"m{number:02d}.txt": (str(number % 10) * 31_000).encode() for number in range(12)}
         edits = [_edit("First.\n"), _edit("Second.\n"), _edit("Third.\n")]
         cases = {"worker read nothing": edits, "worker read a file": [_ask(_LATE), *edits]}
@@ -335,13 +338,14 @@ class WorkspaceReadTests(unittest.TestCase):
                         retry._PASS,
                         retry._PASS,
                     ],
-                    extra={**filler, "zz_other.txt": b"x" * 60_000},
+                    extra={**filler, "zz_other.txt": b"x" * 4_000},
                 )
                 factory.run_stage(run_id, "implement")
 
                 # What a review was recorded as given, the later attempts are given as well.
                 replayed = retry._sources(self.calls(factory, "worker")[-1])
                 audits = retry.ImplementEvidenceRetryTests.audits(factory, run_id)
+                self.assertIn("zz_other.txt", audits[0]["supplied_paths"])
                 for path in audits[0]["supplied_paths"]:
                     self.assertIsNotNone(replayed[path]["content"], path)
 

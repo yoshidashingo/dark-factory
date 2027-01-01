@@ -1071,6 +1071,47 @@ def export_revision_snapshot(
     return _export_commit_snapshot(repo, commit, destination)
 
 
+def export_candidate_snapshot(
+    repo: Repository,
+    revision: str,
+    edits: list[dict[str, Any]],
+    destination: Path,
+) -> Path:
+    """Export a pinned commit with validated edits on top, without a branch or a Git object.
+
+    ``edits`` must be what ``validate_edits`` returned for this revision.
+    """
+    target = export_revision_snapshot(repo, revision, destination)
+    # Deletions first: a file may become a directory, or the reverse.
+    for edit in edits:
+        if edit["content"] is not None:
+            continue
+        path = target.joinpath(*edit["path"].split("/"))
+        path.unlink()
+        parent = path.parent
+        while parent != target and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+    for edit in edits:
+        if edit["content"] is None:
+            continue
+        parts = edit["path"].split("/")
+        directory = target
+        for part in parts[:-1]:
+            directory = directory / part
+            if directory.is_symlink():
+                raise BranchError("Snapshot directory must not be a link")
+            directory.mkdir(exist_ok=True)
+            os.chmod(directory, 0o755)
+        path = directory / parts[-1]
+        path.unlink(missing_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as output:
+            output.write(edit["content"].encode("utf-8", "strict"))
+        os.chmod(path, 0o755 if edit["mode"] == "100755" else 0o644)
+    return target
+
+
 def _export_commit_snapshot(repo: Repository, commit: str, destination: Path) -> Path:
     """Write validated Git blobs with the common snapshot policy and permissions."""
     _check_snapshot_capacity(repo, commit)

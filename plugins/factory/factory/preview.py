@@ -17,13 +17,15 @@ import selectors
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 from . import codekb_draft, conditions, expectations, sources, storage
@@ -1440,6 +1442,7 @@ class PreviewDeployment:
             )
             mounts.extend(["--mount", holdout_mount])
         self._start_attempted = True
+        workdir, process, options = self._container_process()
         command = [
             "run",
             "--detach",
@@ -1458,11 +1461,12 @@ class PreviewDeployment:
             "--ulimit=nofile=256:256",
             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
             "--log-driver=none",
-            "--workdir=/workspace",
+            *options,
+            f"--workdir={workdir}",
             *mounts,
             "--env=HOME=/tmp",
             "--env=PYTHONDONTWRITEBYTECODE=1",
-            f"--entrypoint={self.recipe['argv'][0]}",
+            f"--entrypoint={process[0]}",
         ]
         if self.run_id is not None:
             command.extend(["--label", f"dark-factory.run_id={self.run_id}"])
@@ -1470,7 +1474,7 @@ class PreviewDeployment:
                 command.extend(
                     ["--label", f"dark-factory.expires_at={self.expires_at}"]
                 )
-        command.extend([self.image_id, *self.recipe["argv"][1:]])
+        command.extend([self.image_id, *process[1:]])
         self._start_unconfirmed = True
         try:
             result = self._docker(*command, timeout=60.0)
@@ -1494,6 +1498,10 @@ class PreviewDeployment:
         if not started:
             raise PreviewError("Docker preview container could not be started")
         self.container_id = container_id
+
+    def _container_process(self) -> tuple[str, list[str], list[str]]:
+        """Return the working directory, the command and the extra options of the container."""
+        return "/workspace", self.recipe["argv"], []
 
     def _wait_healthy(self) -> None:
         assert self.container_id is not None
@@ -2033,6 +2041,47 @@ class PreviewDeployment:
         return any(line.removeprefix("/") == self.container_name for line in names)
 
 
+# Ends by itself, so that a container whose removal failed does not stay.
+_WAIT_PROGRAM = (
+    "import signal,sys,time; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); "
+    "time.sleep(int(sys.argv[1]))"
+)
+
+
+class CheckDeployment(PreviewDeployment):
+    """The preview isolation around a container that only waits: the recipe's application never starts."""
+
+    def _container_process(self) -> tuple[str, list[str], list[str]]:
+        # Not /workspace: the waiting process must not import anything of the snapshot.
+        assert self.ttl_seconds is not None
+        return "/tmp", ["python3", "-I", "-c", _WAIT_PROGRAM, str(self.ttl_seconds)], ["--no-healthcheck"]
+
+    def _wait_healthy(self) -> None:
+        if not self.alive():
+            raise PreviewError("check container did not start")
+
+    def alive(self) -> bool:
+        """Tell whether a command still runs in the container, apart from any check."""
+        if self.container_id is None:
+            return False
+        try:
+            result = self._docker("exec", self.container_id, "python3", "-I", "-c", "pass")
+        except PreviewStoppedError:
+            raise
+        except PreviewError:
+            return False
+        return result["returncode"] == 0 and not result["timed_out"]
+
+    def run_command(self, argv: list[str], *, timeout: float, output_limit: int) -> dict[str, Any]:
+        """Run one recipe check and return its raw bounded result, which the caller must not store."""
+        if self._closed or self.container_id is None:
+            raise PreviewError("preview deployment is not running")
+        self._ensure_clean_container()
+        return self._exec_check(
+            "--workdir", "/workspace", self.container_id, *argv, timeout=timeout, output_limit=output_limit
+        )
+
+
 def deployment(
     snapshot: Path | str,
     recipe: dict[str, Any],
@@ -2049,6 +2098,179 @@ def deployment(
         run_id=run_id,
         ttl_seconds=ttl_seconds,
     )
+
+
+# Static checks of a --workspace run on a candidate that is not reviewed yet.
+# Captured and screened per stream of one check.
+MAX_CHECK_CAPTURE_BYTES = 64 * 1024
+# Sent to the worker per stream of one check, and for one run in all.
+MAX_CHECK_STREAM_BYTES = 4_000
+MAX_CHECK_FEEDBACK_JSON_BYTES = 16_000
+WITHHELD_SUMMARY = "The summary was withheld because it quoted check output."
+_MIN_QUOTE_CHARS = 24
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
+# Docker or the shell could not run the command: not a fault that the candidate can fix.
+_NOT_RUN_EXIT_CODES = frozenset({125, 126, 127})
+
+
+@dataclass
+class CandidateCheckOutcome:
+    results: list[dict[str, Any]] = field(default_factory=list)  # may be saved
+    failures: list[dict[str, Any]] = field(default_factory=list)  # only for the worker
+    shown: list[str] = field(default_factory=list)  # output text in ``failures``
+    stop_reason: str | None = None
+    complete: bool = False  # every selected check gave a result
+    unavailable: bool = False
+
+
+def _excerpt(text: str, truncated: bool) -> str | None:
+    """Return a bounded part of one stream, or None when it must not be sent."""
+    cleaned = "".join(
+        char for char in _ANSI_RE.sub("", text)
+        if char in "\n\t" or not unicodedata.category(char).startswith("C")
+    )
+    # Screened whole and before cutting, also with color codes removed: a cut or a code can hide a match.
+    for candidate in (text, cleaned):
+        escaped = json.dumps(candidate, ensure_ascii=False)
+        if (
+            sources._contains_obvious_secret(candidate)
+            or sources._contains_obvious_secret(escaped)
+            or _PRIVATE_KEY_RE.search(candidate)
+            or _SECRET_ASSIGNMENT_RE.search(candidate)
+            or _AUTH_CREDENTIAL_RE.search(candidate)
+            or _URL_CREDENTIAL_RE.search(candidate)
+            or any(pattern.search(candidate) for pattern in _TOKEN_RES)
+        ):
+            return None
+    raw = cleaned.encode("utf-8", "replace")
+    if len(raw) <= MAX_CHECK_STREAM_BYTES:
+        return cleaned
+    if truncated:  # the end was not captured
+        return raw[:MAX_CHECK_STREAM_BYTES].decode("utf-8", "ignore")
+    head = MAX_CHECK_STREAM_BYTES // 4
+    return (
+        raw[:head].decode("utf-8", "ignore") + "\n[...]\n"
+        + raw[-(MAX_CHECK_STREAM_BYTES - head):].decode("utf-8", "ignore")
+    )
+
+
+def quotes_output(text: str, shown: list[str]) -> bool:
+    """Tell whether ``text`` repeats a longer line of the output that was sent."""
+    return any(
+        len(line.strip()) >= _MIN_QUOTE_CHARS and line.strip() in text
+        for output in shown for line in output.splitlines()
+    )
+
+
+def _add_failure(outcome: CandidateCheckOutcome, check_id: str, result: dict[str, Any]) -> None:
+    item: dict[str, Any] = {
+        "check_id": check_id,
+        "exit_code": result.get("returncode"),
+        "timed_out": result.get("timed_out"),
+    }
+    for stream in ("stdout", "stderr"):
+        truncated = bool(result.get(f"{stream}_truncated"))
+        excerpt = _excerpt(result.get(stream) or "", truncated)
+        if excerpt is None:
+            item[f"{stream}_omitted"] = "credential_like_text"
+            continue
+        if not excerpt:
+            continue
+        candidate = {**item, stream: excerpt}
+        size = len(json.dumps([*outcome.failures, candidate], ensure_ascii=False).encode("utf-8", "replace"))
+        if size > MAX_CHECK_FEEDBACK_JSON_BYTES or sources._contains_obvious_secret(
+            json.dumps(candidate, ensure_ascii=False)
+        ):
+            item[f"{stream}_omitted"] = "size_limit" if size > MAX_CHECK_FEEDBACK_JSON_BYTES else "credential_like_text"
+            continue
+        item[stream] = excerpt
+        if truncated or len(excerpt) < len(result.get(stream) or ""):
+            item[f"{stream}_truncated"] = True
+        outcome.shown.append(excerpt)
+    outcome.failures.append(item)
+
+
+def run_candidate_checks(
+    export: Callable[[Path], Path],
+    recipe: dict[str, Any],
+    checks: list[dict[str, Any]],
+    *,
+    run_id: str,
+    seconds: float,
+    ttl_seconds: int,
+) -> CandidateCheckOutcome:
+    """Run ``checks`` once on the snapshot that ``export`` writes, within ``seconds``.
+
+    The checks run in the preview isolation around a container that only waits, so the
+    application is never started. Their output goes to the implement worker in bounded,
+    screened parts and nowhere else. Nothing here says that a candidate passed.
+
+    Raises PreviewError only when the container may be left behind, or when the stage
+    lost the run. Anything else that stops the checks is named in ``stop_reason``.
+    """
+    outcome = CandidateCheckOutcome()
+    deadline = time.monotonic() + seconds
+    try:
+        temporary = tempfile.TemporaryDirectory(prefix="factory-candidate-")
+    except OSError:
+        outcome.stop_reason = "snapshot_unavailable"
+        return outcome
+    with temporary as directory:
+        try:
+            snapshot = export(Path(directory).resolve() / "snapshot")
+        except (OSError, ValueError):
+            outcome.stop_reason = "snapshot_unavailable"
+            return outcome
+        deployment = None
+        try:
+            deployment = CheckDeployment(
+                snapshot, recipe, run_id=run_id, ttl_seconds=ttl_seconds
+            )
+            with deployment as container:
+                _run_in(container, checks, deadline, outcome)
+        except PreviewStoppedError:
+            raise
+        except PreviewError:
+            if deployment is not None and deployment.cleanup_status.get("status") not in {
+                "removed", "not_started"
+            }:
+                raise
+            outcome.stop_reason = "container_unavailable"
+            outcome.complete = False
+            outcome.failures.clear()
+    return outcome
+
+
+def _run_in(
+    container: CheckDeployment,
+    checks: list[dict[str, Any]],
+    deadline: float,
+    outcome: CandidateCheckOutcome,
+) -> None:
+    for check in checks:
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            outcome.stop_reason = "time_limit"
+            return
+        timeout = min(check["timeout_seconds"], remaining)
+        result = container.run_command(check["argv"], timeout=timeout, output_limit=MAX_CHECK_CAPTURE_BYTES)
+        code, timed_out = result.get("returncode"), result.get("timed_out") is True
+        outcome.results.append(
+            {"id": check["id"], "exit_code": code if type(code) is int else None, "timed_out": timed_out}
+        )
+        if timed_out and timeout < check["timeout_seconds"]:
+            outcome.stop_reason = "time_limit"
+            return
+        if timed_out or (type(code) is int and code > 0 and code not in _NOT_RUN_EXIT_CODES):
+            _add_failure(outcome, check["id"], result)
+        elif code != 0 or type(code) is not int:
+            outcome.unavailable = True
+    # A stopped container also makes "docker exec" exit nonzero, which is not a finding.
+    if outcome.failures and not container.alive():
+        outcome.stop_reason = "container_unavailable"
+        outcome.failures.clear()
+        return
+    outcome.complete = True
 
 
 def run_residue(run_id: str) -> dict[str, Any]:
