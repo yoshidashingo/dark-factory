@@ -486,7 +486,7 @@ python3 plugins/factory/bin/factory stage STAGE \
 - If the artifact is still the same as a blocked one, the run stops without another review. A missing or unsuitable reason also stops it.
 - `preview` rebuilds the same candidate from the approved implementation. If only the reviewer blocked it, do not rerun it; start a new run. If a check failed, rerun it with `--retry-reason environment_recovered` only after you have fixed an environmental cause ([details](docs/runtime-controls.md#timeouts-attempts-and-progress)).
 - A stage has three attempts per run, and a stop like the ones above still uses one.
-- The report is built from the saved run, so the same records give the same report. Read the [retry conditions](docs/runtime-controls.md#timeouts-attempts-and-progress) before rerunning it.
+- The report is built from the saved run, so the same records give the same report: do not rerun a blocked `report`. Start a new run ([exception](docs/runtime-controls.md#timeouts-attempts-and-progress)).
 - The next reviewer must resolve the earlier `BLOCK` and clear every finding recorded with an ID; [some findings are recorded without one](docs/runtime-controls.md#retry-reviews).
 
 ## Safety and approvals
