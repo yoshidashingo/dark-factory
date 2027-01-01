@@ -769,6 +769,8 @@ def public_unverified_statements(value: Any) -> list[dict[str, Any]]:
         place = item.get("location") if isinstance(item.get("location"), dict) else item
         if place.get("source") in _UNVERIFIED_SOURCES:
             row["source"] = place["source"]
+        if row.get("source") == "issue_comment" and type(place.get("comment_id")) is int:
+            row["comment_id"] = place["comment_id"]
         for key in ("line_start", "line_end"):
             if type(place.get(key)) is int:
                 row[key] = place[key]

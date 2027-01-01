@@ -761,7 +761,8 @@ def _review_feedback_registry(
             if isinstance(item, dict):
                 add(item.get("id"), "approved_requirement")
     if stage == "requirements":
-        for item in artifact.get("requirements", []):
+        # Listed statements are candidate items too, so that a BLOCK on one reaches the retry.
+        for item in [*artifact.get("requirements", []), *artifact.get("unverified_statements", [])]:
             if isinstance(item, dict):
                 add(item.get("id"), "candidate_requirement")
 
@@ -851,7 +852,7 @@ def _normalize_candidate_requirement_feedback_ids(
     counts: dict[str, int] = {}
     requirements = artifact.get("requirements")
     if isinstance(requirements, list):
-        for item in requirements:
+        for item in [*requirements, *artifact.get("unverified_statements", [])]:
             identifier = item.get("id") if isinstance(item, dict) else None
             if isinstance(identifier, str) and _FEEDBACK_ID_RE.fullmatch(identifier):
                 counts[identifier] = counts.get(identifier, 0) + 1
@@ -1237,33 +1238,67 @@ def _issue_quote_location(
     return None
 
 
-_COMMIT_ID_RE = re.compile(r"(?<![0-9A-Za-z])[0-9A-Fa-f]{7,64}(?![0-9A-Za-z])")
+# Hex runs that are not part of a longer word, date, time or version number.
+_COMMIT_ID_RE = re.compile(
+    r"(?<![0-9A-Za-z])(?<![0-9][-./:])[0-9A-Fa-f]{4,64}(?![0-9A-Za-z])(?![-./:][0-9])"
+)
+# Text right before a token that says it names a commit, and text that continues a list of them.
+_COMMIT_KEYWORD_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:commits?|sha(?:-?1)?|revision|rev|hash)|コミット|基点|リビジョン)"
+    r"(?:[ \t]*(?:id|hash|sha)(?![A-Za-z]))?[\s:=#(（「『\"'`]*(?:は|の)?[\s:=#(（「『\"'`]*\Z",
+    re.IGNORECASE,
+)
+_COMMIT_LIST_RE = re.compile(
+    r"[\s`\"')）」』]*(?:(?:,\s*)?(?:and|or)(?![A-Za-z])|,|、|と|および|及び|&|/|\.{2,3})[\s`\"'(（「『]*\Z",
+    re.IGNORECASE,
+)
+_DATE_NUMBER_RE = re.compile(r"(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])\Z")
 
 
 def _start_point_commits(repo: Repository, base: str, quote: str) -> list[dict[str, Any]]:
-    """Check that every commit the passage names is the base commit or one of its ancestors."""
+    """Check that every commit the passage names is the base commit or one of its ancestors.
 
-    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
-        return sources.git_run(repo.root, "--no-replace-objects", *args, check=False)
+    A token names a commit when a word such as "commit" precedes it, when it continues
+    such a list, or when its shape or the repository says so. Other numbers are left alone.
+    """
 
-    result: list[dict[str, Any]] = []
-    for token in dict.fromkeys(item.lower() for item in _COMMIT_ID_RE.findall(quote)):
-        found = git("rev-parse", "--verify", "--quiet", "--end-of-options", f"{token}^{{commit}}")
+    def git(expected: tuple[int, ...], *args: str) -> subprocess.CompletedProcess[bytes]:
+        result = sources.git_run(repo.root, "--no-replace-objects", *args, check=False)
+        if result.returncode not in expected:
+            raise sources.SourceError("Git could not check the start point named in the issue")
+        return result
+
+    commits: dict[str, int] = {}
+    previous_end: int | None = None  # where the last commit reference ended
+    for match in _COMMIT_ID_RE.finditer(quote):
+        token = match.group().lower()
+        digit = any(character.isdigit() for character in token)
+        letter = any(character.isalpha() for character in token)
+        shaped = len(token) in (40, 64) or (len(token) >= 7 and digit and letter)
+        named = _COMMIT_KEYWORD_RE.search(quote[:match.start()]) is not None
+        listed = previous_end is not None and _COMMIT_LIST_RE.match(
+            quote[previous_end:match.start()]
+        ) is not None
+        # Later in a list, short words such as "face" and dates are not read as commits.
+        required = named or shaped or (
+            listed and (digit and letter or len(token) >= 7 and not _DATE_NUMBER_RE.match(token))
+        )
+        if not (required or listed or len(token) >= 7):
+            continue
+        # rev-parse exits 1 for a name that is absent, ambiguous or not a commit.
+        found = git((0, 1), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{token}^{{commit}}")
         commit = found.stdout.decode("ascii", "replace").strip()
         if found.returncode != 0 or not commit.startswith(token):
-            # A word such as "defaced" has only hex letters and names no commit.
-            if not any(character.isdigit() for character in token):
-                continue
+            if required:
+                raise StartPointMismatchError()
+            continue
+        if git((0, 1), "merge-base", "--is-ancestor", commit, base).returncode != 0:
             raise StartPointMismatchError()
-        if git("merge-base", "--is-ancestor", commit, base).returncode != 0:
-            raise StartPointMismatchError()
-        count = git("rev-list", "--count", base, f"^{commit}")
-        if count.returncode != 0:
-            raise StartPointMismatchError()
-        result.append({"commit": commit, "commits_between": int(count.stdout)})
-    if not result:
+        commits[commit] = int(git((0,), "rev-list", "--count", base, f"^{commit}").stdout)
+        previous_end = match.end()
+    if not commits:
         raise StartPointMismatchError()
-    return result
+    return [{"commit": commit, "commits_between": count} for commit, count in commits.items()]
 
 
 def _unverified_statements(
@@ -11246,6 +11281,13 @@ class Factory:
                 )
         unverified_ids: set[str] = set()
         if stage == "requirements":
+            review_scope += (
+                " BLOCK with requirement_mismatch a candidate requirement whose truth cannot be determined from "
+                "candidate files, changed paths, configured checks or host-verified facts, such as which files "
+                "the author may read, how the author goes about the work or which commit to start from: it "
+                "belongs in unverified_statements, not in requirements. Leaving a directory unchanged or adding "
+                "tests is checkable and stays a requirement."
+            )
             unverified_ids = {item["id"] for item in artifact.get("unverified_statements") or []}
             if unverified_ids:
                 review_scope += (
@@ -11256,7 +11298,8 @@ class Factory:
                     "its kind. BLOCK with requirement_mismatch for a passage that says anything about "
                     "behavior, changed files, tests or checks. An approved passage is not a missing "
                     "requirement. PASS requires every listed id to be approved. For a start_point, the host "
-                    "has checked only that the listed commits are in the pinned base."
+                    "has checked only that the listed commits are in the pinned base. The listed ids are also "
+                    "in feedback_registry: put the id of each one you do not approve in feedback_ids."
                 )
         elif stage in {"spec", "implement"} and (
             prerequisites.get("approved_requirements", {}).get("unverified_statements")
@@ -11266,6 +11309,13 @@ class Factory:
                 "files read, the work procedure or the start point. They are not requirements or acceptance "
                 "criteria. Do not BLOCK because a listed passage is not covered, is not satisfied or has no "
                 "evidence. Nothing else is relaxed: judge every requirement, criterion and behavior as before."
+            )
+        elif stage == "preview" and prerequisites.get("unverified_statements"):
+            review_scope += (
+                " prerequisites.unverified_statements lists issue passages about the files read, the work "
+                "procedure or the start point. They are not requirements or acceptance criteria. Do not BLOCK "
+                "because a listed passage is not covered, is not satisfied or has no evidence. Nothing else is "
+                "relaxed."
             )
         if business_rule_bundle is not None:
             review_scope += (
@@ -11659,6 +11709,18 @@ class Factory:
                 ),
             ]
         # The state store takes both of these out again before it saves the review.
+        if stage == "requirements" and reviewer_said and artifact.get("unverified_statements"):
+            # The worker does not know the IDs, so the host says which passage each one was.
+            approved = set(response.get("approved_unverified_statement_ids", []))
+            reviewer_said = [
+                *(
+                    f"Host record of the blocked unverified_statements: {item['id']}, {item['kind']}, "
+                    f"{'approved' if item['id'] in approved else 'not approved'} by the reviewer: "
+                    f"{item['issue_quote']}"
+                    for item in artifact["unverified_statements"]
+                ),
+                *reviewer_said,
+            ]
         if stage == "implement" and response["verdict"] == "BLOCK" and not response.get("rejected"):
             review["implement_findings"] = reviewer_said
         if stage in {"requirements", "spec"} and verdict == "BLOCK":
@@ -11825,9 +11887,11 @@ class Factory:
             )
             if total_bytes > MAX_REVIEW_EDIT_BYTES:
                 raise WorkflowError("Approved implementation exceeds the preview review context limit")
+            unverified = state["stages"]["requirements"]["artifact"].get("unverified_statements")
             return {
                 "approved_implementation": _review_summary("implement", implementation),
                 "issue": issue_context,
+                **({"unverified_statements": unverified} if unverified else {}),
             }
         if stage == "verify":
             pinned = state["stages"]["preview"]["artifact"]
@@ -12594,8 +12658,11 @@ class Factory:
                         f"{entry['commit']} is in the base commit, {entry['commits_between']} commits before it"
                         for entry in item["commits"]
                     )
+                source = item.get("source", "unknown")
+                if "comment_id" in item:
+                    source += f" {item['comment_id']}"
                 lines.append(
-                    f"| {item['id']} | {item['kind']} | {item.get('source', 'unknown')} "
+                    f"| {item['id']} | {item['kind']} | {source} "
                     f"{item.get('line_start', '?')}-{item.get('line_end', '?')} | {status} |"
                 )
         lines.extend(
