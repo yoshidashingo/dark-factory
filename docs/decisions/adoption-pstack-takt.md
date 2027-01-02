@@ -1,6 +1,6 @@
 # pstack・takt の考え方の採否
 
-[pstack](https://github.com/cursor/plugins/tree/6806285baa693aa11896f68bdb1b9d12d54ff779/pstack) と [takt](https://github.com/nrslib/takt/tree/a68f3f0078c1f33bb2f13033e847c1f72506855a) の考え方を、1項目ずつ採否を決めた記録です。調べた factory の版は、項目1〜8が `444e067`、項目9以降はそれより後の main（`04c4629` まで）です。判断した日は2027-01-02です。作業中で、項目は今後も増えます。
+[pstack](https://github.com/cursor/plugins/tree/6806285baa693aa11896f68bdb1b9d12d54ff779/pstack) と [takt](https://github.com/nrslib/takt/tree/a68f3f0078c1f33bb2f13033e847c1f72506855a) の考え方を、1項目ずつ採否を決めた記録です。factory の版は、Codex の分析では項目1〜13が `444e067`、項目14が `04c4629` です。Claude は項目12以降で `04c4629` を基にした作業版も読んでいます。判断した日は2027-01-02です。作業中で、項目は今後も増えます。
 
 進め方: Claude が分析し、Codex に独立した分析と Claude 案への批判をさせ、その両方を示して利用者が決めます。一覧の「推奨」は、Codex の分析を踏まえて利用者に最後に示した Claude の推奨です。「分析の理由」は判断の材料で、利用者が述べた理由ではありません。「採用する」は方針の決定で、実装はイシューで別に進めます。
 
