@@ -28,7 +28,7 @@
 | `assets` | コミットしたメタデータの参照と公開 |
 | `storage` | 以前の保存先からの移行 |
 | `interventions` / `retrospective` / `improvement` | 人の操作の記録、振り返り、改善候補 |
-| `delivery` | 受け渡しの受領記録と、合格したrunをPull Requestにする `pr-create`（[条件](delivery.md#publish-a-passed-run-as-a-pull-request)） |
+| `delivery` | 受け渡しの受領記録と、合格したrunをPull Requestにする `pr-create`（[条件](delivery.md#publish-a-passed-run-as-a-pull-request)）、そのCIとレビューを読む `pr-status`（[判定](delivery.md#follow-up-the-pull-request)） |
 | `self-host` | 自己ホスト用runnerの確認 |
 
 `start`、`stage`、`queue add` は、runを作るときに `--workspace` を指定できます。そのrunの `implement` の作業役は、固定コミットの追加のファイルと、指定した文字列がある場所を要求でき、受け取った内容もモデルに送られます（[追加のファイルの読み取り](runtime-controls.md#reading-more-files)）。recipeがあれば、変更案には、変更リスクの帯にかかわらず、レビューの前に `static` の検査を、ネットワークのないローカルのコンテナで実行し、失敗した検査の出力の一部をその作業役に送ります（[レビュー前の静的検査](runtime-controls.md#static-checks-before-review)）。これにはDockerとrecipeのイメージが必要です。既定ではオフで、runの間は変わりません。保存済みのrunには後から付けられず、self-hostのgrantとも併用できません。

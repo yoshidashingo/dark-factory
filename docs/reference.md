@@ -28,7 +28,7 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 | `assets` | Read and publish committed metadata |
 | `storage` | Migrate from the old storage layout |
 | `interventions` / `retrospective` / `improvement` | Record human operations, look back, track improvements |
-| `delivery` | Delivery receipts, and `pr-create` to publish a passed run as a pull request ([conditions](delivery.md#publish-a-passed-run-as-a-pull-request)) |
+| `delivery` | Delivery receipts, and `pr-create` to publish a passed run as a pull request ([conditions](delivery.md#publish-a-passed-run-as-a-pull-request)), and `pr-status` to read its checks and reviews ([verdicts](delivery.md#follow-up-the-pull-request)) |
 | `self-host` | Inspect the self-host runner |
 
 `start`, `stage` and `queue add` accept `--workspace` when they create a run. The `implement` worker of that run may ask for more files of the pinned commit and for the places where a literal string occurs, and what it receives is also sent to the model ([reading more files](runtime-controls.md#reading-more-files)). With a recipe, Factory also runs its `static` checks on the proposal, of any change-risk band, before review, in a local container without network, and sends parts of the output of failed checks to that worker ([static checks before review](runtime-controls.md#static-checks-before-review)); this needs Docker and the recipe's image. It is off by default, is fixed for the life of the run, and cannot be added to a saved run or used with a self-host grant.
