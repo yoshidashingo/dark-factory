@@ -244,12 +244,18 @@ class PublishTests(unittest.TestCase):
 
     def test_cut_title_never_ends_in_a_closing_keyword(self):
         issue = {**self.state["issue"]}
-        for title in ("www.a " * 30 + "x" * 60 + " fix", "x" * 246 + " fixes more", "y" * 300 + " close"):
-            for length in range(238, 256):
-                issue["title"] = title[-length:]
-                text, _ = publish._title({"issue": issue}, None, "example/repo")
-                self.assertLessEqual(len(text), 256)
-                self.assertNotRegex(text, r"(?i)\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\s*:? \(#7\)$")
+        titles = [
+            whole[-length:]
+            for whole in ("www.a " * 30 + "x" * 60 + " fix", "x" * 246 + " fixes more", "y" * 300 + " close")
+            for length in range(238, 256)
+        ]
+        # Each link grows by one when it is made inert, so the keyword moves across the cut.
+        titles += ["www.a " * 10 + "a" * n + " fixes" for n in range(150, 256)]
+        for title in titles:
+            issue["title"] = title
+            text, _ = publish._title({"issue": issue}, None, "example/repo")
+            self.assertLessEqual(len(text), 256)
+            self.assertNotRegex(text, r"(?i)\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\s*:? \(#7\)$")
 
     def test_issue_of_another_repository_is_not_referenced(self):
         self.state["issue"].update(repository="other/private", url="https://github.com/other/private/issues/7")
