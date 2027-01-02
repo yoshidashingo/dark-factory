@@ -341,7 +341,7 @@ def inspect_previous_package(zip_path: Path, *, target: str) -> dict[str, Any]:
         # OpenCode has no legacy archives predating the versioned skill layout.
         launcher = "launcher/factory"
         if f"plugins/factory/{launcher}" not in contents:
-            launcher = _BIN_LAUNCHER  # releases up to 0.18.7
+            launcher = _BIN_LAUNCHER  # releases up to 0.18.8
         return _inspect_contents(metadata, members, contents, require_license=False, launcher=launcher)
     if not _packaged_skills(contents):
         raise SmokeError("The previous package has no Factory skills")

@@ -141,7 +141,7 @@ Save it as `scripts/codekb-status.sh` in your application.
 # scripts/codekb-status.sh: prints one line only when the CodeKB needs attention. Never fails.
 for root in "${FACTORY:-}" "${DARK_FACTORY:-}" "$HOME/factory" "$HOME/dark-factory"; do
   factory="$root/plugins/factory/launcher/factory"
-  [ -f "$factory" ] || factory="$root/plugins/factory/bin/factory"  # 0.18.7 and earlier
+  [ -f "$factory" ] || factory="$root/plugins/factory/bin/factory"  # 0.18.8 and earlier
   [ -n "$root" ] && [ -f "$factory" ] && break
 done
 [ -f "$factory" ] || exit 0
@@ -237,7 +237,7 @@ jobs:
       - name: Warn when the CodeKB needs attention
         continue-on-error: true
         run: |
-          git clone --depth 1 --branch v0.18.7 \
+          git clone --depth 1 --branch v0.18.8 \
             https://github.com/yoshidashingo/factory.git "$RUNNER_TEMP/factory" ||
             { echo "::warning::CodeKB: check_failed"; exit 0; }
           message="$(FACTORY="$RUNNER_TEMP/factory" sh scripts/codekb-status.sh .)" ||
