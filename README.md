@@ -357,9 +357,9 @@ codex plugin marketplace upgrade factory
 codex plugin add factory@factory
 ```
 
-**If you installed 0.17.x or earlier:** the marketplace was renamed from `dark-factory` to `factory` in 0.18.0, so the update commands above do not move an old installation. Remove it once and install again, for each client you use. Stored data and keys stay where they are. A run from 0.17.x whose change risk was rated `medium` or `high` cannot continue to preview or delivery; start a new run ([change risk](docs/change-risk.md)).
-
 **If you run the launcher directly:** in the versions after 0.18.8 it moves from `plugins/factory/bin/factory` to `plugins/factory/launcher/factory`. Update scripts and notes that point at an installed copy. claude.ai, including the desktop app, refuses a plugin that has a top-level `bin/` directory. Claude Code also no longer adds a bare `factory` command to `PATH`.
+
+**If you installed 0.17.x or earlier:** the marketplace was renamed from `dark-factory` to `factory` in 0.18.0, so the update commands above do not move an old installation. Remove it once and install again, for each client you use. Stored data and keys stay where they are. A run from 0.17.x whose change risk was rated `medium` or `high` cannot continue to preview or delivery; start a new run ([change risk](docs/change-risk.md)).
 
 ```sh
 claude plugin uninstall factory@dark-factory --scope user

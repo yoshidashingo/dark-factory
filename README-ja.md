@@ -357,9 +357,9 @@ codex plugin marketplace upgrade factory
 codex plugin add factory@factory
 ```
 
-**0.17.x以前を導入している場合:** 0.18.0でマーケットプレイス名を `dark-factory` から `factory` に変えたため、上の更新コマンドでは移れません。使っているクライアントごとに、一度削除してから入れ直してください。保存したデータと鍵の場所は変わりません。ただし、0.17.xで変更リスクが `medium` か `high` と判定されたrunは、previewや配信に進めないため、新しいrunを始めてください（[変更リスク](docs/change-risk.md)）。
-
 **起動スクリプトを直接呼んでいる場合:** 0.18.8より後の版で、場所が `plugins/factory/bin/factory` から `plugins/factory/launcher/factory` に変わります。インストール先のパスを指すスクリプトや手順は、書き換えてください。claude.ai（デスクトップアプリを含む）が、直下に `bin/` があるプラグインを受け付けないためです。Claude Codeがプラグインの `factory` を `PATH` に加えることもなくなります。
+
+**0.17.x以前を導入している場合:** 0.18.0でマーケットプレイス名を `dark-factory` から `factory` に変えたため、上の更新コマンドでは移れません。使っているクライアントごとに、一度削除してから入れ直してください。保存したデータと鍵の場所は変わりません。ただし、0.17.xで変更リスクが `medium` か `high` と判定されたrunは、previewや配信に進めないため、新しいrunを始めてください（[変更リスク](docs/change-risk.md)）。
 
 ```sh
 claude plugin uninstall factory@dark-factory --scope user
