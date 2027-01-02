@@ -189,6 +189,10 @@ The text comes from the run's private storage. `status` and the report do not sh
 
 `factory_version` is the version in the `plugin.json` of the Factory that ran the attempt, and `factory_source_sha256` is a digest of its Python modules, which tells apart builds with the same version. Factory records both for every attempt, including failed and interrupted ones, in the `attempt_factory_versions` table of the run's private database, not in the run state. Both are `unknown` for an attempt that an earlier release ran, or when they could not be read or saved; that never stops a stage.
 
+## Numbered Issue items
+
+The `requirements` reviewer also receives `numbered_issue_items`: the host splits the numbered items of the Issue body (the part that was supplied; not selected comments) into sentences and sub-lines, at most 16,000 bytes. The reviewer is told to check each statement, and each state, moment and condition inside it, and to `BLOCK` with `requirement_mismatch` when one has no requirement even if the rest of its item has one. The worker is told to keep all of them. The host adds no check or stop of its own, so finding a dropped part is still the judgement of the reviewer. The split is simple text handling: an unusual list style is not split, and a run without numbered items is unchanged. No model request is added, and the saved run format is the same.
+
 ## Unverified statements
 
 Some Issue lines cannot be shown to be true by the candidate files, changed paths, configured checks, or facts the host verifies. The `requirements` worker keeps such a line out of the requirements and lists it in `unverified_statements`, with one of three kinds: `reading_scope` (which files the author may read), `work_procedure` (how the author goes about the work), or `start_point` (the commit to start from). It never becomes a requirement or an acceptance criterion. Anything about behavior, changed files, tests, or checks stays a requirement.
