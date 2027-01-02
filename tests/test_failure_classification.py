@@ -141,6 +141,8 @@ class FailureClassificationTests(unittest.TestCase):
             (workflow.ClarificationReviewBlockedError, "unknown"),
             (workflow.UnknownCheckIdError, "unknown_check_id"),
             (workflow.PreviewStartError, "preview_start_failed"),
+            (workflow.RepositoryTestFailedError, "repository_test_failed"),
+            (workflow.RepositoryTestUnavailableError, "repository_test_unavailable"),
             (branch.SnapshotCapacityError, "snapshot_capacity_exceeded"),
             (workflow.IssueScopeIncompleteError, "issue_scope_incomplete"),
             (BlockedArtifactReplayError, "blocked_artifact_replay"),
@@ -160,6 +162,7 @@ class FailureClassificationTests(unittest.TestCase):
                 stage = (
                     "preview" if error_type is branch.SnapshotCapacityError
                     else "requirements" if error_type is workflow.IssueScopeIncompleteError
+                    else "implement" if error_type is workflow.RepositoryTestFailedError
                     else "analyze"
                 )
                 if stage != "analyze":
@@ -183,6 +186,11 @@ class FailureClassificationTests(unittest.TestCase):
                     workflow.RequirementEvidencePathMismatchError, workflow.StartPointMismatchError,
                 }:
                     error = error_type()
+                elif error_type is workflow.RepositoryTestFailedError:
+                    error = error_type({
+                        "check_id": "tests", "passed": False, "exit_code": 1,
+                        "timed_out": False, "output": RAW,
+                    })
                 else:
                     error = error_type(RAW)
                 self.fail_attempt(run_id, error, stage)

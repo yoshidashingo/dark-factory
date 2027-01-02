@@ -569,6 +569,9 @@ class FirstFeatureTests(ScaffoldCase):
     def recipe(self, paths):
         value = run_tests.recipe()
         value["checks"][1]["regression_paths"] = list(paths)
+        if (self.root / "package.json").is_file():
+            # The starter package.json declares a test command, so the recipe has to answer for it.
+            value["repository_test"] = {"waive_reason": "The starter project has no test files yet"}
         return value
 
     def specified(self, repo, edits, paths):
