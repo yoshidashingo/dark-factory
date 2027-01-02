@@ -77,6 +77,8 @@ FAILURE_CLASS_CODES = frozenset(
         "start_point_mismatch",
         "issue_scope_incomplete",
         "unknown_check_id",
+        "repository_test_failed",
+        "repository_test_unavailable",
         "unknown",
     }
 )
@@ -172,6 +174,10 @@ MAX_IMPLEMENT_FINDINGS = MAX_REQUIREMENTS + 20
 MAX_IMPLEMENT_FINDING_BYTES = 2_000
 MAX_IMPLEMENT_CANDIDATE_FILES = 12
 MAX_IMPLEMENT_CANDIDATE_BYTES = 256_000
+# The failed check and output tail of a repository test, kept only for the next implementation attempt.
+_TEST_FAILURE_TABLE = "implement_test_failure"
+# The image and recipe with which the repository test passed on the unchanged base.
+_TEST_BASELINE_TABLE = "repository_test_baseline"
 # Why an attempt of any stage but implement was blocked, for the operator. Only the requirements
 # and spec workers receive it on a retry.
 _REVIEW_NOTES_TABLE = "blocked_review_notes"
@@ -912,6 +918,22 @@ def _requirement_candidate_rows(artifact: Any) -> list[dict[str, str]]:
     return rows
 
 
+def _bounded_candidate_edits(raw: Any) -> list[dict[str, Any]]:
+    """The files of a candidate that is not applied, within the limits of what is kept of one."""
+    edits: list[dict[str, Any]] = []
+    total_bytes = 0
+    for item in raw if isinstance(raw, list) else []:
+        path = item.get("path") if isinstance(item, dict) else None
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(path, str) or not (content is None or isinstance(content, str)):
+            continue
+        total_bytes += len((content or "").encode("utf-8", "replace"))
+        if len(edits) == MAX_IMPLEMENT_CANDIDATE_FILES or total_bytes > MAX_IMPLEMENT_CANDIDATE_BYTES:
+            break
+        edits.append({"path": path, "content": content})
+    return edits
+
+
 def _implement_rejection_record(
     *,
     run_id: str,
@@ -933,18 +955,7 @@ def _implement_rejection_record(
             continue
         if size <= MAX_IMPLEMENT_FINDING_BYTES and not sources._contains_obvious_secret(item):
             texts.append(item)
-    edits: list[dict[str, Any]] = []
-    raw = artifact.get("edits") if isinstance(artifact, dict) else None
-    total_bytes = 0
-    for item in raw if isinstance(raw, list) else []:
-        path = item.get("path") if isinstance(item, dict) else None
-        content = item.get("content") if isinstance(item, dict) else None
-        if not isinstance(path, str) or not (content is None or isinstance(content, str)):
-            continue
-        total_bytes += len((content or "").encode("utf-8", "replace"))
-        if len(edits) == MAX_IMPLEMENT_CANDIDATE_FILES or total_bytes > MAX_IMPLEMENT_CANDIDATE_BYTES:
-            break
-        edits.append({"path": path, "content": content})
+    edits = _bounded_candidate_edits(artifact.get("edits") if isinstance(artifact, dict) else None)
     record = {
         "run_id": run_id,
         "revision": revision,
@@ -3392,6 +3403,38 @@ class Store:
             raise StateError("Saved implement rejection does not match its attempt")
         return record
 
+    def implement_test_failure(self, run_id: str, attempt: int) -> dict[str, Any] | None:
+        """Return the saved repository test failure of one attempt. Untrusted candidate output.
+
+        This is help for the next worker, not gate evidence, so an unreadable
+        record is left out instead of stopping the retry.
+        """
+        try:
+            self._assert_private_run_storage(run_id)
+            with closing(self._connect(run_id, read_only=True)) as db:
+                row = db.execute(
+                    f"SELECT payload FROM {_TEST_FAILURE_TABLE} WHERE attempt = ?", (attempt,)
+                ).fetchone()
+            value = json.loads(row[0]) if row is not None else None
+        except (OSError, StateError, sqlite3.Error, TypeError, ValueError, RecursionError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def test_baseline_passed(self, run_id: str, key: str) -> bool:
+        with closing(self._connect(run_id, read_only=True)) as db:
+            return db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_TEST_BASELINE_TABLE,)
+            ).fetchone() is not None and db.execute(
+                f"SELECT 1 FROM {_TEST_BASELINE_TABLE} WHERE key = ?", (key,)
+            ).fetchone() is not None
+
+    def save_test_baseline(self, run_id: str, key: str) -> None:
+        with closing(self._connect(run_id)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(f"CREATE TABLE IF NOT EXISTS {_TEST_BASELINE_TABLE} (key TEXT PRIMARY KEY)")
+            db.execute(f"INSERT OR REPLACE INTO {_TEST_BASELINE_TABLE} VALUES (?)", (key,))
+            db.commit()
+
     def save_premise_check(self, run_id: str, stage: str, attempt: int, record: dict[str, Any]) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -4244,7 +4287,9 @@ class Store:
                                 self._write_state(db, state)
                                 db.commit()
                             raise StateError(f"Automatic repair of stage {stage} is not allowed")
-                        repaired_attempt = blocked["attempt"]
+                        repaired_attempt = (
+                            retry_policy.pending_test_failure(stage_state.get("history")) or blocked
+                        )["attempt"]
 
                     if stage_state["attempts"] >= MAX_STAGE_ATTEMPTS:
                         if stage_state["status"] == "interrupted":
@@ -5078,6 +5123,19 @@ class Store:
                     entry["candidate_stable_sha256"] = candidate_stable
                 if edit_digest is not None:
                     entry["candidate_edit_sha256"] = edit_digest
+                test_failure = getattr(exc, "test_failure", None)
+                if stage == "implement" and failure_class == "repository_test_failed" and test_failure:
+                    db.execute(
+                        f"CREATE TABLE IF NOT EXISTS {_TEST_FAILURE_TABLE} ("
+                        "attempt INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        f"INSERT OR REPLACE INTO {_TEST_FAILURE_TABLE} VALUES (?, ?)",
+                        (entry["attempt"], _json_text(
+                            {**test_failure, "edits": _bounded_candidate_edits(test_failure.get("edits"))},
+                            sort_keys=True,
+                        )),
+                    )
                 if stage == "implement" and failure_class == "edit_rejected":
                     refusal = _bound_edit_refusal(state, entry, getattr(exc, "edit_refusal", None))
                     if refusal is not None:

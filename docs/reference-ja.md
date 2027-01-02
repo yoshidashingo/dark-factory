@@ -47,6 +47,8 @@
 | `asset_publication_failed` | 主な原因は3つある。`codekb/graphs/graph.json` をステージから外したまま残した、手で変更した、`codekb/` を `.gitignore` に入れた。`.gitignore` に入れた場合は、先に外す。Factoryが作ったままの内容を残すなら、`git add codekb/graphs` のあとコミットする。残さないなら `git add codekb/graphs && git restore --staged --worktree codekb/graphs` で最後のコミットの状態に戻す。そのあと工程を再実行する |
 | `unsupported_platform` | macOS、Linux、WSL以外で実行した |
 | `agent_runtime_unavailable` | モデルのCLIを使えない。版、サインイン、接続を確認する（[#155](https://github.com/yoshidashingo/factory/issues/155)） |
+| `repository_test_required` | リポジトリがテストコマンドを宣言しているのに、レシピが実行も免除もしていません。[リポジトリのテスト](runtime-controls.md#repository-tests-and-sandbox-limits)（英語）を参照してください |
+| `repository_test_baseline_failed` / `repository_test_unavailable` | 変更前の基点でテストが失敗します / テストを実行できません |
 | `recipe_required` / `recipe_invalid` | レシピがない、または受け付けられない。`recipe_error` を確認して直す。新しい `start` では `reason_code` が `run_not_created`、`next_action` が `correct_recipe_then_retry_start` になる |
 | `issue_scope_incomplete` | Issueで宣言した範囲のファイルを渡しきれない。宣言を直すか、Issueを分ける |
 | `review_blocked` / `spec_review_blocked` | レビューが不合格。原因を直してから[工程を再実行](../README-ja.md#block-のあとに再実行する)する |

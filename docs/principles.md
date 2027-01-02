@@ -241,7 +241,7 @@ Two more mechanisms are available when chosen.
 
 Factory starts the changed application in Docker and runs the checks of the recipe. If one check fails, the run does not continue to the report.
 
-The change is treated as untrusted code written by a model. The container has no network, is read-only and runs as a user other than root. Its limits are 512 MB of memory, one CPU and 64 processes. `serve`, which shows the application on your computer, ends after one hour by default and after 24 hours at most.
+The change is treated as untrusted code written by a model. The container has no network, is read-only and runs as a user other than root. Its limits are 512 MB of memory, one CPU and 64 processes by default, and a recipe can raise them within fixed maxima. `serve`, which shows the application on your computer, ends after one hour by default and after 24 hours at most.
 
 - **Source**: [GitLab Review Apps](https://docs.gitlab.com/ci/review_apps/), which create an environment per change and remove it on a deadline (#8, #29), and [Dagger](https://docs.dagger.io/getting-started/introduction/), which runs the same checks on your machine and in CI (#8, #36). From Dagger we took repeating the same checks on your own machine. From StrongDM's [Digital Twin Universe](https://factory.strongdm.ai/techniques/dtu), which builds stand-ins for external services, we took the tests that reproduce GitHub responses (#27). These are used in Factory's own tests.
 - **In the code**: [`preview.py`](../plugins/factory/factory/preview.py), [Runtime controls](runtime-controls.md).

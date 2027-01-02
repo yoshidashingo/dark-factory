@@ -3581,7 +3581,22 @@ def _safe_status(value: Any) -> dict[str, Any]:
                             safe_gate["guidance_code"] = failure_class
                             cause_action = (
                                 "A model call timed out. Review provider availability and the saved attempt record "
-                                "before explicitly retrying this stage."
+                                "before explicitly retrying this stage. To raise the limit "
+                                f"(default {DEFAULT_TIMEOUT_SECONDS} seconds, at most {MAX_TIMEOUT_SECONDS}), add "
+                                f"--agent-timeout {stage}:worker=SECONDS or --agent-timeout {stage}:reviewer=SECONDS "
+                                "to the retry."
+                            )
+                        elif failure_class == "repository_test_failed":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "The repository's tests failed on the implementation candidate, so no review was "
+                                "made. A retry gives the worker the end of the test output."
+                            )
+                        elif failure_class == "repository_test_unavailable":
+                            safe_gate["guidance_code"] = failure_class
+                            cause_action = (
+                                "The repository's tests could not be run. Check Docker and the recipe image before "
+                                "explicitly retrying this stage."
                             )
                 elif safe_gate.get("status") == "interrupted":
                     safe_gate["guidance_code"] = "stage_interrupted"
@@ -4105,6 +4120,11 @@ def _triage_bound_issue(factory: Any, repo: Repository, run_id: str, args: argpa
             comment_ids,
             fixture=comment_fixture,
         )
+    require = getattr(factory, "require_repository_test", None)
+    if getattr(factory, "recipe", None) is not None and callable(require) and hasattr(factory, "store"):
+        saved = factory.store.load(run_id)
+        if saved["stages"]["implement"].get("status") != "passed":
+            require(saved["revision"])  # Triage is a model call too.
     triage = getattr(factory, "triage_issue_intake", None)
     if not callable(triage):
         raise ValueError("Factory does not provide the issue intake decision contract")
@@ -4786,6 +4806,10 @@ def _dispatch(
             if run_id is None:
                 opt_in = publish.before_new_run(args, repo, confirm_human)
                 recovery_from = getattr(args, "recover_from", None)
+                require = getattr(factory, "require_repository_test", None)
+                if recipe is not None and recovery_from is None and callable(require):
+                    # Before a run exists, so that nothing has to be started again.
+                    require(repo.revision)
                 if recovery_from is None:
                     run_id = factory.new_run(**workspace)
                 else:
@@ -5263,6 +5287,9 @@ def _dispatch(
                 "error_type": type(exc).__name__,
             }, sys.stderr)
             return 1
+        from .workflow import (
+            RepositoryTestBaselineError, RepositoryTestRequiredError, RepositoryTestUnavailableError,
+        )
         diagnostic: dict[str, Any] = {
             "error": "operation_failed",
             "error_type": type(exc).__name__,
@@ -5336,6 +5363,24 @@ def _dispatch(
                     "scope_diagnostic": scope,
                     "next_action": _SCOPE_NEXT_ACTION,
                 })
+        repository_test_error = next(
+            (
+                item for item in (exc, exc.__cause__)
+                if isinstance(item, (
+                    RepositoryTestRequiredError, RepositoryTestBaselineError, RepositoryTestUnavailableError
+                ))
+            ),
+            None,
+        )
+        if repository_test_error is not None and notice is None:
+            # Fixed text, a check ID, exit status and recipe field names; no check output.
+            diagnostic["message"] = f"{repository_test_error}."
+            diagnostic["reason_code"] = (
+                "repository_test_required" if isinstance(repository_test_error, RepositoryTestRequiredError)
+                else "repository_test_baseline_failed"
+                if isinstance(repository_test_error, RepositoryTestBaselineError)
+                else "repository_test_unavailable"
+            )
         if isinstance(exc, RecipeError):
             # The text is fixed apart from field names, positions and limits; see RecipeError.
             diagnostic.update(
@@ -5351,6 +5396,7 @@ def _dispatch(
             args.command == "start"
             and not run_initialized
             and not isinstance(exc, AgentRuntimeError)
+            and not isinstance(exc, RepositoryTestRequiredError)
             and not resuming_with_bad_recipe
             and not isinstance(exc, publish.PublishError)
             and not (getattr(args, "create_pr", False) and isinstance(exc, HumanConfirmationError))

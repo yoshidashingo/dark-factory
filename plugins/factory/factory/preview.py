@@ -57,6 +57,17 @@ MAX_SERVE_TTL_SECONDS = 86_400
 DEFAULT_SERVE_TTL_SECONDS = 3_600
 DEFAULT_CHECK_TIMEOUT = 30.0
 MAX_CHECK_TIMEOUT = 120.0
+# The designated repository test runs a whole suite, so it may take longer.
+MAX_REPOSITORY_TEST_TIMEOUT = 1_800.0
+MAX_REPOSITORY_TEST_OUTPUT_BYTES = 8_192
+MAX_WAIVE_REASON_LENGTH = 500
+# name: (default, maximum). A recipe may raise a limit, never lower or remove it.
+SANDBOX_LIMITS = {
+    "memory_mb": (512, 8_192),
+    "cpus": (1, 8),
+    "pids": (64, 4_096),
+    "tmpfs_mb": (64, 4_096),
+}
 HEALTH_TIMEOUT = 30.0
 HEALTH_REQUEST_TIMEOUT = 2.0
 _DOCKER_TIMEOUT = 15.0
@@ -105,6 +116,7 @@ _DIAGNOSTIC_PAIRS = frozenset(
 )
 _DIAGNOSTIC_MARKER_PREFIX = "factory-diagnostic:"
 _RECIPE_KEYS = {"version", "image", "argv", "port", "health_path", "checks"}
+_OPTIONAL_RECIPE_KEYS = {"sandbox", "repository_test"}
 _CHECK_KEYS = {
     "id",
     "category",
@@ -578,10 +590,37 @@ def _regression_paths(value: Any, label: str) -> list[str]:
     return sorted(normalized)
 
 
+def _sandbox(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict) or not value or set(value) - set(SANDBOX_LIMITS):
+        raise PreviewError("sandbox may set only memory_mb, cpus, pids, and tmpfs_mb")
+    result = {}
+    for field, (default, maximum) in SANDBOX_LIMITS.items():
+        limit = value.get(field, default)
+        if type(limit) is not int or not default <= limit <= maximum:
+            raise PreviewError(f"sandbox.{field} must be an integer from its default to its documented maximum")
+        result[field] = limit
+    return result
+
+
+def _repository_test(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict) or set(value) not in ({"check_id"}, {"waive_reason"}):
+        raise PreviewError("repository_test must contain exactly check_id or waive_reason")
+    if "check_id" in value:
+        check_id = _safe_text(value["check_id"], "repository_test.check_id", max_length=64)
+        return {"check_id": check_id}
+    return {
+        "waive_reason": _contract_text(
+            value["waive_reason"], "repository_test.waive_reason", max_length=MAX_WAIVE_REASON_LENGTH
+        )
+    }
+
+
 def normalize_recipe(recipe: Any) -> dict[str, Any]:
     """Validate a recipe and return a stable JSON-ready normalized copy."""
-    if not isinstance(recipe, dict) or set(recipe) != _RECIPE_KEYS:
-        raise PreviewError("recipe must contain exactly version, image, argv, port, health_path, and checks")
+    if not isinstance(recipe, dict) or set(recipe) - _OPTIONAL_RECIPE_KEYS != _RECIPE_KEYS:
+        raise PreviewError(
+            "recipe must contain exactly version, image, argv, port, health_path, and checks"
+        )
     if type(recipe["version"]) is not int or recipe["version"] != 1:
         raise PreviewError("recipe version must be integer 1")
     image = _image_reference(recipe["image"])
@@ -593,6 +632,11 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
     raw_checks = recipe["checks"]
     if not isinstance(raw_checks, list) or len(raw_checks) > MAX_CHECKS:
         raise PreviewError(f"checks must be a list of at most {MAX_CHECKS} items")
+    sandbox = _sandbox(recipe["sandbox"]) if "sandbox" in recipe else None
+    repository_test = (
+        _repository_test(recipe["repository_test"]) if "repository_test" in recipe else None
+    )
+    test_check_id = (repository_test or {}).get("check_id")
     checks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     regression_path_total = 0
@@ -672,8 +716,9 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
             numeric_timeout = float(timeout)
         except (OverflowError, ValueError) as exc:
             raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}") from exc
-        if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_CHECK_TIMEOUT:
-            raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_CHECK_TIMEOUT}")
+        MAX_SECONDS = MAX_REPOSITORY_TEST_TIMEOUT if check_id == test_check_id else MAX_CHECK_TIMEOUT
+        if not math.isfinite(numeric_timeout) or not 1 <= numeric_timeout <= MAX_SECONDS:
+            raise PreviewError(f"checks[{index}].timeout_seconds must be between 1 and {MAX_SECONDS}")
         normalized_check = {
             "id": check_id,
             "category": category,
@@ -692,7 +737,15 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         checks.append(normalized_check)
     if len(conditions.declared({"checks": checks})) > conditions.MAX_CONDITIONS_PER_RECIPE:
         raise PreviewError("recipe acceptance conditions exceed the total limit")
+    if test_check_id is not None and test_check_id not in seen_ids:
+        raise PreviewError("repository_test.check_id must name one of the checks")
+    optional: dict[str, Any] = {}
+    if sandbox is not None:
+        optional["sandbox"] = sandbox
+    if repository_test is not None:
+        optional["repository_test"] = repository_test
     return {
+        **optional,
         "version": 1,
         "image": image,
         "argv": command,
@@ -700,6 +753,162 @@ def normalize_recipe(recipe: Any) -> dict[str, Any]:
         "health_path": health_path,
         "checks": checks,
     }
+
+
+def subset_recipe(recipe: dict[str, Any], checks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The recipe with only some of its checks, for a run that Factory itself selects.
+
+    A test designation goes with its check. Operator recipes are never rewritten,
+    so a designation that names no check is still refused there.
+    """
+    subset = dict(recipe, checks=[dict(item) for item in checks])
+    designated = (subset.get("repository_test") or {}).get("check_id")
+    if designated is not None and designated not in {item["id"] for item in checks}:
+        del subset["repository_test"]
+    return subset
+
+
+_TEST_COMMANDS = (
+    ("npm", "test"), ("npm", "run", "test"), ("node", "--run", "test"), ("pnpm", "test"),
+    ("pnpm", "run", "test"), ("yarn", "test"), ("yarn", "run", "test"),
+)
+_SCRIPT_TAIL_RE = re.compile(
+    r"(?:\A|&&|;|\n)[ \t]*(?:exec[ \t]+)?(?P<command>"
+    + "|".join("[ \t]+".join(map(re.escape, command)) for command in _TEST_COMMANDS)
+    + r")\s*\Z"
+)
+
+
+# Before the final command, these can end the script with success without reaching it.
+_SCRIPT_SKIP_RE = re.compile(r"\|\||<<|\\\n|\(\s*\)|\b(?:exit|exec|return|trap|alias|function)\b")
+# The summary that node --test prints.
+_TEST_COUNT_RE = re.compile(r"^(?:#|\u2139) tests (\d{1,9})[ \t\r]*$", re.MULTILINE)
+
+
+def runs_test_command(argv: list[str]) -> bool:
+    """Whether a check's exit status is that of the repository's test command.
+
+    Accepted are the command itself, and a ``sh -c`` or ``bash -c`` script that
+    ends with it. This guards against an accidental partial test run; it cannot
+    prove what an operator's script does before that.
+    """
+    if tuple(argv) in _TEST_COMMANDS:
+        return True
+    if not (
+        len(argv) == 3
+        and argv[0] in {"sh", "bash", "/bin/sh", "/bin/bash"}
+        and argv[1] in {"-c", "-ec", "-euc"}
+    ):
+        return False
+    tail = _SCRIPT_TAIL_RE.search(argv[2])
+    if tail is None or _SCRIPT_SKIP_RE.search(argv[2][:tail.start() + 1]) is not None:
+        return False
+    # A "#" earlier on the command's own line can turn it into a comment.
+    return "#" not in argv[2][:tail.start("command")].rsplit("\n", 1)[-1]
+
+
+_PEM_KEY = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"
+_PEM_BLOCK_RE = re.compile(f"-----BEGIN {_PEM_KEY}.*?-----END {_PEM_KEY}", re.DOTALL)
+_PEM_BEGIN_RE = re.compile(f"-----BEGIN {_PEM_KEY}")
+_PEM_END_RE = re.compile(f"-----END {_PEM_KEY}")
+# Forms that test output prints and the assignment patterns miss: a quoted field
+# name, and a scheme with its token but no field name.
+_QUOTED_FIELD_RE = re.compile(
+    r"(?i)[\"'](?:proxy-)?(?:authorization|(?:set-)?cookie|x-api-key|api[_-]?key|(?:access|refresh|auth)[_-]?token|"
+    r"token|password|passwd|secret|client[_-]?secret)[\"']\s*[:=]"
+)
+# A credential name, also inside a longer one such as DATABASE_PASSWORD, SECRET_KEY or apiSecret,
+# and its assignment. No "." in the rest of a name, so that "password.test.mjs:5" stays.
+_OUTPUT_ASSIGNMENT = (
+    r"(?:authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|token|password|passwd|secret|"
+    r"credential)(?:[A-Za-z0-9_]|-[A-Za-z0-9])*[\"']?[ \t]*[:=][ \t]*"
+)
+# A YAML block scalar: its value is every indented line that follows.
+_BLOCK_SCALAR_CREDENTIAL_RE = re.compile(
+    rf"(?i){_OUTPUT_ASSIGNMENT}[|>][-+0-9]*[ \t]*(?:\n(?:[ \t]+[^\n]*)?)+"
+)
+_MULTILINE_CREDENTIAL_RE = re.compile(
+    rf"(?i){_OUTPUT_ASSIGNMENT}[\"'`(\[{{]?[ \t]*\n\s*[^\n]*"
+)
+# The same on one line, for the longer names that _SECRET_ASSIGNMENT_RE does not match.
+_LONG_NAME_CREDENTIAL_RE = re.compile(rf"(?i){_OUTPUT_ASSIGNMENT}\S")
+# A command-line option and its value, also as two quoted items of an argument list.
+_OPTION_CREDENTIAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9-])--(?:[a-z0-9]+[-_])*(?:password|passwd|secret|token|api[-_]?key|"
+    r"private[-_]?key|access[-_]?key|credentials?)(?:[-_][a-z0-9]+)*(?:=|[\"']?[ \t,]+[\"']?)[^-\s\"',]"
+)
+# The end of a line whose value follows on the next lines.
+_VALUE_FOLLOWS_RE = re.compile(r"[:=][ \t]*(?:[|>][-+0-9]*|[\"'`(\[{])?[ \t]*\Z")
+_BARE_SCHEME_RE = re.compile(
+    r"\b(?i:bearer|basic)\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=]|[A-Za-z]+[A-Z])[A-Za-z0-9._~+/=-]{8,}"
+    r"|[A-Za-z0-9._~+/=-]{16,})"
+)
+# A line that is only a long base64 run: key material whose markers were cut off.
+_KEY_BODY_LINE_RE = re.compile(r"\A\s*[A-Za-z0-9+/]{40,}={0,2}\s*\Z")
+
+
+def _without_private_keys(text: str) -> str:
+    """Remove private keys, including one whose other marker was truncated away."""
+    text = _PEM_BLOCK_RE.sub("[redacted]", text)
+    ends = list(_PEM_END_RE.finditer(text))
+    if ends:
+        text = "[redacted]" + text[ends[-1].end():]
+    begin = _PEM_BEGIN_RE.search(text)
+    return text if begin is None else text[:begin.start()] + "[redacted]"
+
+
+def _without_cut_line(text: str) -> str:
+    """Drop a first line whose start, and so perhaps a credential's name, was truncated away."""
+    first, _, rest = text.partition("\n")
+    if not _VALUE_FOLLOWS_RE.search(first):
+        return rest
+    # Its value is on the next line with text, or in the indented lines of a YAML block.
+    # Blank lines can come before it and inside the block.
+    lines = rest.split("\n")
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    indented = index < len(lines) and lines[index][:1] in {" ", "\t"}
+    index += 1
+    while indented and index < len(lines) and (not lines[index].strip() or lines[index][:1] in {" ", "\t"}):
+        index += 1
+    return "\n".join(lines[index:])
+
+
+def safe_output_tail(result: dict[str, Any]) -> str:
+    """Bounded, secret-filtered tail of a check's output. It stays untrusted data."""
+    parts = []
+    for stream in ("stdout", "stderr"):
+        text = _ANSI_RE.sub("", result.get(stream) or "")
+        text = "".join(c for c in text if c in "\t\n" or unicodedata.category(c)[0] != "C")
+        text = _without_private_keys(text)
+        if result.get(f"{stream}_truncated"):
+            text = _without_cut_line(text)
+        # Before the lines are screened one by one: a value can be on the line after its name.
+        for pattern in (_BLOCK_SCALAR_CREDENTIAL_RE, _MULTILINE_CREDENTIAL_RE):
+            text = pattern.sub("[lines withheld: they look like a credential]", text)
+        lines = []
+        for line in text.split("\n"):
+            if (
+                _SECRET_ASSIGNMENT_RE.search(line)
+                or _AUTH_CREDENTIAL_RE.search(line)
+                or _URL_CREDENTIAL_RE.search(line)
+                or "PRIVATE KEY-----" in line
+                or _KEY_BODY_LINE_RE.search(line)
+                or _QUOTED_FIELD_RE.search(line)
+                or _LONG_NAME_CREDENTIAL_RE.search(line)
+                or _OPTION_CREDENTIAL_RE.search(line)
+                or _BARE_SCHEME_RE.search(line)
+                or any(token_re.search(line) for token_re in _TOKEN_RES)
+                or sources._contains_obvious_secret(line)
+            ):
+                line = "[line withheld: it looks like a credential]"
+            lines.append(line)
+        text = "\n".join(lines).strip()
+        if text:
+            parts.append(f"--- {stream} (end) ---\n{text}")
+    tail = "\n".join(parts)
+    return "" if sources._contains_obvious_secret(tail) else tail
 
 
 def load_recipe(path: Path | str, repo_root: Path | str) -> dict[str, Any]:
@@ -897,8 +1106,12 @@ def _bounded_process(
     output_limit: int = MAX_EVIDENCE_BYTES,
     environment: dict[str, str] | None = None,
     input_data: bytes | None = None,
+    keep_tail: bool = False,
 ) -> dict[str, Any]:
-    """Run a vector command while continuously draining bounded captured output."""
+    """Run a vector command while continuously draining bounded captured output.
+
+    ``keep_tail`` keeps the last ``output_limit`` bytes instead of the first.
+    """
     if input_data is not None and (not isinstance(input_data, bytes) or len(input_data) > 64 * 1024):
         raise PreviewError("local preview input exceeds its byte limit")
     exit_if_terminated()
@@ -981,6 +1194,12 @@ def _bounded_process(
                     key.fileobj.close()
                     continue
                 totals[name] += len(chunk)
+                if keep_tail:
+                    captured[name].extend(chunk)
+                    if len(captured[name]) > output_limit:
+                        del captured[name][:-output_limit]
+                        truncated[name] = True
+                    continue
                 room = max(0, output_limit - len(captured[name]))
                 if room:
                     captured[name].extend(chunk[:room])
@@ -1335,8 +1554,7 @@ class PreviewDeployment:
             except (TypeError, json.JSONDecodeError) as exc:
                 raise PreviewError("local image configuration is invalid") from exc
             _validate_image_config(image_config)
-            self._start_container()
-            self._wait_healthy()
+            self._launch()
             return self
         except BaseException as exc:
             failure = self._close_and_restore(raise_on_failure=False)
@@ -1350,6 +1568,10 @@ class PreviewDeployment:
                 self._note_leftover(error)
                 raise error from exc
             raise
+
+    def _launch(self) -> None:
+        self._start_container()
+        self._wait_healthy()
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
         failure = self._close_and_restore(raise_on_failure=exc_type is None)
@@ -1417,6 +1639,7 @@ class PreviewDeployment:
         timeout: float = _DOCKER_TIMEOUT,
         output_limit: int = MAX_EVIDENCE_BYTES,
         input_data: bytes | None = None,
+        keep_tail: bool = False,
     ) -> dict[str, Any]:
         if self.context is None or self._docker_host is None or self._environment is None:
             raise PreviewError("preview Docker context is not initialized")
@@ -1426,7 +1649,31 @@ class PreviewDeployment:
             output_limit=output_limit,
             environment=self._environment,
             input_data=input_data,
+            **({"keep_tail": True} if keep_tail else {}),
         )
+
+    def _isolation_arguments(self) -> list[str]:
+        """The isolation and resource limits of every container that runs candidate code."""
+        limits = self.recipe.get("sandbox") or {
+            key: default for key, (default, _maximum) in SANDBOX_LIMITS.items()
+        }
+        return [
+            "--rm",
+            "--pull=never",
+            f"--name={self.container_name}",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user=65534:65534",
+            f"--memory={limits['memory_mb']}m",
+            f"--memory-swap={limits['memory_mb']}m",
+            f"--cpus={limits['cpus']}",
+            f"--pids-limit={limits['pids']}",
+            "--ulimit=nofile=256:256",
+            f"--tmpfs=/tmp:rw,nosuid,nodev,noexec,size={limits['tmpfs_mb']}m,mode=1777",
+            "--log-driver=none",
+        ]
 
     def _start_container(self) -> None:
         assert self.image_id is not None
@@ -1446,21 +1693,7 @@ class PreviewDeployment:
         command = [
             "run",
             "--detach",
-            "--rm",
-            "--pull=never",
-            f"--name={self.container_name}",
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges:true",
-            "--user=65534:65534",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--cpus=1",
-            "--pids-limit=64",
-            "--ulimit=nofile=256:256",
-            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
-            "--log-driver=none",
+            *self._isolation_arguments(),
             *options,
             f"--workdir={workdir}",
             *mounts,
@@ -1776,7 +2009,10 @@ class PreviewDeployment:
             expected = check.pop("independent_expectation", None)
             try:
                 normalized = normalize_recipe(
-                    {**self.recipe, "checks": [check]}
+                    {
+                        **{key: value for key, value in self.recipe.items() if key != "repository_test"},
+                        "checks": [check],
+                    }
                 )["checks"][0]
             except PreviewError as exc:
                 raise PreviewError("operator scenario check identity is invalid") from exc
@@ -2314,6 +2550,134 @@ def run_residue(run_id: str) -> dict[str, Any]:
     if active == 0 and expired == 0:
         return {"status": "absent", "active": 0, "expired": 0}
     return {"status": "present", "active": active, "expired": expired}
+
+
+_REPOSITORY_TEST_LABEL = "dark-factory.kind=repository-test"
+
+
+class RepositoryTestDeployment(PreviewDeployment):
+    """Run only the designated repository test, without starting the application.
+
+    Entering checks Docker and the image. The test runs as the container's only
+    process, with the isolation and limits of a preview.
+    """
+
+    def _launch(self) -> None:
+        return
+
+    def _remove_expired_tests(self) -> None:
+        """Remove test containers of this run that outlived their time limit.
+
+        A force-killed Factory cannot remove its container, and a hanging test then
+        keeps it running. Only expired containers that this run labeled as tests are
+        touched. A failure here is left for the test command itself to report.
+        """
+        if self.run_id is None:
+            return
+        try:
+            listed = self._docker(
+                "ps", "--all", "--no-trunc",
+                "--filter", f"label=dark-factory.run_id={self.run_id}",
+                "--filter", f"label={_REPOSITORY_TEST_LABEL}",
+                "--format", '{{.ID}} {{.Label "dark-factory.expires_at"}}',
+                timeout=8.0,
+            )
+            if listed["returncode"] != 0:
+                return
+            for line in listed["stdout"].splitlines():
+                match = re.fullmatch(r"([0-9a-f]{64}) ([0-9]{1,12})", line)
+                if match is not None and int(match[2]) < time.time():
+                    self._docker("rm", "--force", match[1], timeout=8.0)
+        except PreviewStoppedError:
+            raise
+        except PreviewError:
+            pass
+
+    def run_test(self) -> dict[str, Any]:
+        """Return the outcome. Raise PreviewError when Docker itself could not run it."""
+        check_id = self.recipe["repository_test"]["check_id"]
+        check = next(item for item in self.recipe["checks"] if item["id"] == check_id)
+        exit_if_terminated()
+        if "," in str(self.snapshot):
+            raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
+        self._remove_expired_tests()
+        command = [
+            "run",
+            *self._isolation_arguments(),
+            # The test is the only process: a HEALTHCHECK of the image has nothing to check.
+            "--no-healthcheck",
+            "--workdir=/workspace",
+            "--mount",
+            f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate",
+            "--env=HOME=/tmp",
+            "--env=PYTHONDONTWRITEBYTECODE=1",
+            f"--entrypoint={check['argv'][0]}",
+        ]
+        # The same owner labels as a preview, so that a container left by a killed process is found.
+        if self.run_id is not None:
+            self.expires_at = int(time.time()) + math.ceil(check["timeout_seconds"])
+            command += [
+                "--label", f"dark-factory.run_id={self.run_id}",
+                "--label", f"dark-factory.expires_at={self.expires_at}",
+                "--label", _REPOSITORY_TEST_LABEL,
+            ]
+        command += [
+            self.image_id,
+            *check["argv"][1:],
+        ]
+        # Until the command ends by itself, the container has to be looked for.
+        self._start_attempted = self._start_unconfirmed = True
+        with tempfile.TemporaryDirectory() as directory:
+            # Docker writes the ID here once the container exists. A timed-out test whose
+            # container has already removed itself is then known to leave nothing to create.
+            cidfile = Path(directory) / "cid"
+            command.insert(1, f"--cidfile={cidfile}")
+            try:
+                result = self._docker(
+                    *command,
+                    timeout=check["timeout_seconds"],
+                    output_limit=MAX_REPOSITORY_TEST_OUTPUT_BYTES,
+                    keep_tail=True,
+                )
+            except PreviewError as exc:
+                # As for a preview: only a command that had started may still create the container.
+                self._start_unconfirmed = isinstance(exc, PreviewStoppedError) and exc.started
+                raise
+            finally:
+                try:
+                    created = cidfile.read_text(encoding="ascii").strip()
+                except (OSError, UnicodeError):
+                    created = ""
+                if re.fullmatch(r"[0-9a-f]{64}", created):
+                    self.container_id = created
+                    self._start_unconfirmed = False
+        code = result["returncode"]
+        if not result["timed_out"]:
+            # 125 to 127 with a daemon message: the Engine could not start the command.
+            if (
+                code is None or code < 0
+                or code in {125, 126, 127}
+                and any(text in result["stderr"] for text in ("Error response from daemon", "docker: "))
+            ):
+                raise PreviewError("Docker could not run the repository test")
+            self._start_unconfirmed = False
+        counts = [
+            int(count) for stream in ("stdout", "stderr")
+            # Colored output puts escape sequences around the summary.
+            for count in _TEST_COUNT_RE.findall(_ANSI_RE.sub("", result.get(stream) or ""))
+        ]
+        output = safe_output_tail(result)
+        no_tests = 0 in counts  # also when another suite of the same run reported some
+        if no_tests:
+            output += "\nFactory: the test command reported 0 tests, which is not a pass."
+        return {
+            "check_id": check_id,
+            "passed": code == 0 and not result["timed_out"] and not no_tests,
+            "exit_code": code,
+            "timed_out": result["timed_out"],
+            "reported_tests": max(counts) if counts else None,
+            "output": output,
+        }
 
 
 def serve(snapshot: Path | str, recipe: dict[str, Any], *, port: int = 0) -> str:
