@@ -99,8 +99,12 @@ _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
 _LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*](?:[ \t]+|$)|[0-9]{1,9}[.)](?:[ \t]+|$))")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
-_SECRET_WORD_RE = re.compile(
-    r"(?:^|[._-])(credentials?|secrets?|tokens?|password|passwd)(?:$|[._-])"
+_SECRET_WORD_RE = re.compile(r"(?:^|[._-])(credentials?|secrets?)(?:$|[._-])")
+# Program code is often named for the login values it handles (token.ts). These
+# words alone do not hold such a file back; its content is still checked.
+_AUTH_WORD_RE = re.compile(r"(?:^|[._-])(tokens?|password|passwd)(?:$|[._-])")
+_AUTH_WORD_SOURCE_EXTENSIONS = frozenset(
+    "ts tsx js jsx mjs cjs py pyi go rs java kt swift rb php c h cc cpp hpp cs scala css scss".split()
 )
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?"
@@ -124,6 +128,14 @@ _QUOTED_CREDENTIAL_RE = re.compile(
     r"refresh[_-]?token|client[_-]?secret|credentials?|private[_-]?key|"
     r"password|passwd|secret|token|aws_secret_access_key)"
     r"(?:[\"']?)\s*[:=]\s*([\"'])([^\"'\r\n]{8,})\1"
+)
+# Only for files that _AUTH_WORD_RE no longer holds back by name. It also reads
+# compound names (apiToken, API_TOKEN), type annotations, ":=" and "=>".
+_AUTH_SOURCE_CREDENTIAL_RE = re.compile(
+    r"(?i)(?:token|password|passwd|secret|api[_-]?key)[\w$-]{0,64}"
+    r"[\"']?\]?(?:\[[\w\"']{0,64}\])?[?!]?"
+    r"(?:(?::\s*[^=\r\n;\"`(){},]{1,80}?|[ \t]+\*?(?:string|\[\]byte))\s*=|\s*(?::=|=>|=|:))"
+    r"\s*(?:[rub]{1,2}(?=[\"']))?([\"'`])((?:(?!\$\{)[^\"'`\s]){8,})\1"
 )
 _PLACEHOLDER_SECRET_RE = re.compile(
     r"^(?:changeme|change[-_ ]?me|example|dummy|placeholder|replace[-_ ]?me|"
@@ -689,7 +701,7 @@ def analyze(
         except UnicodeDecodeError:
             omit("non_utf8_text", path, size=size)
             continue
-        offsets = _secret_offsets(text)
+        offsets = _secret_offsets(text, path)
         locate = sensitive_locations is not None and len(sensitive) < MAX_SENSITIVE_FILES_SHOWN
         first = min(offsets, default=None) if locate else next(offsets, None)
         if first is not None:
@@ -897,7 +909,7 @@ def read_pinned_blob(
         content = raw.decode("utf-8", "strict")
     except UnicodeDecodeError as exc:
         raise SourceError("pinned blob is not UTF-8 text") from exc
-    if _contains_obvious_secret(content):
+    if _contains_obvious_secret(content, path):
         raise SourceError("pinned blob content matches a secret pattern")
     return {
         "revision": revision,
@@ -1467,17 +1479,19 @@ def _count(counts: dict[str, int], reason: str) -> None:
     counts[reason] = counts.get(reason, 0) + 1
 
 
-def _contains_obvious_secret(text: str) -> bool:
+def _contains_obvious_secret(text: str, path: str | None = None) -> bool:
     """Catch a few high-confidence credential forms before making excerpts.
 
     This bounded, best-effort filter recognizes private-key headers, common
-    token shapes, and quoted credential assignments. It is not exhaustive.
+    common token shapes, and quoted credential assignments. It is not exhaustive.
+    Pass ``path`` with the content of a file: source named with a token or
+    password word gets a stricter assignment check.
     """
 
-    return next(_secret_offsets(text), None) is not None
+    return next(_secret_offsets(text, path), None) is not None
 
 
-def _secret_offsets(text: str) -> Iterator[tuple[int, str]]:
+def _secret_offsets(text: str, path: str | None = None) -> Iterator[tuple[int, str]]:
     """Yield at most one start per rule. Never return a match or its text."""
     if match := _PRIVATE_KEY_RE.search(text):
         yield match.start(), "private_key_header"
@@ -1492,6 +1506,11 @@ def _secret_offsets(text: str) -> Iterator[tuple[int, str]]:
                 start += 1
             yield start, "quoted_credential"
             break
+    if path is not None and _is_auth_named_source(path):
+        for match in _AUTH_SOURCE_CREDENTIAL_RE.finditer(text):
+            if not _PLACEHOLDER_SECRET_RE.fullmatch(match.group(2)):
+                yield match.start(), "quoted_credential"
+                break
 
 
 def _windows_component_violations(component: str) -> list[str]:
@@ -1551,6 +1570,15 @@ def edit_control_path_reason(path: str) -> str | None:
     return None
 
 
+def _is_auth_named_source(path: str) -> bool:
+    """Tell whether program source is named with a token or password word."""
+    basename = path.rsplit("/", 1)[-1].casefold()
+    stem, _, extension = basename.rpartition(".")
+    return bool(
+        stem and extension in _AUTH_WORD_SOURCE_EXTENSIONS and _AUTH_WORD_RE.search(basename)
+    )
+
+
 def _is_sensitive_path(path: str) -> bool:
     components = [part.casefold() for part in path.split("/")]
     basename = components[-1]
@@ -1571,6 +1599,8 @@ def _is_sensitive_path(path: str) -> bool:
     if any(basename.endswith(suffix) for suffix in _SENSITIVE_SUFFIXES):
         return True
     if _SECRET_WORD_RE.search(basename):
+        return True
+    if _AUTH_WORD_RE.search(basename) and not _is_auth_named_source(path):
         return True
     if len(components) >= 2 and components[-2] == ".aws" and basename in {"credentials", "config"}:
         return True

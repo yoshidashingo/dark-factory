@@ -507,6 +507,12 @@ class BranchTests(unittest.TestCase):
                         [{"path": f"docs/example-{index}.txt", "content": content}],
                     )
 
+    def test_issue259_branch_validation_checks_token_named_source_more_strictly(self):
+        content = "const apiToken = " '"synthetic-value-123";\n'
+        with self.assertRaisesRegex(BranchError, "secret pattern"):
+            create_review_branch(self.repo, self.base, "a" * 32, [{"path": "src/token.ts", "content": content}])
+        create_review_branch(self.repo, self.base, "b" * 32, [{"path": "src/session.ts", "content": content}])
+
     def test_oversized_snapshot_is_rejected_before_blob_contents_are_read(self):
         result = create_review_branch(
             self.repo,

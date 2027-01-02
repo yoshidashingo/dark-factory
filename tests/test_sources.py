@@ -277,6 +277,65 @@ class SourcesTests(unittest.TestCase):
         for text in (shaped, header, "replacement", "quoted_credential", "sensitive_locations"):
             self.assertNotIn(text, json.dumps(analysis))
 
+    def test_issue259_auth_words_alone_do_not_hold_back_program_source(self):
+        for path in (
+            "src/auth/token.ts", "test/token.test.ts", "app/password_reset.py", "ui/Tokens.TSX",
+            "web/reset-password.scss", "pkg/passwd.go",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(sources._is_sensitive_path(path))
+        for path in (
+            "token", "token.json", "password.txt", "tokens.yaml", "passwd", "deploy/token.sh",
+            "docs/password.md", "config/token.toml", "token.ini", ".token", "src/secret.ts",
+            "secret_token.ts", "token_secret.ts", "token.secrets.py", "src/credentials.js",
+            "password-credential.java", "secrets/token.ts", "token.env", "token.pem",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(sources._is_sensitive_path(path))
+
+    def test_issue259_analyze_reads_source_named_token_and_still_checks_its_content(self):
+        self.write("src/token.ts", "export const readToken = (header: string) => header.slice(7);\n")
+        self.write("src/password.ts", "const password = " + "'synthetic-value-123';\n")
+        self.commit_all()
+        paths = []
+        analysis = analyze(self.repo, "HEAD", sensitive_paths=paths)
+        self.assertIn("src/token.ts", [item["path"] for item in analysis["files"]])
+        self.assertEqual(paths, [("src/password.ts", "obvious_secret_content")])
+        self.assertNotIn("synthetic-value-123", json.dumps(analysis))
+
+    def test_issue259_token_named_source_gets_a_stricter_assignment_check(self):
+        value = "synthetic" + "-value-123"
+        held = (
+            f'const apiToken = "{value}";', f'password: string = "{value}";', f'apiToken := "{value}"',
+            f"var dbPassword string = '{value}'", f"API_KEY = b'{value}'", f'{{ "clientSecret": "{value}" }}',
+            f"process.env['AUTH_TOKEN'] = `{value}`;", f"'password_confirm' => '{value}'",
+        )
+        passed = (
+            'const token = /^Bearer (.+)$/i.exec(header ?? "")?.[1];',
+            'if (typeof sub !== "string") throw new Error("token subject");',
+            'if (typeof token === "undefined") return;', 'const tokenType: "Bearer" = kind;',
+            'const tokenUrl = `${base}/oauth`;', 'apiToken = "changeme"', 'passwordHint = "use a long one"',
+        )
+        for text in held:
+            with self.subTest(text=text):
+                self.assertTrue(sources._contains_obvious_secret(text, "src/auth/token.ts"))
+        for text in passed:
+            with self.subTest(text=text):
+                self.assertFalse(sources._contains_obvious_secret(text, "src/auth/token.ts"))
+        # Other files are judged as before.
+        self.assertFalse(sources._contains_obvious_secret(held[0], "src/auth/session.ts"))
+        self.assertFalse(sources._contains_obvious_secret(held[0]))
+        for index, text in enumerate(held[:3]):
+            self.write(f"src/{index}/token.ts", text + "\n")
+        self.write("src/token.ts", "\n".join(passed[:2]) + "\n")
+        self.commit_all()
+        paths = []
+        analysis = analyze(self.repo, "HEAD", sensitive_paths=paths)
+        self.assertEqual(paths, [(f"src/{index}/token.ts", "obvious_secret_content") for index in range(3)])
+        self.assertIn("src/token.ts", [item["path"] for item in analysis["files"]])
+        with self.assertRaisesRegex(SourceError, "secret pattern"):
+            sources.read_pinned_blob(self.repo, analysis["revision"], "src/0/token.ts")
+
     def test_graph_has_resolvable_import_documentation_and_test_edges(self):
         self.write("README.md", "# Project\n\n[guide](docs/guide.md)\n")
         self.write("docs/guide.md", "See [app](../src/pkg/app.py).\n")
