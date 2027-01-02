@@ -162,7 +162,7 @@ rollback承認は、運用者が明示的に許可した後にだけ実行して
 これはローカルな手続き上の制御で、認証ではありません。擬似端末を意図的に操作するプロセスは回避できるため、エージェントにこのcommandを実行させないでください。
 
 ```sh
-cat /private/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
+cat /private/rollback-plan.txt | python3 plugins/factory/launcher/factory approval approve \
   --repo /path/to/application --run RUN_ID --stage implement \
   --recipe /absolute/path/recipe.json --rollback-plan -
 ```
