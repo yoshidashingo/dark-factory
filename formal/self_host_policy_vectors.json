@@ -59,6 +59,7 @@
     {"path": "tests/test_receipt_recovery.py", "class": "verification", "hard_denied": false},
     {"path": "docs/acceptance-evidence.md", "class": "ordinary", "hard_denied": false},
     {"path": "docs/compatibility.md", "class": "ordinary", "hard_denied": false},
+    {"path": "docs/decisions/adoption-pstack-takt.md", "class": "ordinary", "hard_denied": false},
     {"path": "docs/entry-points.md", "class": "ordinary", "hard_denied": false},
     {"path": "docs/features-ja.md", "class": "ordinary", "hard_denied": false},
     {"path": "docs/features.md", "class": "ordinary", "hard_denied": false},
