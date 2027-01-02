@@ -134,17 +134,23 @@ _QUOTED_CREDENTIAL_RE = re.compile(
 # repeat is bounded, so that the search time grows only with the size of the file.
 _NAME_RE = re.compile(r"[\w$-]+")
 _AUTH_NAME_RE = re.compile(r"(?i)token|password|passwd|secret|api[_-]?key")
-_AUTH_LITERAL = r"(?:[rRuUbB]{1,2}(?=[\"']))?([\"'`])((?:(?!\$\{)[^\"'`\s]){8,4096})\1"
+# A quoted value of 8 or more characters without spaces or "${", of any length.
+_AUTH_LITERAL = (
+    r"(?:[rRuUbB]{1,2}(?=[\"']))?([\"'`])(?=[^\"'`\s]{8})"
+    r"([^\"'`\s$]*(?:\$(?!\{)[^\"'`\s$]*)*)\1"
+)
+# A run of spaces is taken whole or not at all ("(?!\s)"). Giving part of it back
+# would let two runs share it, and the time would grow with the product of both.
 _AUTH_ASSIGNED_RE = re.compile(
     # the end of a quoted key or subscript
     r"[\"']?\]?(?:\[[\w\"']{0,64}\])?[?!]?"
     # "=", ":=", "=>", ":", or a type annotation and "="
     r"(?:(?::\s{0,40}[^=\s;\"`(){},][^=\r\n;\"`(){},]{0,80}?"
     r"|[ \t]{1,40}\*?(?:string|\[\]byte)[ \t]{0,40})=(?!=)"
-    r"|\s{0,40}(?::=|=>|=(?!=)|:))\s{0,200}"
-    # optionally another value first, then "||", "??" or "or"
+    r"|\s{0,40}(?::=|=>|=(?!=)|:))\s{0,200}(?!\s)"
+    # optionally another value first, then "||", "??" or "or", also on the next line
     r"(?:\(?(?:[^;,(){}\r\n]|\([^()\r\n]{0,120}\)){0,120}?"
-    r"\s{0,200}(?:\|\||\?\?|(?<![\w$.])or(?![\w$]))\s{0,200})?"
+    r"(?:\r?\n\s{0,80}(?!\s))?(?:\|\||\?\?|(?<![\w$.])or(?![\w$]))\s{0,80}(?!\s))?"
     + _AUTH_LITERAL
 )
 _AUTH_DEFINED_RE = re.compile(r"[ \t]{1,40}" + _AUTH_LITERAL)

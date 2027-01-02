@@ -357,6 +357,10 @@ class SourcesTests(unittest.TestCase):
         for text in passed:
             with self.subTest(text=text):
                 self.assertFalse(sources._contains_obvious_secret(text, "src/token.ts"))
+        long = value * 1_000
+        for text in (f'const apiToken = "{long}";', f'apiToken = env || "{long}${{"', f'#define API_TOKEN "{long}"'):
+            with self.subTest(length=len(text)):
+                self.assertEqual(sources._contains_obvious_secret(text, "src/token.ts"), "${" not in text)
         # The older check for every file is not weakened.
         self.assertTrue(sources._contains_obvious_secret('password = "current-password"'))
         self.assertTrue(sources._contains_obvious_secret('password = "current-password"', "src/token.ts"))
@@ -367,6 +371,9 @@ class SourcesTests(unittest.TestCase):
             ("token:", " "), ("token:", "\t"), ("token", " "), ("", "token"), ("", "token "),
             ("", "token="), ("", "token:"), ("token=", "||"), ("", "token=||"), ("", "token = a or "),
             ("token=", "(a)"), ("#define token", " "), ("", 'token="'), ("token:a", " "),
+            ("", "token=" + " " * 320 + "x\n"), ("", "token:" + " " * 320 + "x\n"),
+            ("", "token=a" + " " * 320 + "x\n"), ("", "token=||" + " " * 320 + "x\n"),
+            ("", "token" + " " * 320 + "x\n"), ("", "token=" + "\n" * 320 + "x"), ("token=\"", "a$"),
         ):
             text = head + unit * (size // len(unit))
             with self.subTest(head=head, unit=unit):

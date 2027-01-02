@@ -1362,8 +1362,14 @@ def _issue_quote_location(
 _SECTION_HEADING = re.compile(
     r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?#{1,6}(?:\s|$)|<h[1-6](?![\w])|<summary", re.I
 )
-_SECTION_UNDERLINE = re.compile(r"[ \t]*(?:>[ \t]*)*(?:=+|-+|(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})\s*")
 _SECTION_LIST_ITEM = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:\s|$)|・")
+
+
+def _is_section_underline(line: str) -> bool:
+    """Tell a setext underline or a ruled line, in time that grows only with its length."""
+    marks = "".join(line.lstrip("> \t").split())
+    kinds = set(marks)
+    return kinds in ({"="}, {"-"}) or (kinds in ({"*"}, {"_"}) and len(marks) >= 3)
 
 
 def _is_section_label(line: str) -> bool:
@@ -1385,7 +1391,7 @@ def _unmarked_lines(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     lines = text.splitlines(keepends=True)
     boundaries = [bool(_SECTION_HEADING.search(line)) or _is_section_label(line) for line in lines]
     for index, line in enumerate(lines):
-        if not _SECTION_UNDERLINE.fullmatch(line):
+        if not _is_section_underline(line):
             continue
         boundaries[index] = True
         # The lines above an underline are the title of a setext heading.
@@ -1400,12 +1406,16 @@ def _unmarked_lines(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     ends: list[int] = []
     excluded = False
     offset = 0
-    # Only text outside code and comments can open a section or carry a label.
-    masked = sources._markdown_link_text(text, False).splitlines(keepends=True)
-    for line, shown, boundary in zip(lines, masked, boundaries):
+    # Only text outside code and comments can open a section or carry a label. Each
+    # line is read at its own offsets: masking changes which characters break a line.
+    masked = sources._markdown_link_text(text, False)
+    for line, boundary in zip(lines, boundaries):
+        shown = masked[offset:offset + len(line)]
+        # U+2028 and the like end a piece here, but not a line of Markdown.
+        begins = offset == 0 or text[offset - 1] in "\r\n"
         if boundary:
-            excluded = bool(_SCOPE_EXCLUDED_HEADING.fullmatch(shown.strip()))
-        if line.strip() and not excluded and not _SCOPE_EXCLUSION_LINE.match(shown):
+            excluded = begins and bool(_SCOPE_EXCLUDED_HEADING.fullmatch(shown.strip()))
+        if line.strip() and not excluded and not (begins and _SCOPE_EXCLUSION_LINE.match(shown)):
             starts.append(offset)
             ends.append(offset + len(line))
         offset += len(line)

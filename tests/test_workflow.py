@@ -1064,6 +1064,28 @@ class WorkflowTests(unittest.TestCase):
         record = factory.store.load(run_id)["stages"]["requirements"]
         self.assertEqual(record["history"][-1]["failure_class"], "response_contract")
 
+    def test_issue260_unusual_line_breaks_do_not_hide_the_end_of_a_section(self):
+        quote = "監査ログを残すこと"
+        for mark in ("\u2028", "\u2029", "\x85"):
+            for hidden in (f"`a{mark}b`", f"<!-- a{mark}b -->", f"`{mark * 20}`"):
+                text = f"## 対象外\n- 画面\n{hidden}\n## 受け入れ条件\n- {quote}"
+                start = text.index(quote)
+                with self.subTest(hidden=hidden):
+                    self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
+            text = f"Keep this:{mark}対象外: {quote}"
+            start = text.index(quote)
+            self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
+
+    def test_issue260_section_scan_is_quick_on_adversarial_lines(self):
+        for line in (
+            "- - -" + " " * 200_000 + "x", "***" + " " * 200_000 + "x", "## 対象外" + " " * 200_000 + "x",
+            "対象外" + " " * 200_000 + "x", "> " * 100_000 + "x", "-" + " " * 200_000 + "x",
+        ):
+            with self.subTest(line=line[:8]):
+                started = time.monotonic()
+                workflow._in_scope_exclusion("## 対象外\n" + line, 0, 1)
+                self.assertLess(time.monotonic() - started, 15)
+
     def test_issue226_comment_statements_are_told_apart(self):
         location = {"source": "issue_comment", "comment_id": 42, "line_start": 1, "line_end": 1}
         saved = {"id": "UNV-001", "kind": "reading_scope", "location": location}
