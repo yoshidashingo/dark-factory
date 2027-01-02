@@ -3902,6 +3902,21 @@ class WorkflowTests(unittest.TestCase):
                 create_branch.assert_not_called()
         self.assertEqual(factory.store.load(run_id)["stages"]["implement"]["status"], "failed")
 
+    def test_scoped_implementation_review_gets_no_files_beyond_the_grant(self):
+        factory, _grant = self.scoped_factory()
+        run_id = factory.new_run()
+        factory.run_stage(run_id, "analyze")
+        factory.run_stage(run_id, "graph")
+        factory.bind_issue(run_id, "example/project#7", self.fixture)
+        self.triage_bound_issue(factory, run_id)
+        factory.run_stage(run_id, "requirements")
+        factory.run_stage(run_id, "spec")
+
+        with patch.object(workflow, "_add_referencing_sources") as search:
+            factory.run_stage(run_id, "implement")
+
+        search.assert_not_called()
+
     def test_issue_asset_requires_matching_origin_and_approved_stages(self):
         run_id = self.factory.new_run()
         with self.assertRaises((WorkflowError, StateError)):
@@ -3940,6 +3955,11 @@ class WorkflowTests(unittest.TestCase):
         with patch("factory.workflow.tempfile.gettempdir", return_value=self.temporary.name):
             for stage in ("preview", "verify", "report"):
                 self.factory.run_stage(run_id, stage)
+        # The record of the referencing files is for the ledger, not for the report table.
+        state = self.factory.store.load(run_id)
+        record = workflow.REFERENCE_SOURCE_AUDIT_PREFIX + '{"supplied_paths":[],"omitted":[]}'
+        state["reviews"]["implement"]["evidence"].append(record)
+        self.assertNotIn(record, self.factory._report_markdown(run_id, state))
         self.factory.materialize_issue(run_id)
         complete = json.loads((self.repo_root / relative).read_text())
         self.assertEqual(complete["through"], "report")
