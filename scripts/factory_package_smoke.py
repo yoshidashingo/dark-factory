@@ -410,6 +410,7 @@ def _inspect_contents(
         "plugins/factory/factory/domain_knowledge.py",
         "plugins/factory/factory/issue_refine.py",
         "plugins/factory/factory/publish.py",
+        "plugins/factory/factory/pr_status.py",
         "plugins/factory/factory/queue_dispatch.py",
         "plugins/factory/factory/risk.py",
         f"plugins/factory/{launcher}",

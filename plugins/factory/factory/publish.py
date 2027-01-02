@@ -90,6 +90,9 @@ _MESSAGES = {
     "base_changed": "The default branch or pinned revision differs from the one recorded when the run was started",
     "high_risk_needs_notice": "The high-risk approval was not given with the publication notice",
     "ci_files_changed": "The change edits CI workflows or actions, so a person must look at it first",
+    "pr_record_missing": "This run has no pull request record; delivery pr-create creates one",
+    "record_repository_mismatch": "origin differs from the repository of the recorded pull request",
+    "timeout_invalid": "--timeout needs --wait and must be between 1 and 21600 seconds",
 }
 
 
@@ -603,7 +606,7 @@ def create_pr(
     pull = _find_pull(repo, name, head, target, commit)
     if pull is not None:
         found = result(pull, existing=True)
-        _remember(store, run_id, name, commit, pull["number"])
+        _remember(store, run_id, name, commit, pull["number"], target, revision)
         return found
     check_base()
     absent_or_ours()
@@ -651,21 +654,30 @@ def create_pr(
         pull = _find_pull(repo, name, head, target, commit)
         if pull is None:
             raise
-        _remember(store, run_id, name, commit, pull["number"])
+        _remember(store, run_id, name, commit, pull["number"], target, revision)
         return result(pull, existing=True)
     if not isinstance(created, dict) or type(created.get("number")) is not int:
         raise PublishError("pr_unverified")
     pull = _api(repo, f"repos/{name}/pulls/{created['number']}")
     if not _pull_matches(pull, name, head, target, commit):
         raise PublishError("pr_unverified")
-    _remember(store, run_id, name, commit, pull["number"])
+    _remember(store, run_id, name, commit, pull["number"], target, revision)
     return result(pull, existing=False)
 
 
-def _remember(store: Store, run_id: str, repository: str, commit: str, number: int) -> None:
+def _remember(
+    store: Store, run_id: str, repository: str, commit: str, number: int, base: str, revision: str
+) -> None:
     intent = _read_record(store, run_id, INTENT_FILE) or {"schema_version": 1, "run_id": run_id}
-    intent.update(repository=repository, candidate_sha=commit, pull_request=number)
+    intent.update(
+        repository=repository, candidate_sha=commit, pull_request=number, base=base, base_revision=revision)
     _write_record(store, run_id, INTENT_FILE, intent)
+
+
+def with_status_command(result: dict[str, Any], repo_argument: Any) -> dict[str, Any]:
+    """Add the read-only command that follows up the pull request."""
+    command = f"factory delivery pr-status --repo {shlex.quote(str(repo_argument))} --run {result['run_id']}"
+    return {**result, "status_command": command}
 
 
 # The opt-in chosen when a run is created.
@@ -842,7 +854,8 @@ def after_command(args: Any) -> None:
             return
         scenario = getattr(args, "holdout_scenario", None)
         digest = None if scenario is None else delivery.load_holdout_scenario(scenario, repo.root)["sha256"]
-        report: dict[str, Any] = create_pr(repo, store, run_id, opt_in=opt_in, scenario_sha256=digest)
+        report: dict[str, Any] = with_status_command(
+            create_pr(repo, store, run_id, opt_in=opt_in, scenario_sha256=digest), args.repo)
     except Exception as exc:
         report = {
             "run_id": run_id,

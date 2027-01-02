@@ -44,7 +44,7 @@ flowchart TB
 ```
 
 - **You get** a local branch named `factory/<RUN_ID>` and a `report.md` with the review decisions and check results.
-- **It does not** merge or deploy. It pushes and opens a pull request only when you ask: `delivery pr-create` after the run passed, or `start --create-pr` when you start it ([publishing](docs/delivery.md#publish-a-passed-run-as-a-pull-request)). It cannot start from an existing pull request or branch ([entry points](docs/entry-points.md)).
+- **It does not** merge or deploy. It pushes and opens a pull request only when you ask: `delivery pr-create` after the run passed, or `start --create-pr` when you start it ([publishing](docs/delivery.md#publish-a-passed-run-as-a-pull-request)). `delivery pr-status` then reads the pull request's checks and reviews without writing anything ([follow-up](docs/delivery.md#follow-up-the-pull-request)). It cannot start from an existing pull request or branch ([entry points](docs/entry-points.md)).
 - **You still decide.** Reviews and checks can miss problems. Have a person confirm the behavior against real-world examples.
 
 Three terms appear throughout. A **run** is one pass through these stages, pinned to one commit. A **gate** is a condition that must pass before the next stage. A **recipe** is a JSON file you write that says how to preview and test your application in Docker.

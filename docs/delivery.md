@@ -5,6 +5,7 @@ plan, and exercise the provider input contract with a local adapter. The
 `receipt`, `verify`, `pr-plan` and `provider` commands read local Git and run
 state only; they do not contact GitHub or another provider. Only
 [`pr-create` and `--create-pr`](#publish-a-passed-run-as-a-pull-request) publish.
+[`pr-status`](#follow-up-the-pull-request) reads GitHub and writes nothing.
 
 ## Verification receipt
 
@@ -261,6 +262,46 @@ repository, is refused. Whoever sets `FACTORY_AUTH_DIR` (or `HOME` or
 not hold against them. This is not authentication: any process that runs as you
 can read that key, or drive a pseudo-terminal to answer the confirmation. Other
 Factory approvals are plain records in the run history with the same limit.
+
+### Follow up the pull request
+
+```sh
+factory delivery pr-status --repo . --run RUN_ID [--wait [--timeout SECONDS]]
+```
+
+`pr-create` and `--create-pr` print this command as `status_command`. It needs
+the pull request record of the run, and `origin` must still be that repository.
+It only reads: `gh` GET requests and one GraphQL query for review threads. It
+does not push, rerun, comment, resolve or merge, and changes nothing in the run.
+Bring a finding back as an Issue or a new run.
+
+The output is JSON. The exit status is `0` for every verdict; only a refusal or
+a failed request is an error. `verdict` is the first of these that applies:
+
+| `verdict` | Meaning |
+| --- | --- |
+| `evidence_no_longer_applies` | The head commit or branch, or the base, is not what the run verified. `evidence.changes` says which. While the pull request is open, a base tip that moved counts too |
+| `merged`, `closed` | The pull request is no longer open |
+| `checks_failed` | A check or status of the head commit failed, even if a later attempt passed |
+| `changes_requested` | A reviewer's latest decision requests changes |
+| `checks_pending` | A check or status has not finished |
+| `unknown` | Checks, reviews or review threads could not be read completely |
+| `no_checks` | GitHub lists no check and no status for the head commit |
+| `no_successful_checks` | Every check was skipped or neutral |
+| `unresolved_threads` | A review thread is not resolved |
+| `checks_passed` | None of the above. At least one check succeeded |
+
+No verdict is a decision to merge. Required checks and branch protection are not
+read (`required_checks` is `unknown`), and a check that GitHub has not yet
+registered is not seen. Each check names its issuer (the app, or the account of a
+commit status), so a pass from one issuer does not replace another's. Reviews
+and threads appear as counts and logins only; comment and review text is never
+printed. Names from GitHub lose control characters, are cut to 120 characters,
+and are replaced with `(redacted)` if they match a secret pattern.
+
+`--wait` polls, from 10 seconds up to 60 seconds apart, while a check is pending
+or an open pull request has none, for at most `--timeout` seconds (default 1800,
+maximum 21600). `wait.timed_out` says whether it gave up.
 
 ## Local provider contract
 
