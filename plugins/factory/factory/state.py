@@ -1019,16 +1019,21 @@ def bounded_review_advisories(value: Any, limit: int) -> list[dict[str, str]]:
         if len(items) >= limit:
             break
         text, reason = (item.get("text"), item.get("reason")) if isinstance(item, dict) else (None, None)
-        if not isinstance(text, str) or not isinstance(reason, str) or not text.strip():
+        if not isinstance(text, str) or not isinstance(reason, str):
             continue
         try:
             (text + reason).encode("utf-8", "strict")
         except UnicodeEncodeError:
             continue
-        if sources._contains_obvious_secret(text) or sources._contains_obvious_secret(reason):
+        # Stripped and cut before the checks, so that a saved item passes this unchanged when it is read again.
+        entry = {
+            "text": text.strip()[:MAX_ADVISORY_TEXT_CHARS].rstrip(),
+            "reason": reason.strip()[:MAX_ADVISORY_REASON_CHARS].rstrip(),
+        }
+        # Both the whole and the cut text: a cut can make a value look like a credential.
+        if any(sources._contains_obvious_secret(value) for value in (text, reason, *entry.values())):
             continue
-        entry = {"text": text[:MAX_ADVISORY_TEXT_CHARS], "reason": reason[:MAX_ADVISORY_REASON_CHARS]}
-        if entry not in items:
+        if entry["text"] and entry not in items:
             items.append(entry)
     return items
 

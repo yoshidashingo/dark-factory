@@ -3010,7 +3010,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(role, "reviewer")
                 self.assertIn(stage, ("requirements", "spec", "implement"))
                 self.assertIn("List every blocking shortfall in evidence", instructions)
-                instructions = instructions.replace(workflow._ADVISORY_REPORT_INSTRUCTIONS, "").replace(
+                instructions = instructions.replace(workflow._ADVISORY_REPORT_INSTRUCTIONS[stage], "").replace(
                     "every blocking shortfall you can find", "every shortfall you can find"
                 )
                 properties = {key: value for key, value in schema["properties"].items() if key != "advisories"}

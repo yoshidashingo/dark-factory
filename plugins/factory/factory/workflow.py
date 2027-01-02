@@ -2038,17 +2038,40 @@ _ADVISORIES_SCHEMA = {
         f"reason at most {MAX_ADVISORY_REASON_CHARS} characters. More or longer is cut."
     ),
 }
-_ADVISORY_REPORT_INSTRUCTIONS = (
-    " List every blocking shortfall in evidence and put the rest in advisories. BLOCK only for: a requirement "
-    "or acceptance criterion of the approved inputs that is missing, wrong, unmet or, where this stage has "
-    "tests, untested; a secret, credential or authentication problem; an unsafe edit; a regression, which is "
-    "anything the candidate breaks or makes worse; a failed check; a violation of an explicit constraint; or "
-    "anything that these instructions already tell you to BLOCK for. Do not add criteria of your own. What is "
-    "only an advisory: a preference, naming or style, a risk that only a later change would trigger, a problem "
-    "that was there before this change, a backward-compatible addition that nobody asked for, and unnecessary "
-    "configuration or abstraction. An advisory never covers a blocking shortfall; when in doubt, treat it as "
-    "blocking. Advisories do not change your verdict rules, are never given to a worker and clear nothing."
+def _advisory_instructions(blocking: str, unchanged: str, only_advisory: str) -> str:
+    return (
+        " List every blocking shortfall in evidence and put the rest in advisories. BLOCK only for: a requirement "
+        f"or acceptance criterion of the approved inputs that is missing, wrong, unmet{blocking}; a security "
+        "problem, including a secret, credential, authentication or authorization problem, injection, and data "
+        "exposure or loss; an unsafe edit; a regression, which is anything the candidate breaks or makes worse; "
+        "a failed check; a violation of an explicit constraint; or anything that these instructions already tell "
+        "you to BLOCK for. Do not add criteria of your own. What is only an advisory: a preference, naming or "
+        f"style, a risk that only a later change would trigger, {unchanged} (this never covers security, secret "
+        "or authentication problems, unsafe edits, or anything the candidate breaks or makes worse)"
+        f"{only_advisory}. An advisory never covers a blocking shortfall; when in doubt, treat it as blocking. "
+        "Advisories do not change your verdict rules, are never given to a worker and clear nothing."
+    )
+
+
+_DOCUMENT_ADVISORY_INSTRUCTIONS = _advisory_instructions(
+    "; a requirement or criterion that is unsupported by the approved inputs or added to them; an ambiguous "
+    "requirement or criterion; a criterion too weak to show that its requirement is met",
+    "and a problem in existing behavior that the candidate leaves unchanged, unless the approved inputs ask for "
+    "that behavior to change or require something that it does not meet",
+    "",
 )
+# Only implement may note additions that nobody asked for: an added requirement or criterion would become one.
+_ADVISORY_REPORT_INSTRUCTIONS = {
+    "requirements": _DOCUMENT_ADVISORY_INSTRUCTIONS,
+    "spec": _DOCUMENT_ADVISORY_INSTRUCTIONS,
+    "implement": _advisory_instructions(
+        " or untested",
+        "a problem in behavior that the code before the change already has and the candidate leaves unchanged, "
+        "unless a requirement or criterion asks for that behavior to change or requires something that it does "
+        "not meet",
+        ", a backward-compatible addition that nobody asked for, and unnecessary configuration or abstraction",
+    ),
+}
 
 
 def _merged_advisories(*reviews: dict[str, Any]) -> list[dict[str, str]]:
@@ -13041,7 +13064,7 @@ class Factory:
                 "candidate, and name the requirement or criterion ID when there is one."
             )
         if advisories_on:
-            base_instructions += _ADVISORY_REPORT_INSTRUCTIONS
+            base_instructions += _ADVISORY_REPORT_INSTRUCTIONS[stage]
         review_schema = (
             _REQUIREMENTS_REVIEW_SCHEMA
             if stage == "requirements"

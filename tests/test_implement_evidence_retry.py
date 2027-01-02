@@ -884,7 +884,56 @@ class ReviewAdvisoryTests(unittest.TestCase):
         review = factory.agents.calls[-1]
         self.assertEqual((review["stage"], review["role"]), ("requirements", "reviewer"))
         self.assertIn("advisories", review["schema"]["required"])
-        self.assertIn(workflow._ADVISORY_REPORT_INSTRUCTIONS, review["instructions"])
+        self.assertIn(workflow._ADVISORY_REPORT_INSTRUCTIONS["requirements"], review["instructions"])
+
+    def test_only_implement_may_note_additions(self):
+        texts = workflow._ADVISORY_REPORT_INSTRUCTIONS
+        self.assertEqual(set(texts), set(state_module.ADVISORY_STAGES))
+        for stage in ("requirements", "spec"):
+            blocking, advisory = texts[stage].split("What is only an advisory:")
+            self.assertIn("unsupported by the approved inputs or added to them", blocking)
+            self.assertIn("ambiguous requirement or criterion", blocking)
+            self.assertIn("criterion too weak", blocking)
+            for word in ("addition", "abstraction", "configuration"):
+                self.assertNotIn(word, advisory)
+        advisory = texts["implement"].split("What is only an advisory:")[1]
+        self.assertIn("backward-compatible addition that nobody asked for", advisory)
+        self.assertIn("unnecessary configuration or abstraction", advisory)
+
+    def test_security_blocks_and_unchanged_behavior_keeps_its_limits(self):
+        for stage, text in workflow._ADVISORY_REPORT_INSTRUCTIONS.items():
+            with self.subTest(stage):
+                blocking, advisory = text.split("What is only an advisory:")
+                for word in ("security problem", "authorization", "injection", "data exposure or loss"):
+                    self.assertIn(word, blocking)
+                self.assertNotIn("was there before this change", advisory)
+                self.assertIn("the candidate leaves unchanged, unless", advisory)
+                self.assertIn("something that it does not meet", advisory)
+                self.assertIn(
+                    "never covers security, secret or authentication problems, unsafe edits, or anything the "
+                    "candidate breaks or makes worse", advisory)
+
+    def test_bounding_advisories_twice_changes_nothing(self):
+        cases = [
+            _note(" " * 500 + "x"), _note("y" * 499 + " z"), _note("kept", " " * 300 + "why"),
+            _note(" \n "), _note("a" * 600, "b " * 200),
+        ]
+        once = state_module.bounded_review_advisories(cases, 10)
+        self.assertEqual(state_module.bounded_review_advisories(once, 10), once)
+        self.assertEqual([item["text"] for item in once], ["x", "y" * 499, "kept", "a" * 500])
+        self.assertEqual(once[2]["reason"], "why")
+
+    def test_the_cut_text_is_screened_too(self):
+        cut = "c" * state_module.MAX_ADVISORY_TEXT_CHARS
+        with patch.object(state_module.sources, "_contains_obvious_secret", lambda value, *_: value == cut):
+            self.assertEqual(state_module.bounded_review_advisories([_note(cut + "d"), _note("kept")], 10),
+                             [_note("kept")])
+
+    def test_a_padded_advisory_can_be_read_back(self):
+        factory, run_id = self.start([_with(_PASS, _note(" " * 500 + "x"))])
+        factory.run_stage(run_id, "implement")
+
+        self.assertEqual(self.advisories(factory, run_id), [(1, "passed", ["x"])])
 
     def test_the_option_cannot_be_added_to_a_saved_run(self):
         factory, run_id = self.start([], chosen=False)
