@@ -838,7 +838,7 @@ class ReviewAdvisoryTests(unittest.TestCase):
         self.assertEqual(self.advisories(factory, run_id), [(1, "blocked", ["FIRST"])])
 
     def test_advisories_are_cut_counted_and_screened(self):
-        secret = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        fake_key = "-----BEGIN RSA " + "PRIVATE KEY-----"
         items = [_note(f"N{number:02d}" + "x" * 600, "r" * 400) for number in range(14)]
         factory, run_id = self.start([_with(_PASS, _note("  "), *items)])
         factory.run_stage(run_id, "implement")
@@ -848,20 +848,20 @@ class ReviewAdvisoryTests(unittest.TestCase):
         self.assertEqual(
             {(len(item["text"]), len(item["reason"])) for item in entry["advisories"]}, {(500, 300)})
         self.assertEqual(
-            state_module.bounded_review_advisories([_note(secret), _note("ok", secret), _note("kept")], 10),
+            state_module.bounded_review_advisories([_note(fake_key), _note("ok", fake_key), _note("kept")], 10),
             [_note("kept")],
         )
 
     @stops_at_a_block
     def test_a_credential_in_an_advisory_is_treated_as_in_the_review_text(self):
-        secret = "-----BEGIN RSA " + "PRIVATE KEY-----"
-        factory, run_id = self.start([_with(_PASS, _note(secret))])
+        fake_key = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        factory, run_id = self.start([_with(_PASS, _note(fake_key))])
         record = self.blocked(factory, run_id)
 
         self.assertEqual(record["status"], "failed")
         self.assertEqual(factory.store.review_advisories_report(run_id), [])
         database = factory.store.run_dir(run_id) / "state.sqlite3"
-        self.assertNotIn(secret.encode(), database.read_bytes())
+        self.assertNotIn(fake_key.encode(), database.read_bytes())
 
     def test_a_changed_record_is_not_shown(self):
         factory, run_id = self.start([_with(_PASS, _note("ADVISORY_ONE"))])
