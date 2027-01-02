@@ -4804,12 +4804,12 @@ def _dispatch(
             current_stage = "analyze"
             starter = _starter_hint(args)
             if run_id is None:
-                opt_in = publish.before_new_run(args, repo, confirm_human)
                 recovery_from = getattr(args, "recover_from", None)
                 require = getattr(factory, "require_repository_test", None)
                 if recipe is not None and recovery_from is None and callable(require):
                     # Before a run exists, so that nothing has to be started again.
                     require(repo.revision)
+                opt_in = publish.before_new_run(args, repo, confirm_human)
                 if recovery_from is None:
                     run_id = factory.new_run(**workspace)
                 else:

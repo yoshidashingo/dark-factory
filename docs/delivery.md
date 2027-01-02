@@ -196,7 +196,9 @@ text is not published. The body lists only `Refs #N`, the run ID, base,
 candidate and tree SHAs, the receipt digest, check IDs with outcomes, the risk
 band, the stage review verdicts and a line saying a person must review it. The
 Issue body, review text, report, logs, rollback plan, answers, local paths and
-preview URL are not included. A title or body that matches a secret pattern is
+preview URL are not included. If the recipe waived the repository test, the
+body says so in one fixed line; a test that ran appears as its recipe check. The
+waive reason and test output are never included. A title or body that matches a secret pattern is
 refused, and `@` is replaced with the full-width `＠` so nobody is mentioned.
 
 The push uses `gh auth git-credential` from a temporary repository, so the

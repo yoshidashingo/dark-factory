@@ -335,7 +335,9 @@ def _title(state: dict[str, Any], given: str | None, repository: str) -> tuple[s
     return _no_mentions(text[: _MAX_TITLE - len(suffix)].rstrip() + suffix), number
 
 
-def _body(state: dict[str, Any], receipt: dict[str, Any], base: str, number: int | None) -> str:
+def _body(
+    state: dict[str, Any], receipt: dict[str, Any], base: str, number: int | None, test_waived: bool
+) -> str:
     """Build the body from an allowlist. No Issue, review, report or log text."""
     identity = receipt["identity"]
     verification = receipt["verification"]
@@ -355,6 +357,8 @@ def _body(state: dict[str, Any], receipt: dict[str, Any], base: str, number: int
             f"- {row['kind']}/{row['id']}: {'passed' if row['passed'] else 'failed'}"
             for row in verification["checks"]
         ),
+        # Only the fact: the waive reason and any test output stay private.
+        *(["- Repository test before review: waived by the recipe"] if test_waived else []),
         "",
         "Stage reviews:",
         *(f"- {stage}: {state['reviews'][stage]['verdict']}" for stage in STAGES),
@@ -550,8 +554,10 @@ def create_pr(
         if opt_in is not None and github["default_branch"] != opt_in.get("default_branch"):
             raise PublishError("base_changed")
         target = opt_in.get("base") if opt_in is not None else base
+        tested = store.get_artifact(run_id, "implement").get("repository_test")
         return {
             "state": state, "receipt": receipt, "github": github,
+            "test_waived": isinstance(tested, dict) and tested.get("status") == "waived",
             "base": _branch_name(repo, target or github["default_branch"]),
         }
 
@@ -604,7 +610,7 @@ def create_pr(
     text, number = _title(current["state"], title, name)
     if opt_in is not None and opt_in.get("title") not in (None, text):
         raise PublishError("title_changed")
-    body = _body(current["state"], current["receipt"], target, number)
+    body = _body(current["state"], current["receipt"], target, number, current["test_waived"])
     if sources._contains_obvious_secret(text) or sources._contains_obvious_secret(body):
         raise PublishError("secret_in_text")
 

@@ -780,6 +780,40 @@ class OptInTests(unittest.TestCase):
             self.assertEqual((code, json.loads(error)["reason_code"]), (1, "signing_key_unavailable"), error)
         self.assertEqual((self.shown, self.base.agent.calls), ([], []))
 
+    def test_repository_test_output_and_waive_reason_stay_private(self):
+        sentinel = "SENTINEL-TEST-OUTPUT"
+        pinned = json.loads(self.recipe.read_text())
+        outcomes = []
+
+        def repository_test(_factory, _state, _run_id, edits, **_):
+            outcomes.append(not edits or len(outcomes) > 1)  # the first candidate fails
+            return {"check_id": "review-heading", "passed": outcomes[-1], "exit_code": int(not outcomes[-1]),
+                    "timed_out": False, "output": sentinel, "reported_tests": None}
+
+        for designation, waived in (
+            ({"check_id": "review-heading"}, False), ({"waive_reason": sentinel + " reason"}, True),
+        ):
+            with self.subTest(waived=waived):
+                pinned["repository_test"] = designation
+                self.recipe.write_text(json.dumps(pinned))
+                self.base.factory = test_workflow.Factory(self.repo, self.base.agent, pinned)
+                self.github.set(pulls=[], log=[])
+                with patch.object(test_workflow.Factory, "_repository_test", repository_test):
+                    code, output, error, reports = self.start("--create-pr")
+                self.assertEqual((code, reports[0].get("number")), (0, 1), f"{reports} {error}")
+                run_id = json.loads(output)["run_id"]
+                if not waived:
+                    self.assertIn(sentinel, self.base.factory.store.implement_test_failure(run_id, 1)["output"])
+                [pull] = self.github.read()["pulls"]
+                run_dir = self.base.factory.store.run_dir(run_id)
+                published = (pull["title"] + pull["body"] + json.dumps(reports)
+                             + (run_dir / publish.INTENT_FILE).read_text()
+                             + (run_dir / publish.OPT_IN_FILE).read_text()
+                             + json.dumps(self.github.read()["log"]))
+                self.assertNotIn(sentinel, published)
+                self.assertEqual("Repository test before review: waived" in pull["body"], waived)
+                self.assertIn("- recipe/review-heading: passed", pull["body"])
+
     def test_start_refusals_create_no_run(self):
         for reason, prepare, extra in (
             ("opt_in_unsupported", lambda: None, ("--issue-fixture", str(self.base.fixture))),
