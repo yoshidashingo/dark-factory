@@ -5,6 +5,7 @@ plan, and exercise the provider input contract with a local adapter. The
 `receipt`, `verify`, `pr-plan` and `provider` commands read local Git and run
 state only; they do not contact GitHub or another provider. Only
 [`pr-create` and `--create-pr`](#publish-a-passed-run-as-a-pull-request) publish.
+[`pr-status`](#follow-up-the-pull-request) reads GitHub and writes nothing.
 
 ## Verification receipt
 
@@ -261,6 +262,71 @@ repository, is refused. Whoever sets `FACTORY_AUTH_DIR` (or `HOME` or
 not hold against them. This is not authentication: any process that runs as you
 can read that key, or drive a pseudo-terminal to answer the confirmation. Other
 Factory approvals are plain records in the run history with the same limit.
+
+### Follow up the pull request
+
+```sh
+factory delivery pr-status --repo . --run RUN_ID [--wait [--timeout SECONDS]]
+```
+
+`pr-create` and `--create-pr` print this command as `status_command`. It needs
+the pull request record of the run, and `origin` must still be that repository.
+It only reads: `gh` GET requests (pull request, base branch, check runs,
+statuses, check suites, Actions runs and reviews) and one GraphQL query for
+review threads. It
+does not push, rerun, comment, resolve or merge, and changes nothing in the run.
+Bring a finding back as an Issue or a new run.
+
+The output is JSON. The exit status is `0` for every verdict; only a refusal or
+a failed request is an error. `verdict` is the first of these that applies:
+
+| `verdict` | Meaning |
+| --- | --- |
+| `evidence_no_longer_applies` | The head commit or branch, or the base, is not what the run verified. `evidence.changes` says which. While the pull request is open, a base tip that moved counts too |
+| `merged`, `closed` | The pull request is no longer open |
+| `checks_failed` | A check run, status, check suite or Actions run of the head commit failed, even if a later attempt passed |
+| `changes_requested` | A reviewer's latest decision requests changes |
+| `checks_pending` | One of them has not finished, including an Actions run whose later jobs have no check run yet |
+| `unknown` | Something could not be read completely, or the pull request or base changed while it was read |
+| `no_checks` | GitHub lists nothing for the head commit |
+| `unresolved_threads` | A review thread is not resolved |
+| `apps_without_checks` | An app opened a check suite and reported nothing in it (see below) |
+| `no_successful_checks` | Every check was skipped or neutral |
+| `checks_passed` | None of the above. At least one check succeeded |
+
+GitHub opens a check suite for every app that may write checks, and one that
+never reports stays queued. Factory cannot tell it from an app that has not
+started yet, so it does not wait for an unfinished third-party suite with no
+check run and does not report success: `checks.apps_without_checks` names the
+apps. Look at them on the pull request. An unfinished `github-actions` suite
+counts as pending. Earlier attempts of a re-run workflow are read too (up to 10;
+beyond that the result is incomplete).
+
+No verdict is a decision to merge. Required checks and branch protection are not
+read (`required_checks` is `unknown`), and a check that GitHub has not yet
+registered is not seen. Each check names its issuer (the app, or the account of a
+commit status), so a pass from one issuer does not replace another's. Reviews
+and threads appear as counts and logins only; comment and review text is never
+printed. Names from GitHub lose control characters, are cut to 120 characters,
+and are replaced with `(redacted)` if they match a secret pattern.
+
+`--wait` polls, from 10 seconds up to 60 seconds apart, while the pull request
+is open, the evidence applies, and a check is pending or none is listed. When
+the only thing listed is such a silent suite (common just after a push, before
+real checks are registered), it keeps polling until 180 seconds have passed
+since it started, then reports `apps_without_checks`. Once any check is listed,
+silent suites are not waited for, so a check that is registered later than that
+is not seen. It polls for at most
+`--timeout` seconds (default 1800, maximum 21600). The first report is
+always completed and a request in progress may take up to 60 seconds more.
+`wait.timed_out` says whether it gave up. Up to three failed polls in a row are
+retried, including one in which only the check suites, Actions runs or earlier
+attempts could not be read; after that the last report is printed with
+`wait.error`.
+
+A record without its base (`pr_record_outdated`) is completed by running
+`delivery pr-create` again while the pull request is open, with `--base` if the
+base is not the default branch.
 
 ## Local provider contract
 
