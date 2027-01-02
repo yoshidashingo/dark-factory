@@ -24,6 +24,7 @@ from factory.state import (
     StateError,
     spec_acceptance_mapping_projection,
 )
+import test_worker_refusal as refusal
 from test_workflow import skips_premise_check, stops_at_a_block
 
 
@@ -2714,6 +2715,179 @@ class ReviewReasonContractTests(unittest.TestCase):
         self.assertEqual(enum, set(workflow.REVIEW_REASON_CODES))
         self.assertIn("snapshot_mismatch", enum)
         self.assertNotIn(workflow.OUT_OF_STAGE_REVIEW_REASON, enum)
+
+
+_NUMBERED_BODY = """Background of the synthetic widget.
+
+1. While the lamp is warming, the panel shows "warming". After it is ready, the panel shows "ready".
+2. 停止中は灰色にする。再開後は、
+   緑に戻す。
+   - ボタンは一つだけ。
+
+Notes that are not numbered.
+"""
+
+
+# The requirements reviewer gets the numbered Issue items split into statements (#256).
+class NumberedIssueItemsTests(unittest.TestCase):
+    def test_items_are_split_into_sentences_and_lines(self):
+        self.assertEqual(
+            workflow._numbered_issue_items(_NUMBERED_BODY),
+            [
+                {"item": "1", "statements": [
+                    'While the lamp is warming, the panel shows "warming".',
+                    'After it is ready, the panel shows "ready".',
+                ]},
+                {"item": "2", "statements": ["停止中は灰色にする。", "再開後は、緑に戻す。", "ボタンは一つだけ。"]},
+            ],
+        )
+
+    def test_other_text_is_not_an_item(self):
+        body = "1.5 seconds is the limit.\n```\n1. code\n```\n- a bullet\n"
+        self.assertEqual(workflow._numbered_issue_items(body), [])
+
+    def test_heading_items_keep_their_section(self):
+        body = "### 1. Lamp\n\nShows red. Then green.\n\n### 2. Bell\n\nRings once.\n\n## Other\n\nNo.\n"
+        self.assertEqual(
+            [item["statements"] for item in workflow._numbered_issue_items(body)],
+            [["Lamp", "Shows red.", "Then green."], ["Bell", "Rings once."]],
+        )
+
+    def test_abbreviations_and_versions_do_not_split(self):
+        [item] = workflow._numbered_issue_items("1) Use a colour, e.g. red, from 1.5 on.")
+        self.assertEqual(item["statements"], ["Use a colour, e.g. red, from 1.5 on."])
+
+    def test_a_statement_that_the_credential_screen_would_read_is_left_out(self):
+        body = "1. 設定を読み込む\n・token: 'session-id' は画面に出さない\n"
+        self.assertFalse(workflow.sources._contains_obvious_secret(workflow._json_text({"body": body})))
+
+        items = workflow._numbered_issue_items(body)
+
+        self.assertEqual(items, [{"item": "1", "statements": ["設定を読み込む"]}])
+        self.assertFalse(workflow.sources._contains_obvious_secret(
+            workflow._json_text({"numbered_issue_items": items})
+        ))
+
+    def test_an_omitted_range_ends_a_code_fence(self):
+        body = "```\nunclosed\n[omitted body range]\n1. Still an item.\n"
+        self.assertEqual(
+            workflow._numbered_issue_items(body), [{"item": "1", "statements": ["Still an item."]}]
+        )
+
+    def test_a_fence_closes_only_with_its_own_character_and_length(self):
+        body = "````\n```\n~~~~\n1. Code.\n`````\n2. Text.\n~~~\n```\n3. Code.\n~~~ not a close\n~~~\n4. Text.\n"
+        self.assertEqual([item["item"] for item in workflow._numbered_issue_items(body)], ["2", "4"])
+
+    def test_statements_that_the_issue_marks_out_of_scope_are_not_split_out(self):
+        body = (
+            "1. The lamp shows red.\n   - 対象外: a buzzer.\n   - It blinks once.\n"
+            "2. Out of scope: a remote switch.\n3. 対象外:\n   - Listed under a bare label.\n\n"
+            "## 対象外\n\n4. A dimmer. A timer.\n\n## Notes\n\n5. Keep the old colours.\n"
+        )
+
+        self.assertEqual(
+            workflow._numbered_issue_items(body),
+            [
+                {"item": "1", "statements": ["The lamp shows red.", "It blinks once."]},
+                # The host does not mark the list under a bare label, so it stays a requirement.
+                {"item": "3", "statements": ["Listed under a bare label."]},
+                {"item": "5", "statements": ["Keep the old colours."]},
+            ],
+        )
+
+    def test_a_very_long_body_is_bounded(self):
+        body = "".join(f"{number}. " + "Synthetic sentence. " * 20 + "\n" for number in range(1, 200))
+        items = workflow._numbered_issue_items(body)
+        self.assertTrue(items)
+        self.assertLessEqual(len(workflow._json_text(items).encode()), workflow.MAX_NUMBERED_ITEMS_JSON_BYTES)
+
+
+class _NumberedItemAgents(refusal._QueueAgents):
+    """A reviewer that blocks when a statement of a numbered item has no requirement."""
+
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if stage != "requirements" or role != "reviewer":
+            return response, metadata
+        texts = " ".join(item["text"] for item in data["artifact"]["requirements"])
+        items = data["prerequisites"].get("numbered_issue_items", [])
+        missing = [
+            statement for item in items for statement in item["statements"]
+            if statement.count('"') == 2 and statement.split('"')[1] not in texts
+        ]
+        if missing:
+            response = {**response, "verdict": "BLOCK", "reason_code": "requirement_mismatch",
+                        "evidence": ["A statement of item 1 has no requirement."]}
+        return response, metadata
+
+
+class RequirementsReviewEndToEndTests(unittest.TestCase):
+    git = refusal.WorkerRefusalTests.git
+    git_text = refusal.WorkerRefusalTests.git_text
+
+    def setUp(self):
+        skips_premise_check(self)
+        refusal.WorkerRefusalTests.setUp(self)
+        self.issue["body"] = (
+            '1. While the lamp is warming, the panel shows "warming". '
+            'After it is ready, the panel shows "ready".\n'
+        )
+
+    def review(self, *texts):
+        factory, run_id = refusal.WorkerRefusalTests.factory(self, [])
+        factory.agents = _NumberedItemAgents([])
+        state = factory.store.load(run_id)
+        artifact = {
+            "summary": "Synthetic.",
+            "requirements": [
+                {"id": f"REQ-{number:03d}", "text": text, "source": "issue", "evidence_paths": ["README.md"]}
+                for number, text in enumerate(texts, start=1)
+            ],
+            "open_questions": [],
+        }
+        review = factory._review("requirements", artifact, state, run_id)
+        [call] = factory.agents.calls
+        return review, call
+
+    def test_a_dropped_phase_reaches_the_reviewer_as_its_own_statement(self):
+        review, call = self.review("After the lamp is ready, the panel shows ready.")
+
+        [item] = call["data"]["prerequisites"]["numbered_issue_items"]
+        self.assertEqual(item["statements"][0], 'While the lamp is warming, the panel shows "warming".')
+        self.assertIn("numbered_issue_items", call["instructions"])
+        self.assertEqual(review["verdict"], "BLOCK")
+
+    def test_a_credential_shaped_bullet_does_not_refuse_the_review(self):
+        self.issue["body"] = "1. 設定を読み込む\n・token: 'session-id' は画面に出さない\n"
+        review, _call = self.review("設定を読み込む。token は画面に出さない。")
+
+        self.assertEqual(review["verdict"], "PASS")
+
+    def test_a_listed_non_goal_is_not_demanded_as_a_requirement(self):
+        self.issue["body"] = '1. The panel shows "ready".\n\n## Out of scope\n\n1. A "dimmer".\n'
+        review, call = self.review("The panel shows ready.")
+
+        self.assertEqual(review["verdict"], "PASS")
+        self.assertEqual(
+            call["data"]["prerequisites"]["numbered_issue_items"],
+            [{"item": "1", "statements": ['The panel shows "ready".']}],
+        )
+        self.assertNotIn("constraint or exclusion", call["instructions"])
+        self.assertIn("scope_exclusion", call["instructions"])
+
+    def test_requirements_that_keep_both_phases_pass(self):
+        review, _call = self.review(
+            "While the lamp is warming, the panel shows warming.",
+            "After the lamp is ready, the panel shows ready.",
+        )
+        self.assertEqual(review["verdict"], "PASS")
+
+    def test_an_issue_without_numbered_items_is_unchanged(self):
+        self.issue["body"] = "The panel shows ready."
+        _review, call = self.review("The panel shows ready.")
+
+        self.assertNotIn("numbered_issue_items", call["data"]["prerequisites"])
+        self.assertNotIn("numbered_issue_items", call["instructions"])
 
 
 if __name__ == "__main__":

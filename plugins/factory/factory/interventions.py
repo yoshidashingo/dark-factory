@@ -67,6 +67,8 @@ _NOT_OBSERVED = (
     "improvement_candidate_decision",
     # Also for the repository. The created files are the only record.
     "starter_file_creation",
+    # The confirmation before publishing. The pull request record of the run is its only record.
+    "pull_request_publication",
 )
 
 

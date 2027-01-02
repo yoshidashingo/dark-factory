@@ -35,8 +35,9 @@ _EVIDENCE_SOURCES = frozenset(
     {"issue_title", "issue_body", "issue_comment", "repository_file"}
 )
 _RESOLUTION_DISPOSITIONS = frozenset({"applied", "not_applicable"})
-# Issue passages that no candidate file, changed path, check or host fact can show to be true.
-UNVERIFIED_KINDS = ("reading_scope", "work_procedure", "start_point")
+# Issue passages that no candidate file, changed path, check or host fact can show to be true,
+# and lists of what the change leaves out, which no configured check can observe.
+UNVERIFIED_KINDS = ("reading_scope", "work_procedure", "start_point", "scope_exclusion")
 MAX_UNVERIFIED_STATEMENTS = 8
 _UNVERIFIED_ID_RE = re.compile(r"UNV-[0-9]{3}\Z")
 _UNVERIFIED_SOURCES = ("issue_title", "issue_body", "issue_comment")
