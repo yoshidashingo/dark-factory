@@ -91,6 +91,8 @@ _MESSAGES = {
     "high_risk_needs_notice": "The high-risk approval was not given with the publication notice",
     "ci_files_changed": "The change edits CI workflows or actions, so a person must look at it first",
     "pr_record_missing": "This run has no pull request record; delivery pr-create creates one",
+    "pr_record_outdated": "The pull request record has no base; while the pull request is open, "
+    "run delivery pr-create again (with --base if it is not the default branch) to complete it",
     "record_repository_mismatch": "origin differs from the repository of the recorded pull request",
     "timeout_invalid": "--timeout needs --wait and must be between 1 and 21600 seconds",
 }

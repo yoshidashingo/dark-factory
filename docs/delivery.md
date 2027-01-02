@@ -271,7 +271,9 @@ factory delivery pr-status --repo . --run RUN_ID [--wait [--timeout SECONDS]]
 
 `pr-create` and `--create-pr` print this command as `status_command`. It needs
 the pull request record of the run, and `origin` must still be that repository.
-It only reads: `gh` GET requests and one GraphQL query for review threads. It
+It only reads: `gh` GET requests (pull request, base branch, check runs,
+statuses, check suites, Actions runs and reviews) and one GraphQL query for
+review threads. It
 does not push, rerun, comment, resolve or merge, and changes nothing in the run.
 Bring a finding back as an Issue or a new run.
 
@@ -282,14 +284,23 @@ a failed request is an error. `verdict` is the first of these that applies:
 | --- | --- |
 | `evidence_no_longer_applies` | The head commit or branch, or the base, is not what the run verified. `evidence.changes` says which. While the pull request is open, a base tip that moved counts too |
 | `merged`, `closed` | The pull request is no longer open |
-| `checks_failed` | A check or status of the head commit failed, even if a later attempt passed |
+| `checks_failed` | A check run, status, check suite or Actions run of the head commit failed, even if a later attempt passed |
 | `changes_requested` | A reviewer's latest decision requests changes |
-| `checks_pending` | A check or status has not finished |
-| `unknown` | Checks, reviews or review threads could not be read completely |
-| `no_checks` | GitHub lists no check and no status for the head commit |
+| `checks_pending` | One of them has not finished, including an Actions run whose later jobs have no check run yet |
+| `unknown` | Something could not be read completely, or the pull request or base changed while it was read |
+| `no_checks` | GitHub lists nothing for the head commit |
+| `apps_without_checks` | An app opened a check suite and reported nothing in it (see below) |
 | `no_successful_checks` | Every check was skipped or neutral |
 | `unresolved_threads` | A review thread is not resolved |
 | `checks_passed` | None of the above. At least one check succeeded |
+
+GitHub opens a check suite for every app that may write checks, and one that
+never reports stays queued. Factory cannot tell it from an app that has not
+started yet, so it does not wait for an unfinished third-party suite with no
+check run and does not report success: `checks.apps_without_checks` names the
+apps. Look at them on the pull request. An unfinished `github-actions` suite
+counts as pending. Earlier attempts of a re-run workflow are read too (up to 10;
+beyond that the result is incomplete).
 
 No verdict is a decision to merge. Required checks and branch protection are not
 read (`required_checks` is `unknown`), and a check that GitHub has not yet
@@ -299,9 +310,16 @@ and threads appear as counts and logins only; comment and review text is never
 printed. Names from GitHub lose control characters, are cut to 120 characters,
 and are replaced with `(redacted)` if they match a secret pattern.
 
-`--wait` polls, from 10 seconds up to 60 seconds apart, while a check is pending
-or an open pull request has none, for at most `--timeout` seconds (default 1800,
-maximum 21600). `wait.timed_out` says whether it gave up.
+`--wait` polls, from 10 seconds up to 60 seconds apart, while the pull request
+is open, the evidence applies, and a check is pending or none is listed, for at
+most `--timeout` seconds (default 1800, maximum 21600). The first report is
+always completed and a request in progress may take up to 60 seconds more.
+`wait.timed_out` says whether it gave up. Up to three failed polls in a row are
+retried; after that the last report is printed with `wait.error`.
+
+A record without its base (`pr_record_outdated`) is completed by running
+`delivery pr-create` again while the pull request is open, with `--base` if the
+base is not the default branch.
 
 ## Local provider contract
 

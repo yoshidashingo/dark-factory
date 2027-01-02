@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 
 from . import delivery, publish, sources
 from .publish import PublishError
@@ -22,7 +22,12 @@ DEFAULT_TIMEOUT = 1_800
 MAX_TIMEOUT = 21_600
 _FIRST_DELAY = 10
 _MAX_DELAY = 60
-_MAX_PAGES = 34
+_MAX_PAGES = 100
+# Check runs and reviews carry free text of up to 65,535 characters each, so their pages are small.
+_RUN_PAGE = 10
+_REVIEW_PAGE = 10
+_MAX_ATTEMPTS = 10
+_MAX_TRANSIENT = 3
 _MAX_LISTED = 200
 _MAX_LOGINS = 50
 _MAX_NAME = 120
@@ -35,6 +40,19 @@ _THREADS_QUERY = (
     "reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} "
     "nodes{isResolved comments(first:1){nodes{author{login}}}}}}}}"
 )
+# Module names of their own, so that tests do not replace the clock of the whole process.
+_sleep = time.sleep
+_clock = time.monotonic
+
+
+class _Expired(Exception):
+    """The deadline of --wait passed between two requests."""
+
+
+def _no_limit() -> None:
+    return None
+
+
 NOTE = (
     "Read-only report of what GitHub listed at this moment. Required checks and branch "
     "protection are not read. It is not a decision to merge."
@@ -55,8 +73,9 @@ def _login(value: Any) -> str:
     return (_clean(value.get("login")) if isinstance(value, dict) else None) or "(unknown)"
 
 
-def _people(logins: set[str]) -> dict[str, Any]:
-    return {"count": len(logins), "logins": sorted(logins)[:_MAX_LOGINS]}
+def _people(logins: list[str]) -> dict[str, Any]:
+    """One entry of ``logins`` per reviewer; the count is of reviewers, not of distinct names."""
+    return {"count": len(logins), "logins": sorted(set(logins))[:_MAX_LOGINS]}
 
 
 def _record(repo: sources.Repository, store: Store, run_id: str) -> dict[str, Any]:
@@ -65,12 +84,15 @@ def _record(repo: sources.Repository, store: Store, run_id: str) -> dict[str, An
     if record is None or "pull_request" not in record:
         raise PublishError("pr_record_missing")
     name, number, commit = record.get("repository"), record.get("pull_request"), record.get("candidate_sha")
-    base = record.get("base")
+    base, revision = record.get("base"), record.get("base_revision")
+    if base is None or revision is None:
+        raise PublishError("pr_record_outdated")
     if (
         not isinstance(name, str) or not _REPOSITORY_RE.fullmatch(name)
         or type(number) is not int or number < 1
         or not isinstance(commit, str) or not delivery._OID_RE.fullmatch(commit)
         or not isinstance(base, str)
+        or not isinstance(revision, str) or not delivery._OID_RE.fullmatch(revision)
     ):
         raise PublishError("record_invalid")
     publish._branch_name(repo, base)
@@ -79,10 +101,13 @@ def _record(repo: sources.Repository, store: Store, run_id: str) -> dict[str, An
     return record
 
 
-def _pages(repo: sources.Repository, route: str, size: int, key: str | None = None) -> tuple[list[Any], bool]:
+def _pages(
+    repo: sources.Repository, route: str, size: int, key: str | None = None, check: Callable[[], None] = _no_limit
+) -> tuple[list[Any], bool]:
     """Return the rows of a paged list and whether all of them were read."""
     rows: list[Any] = []
     for page in range(1, _MAX_PAGES + 1):
+        check()
         value = publish._api(repo, f"{route}{'&' if '?' in route else '?'}per_page={size}&page={page}")
         total = None
         if key is not None:
@@ -100,21 +125,89 @@ def _pages(repo: sources.Repository, route: str, size: int, key: str | None = No
     return rows, False
 
 
-def _checks(repo: sources.Repository, name: str, sha: str) -> dict[str, Any]:
-    # filter=all keeps the earlier runs that a later run of the same check would hide.
-    runs, runs_complete = _pages(repo, f"repos/{name}/commits/{sha}/check-runs?filter=all", 30, "check_runs")
-    statuses, statuses_complete = _pages(repo, f"repos/{name}/commits/{sha}/statuses", 100)
-    items: list[dict[str, Any]] = []
+def _optional_pages(
+    repo: sources.Repository, route: str, size: int, key: str, check: Callable[[], None]
+) -> tuple[list[Any], bool]:
+    """Like ``_pages``, but a list that cannot be read at all is incomplete, not an error."""
+    try:
+        return _pages(repo, route, size, key, check)
+    except PublishError:
+        return [], False
+
+
+def _app(value: dict[str, Any]) -> str | None:
+    app = value.get("app")
+    return _clean(app.get("slug")) if isinstance(app, dict) else None
+
+
+def _item(kind: str, name: Any, issuer: str | None, status: Any, conclusion: Any) -> dict[str, Any]:
+    done = status == "completed"
+    conclusion = (_clean(conclusion) or "unknown") if done else None
+    return {
+        "kind": kind, "name": _clean(name), "issuer": issuer, "conclusion": conclusion,
+        "result": "pending" if not done else "passed" if conclusion in _PASSING else "failed",
+    }
+
+
+def _workflow_runs(
+    repo: sources.Repository, name: str, sha: str, check: Callable[[], None]
+) -> tuple[list[dict[str, Any]], bool]:
+    """GitHub Actions runs of the commit. A job behind ``needs:`` has no check run yet, but its run is unfinished."""
+    runs, complete = _optional_pages(
+        repo, f"repos/{name}/actions/runs?head_sha={sha}", 20, "workflow_runs", check)
+    items = []
     for run in runs:
-        app = run.get("app")
-        done = run.get("status") == "completed"
-        conclusion = (_clean(run.get("conclusion")) or "unknown") if done else None
-        items.append({
-            "kind": "check_run", "name": _clean(run.get("name")),
-            "issuer": _clean(app.get("slug")) if isinstance(app, dict) else None,
-            "conclusion": conclusion,
-            "result": "pending" if not done else "passed" if conclusion in _PASSING else "failed",
-        })
+        items.append(_item("workflow_run", run.get("name"), "github-actions", run.get("status"), run.get("conclusion")))
+        identifier, attempt = run.get("id"), run.get("run_attempt")
+        if type(identifier) is not int or type(attempt) is not int or attempt - 1 > _MAX_ATTEMPTS:
+            complete = False
+            continue
+        # The list shows the latest attempt only; an earlier failure must stay visible.
+        for number in range(1, attempt):
+            check()
+            try:
+                earlier = publish._api(repo, f"repos/{name}/actions/runs/{identifier}/attempts/{number}")
+                row = _item("workflow_run", earlier["name"], "github-actions",
+                            earlier["status"], earlier["conclusion"])
+            except (PublishError, KeyError, TypeError):
+                complete = False
+                continue
+            if row["result"] == "failed":
+                items.append(row)
+    return items, complete
+
+
+def _suites(
+    repo: sources.Repository, name: str, sha: str, check: Callable[[], None]
+) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """Suites that failed or have not finished, and the apps whose suite holds nothing.
+
+    GitHub opens a suite for every app that may write checks; one that never
+    reports stays queued for good. It is neither waited for nor counted as passed.
+    """
+    suites, complete = _optional_pages(
+        repo, f"repos/{name}/commits/{sha}/check-suites", 30, "check_suites", check)
+    items, silent = [], []
+    for suite in suites:
+        issuer = _app(suite)
+        row = _item("check_suite", issuer, issuer, suite.get("status"), suite.get("conclusion"))
+        if row["result"] == "pending" and suite.get("latest_check_runs_count") == 0 and issuer != "github-actions":
+            silent.append(issuer or "(unknown)")
+        elif row["result"] != "passed":
+            items.append(row)
+    return items, silent, complete
+
+
+def _checks(repo: sources.Repository, name: str, sha: str, check: Callable[[], None]) -> dict[str, Any]:
+    # filter=all keeps the earlier runs that a later run of the same check would hide.
+    runs, runs_complete = _pages(
+        repo, f"repos/{name}/commits/{sha}/check-runs?filter=all", _RUN_PAGE, "check_runs", check)
+    statuses, statuses_complete = _pages(repo, f"repos/{name}/commits/{sha}/statuses", 100, None, check)
+    suites, silent, suites_complete = _suites(repo, name, sha, check)
+    workflows, workflows_complete = _workflow_runs(repo, name, sha, check)
+    items = [
+        _item("check_run", run.get("name"), _app(run), run.get("status"), run.get("conclusion")) for run in runs
+    ]
     seen: set[tuple[str, str]] = set()
     for status in statuses:  # newest first
         context = status.get("context")
@@ -129,8 +222,9 @@ def _checks(repo: sources.Repository, name: str, sha: str) -> dict[str, Any]:
             "kind": "status", "name": _clean(context), "issuer": creator, "conclusion": state,
             "result": "pending" if state == "pending" else "passed" if state == "success" else "failed",
         })
+    items += suites + workflows
     counts = {result: sum(item["result"] == result for item in items) for result in ("failed", "pending", "passed")}
-    complete = runs_complete and statuses_complete
+    complete = runs_complete and statuses_complete and suites_complete and workflows_complete
     # A failure stays a failure: a later pass of the same commit does not remove it.
     if counts["failed"]:
         state = "failed"
@@ -140,6 +234,8 @@ def _checks(repo: sources.Repository, name: str, sha: str) -> dict[str, Any]:
         state = "unknown"
     elif not items:
         state = "none"
+    elif silent:
+        state = "apps_silent"
     elif any(item["conclusion"] == "success" for item in items):
         state = "passed"
     else:
@@ -149,34 +245,43 @@ def _checks(repo: sources.Repository, name: str, sha: str) -> dict[str, Any]:
     return {
         "sha": sha, "state": state, "complete": complete, "counts": counts,
         "items": items[:_MAX_LISTED], "omitted": max(0, len(items) - _MAX_LISTED),
-        "required_checks": "unknown",
+        "apps_without_checks": sorted(set(silent))[:_MAX_LOGINS], "required_checks": "unknown",
     }
 
 
-def _reviews(repo: sources.Repository, name: str, number: int, head: str) -> dict[str, Any]:
-    rows, complete = _pages(repo, f"repos/{name}/pulls/{number}/reviews", 50)
-    decisions: dict[str, tuple[str, bool]] = {}
-    commented: set[str] = set()
-    for row in rows:  # oldest first
-        login, state = _login(row.get("user")), row.get("state")
+def _reviews(
+    repo: sources.Repository, name: str, number: int, head: str, check: Callable[[], None]
+) -> dict[str, Any]:
+    rows, complete = _pages(repo, f"repos/{name}/pulls/{number}/reviews", _REVIEW_PAGE, None, check)
+    decisions: dict[tuple[str, int], tuple[str, str, bool]] = {}
+    commented: dict[tuple[str, int], str] = {}
+    for index, row in enumerate(rows):  # oldest first
+        user = row.get("user")
+        login, state = _login(user), row.get("state")
+        identifier = user.get("id") if isinstance(user, dict) else None
+        # A deleted or unreadable account shares its name with others, so it never replaces anyone.
+        key = ("user", identifier) if type(identifier) is int and login not in ("ghost", "(unknown)") \
+            else ("row", index)
         if state in ("APPROVED", "CHANGES_REQUESTED"):
-            decisions[login] = (state, row.get("commit_id") == head)
+            decisions[key] = (state, login, row.get("commit_id") == head)
         elif state == "DISMISSED":
-            decisions.pop(login, None)
+            # The dismissed review itself has this state. It does not withdraw another request for changes.
+            if decisions.get(key, ("",))[0] == "APPROVED":
+                del decisions[key]
         elif state == "COMMENTED":
-            commented.add(login)
-    changes = {login for login, (state, _) in decisions.items() if state == "CHANGES_REQUESTED"}
-    approved = {login for login, (state, current) in decisions.items() if state == "APPROVED" and current}
-    older = {login for login, (state, current) in decisions.items() if state == "APPROVED" and not current}
+            commented[key] = login
+    changes = [login for state, login, _ in decisions.values() if state == "CHANGES_REQUESTED"]
+    approved = [login for state, login, current in decisions.values() if state == "APPROVED" and current]
+    older = [login for state, login, current in decisions.values() if state == "APPROVED" and not current]
     # A later page can withdraw any of these, so an incomplete list names nobody.
     known = _people if complete else lambda _logins: None
     return {
         "complete": complete, "changes_requested": known(changes), "approved_head": known(approved),
-        "approved_older_commit": known(older), "commented": known(commented),
+        "approved_older_commit": known(older), "commented": known(list(commented.values())),
     }
 
 
-def _threads(repo: sources.Repository, name: str, number: int) -> dict[str, Any]:
+def _threads(repo: sources.Repository, name: str, number: int, check: Callable[[], None]) -> dict[str, Any]:
     """Unresolved review threads. Anything not read completely is unknown, never none."""
     owner, repository = name.split("/", 1)
     unresolved, logins, read, cursor = 0, set(), 0, None
@@ -186,6 +291,7 @@ def _threads(repo: sources.Repository, name: str, number: int) -> dict[str, Any]
                 "-f", f"owner={owner}", "-f", f"name={repository}", "-F", f"number={number}"]
         if cursor is not None:
             args += ["-f", f"cursor={cursor}"]
+        check()
         try:
             code, output = publish._run_gh(repo, *args)
             if code != 0 or len(output) > publish._MAX_RESPONSE_BYTES:
@@ -217,43 +323,62 @@ def _threads(repo: sources.Repository, name: str, number: int) -> dict[str, Any]
     }
 
 
-def _report(repo: sources.Repository, record: dict[str, Any], name: str) -> dict[str, Any]:
-    number, commit, base = record["pull_request"], record["candidate_sha"], record["base"]
+def _snapshot(repo: sources.Repository, record: dict[str, Any], name: str) -> dict[str, Any]:
+    """The pull request and the base tip as GitHub reports them now."""
+    number = record["pull_request"]
     pull = publish._api(repo, f"repos/{name}/pulls/{number}")
     try:
         if pull["number"] != number or pull["state"] not in ("open", "closed"):
             raise PublishError("github_request_failed")
-        head, head_ref, live_base = pull["head"]["sha"], pull["head"]["ref"], pull["base"]["ref"]
+        head, live_base = pull["head"]["sha"], pull["base"]["ref"]
         head_repo = pull["head"]["repo"]
-        head_name = head_repo["full_name"] if head_repo else ""
-        state = "merged" if pull["merged"] is True else pull["state"]
-        draft = bool(pull["draft"])
+        value = {
+            "head": head, "head_ref": pull["head"]["ref"],
+            "head_repository": str(head_repo["full_name"]) if head_repo else "",
+            "base": live_base, "state": "merged" if pull["merged"] is True else pull["state"],
+            "draft": bool(pull["draft"]),
+        }
         if not delivery._OID_RE.fullmatch(head) or not isinstance(live_base, str):
             raise PublishError("github_request_failed")
     except (KeyError, TypeError) as exc:
         raise PublishError("github_request_failed") from exc
-    tip = publish._remote_tip(repo, name, base)
-    revision = record.get("base_revision")
-    moved = None if tip is None or not isinstance(revision, str) else tip != revision
+    return {**value, "tip": publish._remote_tip(repo, name, record["base"])}
+
+
+def _changes(record: dict[str, Any], name: str, live: dict[str, Any]) -> list[str]:
     changes = []
-    if head != commit:
+    if live["head"] != record["candidate_sha"]:
         changes.append("head_changed")
-    if head_ref != f"factory/{record['run_id']}" or str(head_name).casefold() != name.casefold():
+    if live["head_ref"] != f"factory/{record['run_id']}" or live["head_repository"].casefold() != name.casefold():
         changes.append("head_branch_changed")
-    if live_base != base:
+    if live["base"] != record["base"]:
         changes.append("base_changed")
     # After a merge or a close the base moves on its own, so only an open pull request counts it.
-    if state == "open":
-        if tip is None:
+    if live["state"] == "open":
+        if live["tip"] is None:
             changes.append("base_missing")
-        elif moved is None:
-            changes.append("base_revision_unknown")
-        elif moved:
+        elif live["tip"] != record["base_revision"]:
             changes.append("base_moved")
-    checks = _checks(repo, name, head)
-    reviews = _reviews(repo, name, number, head)
-    threads = _threads(repo, name, number)
-    requested = reviews["changes_requested"]
+    return changes
+
+
+def _report(
+    repo: sources.Repository, record: dict[str, Any], name: str, check: Callable[[], None]
+) -> dict[str, Any]:
+    number = record["pull_request"]
+    check()
+    before = _snapshot(repo, record, name)
+    checks = _checks(repo, name, before["head"], check)
+    reviews = _reviews(repo, name, number, before["head"], check)
+    threads = _threads(repo, name, number, check)
+    # Read again: what was true before the lists were read may not be true now.
+    check()
+    live = _snapshot(repo, record, name)
+    changes = _changes(record, name, live)
+    if live["head"] != before["head"]:
+        changes.append("head_changed_during_read")  # the checks below belong to the earlier head
+    moved_during_read = live != before
+    state, requested = live["state"], reviews["changes_requested"]
     # The first that applies. None of these says that the change may be merged.
     verdict = next(value for value, applies in (
         ("evidence_no_longer_applies", bool(changes)),
@@ -262,22 +387,27 @@ def _report(repo: sources.Repository, record: dict[str, Any], name: str) -> dict
         ("checks_failed", checks["state"] == "failed"),
         ("changes_requested", bool(requested and requested["count"])),
         ("checks_pending", checks["state"] == "pending"),
-        ("unknown", checks["state"] == "unknown" or not reviews["complete"] or not threads["complete"]),
+        ("unknown", moved_during_read or checks["state"] == "unknown"
+         or not reviews["complete"] or not threads["complete"]),
         ("no_checks", checks["state"] == "none"),
+        ("apps_without_checks", checks["state"] == "apps_silent"),
         ("no_successful_checks", checks["state"] == "no_success"),
         ("unresolved_threads", bool(threads["unresolved"])),
         ("checks_passed", True),
     ) if applies)
+    tip = live["tip"]
     return {
         "run_id": record["run_id"], "repository": name, "verdict": verdict, "note": NOTE,
         "pull_request": {
-            "number": number, "url": f"https://github.com/{name}/pull/{number}", "state": state, "draft": draft,
+            "number": number, "url": f"https://github.com/{name}/pull/{number}",
+            "state": state, "draft": live["draft"],
         },
         "evidence": {
-            "applies": not changes, "changes": changes,
-            "recorded_head": commit, "head": head,
-            "recorded_base": base, "base": _clean(live_base),
-            "recorded_base_revision": _clean(revision), "base_tip": tip, "base_moved": moved,
+            "applies": not changes, "changes": changes, "changed_during_read": moved_during_read,
+            "recorded_head": record["candidate_sha"], "head": live["head"],
+            "recorded_base": record["base"], "base": _clean(live["base"]),
+            "recorded_base_revision": record["base_revision"], "base_tip": tip,
+            "base_moved": None if tip is None else tip != record["base_revision"],
         },
         "checks": checks, "reviews": reviews, "threads": threads,
     }
@@ -291,17 +421,41 @@ def status(
         raise PublishError("timeout_invalid")
     record = _record(repo, store, run_id)
     name = publish._github_repository(repo, record["repository"])["full_name"]
-    deadline = time.monotonic() + (DEFAULT_TIMEOUT if timeout is None else timeout)
-    delay = _FIRST_DELAY
+    if not wait:
+        return _report(repo, record, name, _no_limit)
+    deadline = _clock() + (DEFAULT_TIMEOUT if timeout is None else timeout)
+
+    def in_time() -> None:
+        if _clock() >= deadline:
+            raise _Expired
+
+    delay, failures, last = _FIRST_DELAY, 0, None
     while True:
-        report = _report(repo, record, name)
-        if not wait:
-            return report
-        checks, opened = report["checks"], report["pull_request"]["state"] == "open"
-        # Just after a push no check may be registered yet, so "none" is waited for too.
-        unfinished = checks["counts"]["pending"] > 0 or (checks["state"] == "none" and opened)
-        remaining = deadline - time.monotonic()
-        if not unfinished or remaining <= 0:
-            return {**report, "wait": {"timed_out": unfinished}}
-        time.sleep(min(delay, remaining))
+        try:
+            # The first report is always completed, so that there is one to print.
+            report = _report(repo, record, name, _no_limit if last is None else in_time)
+        except _Expired:
+            return {**last, "wait": {"timed_out": True}}
+        except PublishError as exc:
+            failures += 1
+            if exc.reason_code != "github_request_failed" or failures > _MAX_TRANSIENT:
+                if last is None:
+                    raise
+                return {**last, "wait": {"timed_out": False, "error": exc.reason_code}}
+        else:
+            failures, last = 0, report
+            checks = report["checks"]
+            # Just after a push no check may be registered yet, so "none" is waited for too.
+            unfinished = (
+                report["pull_request"]["state"] == "open" and report["evidence"]["applies"]
+                and (checks["counts"]["pending"] > 0 or checks["state"] == "none")
+            )
+            if not unfinished:
+                return {**report, "wait": {"timed_out": False}}
+        remaining = deadline - _clock()
+        if remaining <= 0:
+            if last is None:
+                raise PublishError("github_request_failed")
+            return {**last, "wait": {"timed_out": True}}
+        _sleep(min(delay, remaining))
         delay = min(delay * 2, _MAX_DELAY)
