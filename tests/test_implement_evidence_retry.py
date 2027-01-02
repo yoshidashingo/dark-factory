@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
+import sqlite3
 import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from factory import workflow
+from factory import cli, queue_dispatch, workflow
+from factory import state as state_module
 from factory.state import StateError
 
 import test_worker_refusal as refusal
@@ -723,6 +727,247 @@ class ReferenceSourceTests(unittest.TestCase):
         for reviewer in self.calls(factory, "reviewer"):
             self.assertEqual(_sources(reviewer)[_AUTOSAVE]["content"], _SAVE)
         self.assertEqual(sum(item.startswith(_REFERENCE_PREFIX) for item in result["evidence"]), 1)
+
+
+def _note(text, reason="Not required by the approved criteria."):
+    return {"text": text, "reason": reason}
+
+
+def _with(response, *advisories):
+    """Add advisories to a queued review answer."""
+    def answer(data):
+        value = response(data) if callable(response) else response
+        return {**value, "advisories": list(advisories)}
+
+    return answer
+
+
+class _AdvisoryAgents(_Agents):
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if "advisories" in schema.get("properties", {}) and "advisories" not in response:
+            response = {**response, "advisories": []}
+        return response, metadata
+
+
+class ReviewAdvisoryTests(unittest.TestCase):
+    """A --review-advisories run keeps findings that do not block apart, privately (#206)."""
+
+    git = refusal.WorkerRefusalTests.git
+    git_text = refusal.WorkerRefusalTests.git_text
+    setUp = ImplementEvidenceRetryTests.setUp
+    calls = staticmethod(ImplementEvidenceRetryTests.calls)
+
+    def start(self, reviews, *, attempts=1, chosen=True):
+        original = workflow.Factory.new_run
+        with patch.object(
+            workflow.Factory, "new_run", lambda factory: original(factory, review_advisories=chosen)
+        ), patch(__name__ + "._Agents", _AdvisoryAgents):
+            return ImplementEvidenceRetryTests.start(self, reviews, attempts=attempts)
+
+    def advisories(self, factory, run_id):
+        return [
+            (item["attempt"], item["status"], [note["text"] for note in item["advisories"]])
+            for item in factory.store.review_advisories_report(run_id) if item["stage"] == "implement"
+        ]
+
+    def test_a_pass_keeps_its_advisories(self):
+        factory, run_id = self.start([_with(_PASS, _note("ADVISORY_ONE"))])
+        factory.run_stage(run_id, "implement")
+
+        self.assertEqual(self.advisories(factory, run_id), [(1, "passed", ["ADVISORY_ONE"])])
+        self.assertEqual(factory.status(run_id)["review_advisories"], {"requirements": 0, "spec": 0, "implement": 1})
+        self.assertNotIn("ADVISORY_ONE", json.dumps(factory.store.load(run_id)))
+
+    @stops_at_a_block
+    def test_a_block_with_only_advisories_stays_a_block_and_the_retry_never_sees_them(self):
+        factory, run_id = self.start(
+            [_with({**_block(["REQ-001"], "requirement_mismatch"), "evidence": ["Nothing blocks."]},
+                   _note("ADVISORY_ONLY")),
+             _PASS], attempts=2,
+        )
+        record = self.blocked(factory, run_id)
+        self.assertEqual(record["history"][-1]["status"], "blocked")
+        self.assertEqual(record["history"][-1]["feedback_ids"], ["REQ-001"])
+        factory.run_stage(run_id, "implement", retry_reason="review_feedback_applied")
+
+        sent = json.dumps([[call["instructions"], call["data"]] for call in factory.agents.calls])
+        self.assertNotIn("ADVISORY_ONLY", sent)
+        self.assertEqual(self.advisories(factory, run_id), [(1, "blocked", ["ADVISORY_ONLY"])])
+        notes = factory.store.review_notes_report(run_id)
+        self.assertNotIn("ADVISORY_ONLY", json.dumps(notes))
+
+    blocked = ImplementEvidenceRetryTests.blocked
+
+    def review_at_high_risk(self, factory, run_id):
+        state = factory.store.load(run_id)
+        artifact = factory._implement(state, run_id)
+        artifact = {**artifact, "change_risk": {**artifact["change_risk"], "band": "high"}}
+        return factory._review("implement", artifact, state, run_id)
+
+    def test_a_follow_up_and_a_second_review_add_to_the_advisories(self):
+        factory, run_id = self.start([
+            _with(_request(_LATE), _note("FIRST")),
+            _with(_PASS, _note("FOLLOW_UP"), _note("FIRST")),
+            _with(_PASS, _note("SECOND"), _note("FOLLOW_UP")),
+        ])
+        result = self.review_at_high_risk(factory, run_id)
+
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(
+            [item["text"] for item in result["review_advisories"]], ["FIRST", "FOLLOW_UP", "SECOND"])
+
+    def test_a_follow_up_of_the_second_review_adds_to_the_advisories(self):
+        factory, run_id = self.start([
+            _with(_PASS, _note("FIRST")),
+            _with(_request(_LATE), _note("SECOND")),
+            _with(_PASS, _note("FOLLOW_UP")),
+        ])
+        result = self.review_at_high_risk(factory, run_id)
+
+        self.assertEqual(
+            [item["text"] for item in result["review_advisories"]], ["FIRST", "SECOND", "FOLLOW_UP"])
+
+    def test_an_unusable_follow_up_keeps_the_advisories_of_the_standing_block(self):
+        factory, run_id = self.start([
+            _with(_request(_LATE), _note("FIRST")), {**_PASS, "unexpected": True},
+        ])
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement", auto_repair=False)
+
+        self.assertEqual(self.advisories(factory, run_id), [(1, "blocked", ["FIRST"])])
+
+    def test_advisories_are_cut_counted_and_screened(self):
+        fake_key = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        items = [_note(f"N{number:02d}" + "x" * 600, "r" * 400) for number in range(14)]
+        factory, run_id = self.start([_with(_PASS, _note("  "), *items)])
+        factory.run_stage(run_id, "implement")
+
+        [entry] = factory.store.review_advisories_report(run_id)
+        self.assertEqual(len(entry["advisories"]), state_module.MAX_REVIEW_ADVISORIES_PER_REVIEW)
+        self.assertEqual(
+            {(len(item["text"]), len(item["reason"])) for item in entry["advisories"]}, {(500, 300)})
+        self.assertEqual(
+            state_module.bounded_review_advisories([_note(fake_key), _note("ok", fake_key), _note("kept")], 10),
+            [_note("kept")],
+        )
+
+    @stops_at_a_block
+    def test_a_credential_in_an_advisory_is_treated_as_in_the_review_text(self):
+        fake_key = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        factory, run_id = self.start([_with(_PASS, _note(fake_key))])
+        record = self.blocked(factory, run_id)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(factory.store.review_advisories_report(run_id), [])
+        database = factory.store.run_dir(run_id) / "state.sqlite3"
+        self.assertNotIn(fake_key.encode(), database.read_bytes())
+
+    def test_a_changed_record_is_not_shown(self):
+        factory, run_id = self.start([_with(_PASS, _note("ADVISORY_ONE"))])
+        factory.run_stage(run_id, "implement")
+        with closing(sqlite3.connect(factory.store.run_dir(run_id) / "state.sqlite3")) as db, db:
+            db.execute("UPDATE review_advisories SET payload = replace(payload, 'ADVISORY_ONE', 'CHANGED')")
+
+        [entry] = factory.store.review_advisories_report(run_id)
+        self.assertEqual((entry["available"], entry["advisories"]), (False, []))
+        self.assertIsNone(factory.status(run_id)["review_advisories"]["implement"])
+        shown = cli._safe_status(factory.status(run_id))
+        self.assertEqual(shown["review_advisories"]["implement"], "unavailable")
+
+    def test_a_requirements_review_takes_advisories_too(self):
+        factory, run_id = self.start([])
+        state = factory.store.load(run_id)
+        artifact = state["stages"]["requirements"]["artifact"]
+        factory._review_once("requirements", artifact, state, run_id)
+
+        review = factory.agents.calls[-1]
+        self.assertEqual((review["stage"], review["role"]), ("requirements", "reviewer"))
+        self.assertIn("advisories", review["schema"]["required"])
+        self.assertIn(workflow._ADVISORY_REPORT_INSTRUCTIONS["requirements"], review["instructions"])
+
+    def test_only_implement_may_note_additions(self):
+        texts = workflow._ADVISORY_REPORT_INSTRUCTIONS
+        self.assertEqual(set(texts), set(state_module.ADVISORY_STAGES))
+        for stage in ("requirements", "spec"):
+            blocking, advisory = texts[stage].split("What is only an advisory:")
+            self.assertIn("unsupported by the approved inputs or added to them", blocking)
+            self.assertIn("ambiguous requirement or criterion", blocking)
+            self.assertIn("criterion too weak", blocking)
+            for word in ("addition", "abstraction", "configuration"):
+                self.assertNotIn(word, advisory)
+        advisory = texts["implement"].split("What is only an advisory:")[1]
+        self.assertIn("backward-compatible addition that nobody asked for", advisory)
+        self.assertIn("unnecessary configuration or abstraction", advisory)
+
+    def test_security_blocks_and_unchanged_behavior_keeps_its_limits(self):
+        for stage, text in workflow._ADVISORY_REPORT_INSTRUCTIONS.items():
+            with self.subTest(stage):
+                blocking, advisory = text.split("What is only an advisory:")
+                for word in ("security problem", "authorization", "injection", "data exposure or loss"):
+                    self.assertIn(word, blocking)
+                self.assertNotIn("was there before this change", advisory)
+                self.assertIn("the candidate leaves unchanged, unless", advisory)
+                self.assertIn("something that it does not meet", advisory)
+                self.assertIn(
+                    "never covers security, secret or authentication problems, unsafe edits, or anything the "
+                    "candidate breaks or makes worse", advisory)
+
+    def test_bounding_advisories_twice_changes_nothing(self):
+        cases = [
+            _note(" " * 500 + "x"), _note("y" * 499 + " z"), _note("kept", " " * 300 + "why"),
+            _note(" \n "), _note("a" * 600, "b " * 200),
+        ]
+        once = state_module.bounded_review_advisories(cases, 10)
+        self.assertEqual(state_module.bounded_review_advisories(once, 10), once)
+        self.assertEqual([item["text"] for item in once], ["x", "y" * 499, "kept", "a" * 500])
+        self.assertEqual(once[2]["reason"], "why")
+
+    def test_the_cut_text_is_screened_too(self):
+        cut = "c" * state_module.MAX_ADVISORY_TEXT_CHARS
+        with patch.object(state_module.sources, "_contains_obvious_secret", lambda value, *_: value == cut):
+            self.assertEqual(state_module.bounded_review_advisories([_note(cut + "d"), _note("kept")], 10),
+                             [_note("kept")])
+
+    def test_a_padded_advisory_can_be_read_back(self):
+        factory, run_id = self.start([_with(_PASS, _note(" " * 500 + "x"))])
+        factory.run_stage(run_id, "implement")
+
+        self.assertEqual(self.advisories(factory, run_id), [(1, "passed", ["x"])])
+
+    def test_the_option_cannot_be_added_to_a_saved_run(self):
+        factory, run_id = self.start([], chosen=False)
+        calls = len(factory.agents.calls)
+        error = io.StringIO()
+        with redirect_stderr(error), redirect_stdout(io.StringIO()):
+            code = cli.main(
+                ["stage", "implement", "--repo", str(self.repo_root), "--run", run_id,
+                 "--review-advisories", "--allow-model-data"],
+                factory_factory=lambda *_args, **_kwargs: factory,
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(json.loads(error.getvalue())["reason_code"], "review_advisories_not_chosen_at_creation")
+        self.assertEqual(len(factory.agents.calls), calls)
+        self.assertNotIn("review_advisories", factory.store.load(run_id))
+
+    def test_queue_saves_the_choice_in_a_form_that_older_dispatchers_refuse(self):
+        plain = queue_dispatch._config(self.repo_object(), "requirements", None, None, ())
+        chosen = queue_dispatch._config(
+            self.repo_object(), "requirements", None, None, (), review_advisories=True)
+        both = queue_dispatch._config(
+            self.repo_object(), "requirements", None, None, (), workspace=True, review_advisories=True)
+        self.assertNotIn("review_advisories", plain)
+        self.assertEqual((plain["version"], chosen["version"], both["version"]), (1, 3, 3))
+        for config in (plain, chosen, both):
+            self.assertTrue(queue_dispatch._binding_matches(config, self.repo_object()))
+        self.assertFalse(queue_dispatch._binding_matches({**chosen, "version": 1}, self.repo_object()))
+        for command in (["queue", "add", "--issue", "o/r#1"], ["start", "--allow-model-data"],
+                        ["stage", "analyze", "--allow-model-data"]):
+            args = cli.build_parser().parse_args([*command, "--repo", ".", "--review-advisories"])
+            self.assertTrue(args.review_advisories)
+
+    def repo_object(self):
+        return refusal.Repository(self.repo_root)
 
 
 if __name__ == "__main__":
