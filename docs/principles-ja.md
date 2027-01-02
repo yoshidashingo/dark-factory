@@ -241,7 +241,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 変更後のアプリをDockerで起動し、レシピの検査を実行します。検査が1つでも失敗すると、報告へ進めません。
 
-変更案は、モデルが書いた信頼できないコードとして扱います。コンテナーは、ネットワークなし、読み取り専用、root以外の利用者で動かします。上限は、メモリー512MB、CPU 1つ、プロセス64個です。手元で画面を見る `serve` は、既定で1時間、最長で24時間で終了します。
+変更案は、モデルが書いた信頼できないコードとして扱います。コンテナーは、ネットワークなし、読み取り専用、root以外の利用者で動かします。上限は、既定でメモリー512MB、CPU 1つ、プロセス64個です。レシピで、決まった最大値まで引き上げられます。手元で画面を見る `serve` は、既定で1時間、最長で24時間で終了します。
 
 - **出どころ**: 変更ごとに確認用の環境を作り、期限で消す[GitLabのReview Apps](https://docs.gitlab.com/ci/review_apps/)（#8、#29）と、手元とCIで同じ検査を動かす[Dagger](https://docs.dagger.io/getting-started/introduction/)（#8、#36）。Daggerからは、同じ検査を手元で繰り返せるようにする点を取り入れました。外部サービスの代役を作るStrongDMの[Digital Twin Universe](https://factory.strongdm.ai/techniques/dtu)からは、GitHubの応答を再現するテスト（#27）を取り入れました。これはFactory自身のテストで使います。
 - **実装**: [`preview.py`](../plugins/factory/factory/preview.py)、[実行時の制御](runtime-controls.md)。

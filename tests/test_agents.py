@@ -509,7 +509,7 @@ class CodexAgentsTests(unittest.TestCase):
                         self.assertRaisesRegex(agents.AgentRuntimeError, "FACTORY_CODEX_EFFORT"):
                     CodexAgents(True)
                 popen.assert_not_called()
-                self.assertEqual(agents.ClaudeAgents(True).effort, "max")
+                self.assertEqual(agents.ClaudeAgents(True).effort, "high")  # ignores the Codex variable
                 # Without consent no model is asked, so commands such as status still work.
                 self.assertEqual(CodexAgents(False).effort, "high")
                 cli._factory(
@@ -1385,7 +1385,7 @@ class ClaudeAgentsTests(unittest.TestCase):
         self.assertEqual(metadata["session_id"], "session-1")
         record = metadata["runtime_record"]
         self.assertEqual(record["requested"]["model"], "claude-opus-5-5")
-        self.assertEqual(record["requested"]["effort"], "max")
+        self.assertEqual(record["requested"]["effort"], "high")
         self.assertEqual(record["observed"]["executor"], {
             "kind": "claude-code", "version": "2.1.351",
             "status": "observed", "source": "claude --version",
@@ -1397,7 +1397,7 @@ class ClaudeAgentsTests(unittest.TestCase):
         argv = call["argv"]
         for option, value in {
             "--tools": "", "--setting-sources": "", "--mcp-config": '{"mcpServers":{}}',
-            "--permission-mode": "dontAsk", "--model": "claude-opus-5-5", "--effort": "max",
+            "--permission-mode": "dontAsk", "--model": "claude-opus-5-5", "--effort": "high",
             "--output-format": "stream-json",
         }.items():
             self.assertEqual(argv[argv.index(option) + 1], value)

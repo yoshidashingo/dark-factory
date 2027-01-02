@@ -411,8 +411,8 @@ class BaselineComparisonTests(unittest.TestCase):
         self.assertEqual(candidate_runtime["image"], baseline_runtime["image"])
         self.assertEqual(candidate_runtime["image"], IMAGE_ID)
         self.assertEqual(
-            {key: value for key, value in candidate_runtime.items() if key != "checks"},
-            {key: value for key, value in baseline_runtime.items() if key != "checks"},
+            {k: v for k, v in candidate_runtime.items() if k not in {"checks", "repository_test"}},
+            {k: v for k, v in baseline_runtime.items() if k not in {"checks", "repository_test"}},
         )
         selected = [item for item in candidate_runtime["checks"] if item.get("baseline_mode") == "compare"]
         self.assertEqual(baseline_runtime["checks"], selected)
@@ -470,6 +470,12 @@ class BaselineComparisonTests(unittest.TestCase):
         self.assertEqual(projected["comparison_status"], "baseline_only_pass")
         self.assertEqual(projected["baseline_passed"], True)
         self.assertNotIn("stdout", json.dumps(safe_status))
+
+    def test_a_designated_check_outside_the_comparison_does_not_stop_verification(self):
+        self.recipe = dict(self.recipe, repository_test={"check_id": "comparison-absent"})
+        self.factory = Factory(self.repo, _Agents(), self.recipe)
+        self.factory._preview_authentication = lambda *_args, **_kwargs: True
+        self.test_verify_compares_exact_git_snapshots_and_reports_all_outcomes()
 
     def test_baseline_startup_error_is_unknown_and_does_not_veto_candidate(self):
         run_id, edits, _branch_result, _snapshot, pinned = self._candidate()
