@@ -143,7 +143,8 @@ class DraftCase(unittest.TestCase):
 
     def draft(self, fake=None, **changes):
         fake = fake or FakeAgents(self.candidate(), **changes)
-        return codekb_draft.draft(self.repo, fake, language="ja", allow_model_data=True)
+        # Each call is a draft of its own. Several fakes of one test would otherwise continue each other.
+        return codekb_draft.draft(self.repo, fake, language="ja", allow_model_data=True, restart=True)
 
     def save(self, result, confirm=lambda action, details: None, **changes):
         return codekb_draft.save(self.repo, changes.get("draft", result["draft"]),
@@ -308,7 +309,7 @@ class DraftTests(DraftCase):
         for reason, change in (
             ("evidence_path_not_in_source", cite(path="private/none.py")),
             ("evidence_range_invalid", cite(start=90, end=91)),
-            ("evidence_quote_not_found", cite(quote="private words")),
+            ("evidence_quote_not_found", cite(start=1, quote="private words")),
             ("diagram_required",
              lambda value: value["architecture.md"]["components"]["items"][0].update(diagram=None)),
         ):
@@ -448,7 +449,7 @@ class DraftTests(DraftCase):
     def test_a_refusal_of_the_check_is_solved_before_the_first_review(self):
         def documents(value, attempt):
             if attempt == 1:
-                value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "private words"
+                value["business-overview.md"]["domain"]["items"][0]["evidence"][0].update(start=1, quote="private words")
             return value
 
         fake = FakeAgents(self.candidate(), documents=documents)
@@ -565,7 +566,7 @@ class DraftTests(DraftCase):
     def test_all_refused_documents_are_repaired_at_once(self):
         def documents(value, attempt):
             if attempt == 1:
-                value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "private words"
+                value["business-overview.md"]["domain"]["items"][0]["evidence"][0].update(start=1, quote="private words")
                 value["architecture.md"]["components"]["items"][0]["diagram"] = None
                 value["component-inventory.md"]["components"]["items"][0]["depends_on"] = ["private"]
             return value
@@ -589,7 +590,7 @@ class DraftTests(DraftCase):
     def test_an_own_refusal_is_kept_beside_one_of_the_whole_candidate(self):
         def documents(value, attempt):
             if attempt == 1:
-                value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "private words"
+                value["business-overview.md"]["domain"]["items"][0]["evidence"][0].update(start=1, quote="private words")
             return value
 
         fake = FakeAgents(self.candidate(), documents=documents)
@@ -684,7 +685,7 @@ class DraftTests(DraftCase):
             fake = FakeAgents({"documents": heavy}, documents=documents)
             self.refused("review_too_large", self.draft, fake)
             self.assertEqual((fake.attempt, fake.of("reviewer", "claims")), (3, []))
-            self.assertEqual(list((self.repo.state_dir / "codekb" / "answers").iterdir()), [])
+            self.assertEqual(len(list((self.repo.state_dir / "codekb" / "answers").iterdir())), 1)
 
     def test_a_write_request_that_is_too_large_leaves_no_answers(self):
         fake = FakeAgents(self.candidate())
@@ -990,7 +991,7 @@ class DraftTests(DraftCase):
     def test_progress_names_every_call_without_private_text(self):
         def documents(value, attempt):
             if attempt == 1:
-                value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "private words"
+                value["business-overview.md"]["domain"]["items"][0]["evidence"][0].update(start=1, quote="private words")
             return value
 
         def review(answer, data, turn):
@@ -1334,17 +1335,88 @@ class ResumeTests(DraftCase):
         self.assertEqual(len(fake.calls), 10 * result["reading"]["batches"] + WRITTEN)
         self.assertEqual(self.saved(), [])
 
-    def test_three_refused_attempts_keep_nothing(self):
+    def test_a_miscopied_quote_of_a_cited_finding_is_restored_without_another_call(self):
         def documents(value, attempt):
             value["business-overview.md"]["domain"]["items"][0]["evidence"][0]["quote"] = "not there"
             return value
 
         fake = FakeAgents(self.candidate(), documents=documents)
-        self.stop_at(fake, len(codekb_draft._Source(self.repo, self.repo.revision).batches) + WRITTEN + 2)
-        self.assertEqual(fake.attempt, 2)
-        self.refused("evidence_quote_not_found", self.run_draft, fake)
-        self.assertEqual((fake.attempt, self.saved()), (3, []))
-        self.assertNotIn("kept", self.lines[-1])
+        result = self.run_draft(fake)
+        self.assertEqual((result["status"], fake.attempt, fake.rewrites()), ("ready_for_approval", 1, []))
+
+    def test_three_refused_attempts_keep_the_answers_and_only_the_refused_document_is_written_again(self):
+        def documents(value, attempt):
+            entries = value["business-overview.md"]["domain"]["items"][0]["evidence"]
+            entries[0].update(start=90, end=91)  # no finding cites these lines
+            entries.append({**entries[0], "path": "private/none.py"})
+            return value
+
+        fake = FakeAgents(self.candidate(), documents=documents)
+        self.refused("evidence_range_invalid", self.run_draft, fake)
+        self.assertEqual(fake.attempt, 3)
+        self.assertIn(f"{len(fake.calls)} finished answers are kept", self.lines[-1])
+        self.assertEqual(len(self.saved()), len(fake.calls) + 1)  # and start.json
+        where = "documents.business-overview.md.domain.items[0].evidence"
+        # The candidate cites these lines in other statements too, and every bad entry is listed.
+        listed = {entry["where"]: entry["reason_code"] for entry in fake.rewrites()[0]["problems"]["evidence"]}
+        self.assertGreater(len(listed), 2)
+        self.assertEqual((listed[f"{where}[0]"], listed[f"{where}[1]"]),
+                         ("evidence_range_invalid", "evidence_path_not_in_source"))
+
+        # The next run replays the three attempts and then writes that document only.
+        second = FakeAgents(self.candidate(), sessions=lambda number, role: f"second-{number}")
+        result = self.run_draft(second)
+        self.assertEqual(result["status"], "ready_for_approval")
+        self.assertEqual([data["document"] for data in second.of("worker", "document")], ["business-overview.md"])
+        self.assertTrue(any("write, attempt 4, business-overview.md" in line for line in self.lines))
+        self.assertEqual(self.saved(), [])
+
+    def test_the_list_of_evidence_errors_is_capped_and_never_makes_a_write_request_too_large(self):
+        def documents(value, attempt):
+            value["business-overview.md"]["domain"]["items"][0]["evidence"][0].update(start=90, end=91)
+            return value
+
+        def broken(prefix):
+            return FakeAgents(self.candidate(), documents=documents,
+                              sessions=lambda number, role: f"{prefix}-{number}")
+
+        fake = broken("a")
+        with patch.object(codekb_draft, "MAX_PROBLEM_EVIDENCE", 2):
+            self.refused("evidence_range_invalid", self.run_draft, fake)
+        request = fake.rewrites()[0]
+        self.assertEqual(len(request["problems"]["evidence"]), 2)
+
+        # The largest request without the list just fits, so the list is left out and the answers stay.
+        section = max(codekb_draft.codekb._LAYOUT["business-overview.md"][1], key=len)
+        limit = codekb_draft._request_bytes(codekb_draft._WRITE_SECTION, {
+            **request, "problems": {"check": request["problems"]["check"]}, "section": section})
+        with patch.object(codekb_draft, "MAX_WRITE_REQUEST_BYTES", limit):
+            fake = broken("b")
+            self.refused("evidence_range_invalid", lambda: self.run_draft(fake, restart=True))
+            self.assertEqual([set(data["problems"]) for data in fake.rewrites()], [{"check"}] * 2)
+            again = broken("c")  # the same requests are built again, so the saved answers are replayed
+            self.refused("evidence_range_invalid", self.run_draft, again)
+            self.assertEqual(len(again.calls), 3)
+
+    def test_each_run_gets_three_new_attempts_and_a_changed_source_none_of_the_saved_answers(self):
+        def documents(value, attempt):
+            value["business-overview.md"]["domain"]["items"][0]["evidence"][0].update(start=90, end=91)
+            return value
+
+        def broken(prefix):
+            return FakeAgents(self.candidate(), documents=documents,
+                              sessions=lambda number, role: f"{prefix}-{number}")
+
+        self.refused("evidence_range_invalid", self.run_draft, broken("a"))
+        for prefix in ("b", "c"):
+            again = broken(prefix)
+            self.refused("evidence_range_invalid", self.run_draft, again)
+            self.assertEqual(len(again.calls), 3)
+        self.write("web/new.ts", "export {};\n")
+        self.commit("source")
+        self.repo = Repository(self.root)
+        fresh = FakeAgents(self.candidate(), sessions=lambda number, role: f"d-{number}")
+        self.assertEqual(self.run_draft(fresh)["reading"]["reused_answers"], 0)
 
     def test_a_record_that_could_not_be_read_again_is_not_written(self):
         first = self.run_draft(FakeAgents(self.candidate()))
@@ -1551,7 +1623,8 @@ class ResumeTests(DraftCase):
     def test_a_refused_document_that_took_too_long_is_written_by_section_again(self):
         def documents(value, attempt):
             if refuse:
-                value["code-structure.md"]["modules"]["items"][0]["evidence"][0]["quote"] = "private words"
+                entry = value["code-structure.md"]["modules"]["items"][0]["evidence"][0]
+                entry.update(start=entry["start"] - 1, quote="private words")
             return value
 
         refuse = [True]
@@ -3261,7 +3334,7 @@ class ParallelTests(DraftCase):
                 lines = err.splitlines()
                 self.assertTrue(all(line.startswith("codekb draft: ") for line in lines), err)
                 self.assertEqual(lines[-1], "codekb draft: stopped; 1 finished answers are kept. Run the same command "
-                                            "again to continue, or add --restart to begin again")
+                                            "again without --restart to continue, or add --restart to begin again")
                 self.assertEqual(self.saved(), ["01.json", "start.json"])
                 for path in self.bin.glob("*.pids"):
                     path.unlink()
@@ -3320,7 +3393,7 @@ class ParallelTests(DraftCase):
             self.assertEqual(len(read), 2)
             self.assertEqual(self.lines, ["reading the source", (
                 "stopped; no model was called, because reading the source took all the time. Answers of an earlier "
-                "run, if any, are kept. Run the command again with a higher --max-minutes")])
+                "run, if any, are kept. Run the command again without --restart and with a higher --max-minutes")])
 
         fake = FakeAgents(self.candidate())
         stopped()

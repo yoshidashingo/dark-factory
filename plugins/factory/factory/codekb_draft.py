@@ -54,6 +54,8 @@ MAX_REVIEW_REQUEST_BYTES = 1024 * 1024
 MAX_WRITE_REQUEST_BYTES = 2 * 1024 * 1024
 MAX_FINDINGS = 40
 MAX_FINDING_EVIDENCE = 4
+# Evidence errors that one request to write a refused document again lists.
+MAX_PROBLEM_EVIDENCE = 100
 MAX_ITEMS = 60
 MAX_EDITS = 500
 # confirm_on_terminal refuses more than 60,000 characters at once.
@@ -794,7 +796,10 @@ _WRITE = (
     "links, styles, HTML, '//', '&', '#' or backslashes; text must say in words everything that the diagram shows. In "
     "architecture.md, components and interactions need at least one diagram when they have items. Merge duplicates, "
     "keep important details, and write no heading or list markup. When problems is not null, change previous_document "
-    "so that the refusal in its check is solved, keep the rest, and answer in full again. When the check says "
+    "so that the refusal in its check is solved, keep the rest, and answer in full again. problems.evidence, when it "
+    f"is there, lists up to {MAX_PROBLEM_EVIDENCE} evidence entries of previous_document that do not match the source; "
+    "solve all such entries. "
+    "When the check says "
     "review_too_large, too_much_evidence or document_too_large, the documents are too large: cite fewer and shorter "
     "line ranges and merge statements. Write text, note and diagram labels in the requested language, without "
     "invisible or private-use characters or emoji variation selectors. "
@@ -907,6 +912,7 @@ class _Calls:
         progress(f"{batches} batches, {least} to {most} model calls{slow}, up to {parallel} at the same time; "
                  f"each call may take up to {limit} seconds")
         self._count = self._answered = self._reused = 0
+        self.made = 0  # the calls that this run makes, without the reused ones
         self._reported = False
         self.sessions = {role: list((earlier or {}).get(role, [])) for role in ("worker", "reviewer")}
         self._seen = {digest for digests in self.sessions.values() for digest in digests}
@@ -914,7 +920,9 @@ class _Calls:
     def step(self, phase: str, *, batch: int | None = None, attempt: int | None = None, turn: int | None = None,
              document: str = "", section: str = "") -> str:
         """Name a step with fixed words and numbers only."""
-        return ", ".join([phase, *([f"attempt {attempt} of {MAX_ATTEMPTS}"] if attempt else []),
+        # A continued draft can go beyond the attempts of one run.
+        of = f" of {MAX_ATTEMPTS}" if attempt and attempt <= MAX_ATTEMPTS else ""
+        return ", ".join([phase, *([f"attempt {attempt}{of}"] if attempt else []),
                           *([f"round {turn} of {MAX_ROUNDS}"] if turn else []),
                           *([f"batch {batch} of {self._batches}"] if batch else []),
                           *filter(None, (document, section))])
@@ -938,6 +946,7 @@ class _Calls:
         results = [None if value is None else self._restored(request, number, value)
                    for number, (request, value) in enumerate(zip(requests, saved), first)]
         missing = [place for place, result in enumerate(results) if result is None]
+        self.made += len(missing)
         if missing and self._reused:
             self.report()
         for place, result in zip(missing, self._run([(requests[place], first + place, digests[place])
@@ -1764,15 +1773,56 @@ def _advice(repo: sources.Repository, exc: BaseException, answers: _Answers | No
         return "an answer could not be kept, so the same command begins a new draft"
     saved = answers.saved if answers is not None else 0
     if saved:
-        return (f"{saved} finished answers are kept. Run the same command again to continue, "
+        return (f"{saved} finished answers are kept. Run the same command again without --restart to continue, "
                 "or add --restart to begin again")
     if answers is None and reason == "time_limit_reached":
         return ("no model was called, because reading the source took all the time. Answers of an earlier run, if any, "
-                "are kept. Run the command again with a higher --max-minutes")
+                "are kept. Run the command again without --restart and with a higher --max-minutes")
     if reason == "time_limit_reached" or not isinstance(exc, Exception):
         kept = "0 finished answers are" if answers is not None else "finished answers of an earlier run, if any, are"
-        return f"{kept} kept. Run the same command again to continue"
+        return f"{kept} kept. Run the same command again without --restart to continue"
     return ""
+
+
+def _evidence(document: dict[str, Any], where: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Return every evidence entry of a written document with its place."""
+    for section, value in document.items():
+        for index, item in enumerate(value.get("items", [])):
+            for number, entry in enumerate(item["evidence"]):
+                yield f"{where}.{section}.items[{index}].evidence[{number}]", entry
+
+
+def _evidence_error(source: _Source, entry: dict[str, Any]) -> str | None:
+    try:
+        source.evidence(entry)
+    except CodeKBError as exc:
+        return exc.reason_code
+    return None
+
+
+def _restore_quotes(source: _Source, written: dict[str, Any], findings: list[dict[str, Any]]) -> None:
+    """Give a miscopied quote back its text from a finding that cites exactly the same lines.
+
+    The quote of a finding was already found in those lines. The path and the lines stay as the writer
+    gave them, and the check of the candidate is the same as for every other quote.
+    """
+    quotes: dict[tuple[str, int, int], str] = {}
+    for finding in findings:
+        for entry in finding["evidence"]:
+            quotes.setdefault((entry["path"], entry["start"], entry["end"]), entry["quote"])
+    for name, document in written.items():
+        for _, entry in _evidence(document, name):
+            quote = quotes.get((entry["path"], entry["start"], entry["end"]))
+            if quote is not None and _evidence_error(source, entry) == "evidence_quote_not_found":
+                entry["quote"] = quote
+
+
+def _problems(source: _Source, name: str, document: dict[str, Any], check: dict[str, str]) -> dict[str, Any]:
+    """Say why a document was refused. The check stops at its first error, so list evidence errors too."""
+    evidence = [{"where": where, "reason_code": reason}
+                for where, entry in _evidence(document, f"documents.{name}")
+                if (reason := _evidence_error(source, entry))][:MAX_PROBLEM_EVIDENCE]
+    return {"check": check, **({"evidence": evidence} if evidence else {})}
 
 
 def _write(
@@ -1780,11 +1830,18 @@ def _write(
     before: dict[str, Any], language: str, progress: Callable[[str], None],
     check: Callable[[dict[str, Any], _Changes], Any],
 ) -> dict[str, Any]:
-    """Return a candidate that passes the mechanical check, after at most three attempts."""
+    """Return a candidate that passes the mechanical check, after at most three new attempts.
+
+    An attempt whose answers were all saved by an earlier run does not count. So after three refused
+    attempts, the same command writes only the refused documents again.
+    """
     written: dict[str, Any] = {}
     refused: dict[str, dict[str, str]] = {}
     slow: set[str] = set()  # documents that take too long in one call
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    attempt = new_attempts = 0
+    while new_attempts < MAX_ATTEMPTS:
+        attempt += 1
+        made = calls.made
         wanted = {}
         for name in _DOCUMENT_SCHEMAS:
             if attempt > 1 and name not in refused:
@@ -1795,8 +1852,13 @@ def _write(
                 "other_findings": [item for item in findings if item["topic"].split("/")[0] != name],
                 "readable_paths": source.readable, "everything_was_read": source.complete,
                 "previous_document": written.get(name),
-                "problems": {"check": refused[name]} if attempt > 1 else None,
+                "problems": _problems(source, name, written[name], refused[name]) if attempt > 1 else None,
             }
+            # The list of evidence errors is only a help, so it never makes a request too large. A request
+            # for one section is the longest one.
+            longest = {**wanted[name], "section": max(codekb._LAYOUT[name][1], key=len)}
+            if _request_bytes(_WRITE_SECTION, longest) > MAX_WRITE_REQUEST_BYTES and wanted[name]["problems"]:
+                wanted[name]["problems"].pop("evidence", None)
             if _request_bytes(_WRITE, wanted[name]) > MAX_WRITE_REQUEST_BYTES:
                 answers.discard()  # a repeat would build the same request again
                 raise CodeKBError("write_request_too_large", name)
@@ -1817,6 +1879,8 @@ def _write(
         written.update({name: {} for name, _ in parts})
         for (name, section), answer in zip(parts, sections):
             written[name][section] = answer["section"]
+        new_attempts += calls.made > made
+        _restore_quotes(source, written, findings)
         candidate = _candidate(written, before["revision"], language, source.coverage)
         progress(calls.step("check", attempt=attempt))
         try:
@@ -1828,8 +1892,7 @@ def _write(
         for name, reason in refused.items():
             progress(f"{calls.step('check', attempt=attempt, document=name)}: refused, {reason['reason_code']}")
     calls.report()
-    answers.discard()  # a repeat would only replay the three refused attempts
-    raise failure
+    raise failure  # the answers stay, so that a repeat goes on from here
 
 
 def _draft(
