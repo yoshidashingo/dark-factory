@@ -1547,8 +1547,9 @@ def _unmarked_lines(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
         shown = masked[offset:offset + len(line)]
         # U+2028 and the like end a piece here, but not a line of Markdown.
         begins = offset == 0 or text[offset - 1] in "\r\n"
+        ends_line = offset + len(line) == len(text) or line.endswith(("\r", "\n"))
         if boundary:
-            excluded = begins and bool(_SCOPE_EXCLUDED_HEADING.fullmatch(shown.strip()))
+            excluded = begins and ends_line and bool(_SCOPE_EXCLUDED_HEADING.fullmatch(shown.strip()))
         if line.strip() and not excluded and not (begins and _SCOPE_EXCLUSION_LINE.match(shown)):
             starts.append(offset)
             ends.append(offset + len(line))

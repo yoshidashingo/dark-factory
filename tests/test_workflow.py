@@ -1072,6 +1072,11 @@ class WorkflowTests(unittest.TestCase):
                 start = text.index(quote)
                 with self.subTest(hidden=hidden):
                     self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
+            for separator in (mark, "\x0c"):
+                text = f"## Out of scope{separator} requirements\n- {quote}"
+                start = text.index(quote)
+                with self.subTest(heading=repr(separator)):
+                    self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
             text = f"Keep this:{mark}対象外: {quote}"
             start = text.index(quote)
             self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
