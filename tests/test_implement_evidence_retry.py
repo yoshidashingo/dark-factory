@@ -376,5 +376,182 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
         self.assertEqual(record["history"][-1]["reason_code"], "insufficient_context")
         self.assertEqual(self.audits(factory, run_id)[0]["retry_status"], "review_failed")
 
+
+_PART = "ui/palette.js"
+_AUTOSAVE = "ui/zz_autosave.js"
+_REFERENCE_PREFIX = "reference_source_audit_json:"
+_BEFORE = "window.Palette = { colour: 'red' };\n"
+_AFTER = "window.Palette = { colour: 'red', opacity: 1 };\n"
+_SAVE = "function save() {\n  return JSON.stringify({ colour: Palette.colour });\n}\n"
+
+
+# An implement reviewer also gets unchanged files that name what the candidate's files define (#257).
+class PublicNameTests(unittest.TestCase):
+    def test_names_of_assignments_and_exports(self):
+        source = (
+            "window.Palette = {};\nglobalThis.ToolBar ||= {};\n"
+            "export default async function loadDraft() {}\nexport class Canvas {}\n"
+            "export const ZOOM_STEP = 2;\nexport { undoStack, redo as redoStack };\n"
+            "module.exports.saveDraft = save;\n"
+        )
+        self.assertEqual(
+            workflow._public_names(source),
+            {"Palette", "ToolBar", "loadDraft", "Canvas", "ZOOM_STEP", "undoStack", "redoStack", "saveDraft"},
+        )
+
+    def test_other_text_defines_nothing(self):
+        source = (
+            "window.onload = start;\nwindow.location = url;\nif (window.Palette == null) {}\n"
+            "const local = 1;\nwindow.Palette.colour = 'red';\napp.window.Other = 1;\n"
+        )
+        self.assertEqual(workflow._public_names(source), set())
+
+
+class ReferenceSourceTests(unittest.TestCase):
+    git = refusal.WorkerRefusalTests.git
+    git_text = refusal.WorkerRefusalTests.git_text
+    calls = staticmethod(ImplementEvidenceRetryTests.calls)
+
+    def setUp(self):
+        skips_premise_check(self)
+        refusal.WorkerRefusalTests.setUp(self)
+        # The part is named by the Issue; the autosave file is not among the selected files.
+        self.issue["body"] = f"Change {_PART}."
+        self.extra: dict[str, str] = {}
+
+    def start(self, reviews, *, attempts=1, path=_PART, content=_AFTER):
+        files = {f"m{number:02d}.txt": f"Synthetic note {number}.\n" for number in range(12)}
+        # Program source that ranks above the autosave file, so the selection does not hold it.
+        files.update({f"a{number}.js": "// change\n" for number in range(8)})
+        files.update({_PART: _BEFORE, _AUTOSAVE: _SAVE, "zz_other.js": "const unrelated = 1;\n"})
+        files.update(self.extra)
+        for name, text in files.items():
+            (self.repo_root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo_root / name).write_text(text, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "synthetic files")
+        self.revision = self.git_text("rev-parse", "HEAD")
+        self.repo = refusal.Repository(self.repo_root)
+        factory, run_id = refusal.WorkerRefusalTests.factory(
+            self,
+            [refusal.WorkerRefusalTests.spec_response()]
+            + [
+                refusal.WorkerRefusalTests.edit_response(path, content=content + f"// {number}\n")
+                for number in range(attempts)
+            ],
+        )
+        factory.agents = _Agents(factory.agents.workers, reviews)
+        factory.run_stage(run_id, "spec")
+        return factory, run_id
+
+    @staticmethod
+    def audits(factory, run_id):
+        return [
+            json.loads(item[len(_REFERENCE_PREFIX):])
+            for record in factory.store.load(run_id)["evidence"]
+            if record["stage"] == "implement"
+            for item in record["items"]
+            if item.startswith(_REFERENCE_PREFIX)
+        ]
+
+    def test_the_reviewer_gets_the_unchanged_file_that_uses_the_changed_global(self):
+        factory, run_id = self.start([_PASS])
+        factory.run_stage(run_id, "implement")
+
+        [worker], [reviewer] = self.calls(factory, "worker"), self.calls(factory, "reviewer")
+        self.assertNotIn(_AUTOSAVE, _sources(worker))
+        rows = _sources(reviewer)
+        self.assertEqual(rows[_AUTOSAVE]["content"], _SAVE)
+        self.assertNotIn("zz_other.js", rows)
+        self.assertIn("public name", reviewer["instructions"])
+        offered = [item["path"] for item in reviewer["data"]["prerequisites"]["available_source_evidence"]]
+        self.assertNotIn(_AUTOSAVE, offered)
+        self.assertEqual(self.audits(factory, run_id), [{"supplied_paths": [_AUTOSAVE], "omitted": []}])
+
+    def test_at_most_four_files_and_the_rest_are_recorded(self):
+        self.extra = {f"ui/zz_user{number}.js": "Palette.colour;\n" for number in range(5)}
+        factory, run_id = self.start([_PASS])
+        factory.run_stage(run_id, "implement")
+
+        [audit] = self.audits(factory, run_id)
+        self.assertEqual(len(audit["supplied_paths"]), 4)
+        self.assertEqual(
+            {item["omission_reason"] for item in audit["omitted"]}, {"reference_file_limit"}
+        )
+        self.assertEqual(len(audit["omitted"]), 2)
+
+    def test_secret_and_oversized_files_are_not_given(self):
+        secret = "ghp_" + "a1B2" * 9
+        self.extra = {
+            "ui/zz_secret.js": f"Palette.token = '{secret}';\n",
+            "ui/zz_huge.js": "Palette;\n" + "x" * 255_000 + "\n",
+        }
+        # A second reviewer answers when the change risk of the fixture is high or unknown.
+        factory, run_id = self.start([_PASS, _PASS])
+        factory.run_stage(run_id, "implement")
+
+        reviewer = self.calls(factory, "reviewer")[0]
+        rows = _sources(reviewer)
+        self.assertNotIn(secret, json.dumps(reviewer["data"]))
+        self.assertIsNone(rows.get("ui/zz_huge.js", {}).get("content"))
+        self.assertEqual(rows[_AUTOSAVE]["content"], _SAVE)
+        [audit] = self.audits(factory, run_id)
+        self.assertEqual(audit["supplied_paths"], [_AUTOSAVE])
+        # The analysis already leaves a file with a secret out, so it is not even a candidate.
+        self.assertEqual([item["path"] for item in audit["omitted"]], ["ui/zz_huge.js"])
+        self.assertLessEqual(
+            len(workflow._json_text(reviewer["data"]["prerequisites"]["pinned_source_files"]).encode()),
+            workflow.MAX_SOURCE_CONTEXT_JSON_BYTES,
+        )
+
+    def test_a_change_without_public_names_is_reviewed_as_before(self):
+        factory, run_id = self.start([_PASS], path="README.md", content="Approved.\n")
+        factory.run_stage(run_id, "implement")
+
+        [reviewer] = self.calls(factory, "reviewer")
+        self.assertNotIn(_AUTOSAVE, _sources(reviewer))
+        self.assertNotIn("public name", reviewer["instructions"])
+        self.assertEqual(self.audits(factory, run_id), [])
+
+    @stops_at_a_block
+    def test_the_next_attempt_worker_gets_the_file_too(self):
+        factory, run_id = self.start([_block([], "other"), _PASS], attempts=2)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement")
+        factory.run_stage(run_id, "implement", retry_reason="independent_evidence_added")
+
+        worker = self.calls(factory, "worker")[1]
+        self.assertEqual(_sources(worker)[_AUTOSAVE]["content"], _SAVE)
+        self.assertEqual(_sources(self.calls(factory, "reviewer")[1])[_AUTOSAVE]["content"], _SAVE)
+
+    def test_a_requested_file_takes_the_place_of_the_reference_files_when_both_do_not_fit(self):
+        self.extra = {
+            "ui/zz_user.js": "Palette;\n" + "x" * 100_000 + "\n",
+            "zz_wanted.txt": "y" * 200_000 + "\n",
+        }
+        factory, run_id = self.start([_request("zz_wanted.txt"), _PASS])
+        factory.run_stage(run_id, "implement")
+
+        first, second = self.calls(factory, "reviewer")
+        self.assertIsNotNone(_sources(first)["ui/zz_user.js"]["content"])
+        rows = _sources(second)
+        self.assertIsNotNone(rows["zz_wanted.txt"]["content"])
+        self.assertIsNone(rows["ui/zz_user.js"]["content"])
+        final = self.audits(factory, run_id)[-1]
+        self.assertIn("ui/zz_user.js", [item["path"] for item in final["omitted"]])
+        self.assertNotIn("ui/zz_user.js", final["supplied_paths"])
+
+    def test_both_change_risk_reviews_see_the_file_and_the_record_is_kept(self):
+        factory, run_id = self.start([_PASS, _PASS])
+        state = factory.store.load(run_id)
+        artifact = factory._implement(state, run_id)
+        artifact = {**artifact, "change_risk": {**artifact["change_risk"], "band": "high"}}
+        result = factory._review("implement", artifact, state, run_id)
+
+        for reviewer in self.calls(factory, "reviewer"):
+            self.assertEqual(_sources(reviewer)[_AUTOSAVE]["content"], _SAVE)
+        self.assertEqual(sum(item.startswith(_REFERENCE_PREFIX) for item in result["evidence"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

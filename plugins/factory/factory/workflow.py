@@ -114,6 +114,27 @@ EVIDENCE_RETRY_AUDIT_PREFIX = "evidence_retry_audit_json:"
 # catalog, and each is named at most twice, so any valid request fits.
 MAX_IMPLEMENT_RETRY_AUDIT_BYTES = 2 * MAX_RETRY_EVIDENCE_CATALOG_JSON_BYTES + 8_192
 LEARNED_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
+# Unchanged files that name a public name of a changed file, given to the implement reviewer.
+REFERENCE_SOURCE_AUDIT_PREFIX = "reference_source_audit_json:"
+MAX_REFERENCING_FILES = 4
+MAX_REFERENCE_OMISSIONS = 8
+_PUBLIC_NAME_SUFFIXES = (
+    ".cjs", ".cts", ".html", ".js", ".jsx", ".mjs", ".mts", ".svelte", ".ts", ".tsx", ".vue",
+)
+_PUBLIC_NAME_RES = (
+    re.compile(
+        r"(?<![\w$.])(?:window|globalThis)\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:=(?![=>])|\|\|=|\?\?=)"
+    ),
+    re.compile(
+        r"(?<![\w$.])export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+        r"(?:function\b(?:\s*\*)?|class\b|const\b|let\b|var\b|interface\b|type\b|enum\b)\s*([A-Za-z_$][\w$]*)"
+    ),
+    re.compile(r"(?<![\w$.])(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=(?![=>])"),
+)
+_EXPORT_LIST_RE = re.compile(r"(?<![\w$.])export\s*\{([^{}]*)\}")
+# Properties that the browser itself defines; assigning one names no part of the project.
+_BUILTIN_PROPERTY_RE = re.compile(r"(?:on[a-z]+|default|location|name|title|status|length)\Z")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_$][\w$]*")
 # The numbered Issue items that the requirements reviewer gets split into statements.
 MAX_NUMBERED_ITEMS_JSON_BYTES = 16_000
 _NUMBERED_ITEM_RE = re.compile(
@@ -4122,22 +4143,119 @@ def _add_requested_sources(
     return result, supplied, omitted_paths
 
 
-def _earlier_supplied_paths(state: dict[str, Any]) -> list[str]:
-    """Return the files earlier implement reviews of this run were given on request."""
+def _public_names(content: str) -> set[str]:
+    """The names a JavaScript or TypeScript file defines for other files to use."""
+    names = {match[1] for pattern in _PUBLIC_NAME_RES for match in pattern.finditer(content)}
+    for match in _EXPORT_LIST_RE.finditer(content):
+        for item in match[1].split(","):
+            words = item.split()
+            if words and _IDENTIFIER_RE.fullmatch(words[-1]):
+                names.add(words[-1])
+    return {name for name in names if len(name) >= 3 and not _BUILTIN_PROPERTY_RE.match(name)}
+
+
+def _referencing_paths(
+    repo: Repository, analysis: dict[str, Any], edits: list[dict[str, Any]]
+) -> list[str]:
+    """Rank the unchanged files that use a public name of a changed file, before or after the change."""
+    metadata = _analysis_file_metadata(analysis)
+    edited = {edit["path"] for edit in edits}
+    changed = [path for path in edited if path.casefold().endswith(_PUBLIC_NAME_SUFFIXES)]
+    before = _pinned_contents(repo, [metadata[path] for path in changed if path in metadata])
+    names: set[str] = set()
+    for edit in edits:
+        path = edit["path"]
+        if path in changed:
+            names |= _public_names(before.get(path, "")) | _public_names(edit.get("content") or "")
+    if not names:
+        return []
+
+    def is_test(path: str) -> bool:
+        return bool(_TEST_PATH_RE.search(path))
+
+    candidates = sorted(
+        (item for path, item in metadata.items() if path not in edited and _is_program_source(path)),
+        key=lambda item: (is_test(item["path"]), item["path"]),
+    )
+    hits = {
+        path: len(names.intersection(_IDENTIFIER_RE.findall(content)))
+        for path, content in _pinned_contents(repo, candidates).items()
+    }
+    return sorted(
+        (path for path, count in hits.items() if count),
+        key=lambda path: (is_test(path), -hits[path], path),
+    )
+
+
+def _add_referencing_sources(
+    repo: Repository,
+    revision: str,
+    analysis: dict[str, Any],
+    view: list[dict[str, Any]],
+    edits: list[dict[str, Any]],
+    *,
+    max_bytes: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Add whole unchanged files that use what the candidate's files define, and say which did not go."""
+    metadata = _analysis_file_metadata(analysis)
+    supplied: list[str] = []
+    omitted: list[dict[str, str]] = []
+    for path in _referencing_paths(repo, analysis, edits):
+        if any(item.get("path") == path and isinstance(item.get("content"), str) for item in view):
+            continue
+        if len(supplied) >= MAX_REFERENCING_FILES:
+            reason = "reference_file_limit"
+        else:
+            reason = _workspace_refusal(repo, revision, metadata, view, path)
+        if reason is None:
+            added, got, missed = _add_requested_sources(
+                repo, revision, analysis, view, [path], max_bytes=max_bytes
+            )
+            if got:
+                view = added
+                supplied.append(path)
+                continue
+            reason = missed[0]["omission_reason"] if missed else "unavailable"
+        if len(omitted) < MAX_REFERENCE_OMISSIONS:
+            omitted.append({"path": path, "omission_reason": reason})
+    return view, {"supplied_paths": supplied, "omitted": omitted}
+
+
+def _reference_audit(review: dict[str, Any]) -> dict[str, Any] | None:
+    """Read back the record that a review made of the referencing files it was given."""
+    for item in review.get("evidence", []):
+        if item.startswith(REFERENCE_SOURCE_AUDIT_PREFIX):
+            return json.loads(item[len(REFERENCE_SOURCE_AUDIT_PREFIX):])
+    return None
+
+
+def _recorded_paths(state: dict[str, Any], prefix: str) -> list[str]:
+    """The supplied_paths of every implement audit of one kind in the run's evidence."""
     paths: list[str] = []
     for record in state.get("evidence", []):
         if not isinstance(record, dict) or record.get("stage") != "implement":
             continue
         for item in record.get("items", []):
-            if not isinstance(item, str) or not item.startswith(EVIDENCE_RETRY_AUDIT_PREFIX):
+            if not isinstance(item, str) or not item.startswith(prefix):
                 continue
             try:
-                supplied = json.loads(item[len(EVIDENCE_RETRY_AUDIT_PREFIX):]).get("supplied_paths")
+                supplied = json.loads(item[len(prefix):]).get("supplied_paths")
             except (ValueError, AttributeError):
                 continue
             if isinstance(supplied, list):
                 paths.extend(path for path in supplied if isinstance(path, str))
     return list(dict.fromkeys(paths))
+
+
+def _earlier_supplied_paths(state: dict[str, Any]) -> list[str]:
+    """Return the files earlier implement reviews of this run were given beyond the selection.
+
+    Files a reviewer asked for come first, so that they get the room that is left.
+    """
+    return list(dict.fromkeys([
+        *_recorded_paths(state, EVIDENCE_RETRY_AUDIT_PREFIX),
+        *_recorded_paths(state, REFERENCE_SOURCE_AUDIT_PREFIX),
+    ]))
 
 
 def _json_size(value: Any) -> int:
@@ -10685,6 +10803,7 @@ class Factory:
             if "sources" in follow_up:
                 second_kwargs["source_files_override"] = follow_up["sources"]
                 second_kwargs["omitted_requested_source_files"] = follow_up["dropped"]
+                second_kwargs["reference_audit"] = follow_up["references"]
                 second_kwargs["include_evidence_catalog"] = False
             second, second_catalog, second_sources = self._review_once(
                 stage, artifact, state, run_id, **second_kwargs
@@ -10871,17 +10990,43 @@ class Factory:
         ):
             return review
         requested = [paths[identifier] for identifier in request_ids]
-        view, supplied, omitted = _add_requested_sources(
-            self.repo,
-            state["revision"],
-            state["stages"]["analyze"]["artifact"],
-            initial_sources,
-            requested,
-            # Only the bytes that a --workspace worker added do not count. A retry gives these
-            # files again under the same limit, before the worker's files.
-            max_bytes=MAX_SOURCE_CONTEXT_JSON_BYTES
-            + (artifact.get("workspace") or {}).get("added_bytes", 0),
-        )
+
+        def add(base: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]]]:
+            return _add_requested_sources(
+                self.repo,
+                state["revision"],
+                state["stages"]["analyze"]["artifact"],
+                base,
+                requested,
+                # Only the bytes that a --workspace worker added do not count. A retry gives these
+                # files again under the same limit, before the worker's files.
+                max_bytes=MAX_SOURCE_CONTEXT_JSON_BYTES
+                + (artifact.get("workspace") or {}).get("added_bytes", 0),
+            )
+
+        view, supplied, omitted = add(initial_sources)
+        references = _reference_audit(review)
+        # Files the host added on its own give way to the files that the reviewer asks for.
+        added_by_host = {
+            *(references or {}).get("supplied_paths", []),
+            *_recorded_paths(state, REFERENCE_SOURCE_AUDIT_PREFIX),
+        } - set(_recorded_paths(state, EVIDENCE_RETRY_AUDIT_PREFIX))
+        if added_by_host and any(item["omission_reason"].endswith("byte_limit") for item in omitted):
+            reason = "reference_file_displaced_by_requested_files"
+            view, supplied, omitted = add([
+                {**row, "content": None, "omission_reason": reason}
+                if row.get("path") in added_by_host else row
+                for row in initial_sources
+            ])
+            if references is not None:
+                shown = set(references["supplied_paths"])
+                references = {
+                    "supplied_paths": [],
+                    "omitted": [
+                        *references["omitted"],
+                        *({"path": path, "omission_reason": reason} for path in sorted(shown)),
+                    ],
+                }
         audit = {
             "initial": self._review_audit_projection(review),
             "requested_paths": requested,
@@ -10899,12 +11044,14 @@ class Factory:
                 "implement", artifact, state, run_id, review, audit,
                 source_files_override=view,
                 omitted_requested_source_files=dropped or None,
+                reference_audit=references,
                 excluded_session_ids=(*excluded_session_ids, review["session_id"]),
                 **review_kwargs,
             )
             if retried is not None:
                 follow_up["sources"] = view
                 follow_up["dropped"] = dropped or None
+                follow_up["references"] = references
                 follow_up["sessions"] = (review["session_id"],)
                 review = retried
         return self._attach_evidence_retry_audit(
@@ -11537,6 +11684,7 @@ class Factory:
         source_files_override: list[dict[str, Any]] | None = None,
         displaced_source_files: list[dict[str, Any]] | None = None,
         omitted_requested_source_files: list[dict[str, Any]] | None = None,
+        reference_audit: dict[str, Any] | None = None,
         include_evidence_catalog: bool = True,
         follow_up: bool = False,
         excluded_session_ids: tuple[str, ...] = (),
@@ -11721,6 +11869,21 @@ class Factory:
             if omitted_requested_source_files is not None:
                 prerequisites["omitted_requested_source_files"] = omitted_requested_source_files
             pinned_source_files = prerequisites.get("pinned_source_files", [])
+            if source_files_override is None:
+                try:
+                    pinned_source_files, reference_audit = _add_referencing_sources(
+                        self.repo,
+                        state["revision"],
+                        state["stages"]["analyze"]["artifact"],
+                        pinned_source_files,
+                        artifact.get("edits") or [],
+                        max_bytes=MAX_SOURCE_CONTEXT_JSON_BYTES
+                        + (artifact.get("workspace") or {}).get("added_bytes", 0),
+                    )
+                    prerequisites["pinned_source_files"] = pinned_source_files
+                except Exception:
+                    # Extra context only: a failure here must not stop a review that can run without it.
+                    reference_audit = None
             if include_evidence_catalog and run_id is not None:
                 analysis = state["stages"]["analyze"]["artifact"]
                 source_catalog = _available_source_evidence(
@@ -12287,7 +12450,7 @@ class Factory:
             base_instructions += _add_earlier_blocks(state, data)
         base_instructions += self._add_codekb_reference(run_id, data)
         if stage == "implement" and self._self_host_grant is None:
-            if _earlier_supplied_paths(state) or source_files_override is not None:
+            if _recorded_paths(state, EVIDENCE_RETRY_AUDIT_PREFIX) or source_files_override is not None:
                 base_instructions += (
                     " pinned_source_files also holds, after the selection, unchanged pinned files that an "
                     "implement review of this run asked for. Null content with omission_reason, and any file in "
@@ -12297,6 +12460,16 @@ class Factory:
                 base_instructions += (
                     " pinned_source_files also holds, after the selection, unchanged pinned files that the "
                     "implementation worker read on request. Review them as the worker saw them."
+                )
+            if (reference_audit or {}).get("supplied_paths") or _recorded_paths(
+                state, REFERENCE_SOURCE_AUDIT_PREFIX
+            ):
+                base_instructions += (
+                    " pinned_source_files also holds, after the selection, unchanged pinned files that use a "
+                    "public name (a window or globalThis property, or an export) of a file that a candidate of "
+                    "this run changes. Check that each still works with the change, for example what it saves, "
+                    "restores or undoes. BLOCK when the change breaks one or leaves it inconsistent with a "
+                    "requirement or criterion; that such a file is unchanged is not by itself a reason."
                 )
             if source_catalog:
                 base_instructions += (
@@ -12636,6 +12809,8 @@ class Factory:
                 marker = "prior_reviewer_session_sha256:" + digest
                 if marker not in review["evidence"]:
                     review["evidence"].append(marker)
+        if reference_audit is not None and any(reference_audit.values()):
+            review["evidence"].append(REFERENCE_SOURCE_AUDIT_PREFIX + _json_text(reference_audit))
         if prefetch_application_audit is not None:
             encoded_prefetch = _json_text(prefetch_application_audit)
             if len(encoded_prefetch.encode("utf-8", "strict")) > 4_096:
@@ -13667,7 +13842,7 @@ class Factory:
                 item
                 for item in review.get("evidence", [])
                 if isinstance(item, str)
-                and not item.startswith(EVIDENCE_RETRY_AUDIT_PREFIX)
+                and not item.startswith((EVIDENCE_RETRY_AUDIT_PREFIX, REFERENCE_SOURCE_AUDIT_PREFIX))
             )
             lines.append(
                 f"| {_markdown_cell(stage)} | {_markdown_cell(review['verdict'])} | "
