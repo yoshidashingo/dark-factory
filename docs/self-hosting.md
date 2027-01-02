@@ -15,10 +15,10 @@
 
 runner と grant、recipe は対象 repository と Git common directory の外に置きます。grant と recipe は operator が確認した regular file とし、パス、ファイル権限、固定値が実行時にも一致する必要があります。モデルへデータを送る場合は、既存の `--allow-model-data` を明示してください。許可は各段階に必要な範囲に限ります。
 
-Python 3.12 か 3.14 を使ってください。通常の unscoped command は `python3 plugins/factory/bin/factory ...` の形で起動できます。直接実行する `plugins/factory/bin/factory ...` は shebang で `-I -S -B` を指定します。`python3` から scoped operation や `self-host` command を実行する場合も、Python 起動時に同じ flag を指定してください。実行開始前に隔離 flag がない場合、runner は拒否します。
+Python 3.12 か 3.14 を使ってください。通常の unscoped command は `python3 plugins/factory/launcher/factory ...` の形で起動できます。直接実行する `plugins/factory/launcher/factory ...` は shebang で `-I -S -B` を指定します。`python3` から scoped operation や `self-host` command を実行する場合も、Python 起動時に同じ flag を指定してください。実行開始前に隔離 flag がない場合、runner は拒否します。
 
 ```sh
-python3 -I -S -B /path/to/factory/plugins/factory/bin/factory self-host identity
+python3 -I -S -B /path/to/factory/plugins/factory/launcher/factory self-host identity
 ```
 
 隔離 runner は site 初期化と環境由来の import path を使わず、fingerprint 済みの source bytes から Factory module を読み込みます。`self-host identity` は active runner fingerprint と、秘密 path を出さない Python version/isolation 要約を返します。
@@ -47,7 +47,7 @@ runner は実行器・base・issue・recipe・image と grant path を照合し�
 固定した checkout、issue、grant、recipe を使って開始します。
 
 ```sh
-python3 -I -S -B plugins/factory/bin/factory start \
+python3 -I -S -B plugins/factory/launcher/factory start \
   --repo /absolute/path/to/factory \
   --issue "owner/repository#123" \
   --self-host-grant /absolute/path/outside/repository/grant.json \
@@ -58,7 +58,7 @@ python3 -I -S -B plugins/factory/bin/factory start \
 表示された run ID を記録します。状態確認には同じ run の `status` を使います。
 
 ```sh
-python3 -I -S -B plugins/factory/bin/factory status \
+python3 -I -S -B plugins/factory/launcher/factory status \
   --repo /absolute/path/to/factory \
   --run RUN_ID \
   --self-host-grant /absolute/path/outside/repository/grant.json
@@ -73,7 +73,7 @@ python3 -I -S -B plugins/factory/bin/factory status \
 検証済みの preview を確認する場合は、同じ run の `serve` を起動します。serve は operator recipe、固定 image、grant を照合し、承認済み snapshot を loopback で提供します。指定した TTL または Ctrl+C で終了し、終了後の URL は利用できません。
 
 ```sh
-python3 -I -S -B plugins/factory/bin/factory serve \
+python3 -I -S -B plugins/factory/launcher/factory serve \
   --repo /absolute/path/to/factory \
   --run RUN_ID \
   --self-host-grant /absolute/path/outside/repository/grant.json \

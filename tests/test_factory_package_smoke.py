@@ -39,6 +39,7 @@ def write_test_zip(
     member_overrides: dict[str, bytes] | None = None,
     metadata_overrides: dict[str, object] | None = None,
     marketplace_name: str = "factory",
+    launcher_dir: str = "launcher",
 ) -> Path:
     marketplace_path = package_factory.CODEX_MARKETPLACE if target == "codex" else package_factory.CLAUDE_MARKETPLACE
     plugin_path = package_factory.CODEX_PLUGIN if target == "codex" else package_factory.CLAUDE_PLUGIN
@@ -99,7 +100,7 @@ def write_test_zip(
         "formal/runtime_order_model.py": (b"VALUE = True\n", "100644"),
         "formal/self_host_policy_vectors.json": (b'{"schema_version":1}\n', "100644"),
         "tests/test_lean.py": (b"import unittest\n", "100644"),
-        "plugins/factory/bin/factory": (b"#!/usr/bin/env python3\nprint('factory')\n", "100755"),
+        f"plugins/factory/{launcher_dir}/factory": (b"#!/usr/bin/env python3\nprint('factory')\n", "100755"),
         "plugins/factory/factory/__init__.py": (b"\n", "100644"),
         "plugins/factory/factory/__main__.py": (b"\n", "100644"),
         "plugins/factory/factory/clarification.py": (b"VALUE = 'clarification'\n", "100644"),
@@ -136,7 +137,7 @@ def write_test_zip(
         members[script] = (source, "100644")
         members[f"plugins/factory/{script}"] = (b"PLUGIN_ROOT = ROOT\n", "100644")
     skills = package_factory.OPENCODE_SKILLS if target == "opencode" else package_factory.SKILLS
-    skill_body = b"\nOpenCode: ../../bin/factory\n" if target == "opencode" else b""
+    skill_body = f"\nOpenCode: ../../{launcher_dir}/factory\n".encode() if target == "opencode" else b""
     for skill in skills:
         members[f"plugins/factory/skills/{skill}/SKILL.md"] = (
             f"---\nname: {skill}\ndescription: test.\n---\n".encode() + skill_body,
@@ -538,7 +539,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         cli = self.root / "cli"
         cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
         cli.chmod(0o755)
-        launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+        launcher = {"plugins/factory/launcher/factory": _FAKE_LAUNCHER}
         new = write_test_zip(self.root / "new.zip", target=target, member_overrides=launcher)
         manifests = {package_factory.CODEX_PLUGIN}
         if target == "claude-code":
@@ -624,7 +625,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         cli = self.root / "opencode"
         cli.write_text(_FAKE_OPENCODE % (sys.executable, bug), encoding="utf-8")
         cli.chmod(0o755)
-        launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+        launcher = {"plugins/factory/launcher/factory": _FAKE_LAUNCHER}
         new = write_test_zip(self.root / "new.zip", target="opencode", member_overrides=launcher)
         # Two different builds of the same version work even on the first OpenCode release.
         old = write_test_zip(self.root / "old.zip", target="opencode",
@@ -734,7 +735,7 @@ class FactoryPackageUpgradeTests(unittest.TestCase):
         for target in package_factory.MARKETPLACE_TARGETS:
             for bug, note, message in (("not updated", b"x = 1\n", "bytes|inventory"), ("", None, "same plugin files")):
                 cli.write_text(_FAKE_CLI % (sys.executable, bug), encoding="utf-8")
-                launcher = {"plugins/factory/bin/factory": _FAKE_LAUNCHER}
+                launcher = {"plugins/factory/launcher/factory": _FAKE_LAUNCHER}
                 changed = {"plugins/factory/factory/risk.py": note} if note else {}
                 new = write_test_zip(self.root / "one-new.zip", target=target, member_overrides=launcher)
                 old = write_test_zip(self.root / "one-old.zip", target=target,
@@ -782,6 +783,13 @@ class FactoryPackageSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(smoke_module.SmokeError, "missing required package members"):
                     smoke_module.inspect_package(archive, target="opencode")
                 smoke_module.inspect_previous_package(archive, target="opencode")
+
+    def test_older_opencode_build_with_the_launcher_in_bin_is_only_an_upgrade_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = write_test_zip(Path(temporary) / "test.zip", target="opencode", launcher_dir="bin")
+            with self.assertRaisesRegex(smoke_module.SmokeError, "missing required package members"):
+                smoke_module.inspect_package(archive, target="opencode")
+            smoke_module.inspect_previous_package(archive, target="opencode")
 
     def test_opencode_static_layout_and_upgrade_source_are_checked_before_execution(self):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(smoke_module, "check_operators") as check:
@@ -886,7 +894,7 @@ class FactoryPackageSmokeTests(unittest.TestCase):
             self.assertIn("(docs/self-host-migration.md)", package["contents"]["README.md"].decode("utf-8"))
             destination = Path(temporary) / "extract"
             smoke_module.extract_validated(package, destination)
-            self.assertTrue((destination / "plugins/factory/bin/factory").exists())
+            self.assertTrue((destination / "plugins/factory/launcher/factory").exists())
             self.assertTrue((destination / "docs/business-rules.md").is_file())
             self.assertTrue((destination / "docs/change-risk.md").is_file())
             self.assertTrue((destination / "docs/clarification.md").is_file())

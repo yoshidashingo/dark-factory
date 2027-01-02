@@ -142,7 +142,7 @@ _RUNTIME_SOURCE_FILES = frozenset(
         "factory/workflow.py",
     }
 )
-_RUNTIME_EXECUTABLE_FILES = frozenset({"bin/factory", "plugin.json"})
+_RUNTIME_EXECUTABLE_FILES = frozenset({"plugin.json", "launcher/factory"})
 _ORDINARY_PATHS = frozenset(
     {
         "README.md",
@@ -538,7 +538,7 @@ def _hard_deny_reason(path: str) -> str | None:
             return "git_control_path"
     plugin_prefix = components[:2] == ["plugins", "factory"]
     if plugin_prefix and path in {
-        "plugins/factory/bin/factory",
+        "plugins/factory/launcher/factory",
         "plugins/factory/factory/__init__.py",
         "plugins/factory/factory/__main__.py",
     }:
@@ -729,10 +729,10 @@ def _runner_runtime_files(root: Path, *, isolated: bool) -> dict[str, bytes]:
                 raise SelfHostError("Active factory package root contains an unregistered Python shadow")
 
         module_dir = root / "factory"
-        bin_dir = root / "bin"
-        if module_dir.is_symlink() or bin_dir.is_symlink():
+        launcher_dir = root / "launcher"
+        if module_dir.is_symlink() or launcher_dir.is_symlink():
             raise SelfHostError("Active factory runtime directories cannot be symlinks")
-        if not module_dir.is_dir() or not bin_dir.is_dir():
+        if not module_dir.is_dir() or not launcher_dir.is_dir():
             raise SelfHostError("Active factory package has an incomplete runtime layout")
         expected_module_names = {Path(item).name for item in _RUNTIME_SOURCE_FILES}
         actual_module_names: set[str] = set()
@@ -746,12 +746,12 @@ def _runner_runtime_files(root: Path, *, isolated: bool) -> dict[str, bytes]:
             actual_module_names.add(child.name)
         if actual_module_names != expected_module_names:
             raise SelfHostError("Active factory runtime module inventory is incomplete")
-        bin_names = set()
-        for child in bin_dir.iterdir():
+        launcher_names = set()
+        for child in launcher_dir.iterdir():
             if child.is_symlink() or not child.is_file() or child.name != "factory":
                 raise SelfHostError("Active factory launcher directory contains an unexpected file")
-            bin_names.add(child.name)
-        if bin_names != {"factory"}:
+            launcher_names.add(child.name)
+        if launcher_names != {"factory"}:
             raise SelfHostError("Active factory launcher is missing")
 
         files: dict[str, bytes] = {}
@@ -793,7 +793,7 @@ def runner_environment() -> dict[str, Any]:
     try:
         executable = str(Path(sys.executable).resolve(strict=True))
         root = _runtime_root()
-        excluded = {root.resolve(strict=True), (root / "bin").resolve(strict=True)}
+        excluded = {root.resolve(strict=True), (root / "launcher").resolve(strict=True)}
         import_paths = []
         for entry in sys.path:
             resolved = Path(entry or ".").resolve(strict=False)

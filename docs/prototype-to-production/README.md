@@ -56,9 +56,11 @@ Codex CLI、macOS、WSL、Python 3.14 以降では、この手順を確かめて
 mkdir trial
 cd trial
 git clone https://github.com/yoshidashingo/factory.git
-F="$PWD/factory/plugins/factory/bin/factory"
+F="$PWD/factory/plugins/factory/launcher/factory"
 python3 "$F" workflow
 ```
+
+0.18.8 以前の版に固定した場合は、起動スクリプトの場所が違うため、`F` を `"$PWD/factory/plugins/factory/bin/factory"` にします。
 
 以降は Claude Code で実行する例です。Codex CLI を使う場合は `--agent-runtime claude-code` を外します。
 

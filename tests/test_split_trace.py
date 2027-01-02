@@ -18,7 +18,7 @@ from factory.state import StateError, Store
 from factory.workflow import Factory
 from test_workflow import FakeDeployment, FixtureAgents, recipe
 
-FACTORY = Path(__file__).resolve().parents[1] / "plugins/factory/bin/factory"
+FACTORY = Path(__file__).resolve().parents[1] / "plugins/factory/launcher/factory"
 REQUEST = "- 注文を取り消せるようにする\n- 取り消し後は発送を停止する\n- 取り消しを通知する\n- 帳票に反映する"
 
 

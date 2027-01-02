@@ -239,8 +239,8 @@ def _read_runtime_files(plugin_root: Path, *, strict: bool) -> dict[str, bytes]:
             raise _RunnerRefused("plugin root contains an unregistered Python shadow")
 
     package_dir = root / "factory"
-    bin_dir = root / "bin"
-    if package_dir.is_symlink() or bin_dir.is_symlink() or not package_dir.is_dir() or not bin_dir.is_dir():
+    launcher_dir = root / "launcher"
+    if package_dir.is_symlink() or launcher_dir.is_symlink() or not package_dir.is_dir() or not launcher_dir.is_dir():
         raise _RunnerRefused("plugin runtime directories are missing or unsafe")
 
     expected_modules = {f"{name}.py" for name in _RUNTIME_MODULE_NAMES}
@@ -256,16 +256,16 @@ def _read_runtime_files(plugin_root: Path, *, strict: bool) -> dict[str, bytes]:
     if actual_modules != expected_modules:
         raise _RunnerRefused("plugin runtime module inventory is incomplete")
 
-    bin_entries = list(bin_dir.iterdir())
+    launcher_entries = list(launcher_dir.iterdir())
     if (
-        len(bin_entries) != 1
-        or bin_entries[0].name != "factory"
-        or bin_entries[0].is_symlink()
-        or not bin_entries[0].is_file()
+        len(launcher_entries) != 1
+        or launcher_entries[0].name != "factory"
+        or launcher_entries[0].is_symlink()
+        or not launcher_entries[0].is_file()
     ):
         raise _RunnerRefused("plugin launcher directory contains an unexpected file")
 
-    relative_files = ["plugin.json", "bin/factory"] + [
+    relative_files = ["plugin.json", "launcher/factory"] + [
         f"factory/{name}.py" for name in _RUNTIME_MODULE_NAMES
     ]
     files: dict[str, bytes] = {}
@@ -282,7 +282,7 @@ def _read_runtime_files(plugin_root: Path, *, strict: bool) -> dict[str, bytes]:
 def _python_record(plugin_root: Path) -> dict[str, object]:
     try:
         executable = str(Path(sys.executable).resolve(strict=True))
-        excluded = {plugin_root.resolve(strict=True), (plugin_root / "bin").resolve(strict=True)}
+        excluded = {plugin_root.resolve(strict=True), (plugin_root / "launcher").resolve(strict=True)}
         import_paths = []
         for entry in sys.path:
             resolved = Path(entry or ".").resolve(strict=False)
@@ -355,7 +355,7 @@ def _isolated_main(plugin_root: Path, arguments: list[str]) -> int:
     if not _trusted_flags():
         raise _RunnerRefused("self-host runner requires Python -I -S -B")
     root = plugin_root.resolve(strict=True)
-    excluded = {root, (root / "bin").resolve(strict=True)}
+    excluded = {root, (root / "launcher").resolve(strict=True)}
     for entry in sys.path:
         if Path(entry or ".").resolve(strict=False) in excluded:
             raise _RunnerRefused("plugin runtime paths must not be added to Python's import path")

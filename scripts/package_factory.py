@@ -50,7 +50,7 @@ COMMON_STATIC_PATHS = (
     "formal/self_host_policy_vectors.json",
     "tests/test_lean.py",
     "plugins/factory/LICENSE",
-    "plugins/factory/bin/factory",
+    "plugins/factory/launcher/factory",
 )
 FORMAL_TEST_SUPPORT_PATHS = (
     "formal/runtime_order_model.py",
@@ -421,7 +421,7 @@ _SKILL_ROOT_INSTRUCTIONS = (
 )
 _OPENCODE_ROOT = (
     "In OpenCode, use the absolute base directory of this loaded skill. "
-    "Resolve `../../bin/factory` from that directory (`<plugin-root>` is two levels up). "
+    "Resolve `../../launcher/factory` from that directory (`<plugin-root>` is two levels up). "
     "Stop if the path is unavailable or does not match the trusted Factory installation. "
     "OpenCode hosts this skill. Factory model steps still require Codex or Claude Code."
 )
