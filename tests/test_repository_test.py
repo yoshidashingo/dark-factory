@@ -132,6 +132,7 @@ class DockerRunTests(unittest.TestCase):
         for flag in ("--network=none", "--read-only", "--cap-drop=ALL", "--user=65534:65534",
                      "--memory=4096m", "--cpus=4", "--pids-limit=1024", "--entrypoint=npm"):
             self.assertIn(flag, args)
+        self.assertIn("--no-healthcheck", args)
         self.assertNotIn("--detach", args)
         self.assertNotIn("server.js", args)
         self.assertEqual(args[-1], "test")
@@ -168,11 +169,33 @@ class DockerRunTests(unittest.TestCase):
                 "returncode": 0, "timed_out": False, "stdout": "", "stderr": ""}
             with mock.patch.object(preview.time, "time", return_value=1000):
                 deployment.run_test()
-        self.assertIn("dark-factory.run_id=" + "a" * 32, seen[0])
-        labels = dict(item.split("=", 1) for item in seen[0] if item.startswith("dark-factory."))
+        (command,) = [args for args in seen if "run" in args]
+        self.assertIn("dark-factory.run_id=" + "a" * 32, command)
+        self.assertIn("dark-factory.kind=repository-test", command)
+        labels = dict(item.split("=", 1) for item in command if item.startswith("dark-factory."))
         # run_residue accepts whole seconds only.
         self.assertRegex(labels["dark-factory.expires_at"], r"\A[0-9]{1,12}\Z")
         self.assertGreater(int(labels["dark-factory.expires_at"]), 1000)
+
+
+    def test_only_expired_test_containers_of_the_run_are_removed_before_a_test(self):
+        value = recipe(repository_test={"check_id": "repo-test"})
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment = preview.RepositoryTestDeployment(Path(temporary), value, run_id="a" * 32)
+            deployment.image_id = "sha256:" + "0" * 64
+            seen = []
+
+            def docker(*args, **options):
+                seen.append(args)
+                listing = f"{'1' * 64} 999\n{'2' * 64} 5000\nnot-an-id 1\n" if args[0] == "ps" else ""
+                return {"returncode": 0, "timed_out": False, "stdout": listing, "stderr": ""}
+
+            deployment._docker = docker
+            with mock.patch.object(preview.time, "time", return_value=1000):
+                deployment.run_test()
+        self.assertIn("label=dark-factory.run_id=" + "a" * 32, seen[0])
+        self.assertIn("label=dark-factory.kind=repository-test", seen[0])
+        self.assertEqual([args for args in seen if args[0] == "rm"], [("rm", "--force", "1" * 64)])
 
 
 class BypassTests(unittest.TestCase):
@@ -275,6 +298,28 @@ class OutputCredentialTests(unittest.TestCase):
         self.assertNotIn(letters, preview.safe_output_tail({"stdout": f"Bearer {letters}", "stderr": ""}))
         plain = "a basic functionality test of the bearer endpoint"
         self.assertIn(plain, preview.safe_output_tail({"stdout": plain, "stderr": ""}))
+
+
+class LongNameCredentialTests(unittest.TestCase):
+    def tail(self, text, **extra):
+        return preview.safe_output_tail({"stdout": text, "stderr": "", **extra})
+
+    def test_compound_names_and_options_are_withheld(self):
+        for line in ("SECRET_KEY=v4lue9", "DJANGO_SECRET_KEY = 'v4lue9'", '{"apiSecret": "v4lue9"}',
+                     "{ apiSecret: 'v4lue9' }", '"clientSecretKey":"v4lue9"', "mysql --password v4lue9",
+                     "cli --token v4lue9", "cli --api-key=v4lue9", "['--client-secret', 'v4lue9']",
+                     "SECRET_KEY =\n  v4lue9"):
+            self.assertNotIn("v4lue9", self.tail(line), line)
+        for line in ("at test/password.test.mjs:5:1", "cli --token --verbose", "token count is 3"):
+            self.assertIn(line, self.tail(line))
+
+    def test_a_first_line_cut_by_the_size_limit_is_dropped(self):
+        for text in ("ssword=v4lue9\nok 1", "word:\n  v4lue9\nok 1", "KEY: |\n  one\n  v4lue9\nok 1",
+                     "v4lue9"):
+            tail = self.tail(text, stdout_truncated=True)
+            self.assertNotIn("v4lue9", tail, text)
+            self.assertEqual("ok 1" in tail, "ok 1" in text, text)
+        self.assertIn("first line", self.tail("first line\nok 1"))
 
 
 class NotStartedTests(unittest.TestCase):
@@ -533,6 +578,8 @@ class ImplementStageTests(unittest.TestCase):
         factory.run_stage(run_id, "implement")
         history = factory.store.load(run_id)["stages"]["implement"]["history"]
         self.assertEqual([item["status"] for item in history], ["blocked", "failed", "passed"])
+        self.assertEqual(history[1]["failure_class"], "repository_test_failed")
+        self.assertEqual(len(self.calls(model, "reviewer")), 2)  # none for the failed test
         third = self.calls(model, "worker")[2]
         self.assertIn("candidate", third["data"]["repository_test_failure"])
         # Only the findings of the older blocked candidate stay, and nothing says to start from it.

@@ -817,11 +817,11 @@ _QUOTED_FIELD_RE = re.compile(
     r"(?i)[\"'](?:proxy-)?(?:authorization|(?:set-)?cookie|x-api-key|api[_-]?key|(?:access|refresh|auth)[_-]?token|"
     r"token|password|passwd|secret|client[_-]?secret)[\"']\s*[:=]"
 )
-# A credential name, also as the end of a longer one such as DATABASE_PASSWORD, and its assignment.
+# A credential name, also inside a longer one such as DATABASE_PASSWORD, SECRET_KEY or apiSecret,
+# and its assignment. No "." in the rest of a name, so that "password.test.mjs:5" stays.
 _OUTPUT_ASSIGNMENT = (
-    r"(?<![A-Za-z0-9])(?:(?:proxy-)?authorization|(?:set-)?cookie|x-api-key|api[_-]?key|"
-    r"(?:access|refresh|auth)[_-]?token|token|password|passwd|secret|client[_-]?secret|credentials?|"
-    r"private[_-]?key)(?![A-Za-z0-9])[\"']?[ \t]*[:=][ \t]*"
+    r"(?:authorization|cookie|api[_-]?key|access[_-]?key|private[_-]?key|token|password|passwd|secret|"
+    r"credential)(?:[A-Za-z0-9_]|-[A-Za-z0-9])*[\"']?[ \t]*[:=][ \t]*"
 )
 # A YAML block scalar: its value is every indented line that follows.
 _BLOCK_SCALAR_CREDENTIAL_RE = re.compile(
@@ -831,7 +831,14 @@ _MULTILINE_CREDENTIAL_RE = re.compile(
     rf"(?i){_OUTPUT_ASSIGNMENT}[\"'`(\[{{]?[ \t]*\n\s*[^\n]*"
 )
 # The same on one line, for the longer names that _SECRET_ASSIGNMENT_RE does not match.
-_PREFIXED_CREDENTIAL_RE = re.compile(rf"(?i)(?<=_){_OUTPUT_ASSIGNMENT}\S")
+_LONG_NAME_CREDENTIAL_RE = re.compile(rf"(?i){_OUTPUT_ASSIGNMENT}\S")
+# A command-line option and its value, also as two quoted items of an argument list.
+_OPTION_CREDENTIAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9-])--(?:[a-z0-9]+[-_])*(?:password|passwd|secret|token|api[-_]?key|"
+    r"private[-_]?key|access[-_]?key|credentials?)(?:[-_][a-z0-9]+)*(?:=|[\"']?[ \t,]+[\"']?)[^-\s\"',]"
+)
+# The end of a line whose value follows on the next lines.
+_VALUE_FOLLOWS_RE = re.compile(r"[:=][ \t]*(?:[|>][-+0-9]*|[\"'`(\[{])?[ \t]*\Z")
 _BARE_SCHEME_RE = re.compile(
     r"\b(?i:bearer|basic)\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=]|[A-Za-z]+[A-Z])[A-Za-z0-9._~+/=-]{8,}"
     r"|[A-Za-z0-9._~+/=-]{16,})"
@@ -850,6 +857,18 @@ def _without_private_keys(text: str) -> str:
     return text if begin is None else text[:begin.start()] + "[redacted]"
 
 
+def _without_cut_line(text: str) -> str:
+    """Drop a first line whose start, and so perhaps a credential's name, was truncated away."""
+    first, _, rest = text.partition("\n")
+    if _VALUE_FOLLOWS_RE.search(first):
+        # Its value is on the next line, or in the indented lines of a YAML block.
+        following, _, rest = rest.partition("\n")
+        if following[:1] in {" ", "\t"}:
+            while rest[:1] in {" ", "\t"}:
+                rest = rest.partition("\n")[2]
+    return rest
+
+
 def safe_output_tail(result: dict[str, Any]) -> str:
     """Bounded, secret-filtered tail of a check's output. It stays untrusted data."""
     parts = []
@@ -857,6 +876,8 @@ def safe_output_tail(result: dict[str, Any]) -> str:
         text = _ANSI_RE.sub("", result.get(stream) or "")
         text = "".join(c for c in text if c in "\t\n" or unicodedata.category(c)[0] != "C")
         text = _without_private_keys(text)
+        if result.get(f"{stream}_truncated"):
+            text = _without_cut_line(text)
         # Before the lines are screened one by one: a value can be on the line after its name.
         for pattern in (_BLOCK_SCALAR_CREDENTIAL_RE, _MULTILINE_CREDENTIAL_RE):
             text = pattern.sub("[lines withheld: they look like a credential]", text)
@@ -869,7 +890,8 @@ def safe_output_tail(result: dict[str, Any]) -> str:
                 or "PRIVATE KEY-----" in line
                 or _KEY_BODY_LINE_RE.search(line)
                 or _QUOTED_FIELD_RE.search(line)
-                or _PREFIXED_CREDENTIAL_RE.search(line)
+                or _LONG_NAME_CREDENTIAL_RE.search(line)
+                or _OPTION_CREDENTIAL_RE.search(line)
                 or _BARE_SCHEME_RE.search(line)
                 or any(token_re.search(line) for token_re in _TOKEN_RES)
                 or sources._contains_obvious_secret(line)
@@ -2524,6 +2546,9 @@ def run_residue(run_id: str) -> dict[str, Any]:
     return {"status": "present", "active": active, "expired": expired}
 
 
+_REPOSITORY_TEST_LABEL = "dark-factory.kind=repository-test"
+
+
 class RepositoryTestDeployment(PreviewDeployment):
     """Run only the designated repository test, without starting the application.
 
@@ -2534,6 +2559,34 @@ class RepositoryTestDeployment(PreviewDeployment):
     def _launch(self) -> None:
         return
 
+    def _remove_expired_tests(self) -> None:
+        """Remove test containers of this run that outlived their time limit.
+
+        A force-killed Factory cannot remove its container, and a hanging test then
+        keeps it running. Only expired containers that this run labeled as tests are
+        touched. A failure here is left for the test command itself to report.
+        """
+        if self.run_id is None:
+            return
+        try:
+            listed = self._docker(
+                "ps", "--all", "--no-trunc",
+                "--filter", f"label=dark-factory.run_id={self.run_id}",
+                "--filter", f"label={_REPOSITORY_TEST_LABEL}",
+                "--format", '{{.ID}} {{.Label "dark-factory.expires_at"}}',
+                timeout=8.0,
+            )
+            if listed["returncode"] != 0:
+                return
+            for line in listed["stdout"].splitlines():
+                match = re.fullmatch(r"([0-9a-f]{64}) ([0-9]{1,12})", line)
+                if match is not None and int(match[2]) < time.time():
+                    self._docker("rm", "--force", match[1], timeout=8.0)
+        except PreviewStoppedError:
+            raise
+        except PreviewError:
+            pass
+
     def run_test(self) -> dict[str, Any]:
         """Return the outcome. Raise PreviewError when Docker itself could not run it."""
         check_id = self.recipe["repository_test"]["check_id"]
@@ -2541,9 +2594,12 @@ class RepositoryTestDeployment(PreviewDeployment):
         exit_if_terminated()
         if "," in str(self.snapshot):
             raise PreviewError("snapshot path cannot be represented safely as a Docker mount")
+        self._remove_expired_tests()
         command = [
             "run",
             *self._isolation_arguments(),
+            # The test is the only process: a HEALTHCHECK of the image has nothing to check.
+            "--no-healthcheck",
             "--workdir=/workspace",
             "--mount",
             f"type=bind,src={self.snapshot},dst=/workspace,readonly,bind-propagation=rprivate",
@@ -2557,6 +2613,7 @@ class RepositoryTestDeployment(PreviewDeployment):
             command += [
                 "--label", f"dark-factory.run_id={self.run_id}",
                 "--label", f"dark-factory.expires_at={self.expires_at}",
+                "--label", _REPOSITORY_TEST_LABEL,
             ]
         command += [
             self.image_id,
