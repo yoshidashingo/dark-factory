@@ -466,6 +466,14 @@ class ReferenceSourceTests(unittest.TestCase):
             if item.startswith(_REFERENCE_PREFIX)
         ]
 
+    @staticmethod
+    def audits_of_requests(factory, run_id):
+        return [
+            row
+            for audit in ImplementEvidenceRetryTests.audits(factory, run_id)
+            for row in audit["omitted"]
+        ]
+
     def test_the_reviewer_gets_the_unchanged_file_that_uses_the_changed_global(self):
         factory, run_id = self.start([_PASS])
         factory.run_stage(run_id, "implement")
@@ -557,6 +565,67 @@ class ReferenceSourceTests(unittest.TestCase):
         final = self.audits(factory, run_id)[-1]
         self.assertIn("ui/zz_user.js", [item["path"] for item in final["omitted"]])
         self.assertNotIn("ui/zz_user.js", final["supplied_paths"])
+
+    def test_a_reference_file_that_the_candidate_now_edits_is_not_displaced(self):
+        save = _SAVE + "//" + "x" * 100_000 + "\n"
+        self.extra = {_AUTOSAVE: save, "zz_wanted.txt": "y" * 200_000 + "\n"}
+        factory, run_id = self.start([_block([], "other"), _request("zz_wanted.txt"), _PASS], attempts=2)
+        factory.agents.workers[-1] = refusal.WorkerRefusalTests.edit_response(
+            _AUTOSAVE, content="Palette.opacity;\n"
+        )
+        for retry_reason in (None, "independent_evidence_added"):
+            with self.assertRaises(StateError):
+                factory.run_stage(run_id, "implement", retry_reason=retry_reason, auto_repair=False)
+
+        # The requested file does not fit beside the edited one, so the BLOCK that asked for it stands.
+        self.assertEqual(len(self.calls(factory, "reviewer")), 2)
+        for reviewer in self.calls(factory, "reviewer"):
+            self.assertEqual(_sources(reviewer)[_AUTOSAVE]["content"], save)
+        self.assertEqual([item["path"] for item in self.audits_of_requests(factory, run_id)], ["zz_wanted.txt"])
+
+    def test_a_reference_file_that_the_run_needs_otherwise_is_not_displaced(self):
+        sources = {
+            "worker": lambda factory: patch.object(factory, "_test_failure_paths", return_value=[]),
+            "earlier_worker": lambda factory: patch.object(
+                workflow, "_workspace_earlier_paths", return_value=["ui/zz_user.js"]
+            ),
+            "test_failure": lambda factory: patch.object(
+                factory, "_test_failure_paths", return_value=["ui/zz_user.js"]
+            ),
+        }
+        self.extra = {
+            "ui/zz_user.js": "Palette;\n" + "x" * 100_000 + "\n",
+            "zz_wanted.txt": "y" * 200_000 + "\n",
+        }
+        # The first attempt records the file as a reference file of the run.
+        factory, run_id = self.start([_block([], "other")], attempts=2)
+        with self.assertRaises(StateError):
+            factory.run_stage(run_id, "implement", auto_repair=False)
+        self.assertIn("ui/zz_user.js", self.audits(factory, run_id)[0]["supplied_paths"])
+        state = factory.store.load(run_id)
+        artifact = factory._implement(state, run_id)
+        for name, protect in sources.items():
+            with self.subTest(name):
+                factory.agents.reviews = [_request("zz_wanted.txt"), _PASS]
+                factory.agents.calls.clear()
+                candidate = artifact
+                if name == "worker":
+                    candidate = {**artifact, "workspace": {
+                        "supplied_paths": ["ui/zz_user.js"], "added_bytes": 0, "rounds": 1,
+                    }}
+                with protect(factory):
+                    factory._review("implement", candidate, state, run_id)
+
+                for reviewer in self.calls(factory, "reviewer"):
+                    self.assertIsNotNone(_sources(reviewer)["ui/zz_user.js"]["content"])
+
+    def test_module_and_commonjs_typescript_files_are_searched(self):
+        self.extra = {"ui/zz_user.mts": "Palette;\n", "ui/zz_user.cts": "Palette;\n"}
+        factory, run_id = self.start([_PASS])
+        factory.run_stage(run_id, "implement")
+
+        rows = _sources(self.calls(factory, "reviewer")[0])
+        self.assertEqual({"ui/zz_user.mts", "ui/zz_user.cts"} - set(rows), set())
 
     def test_a_requested_file_that_can_never_fit_leaves_the_reference_files(self):
         self.extra = {"zz_wanted.txt": "y" * 255_990 + "\n"}

@@ -2774,6 +2774,10 @@ class NumberedIssueItemsTests(unittest.TestCase):
             workflow._numbered_issue_items(body), [{"item": "1", "statements": ["Still an item."]}]
         )
 
+    def test_a_fence_closes_only_with_its_own_character_and_length(self):
+        body = "````\n```\n~~~~\n1. Code.\n`````\n2. Text.\n~~~\n```\n3. Code.\n~~~ not a close\n~~~\n4. Text.\n"
+        self.assertEqual([item["item"] for item in workflow._numbered_issue_items(body)], ["2", "4"])
+
     def test_a_very_long_body_is_bounded(self):
         body = "".join(f"{number}. " + "Synthetic sentence. " * 20 + "\n" for number in range(1, 200))
         items = workflow._numbered_issue_items(body)

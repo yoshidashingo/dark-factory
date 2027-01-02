@@ -1601,17 +1601,21 @@ def _numbered_issue_items(body: str) -> list[dict[str, Any]]:
     """
     items: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
-    fenced = False
+    fence = ""
     for line in body.splitlines():
         text = line.strip()
         if text == "[omitted body range]":
             # What was left out may have closed a fence.
-            fenced, current = False, None
+            fence, current = "", None
             continue
-        if text.startswith(("```", "~~~")):
-            fenced = not fenced
+        if fence:
+            # Only the same character, at least as many times and with nothing after, closes it.
+            if text.startswith(fence) and not text.lstrip(fence[0]):
+                fence = ""
             continue
-        if fenced:
+        opening = re.match(r"`{3,}|~{3,}", text)
+        if opening:
+            fence = opening[0]
             continue
         match = _NUMBERED_ITEM_RE.match(line)
         if match and (
@@ -3641,9 +3645,9 @@ def _supplied_paths(repo: Repository, items: list[dict[str, Any]], max_bytes: in
     return supplied
 
 
-def _is_program_source(path: str) -> bool:
+def _is_program_source(path: str, suffixes: tuple[str, ...] = _CODE_SUFFIXES) -> bool:
     return (
-        path.casefold().endswith(_CODE_SUFFIXES)
+        path.casefold().endswith(suffixes)
         and not any(part.startswith(".") for part in path.split("/"))
         and not sources._is_sensitive_path(path)
         and not any(sources._windows_component_violations(part) for part in path.split("/"))
@@ -4340,8 +4344,7 @@ def _referencing_paths(
 
     candidates = [
         item for path, item in metadata.items()
-        if path not in edited and path.casefold().endswith(_PUBLIC_NAME_SUFFIXES)
-        and _is_program_source(path)
+        if path not in edited and _is_program_source(path, _PUBLIC_NAME_SUFFIXES)
     ]
     # Without reading them: what the analysis left out, and what is too large to be given.
     unsearched = [
@@ -11441,6 +11444,14 @@ class Factory:
             *(references or {}).get("supplied_paths", []),
             *_recorded_paths(state, REFERENCE_SOURCE_AUDIT_PREFIX),
         } - set(_recorded_paths(state, EVIDENCE_RETRY_AUDIT_PREFIX))
+        if added_by_host:
+            # A file that the run needs for another reason stays, even if a search once added it.
+            added_by_host -= {
+                *(edit["path"] for edit in artifact.get("edits") or []),
+                *(artifact.get("workspace") or {}).get("supplied_paths", []),
+                *_workspace_earlier_paths(state),
+                *self._test_failure_paths(state, run_id or "", state["stages"]["analyze"]["artifact"]),
+            }
         displaced = [
             row["path"] for row in initial_sources
             if row.get("path") in added_by_host and isinstance(row.get("content"), str)
@@ -11465,7 +11476,9 @@ class Factory:
                 view, supplied, omitted = add(base)
                 references = {
                     **(references or {}),
-                    "supplied_paths": [],
+                    "supplied_paths": [
+                        path for path in (references or {}).get("supplied_paths", []) if path not in displaced
+                    ],
                     "omitted": [
                         *(references or {}).get("omitted", []),
                         *({"path": path, "omission_reason": reason} for path in displaced),
