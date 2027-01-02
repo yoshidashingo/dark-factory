@@ -7,7 +7,7 @@
 以下は対象リポジトリのパスを `APP` に設定した例です。Git のコミットが必要です。コマンドは factory のルートから実行します。
 
 ```sh
-FACTORY=plugins/factory/bin/factory
+FACTORY=plugins/factory/launcher/factory
 printf '%s' '{"entries":[{"id":"order","label":"注文","context":"受注","kind":"term","text":"顧客からの購入依頼","evidence":{"user_quote":"注文は顧客からの購入依頼です"}}],"edges":[]}' |
   "$FACTORY" domain propose --repo "$APP"
 ```
@@ -50,7 +50,7 @@ git -C "$APP" config user.email "example@example.invalid"
 printf '注文は顧客の購入依頼です。\n' > "$APP/orders.txt"
 git -C "$APP" add orders.txt
 git -C "$APP" commit -qm "原資料"
-FACTORY=plugins/factory/bin/factory
+FACTORY=plugins/factory/launcher/factory
 cat > "$APP/proposal.json" <<'JSON'
 {"entries":[{"id":"order","label":"注文","context":"受注","kind":"term","text":"顧客の購入依頼","evidence":{"path":"orders.txt","start":1,"end":1,"quote":"注文は顧客の購入依頼です。"}}],"edges":[]}
 JSON

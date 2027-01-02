@@ -54,7 +54,7 @@ def create_fixture_repository(
         }),
         "LICENSE": "Test license.\n",
         "plugins/factory/LICENSE": "Test license.\n",
-        "plugins/factory/bin/factory": "#!/usr/bin/env python3\nprint('factory')\n",
+        "plugins/factory/launcher/factory": "#!/usr/bin/env python3\nprint('factory')\n",
         "README.md": english_readme,
         "docs/acceptance.md": "Acceptance\n",
         "docs/business-rules.md": "# Business rules\n",
@@ -133,7 +133,7 @@ def create_fixture_repository(
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body, encoding="utf-8")
-        if relative == "plugins/factory/bin/factory":
+        if relative == "plugins/factory/launcher/factory":
             path.chmod(0o755)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     subprocess.run(["git", "-C", str(root), "config", "user.name", "Factory Tests"], check=True)
@@ -166,7 +166,7 @@ def _commit_distribution_inputs(repo: Path) -> str:
         dst = repo / relative
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(src.read_bytes())
-    (repo / "plugins/factory/bin/factory").chmod(0o755)
+    (repo / "plugins/factory/launcher/factory").chmod(0o755)
 
     def git(*args: str) -> str:
         return subprocess.run(
@@ -175,7 +175,7 @@ def _commit_distribution_inputs(repo: Path) -> str:
 
     git("init", "--template=", "-q")
     git("add", ".")
-    git("update-index", "--chmod=+x", "plugins/factory/bin/factory")
+    git("update-index", "--chmod=+x", "plugins/factory/launcher/factory")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "inputs")
     return git("rev-parse", "HEAD")
 
@@ -187,7 +187,7 @@ class PackageFactoryTests(unittest.TestCase):
         step = section.split("\n2. ", 1)[1].split("\n3. ", 1)[0]
         block = step.split("```sh\n", 1)[1].split("```", 1)[0]
         flags = ["-I", "-S", "-B"]
-        command = f'python3 {" ".join(flags)} "$DIR/plugins/factory/bin/factory"'
+        command = f'python3 {" ".join(flags)} "$DIR/plugins/factory/launcher/factory"'
         self.assertEqual([line.strip() for line in block.splitlines() if line.strip()], [
             f'DIR="$(mktemp -d "$HOME/factory-{package_factory.VERSION}-opencode.XXXXXXXX")" &&',
             'unzip -q "$ZIP" -d "$DIR" &&',
@@ -200,7 +200,7 @@ class PackageFactoryTests(unittest.TestCase):
 
         def run(*args: str) -> bytes:
             result = subprocess.run(
-                [sys.executable, *flags, str(plugin / "bin/factory"), *args],
+                [sys.executable, *flags, str(plugin / "launcher/factory"), *args],
                 cwd=archive.parent, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -374,7 +374,7 @@ class PackageFactoryTests(unittest.TestCase):
                 paths = archive.namelist()
                 self.assertEqual(paths, sorted(paths))
                 self.assertIn(package_factory.CODEX_PLUGIN, paths)
-                self.assertIn("plugins/factory/bin/factory", paths)
+                self.assertIn("plugins/factory/launcher/factory", paths)
                 for excluded in (package_factory.CODEX_MARKETPLACE, package_factory.CLAUDE_MARKETPLACE,
                                  package_factory.CLAUDE_PLUGIN):
                     self.assertNotIn(excluded, paths)
@@ -390,7 +390,7 @@ class PackageFactoryTests(unittest.TestCase):
                 for skill in package_factory.SKILLS:
                     body = archive.read(f"plugins/factory/skills/factory-{skill}/SKILL.md").decode()
                     self.assertIn(f"\nname: factory-{skill}\ndescription: Test skill.\n", body)
-                    self.assertIn("../../bin/factory", body)
+                    self.assertIn("../../launcher/factory", body)
                     self.assertIn("OpenCode", body)
                     self.assertNotIn("CLAUDE_PLUGIN_ROOT", body)
                     self.assertTrue(body.endswith("Never skip a gate.\n"))

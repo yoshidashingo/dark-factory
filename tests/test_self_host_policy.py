@@ -82,7 +82,7 @@ class SelfHostPolicyTests(unittest.TestCase):
             ".vscode/tasks.json",
             ".devcontainer/devcontainer.json",
             ".husky/pre-commit",
-            "plugins/factory/bin/factory",
+            "plugins/factory/launcher/factory",
             "plugins/factory/factory/__init__.py",
             "plugins/factory/factory/__main__.py",
             "plugins/factory/factory/self_host.py",

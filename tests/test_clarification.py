@@ -922,7 +922,7 @@ class ClarificationCLITests(unittest.TestCase):
         self.assertEqual(code, 0)
         run_id = result["run_id"]
         question_id = result["question_id"]
-        executable = Path(__file__).resolve().parents[1] / "plugins" / "factory" / "bin" / "factory"
+        executable = Path(__file__).resolve().parents[1] / "plugins" / "factory" / "launcher" / "factory"
         common = ["--repo", str(self.repo_root), "--run", run_id]
         shown = subprocess.run(
             [str(executable), "clarify", "show", *common],

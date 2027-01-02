@@ -14,10 +14,10 @@
 まず現在の質問を表示し、回答をstdinから一行で渡します。回答はoption IDでも自由記述でも構いません。
 
 ```sh
-python3 plugins/factory/bin/factory clarify show \
+python3 plugins/factory/launcher/factory clarify show \
   --repo /path/to/application --run RUN_ID
 
-cat /private/clarification-answer.txt | python3 plugins/factory/bin/factory clarify answer \
+cat /private/clarification-answer.txt | python3 plugins/factory/launcher/factory clarify answer \
   --repo /path/to/application --run RUN_ID --question QUESTION_ID
 ```
 
@@ -30,7 +30,7 @@ cat /private/clarification-answer.txt | python3 plugins/factory/bin/factory clar
 たとえば元の`start`が`--through spec`までだった場合は、同じrunと範囲で再開します。
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --run RUN_ID \
   --through spec --allow-model-data
 ```

@@ -89,7 +89,7 @@
     {"path": "formal/lakefile.toml", "class": "hard_deny", "hard_denied": true},
     {"path": ".gitignore", "class": "hard_deny", "hard_denied": true},
     {"path": "plugins/factory/plugin.json", "class": "hard_deny", "hard_denied": true},
-    {"path": "plugins/factory/bin/factory", "class": "hard_deny", "hard_denied": true},
+    {"path": "plugins/factory/launcher/factory", "class": "hard_deny", "hard_denied": true},
     {"path": "plugins/factory/factory/__init__.py", "class": "hard_deny", "hard_denied": true},
     {"path": ".g\u200bithub/workflows/x", "class": "hard_deny", "hard_denied": true},
     {"path": ".GITHU~1/workflows/x", "class": "hard_deny", "hard_denied": true},

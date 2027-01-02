@@ -171,7 +171,7 @@ text, URLs, reviewer and model details, and logs stay out of Git metadata.
 For a historical run or a partially approved run, use:
 
 ```sh
-python3 <plugin-root>/bin/factory assets materialize --repo <app-repo> --run <run-id> --through <stage>
+python3 <plugin-root>/launcher/factory assets materialize --repo <app-repo> --run <run-id> --through <stage>
 ```
 
 Omit `--through` for the latest contiguous approved stage. The requested stage
@@ -188,9 +188,9 @@ automatically.
 the private store. Select the graph by default, or an issue or system.
 
 ```sh
-python3 <plugin-root>/bin/factory assets show --repo <app-repo> --term <path-or-term>
-python3 <plugin-root>/bin/factory assets show --repo <app-repo> --issue-number 123
-python3 <plugin-root>/bin/factory assets show --repo <app-repo> --system <system>
+python3 <plugin-root>/launcher/factory assets show --repo <app-repo> --term <path-or-term>
+python3 <plugin-root>/launcher/factory assets show --repo <app-repo> --issue-number 123
+python3 <plugin-root>/launcher/factory assets show --repo <app-repo> --system <system>
 ```
 
 Committed assets never authorize execution. A fresh clone can extend the

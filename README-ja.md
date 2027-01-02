@@ -88,7 +88,7 @@ macOSとLinuxで動きます。WindowsではWSLを使います。ただし、0.1
 ```sh
 git clone https://github.com/yoshidashingo/factory.git
 cd factory
-python3 plugins/factory/bin/factory workflow
+python3 plugins/factory/launcher/factory workflow
 # 専用の隔離環境でのみ実行
 python3 -I -S -B scripts/factory_doctor.py --json
 ```
@@ -98,14 +98,14 @@ python3 -I -S -B scripts/factory_doctor.py --json
 > **`--allow-model-data` は、モデルへのデータ送信に同意する指定です。** 送るデータには、コミット済みのソースコード、Issueの本文、質問への回答が含まれます。既定ではCodex CLIを使います。Claude Codeを使う場合は、`--allow-model-data` を付けるすべてのコマンドに `--agent-runtime claude-code` も付けてください。組織がClaude Codeのhookを管理している環境では、hookが送信内容を受け取れるため、Claude Codeを使わないでください。詳しくは[モデルの実行環境](docs/runtime-controls.md#agent-runtime)を参照してください。レビューが不合格にした工程は[自動で直して再レビューする](docs/runtime-controls.md#automatic-repair)ため、`requirements`、`spec`、`implement` は1つの工程で最大3回まで試行し、各回で作業役とレビュー役が別々にモデルへリクエストを送ります。`--no-auto-repair` を付けると `BLOCK` で止まります。
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --through graph --allow-model-data
 ```
 
 定義、参照、依存関係をまとめたソースグラフを作って止まります。このとき、アプリのリポジトリに `codekb/graphs/graph.json` をステージします。出力された `run_id` を使って、グラフを検索できます。
 
 ```sh
-python3 plugins/factory/bin/factory graph query \
+python3 plugins/factory/launcher/factory graph query \
   --repo /path/to/application --run RUN_ID checkout
 ```
 
@@ -123,9 +123,9 @@ python3 plugins/factory/bin/factory graph query \
 
    ```sh
    # 一覧を表示する。何も書かない
-   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci
+   python3 plugins/factory/launcher/factory scaffold --repo /path/to/my-app --language python --manifest --ci
    # 自分の端末で実行する。中身を確認し、表示されるコードを入力すると作る
-   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci --apply
+   python3 plugins/factory/launcher/factory scaffold --repo /path/to/my-app --language python --manifest --ci --apply
    ```
 
    | 指定 | 作るファイル |
@@ -212,7 +212,7 @@ python3 plugins/factory/bin/factory graph query \
 3. **ソースグラフを作ります。** 出力の `run_id` を手順6で使います。
 
    ```sh
-   python3 plugins/factory/bin/factory start \
+   python3 plugins/factory/launcher/factory start \
      --repo /path/to/prototype --through graph --allow-model-data
    ```
 
@@ -229,7 +229,7 @@ python3 plugins/factory/bin/factory graph query \
 6. **手順3のrunにIssueを結び付け、仕様まで進めます。**
 
    ```sh
-   python3 plugins/factory/bin/factory issue \
+   python3 plugins/factory/launcher/factory issue \
      --repo /path/to/prototype --run RUN_ID --issue "owner/repository#123" \
      --recipe /path/to/recipe.json --through spec --allow-model-data
    ```
@@ -269,7 +269,7 @@ python3 -I -S -B scripts/factory_recipe_check.py \
 レシピはこの時点で指定します。レシピなしで仕様がゲートを通過したrunは、プレビューへ進めません。
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --issue "owner/repository#123" \
   --recipe /path/to/recipe.json --through spec --allow-model-data
 ```
@@ -283,7 +283,7 @@ python3 plugins/factory/bin/factory start \
 仕様の結果を確認してから、`--issue` を付けずに同じrunを続けます。変更案の差分とリスク評価ができます。
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --run RUN_ID \
   --recipe /path/to/recipe.json --through implement --allow-model-data
 ```
@@ -293,7 +293,7 @@ python3 plugins/factory/bin/factory start \
 `status` にロールバック承認が必要と表示された場合だけ行います。人が自分の端末で実行し、表示されたコードを入力してください。ロールバック計画に書く内容は[変更リスク](docs/change-risk.md)を参照してください。`recipe_required` とだけ表示された場合は、レシピを指定する手順5へ進んでください。
 
 ```sh
-cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
+cat /path/to/rollback-plan.txt | python3 plugins/factory/launcher/factory approval approve \
   --repo /path/to/application --run RUN_ID --stage implement \
   --recipe /path/to/recipe.json --rollback-plan -
 ```
@@ -303,7 +303,7 @@ cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval ap
 レビュー用ブランチを作り、レシピの検査をDockerで実行して、レポートを書き出します。
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --run RUN_ID \
   --recipe /path/to/recipe.json --through report --allow-model-data
 ```
@@ -313,9 +313,9 @@ python3 plugins/factory/bin/factory start \
 レポートの場所は、`status` の `report_path` に表示されます。`serve` は手元のコンピューターからだけ見られるプレビューを開き、既定では1時間で終了します。
 
 ```sh
-python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
+python3 plugins/factory/launcher/factory status --repo /path/to/application --run RUN_ID
 git -C /path/to/application show factory/RUN_ID
-python3 plugins/factory/bin/factory serve \
+python3 plugins/factory/launcher/factory serve \
   --repo /path/to/application --run RUN_ID --recipe /path/to/recipe.json
 ```
 
@@ -356,6 +356,8 @@ codex plugin add factory@factory
 codex plugin marketplace upgrade factory
 codex plugin add factory@factory
 ```
+
+**起動スクリプトを直接呼んでいる場合:** 0.18.8より後の版で、場所が `plugins/factory/bin/factory` から `plugins/factory/launcher/factory` に変わります。インストール先のパスを指すスクリプトや手順は、書き換えてください。claude.ai（デスクトップアプリを含む）が、直下に `bin/` があるプラグインを受け付けないためです。Claude Codeがプラグインの `factory` を `PATH` に加えることもなくなります。
 
 **0.17.x以前を導入している場合:** 0.18.0でマーケットプレイス名を `dark-factory` から `factory` に変えたため、上の更新コマンドでは移れません。使っているクライアントごとに、一度削除してから入れ直してください。保存したデータと鍵の場所は変わりません。ただし、0.17.xで変更リスクが `medium` か `high` と判定されたrunは、previewや配信に進めないため、新しいrunを始めてください（[変更リスク](docs/change-risk.md)）。
 
@@ -475,7 +477,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 [自動の修正](docs/runtime-controls.md#automatic-repair)が止まった後か、`--no-auto-repair` を付けて実行した場合の手順です。`--retry-reason` は `start` ではなく `stage` に付けます。`requirements`、`spec`、`implement` の不合格は、理由なしで再実行すると、自動で直すか、直せない理由を記録します。
 
 ```sh
-python3 plugins/factory/bin/factory stage STAGE \
+python3 plugins/factory/launcher/factory stage STAGE \
   --repo /path/to/application --run RUN_ID \
   --retry-reason review_feedback_applied --allow-model-data
 ```

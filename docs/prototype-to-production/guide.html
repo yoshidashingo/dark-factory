@@ -168,8 +168,10 @@ href="https://github.com/yoshidashingo/factory/blob/main/docs/runtime-controls.m
 <pre class="sh"><code>mkdir trial
 cd trial
 git clone https://github.com/yoshidashingo/factory.git
-F=&quot;$PWD/factory/plugins/factory/bin/factory&quot;
+F=&quot;$PWD/factory/plugins/factory/launcher/factory&quot;
 python3 &quot;$F&quot; workflow</code></pre>
+<p>0.18.8 以前の版に固定した場合は、起動スクリプトの場所が違うため、<code>F</code> を
+<code>&quot;$PWD/factory/plugins/factory/bin/factory&quot;</code> にします。</p>
 <p>以降は Claude Code で実行する例です。Codex CLI を使う場合は
 <code>--agent-runtime claude-code</code> を外します。</p>
 <h2 id="題材の試作を用意する">題材の試作を用意する</h2>
