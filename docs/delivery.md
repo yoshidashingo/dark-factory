@@ -311,8 +311,13 @@ printed. Names from GitHub lose control characters, are cut to 120 characters,
 and are replaced with `(redacted)` if they match a secret pattern.
 
 `--wait` polls, from 10 seconds up to 60 seconds apart, while the pull request
-is open, the evidence applies, and a check is pending or none is listed, for at
-most `--timeout` seconds (default 1800, maximum 21600). The first report is
+is open, the evidence applies, and a check is pending or none is listed. When
+the only thing listed is such a silent suite (common just after a push, before
+real checks are registered), it keeps polling until 180 seconds have passed
+since it started, then reports `apps_without_checks`. Once any check is listed,
+silent suites are not waited for, so a check that is registered later than that
+is not seen. It polls for at most
+`--timeout` seconds (default 1800, maximum 21600). The first report is
 always completed and a request in progress may take up to 60 seconds more.
 `wait.timed_out` says whether it gave up. Up to three failed polls in a row are
 retried, including one in which only the check suites, Actions runs or earlier

@@ -28,6 +28,8 @@ _RUN_PAGE = 10
 _REVIEW_PAGE = 10
 _MAX_ATTEMPTS = 10
 _MAX_TRANSIENT = 3
+# How long --wait goes on while the only thing listed is a suite with nothing in it.
+_SILENT_GRACE = 180
 _MAX_LISTED = 200
 _MAX_LOGINS = 50
 _MAX_NAME = 120
@@ -236,10 +238,10 @@ def _checks(repo: sources.Repository, name: str, sha: str, check: Callable[[], N
         state = "pending"
     elif not complete:
         state = "unknown"
+    elif silent:
+        state = "apps_silent"  # also when nothing else is listed
     elif not items:
         state = "none"
-    elif silent:
-        state = "apps_silent"
     elif any(item["conclusion"] == "success" for item in items):
         state = "passed"
     else:
@@ -427,7 +429,8 @@ def status(
     name = publish._github_repository(repo, record["repository"])["full_name"]
     if not wait:
         return _report(repo, record, name, _no_limit)
-    deadline = _clock() + (DEFAULT_TIMEOUT if timeout is None else timeout)
+    started = _clock()
+    deadline = started + (DEFAULT_TIMEOUT if timeout is None else timeout)
 
     def in_time() -> None:
         if _clock() >= deadline:
@@ -451,8 +454,12 @@ def status(
             failures = failures + 1 if checks["read_failed"] else 0
             # Just after a push no check may be registered yet, so "none" is waited for too.
             live = report["pull_request"]["state"] == "open" and report["evidence"]["applies"]
+            # Right after a push the only listing may be the suite of an app that never reports,
+            # while real checks are still on their way.
+            only_silent = checks["state"] == "apps_silent" and not checks["items"]
             unfinished = live and (
                 checks["read_failed"] or checks["counts"]["pending"] > 0 or checks["state"] == "none"
+                or (only_silent and _clock() - started < _SILENT_GRACE)
             )
             if live and failures > _MAX_TRANSIENT:
                 return {**report, "wait": {"timed_out": False, "error": "github_request_failed"}}

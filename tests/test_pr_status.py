@@ -436,6 +436,31 @@ class PrStatusTests(unittest.TestCase):
         self.assertEqual((report["verdict"], slept), ("apps_without_checks", []))
         self.assertEqual(report["checks"]["apps_without_checks"], ["silent-app"])
 
+    def test_only_a_silent_suite_is_not_no_checks_and_is_waited_for_briefly(self):
+        silent = [suite("silent-app", "queued", None, 0)]
+        self.set(check_runs=[], suites=silent)
+        report = self.status()
+        self.assertEqual((report["verdict"], report["checks"]["state"]), ("apps_without_checks", "apps_silent"))
+        with self.clock() as (_, slept):
+            report = self.status(wait=True)
+        self.assertEqual((report["verdict"], report["wait"]), ("apps_without_checks", {"timed_out": False}))
+        self.assertEqual(slept, [10, 20, 40, 60, 60])
+        with self.clock() as (_, slept):
+            report = self.status(wait=True, timeout=25)
+        self.assertEqual((report["wait"], slept), ({"timed_out": True}, [10, 15]))
+        # Checks that show up within the grace time are seen.
+        with self.clock(lambda count: count == 2 and self.set(check_runs=[check()])) as (_, slept):
+            report = self.status(wait=True)
+        self.assertEqual((report["checks"]["state"], slept), ("apps_silent", [10, 20]))
+        self.assertEqual(report["checks"]["counts"]["passed"], 1)
+        # A failure and an incomplete read still come first.
+        self.set(check_runs=[], suites=silent + [suite("ci-app", conclusion="failure", count=0)])
+        self.assertEqual(self.status()["verdict"], "checks_failed")
+        self.set(suites=silent + [suite("ci-app", "queued", None, 1)])
+        self.assertEqual(self.status()["verdict"], "checks_pending")
+        self.set(suites=silent, extra_total=1)
+        self.assertEqual(self.status()["verdict"], "unknown")
+
     def test_change_during_the_read_is_reported(self):
         pull = self.read()["pull"]
         self.set(pull_later={**pull, "head": {**pull["head"], "sha": "a" * 40}}, pull_reads=0)
