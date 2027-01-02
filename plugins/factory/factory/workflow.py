@@ -118,6 +118,14 @@ LEARNED_PREFETCH_AUDIT_PREFIX = "learned_prefetch_audit_json:"
 REFERENCE_SOURCE_AUDIT_PREFIX = "reference_source_audit_json:"
 MAX_REFERENCING_FILES = 4
 MAX_REFERENCE_OMISSIONS = 8
+# Bounds of the search itself: files read for names, and files tried for a place in the view.
+MAX_REFERENCE_CANDIDATES = 500
+MAX_REFERENCE_ATTEMPTS = 12
+# Reasons of the analysis for leaving out a file that could have used a name.
+_UNSEARCHED_ANALYSIS_REASONS = frozenset({
+    "binary", "blob_size_limit", "file_count_limit", "non_utf8_text", "obvious_secret_content",
+    "sensitive_name", "total_size_limit",
+})
 _PUBLIC_NAME_SUFFIXES = (
     ".cjs", ".cts", ".html", ".js", ".jsx", ".mjs", ".mts", ".svelte", ".ts", ".tsx", ".vue",
 )
@@ -133,7 +141,7 @@ _PUBLIC_NAME_RES = (
 )
 _EXPORT_LIST_RE = re.compile(r"(?<![\w$.])export\s*\{([^{}]*)\}")
 # Properties that the browser itself defines; assigning one names no part of the project.
-_BUILTIN_PROPERTY_RE = re.compile(r"(?:on[a-z]+|default|location|name|title|status|length)\Z")
+_BUILTIN_PROPERTY_RE = re.compile(r"(?:on[a-z]+|location|name|title|status|length)\Z")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_$][\w$]*")
 # The numbered Issue items that the requirements reviewer gets split into statements.
 MAX_NUMBERED_ITEMS_JSON_BYTES = 16_000
@@ -1462,6 +1470,10 @@ def _numbered_issue_items(body: str) -> list[dict[str, Any]]:
     fenced = False
     for line in body.splitlines():
         text = line.strip()
+        if text == "[omitted body range]":
+            # What was left out may have closed a fence.
+            fenced, current = False, None
+            continue
         if text.startswith(("```", "~~~")):
             fenced = not fenced
             continue
@@ -1479,7 +1491,7 @@ def _numbered_issue_items(body: str) -> list[dict[str, Any]]:
             items.append(current)
         elif current is None:
             continue
-        elif text == "[omitted body range]" or re.match(r"#{1,6}[ \t]", text):
+        elif re.match(r"#{1,6}[ \t]", text):
             current = None
         elif not text:
             current["blank"] = True
@@ -1496,12 +1508,16 @@ def _numbered_issue_items(body: str) -> list[dict[str, Any]]:
             current["blank"] = False
     result: list[dict[str, Any]] = []
     for item in items:
-        statements = [
-            sentence.strip()
-            for line in item["lines"]
-            for sentence in _SENTENCE_END_RE.split(line)
-            if sentence.strip()
-        ]
+        statements: list[str] = []
+        for line in item["lines"]:
+            for sentence in map(str.strip, _SENTENCE_END_RE.split(line)):
+                # Splitting can move a word to where the credential screen reads it, which it did
+                # not in the Issue. Such a statement is left out: it must not refuse the payload.
+                field = [*result, {"item": item["item"], "statements": [*statements, sentence]}]
+                if sentence and not sources._contains_obvious_secret(
+                    _json_text({"numbered_issue_items": field})
+                ):
+                    statements.append(sentence)
         if not statements:
             continue
         entry = {"item": item["item"], "statements": statements}
@@ -4145,19 +4161,27 @@ def _add_requested_sources(
 
 def _public_names(content: str) -> set[str]:
     """The names a JavaScript or TypeScript file defines for other files to use."""
-    names = {match[1] for pattern in _PUBLIC_NAME_RES for match in pattern.finditer(content)}
+    assigned, *exported = _PUBLIC_NAME_RES
+    names = {
+        match[1] for match in assigned.finditer(content) if not _BUILTIN_PROPERTY_RE.match(match[1])
+    }
+    names.update(match[1] for pattern in exported for match in pattern.finditer(content))
     for match in _EXPORT_LIST_RE.finditer(content):
         for item in match[1].split(","):
             words = item.split()
             if words and _IDENTIFIER_RE.fullmatch(words[-1]):
                 names.add(words[-1])
-    return {name for name in names if len(name) >= 3 and not _BUILTIN_PROPERTY_RE.match(name)}
+    return {name for name in names if len(name) >= 3 and name != "default"}
 
 
 def _referencing_paths(
-    repo: Repository, analysis: dict[str, Any], edits: list[dict[str, Any]]
-) -> list[str]:
-    """Rank the unchanged files that use a public name of a changed file, before or after the change."""
+    repo: Repository, analysis: dict[str, Any], edits: list[dict[str, Any]], room: int
+) -> tuple[list[str], list[dict[str, str]], int]:
+    """Rank the unchanged files that use a public name of a changed file, before or after the change.
+
+    Only files that can fit in ``room`` are read, and no more than a fixed number of them. Also
+    returns the files that were not searched, with the reason, and how many were over that number.
+    """
     metadata = _analysis_file_metadata(analysis)
     edited = {edit["path"] for edit in edits}
     changed = [path for path in edited if path.casefold().endswith(_PUBLIC_NAME_SUFFIXES)]
@@ -4168,23 +4192,52 @@ def _referencing_paths(
         if path in changed:
             names |= _public_names(before.get(path, "")) | _public_names(edit.get("content") or "")
     if not names:
-        return []
+        return [], [], 0
 
     def is_test(path: str) -> bool:
         return bool(_TEST_PATH_RE.search(path))
 
-    candidates = sorted(
-        (item for path, item in metadata.items() if path not in edited and _is_program_source(path)),
-        key=lambda item: (is_test(item["path"]), item["path"]),
+    folders = [path.split("/")[:-1] for path in changed]
+
+    def distance(path: str) -> int:
+        parts = path.split("/")[:-1]
+        return min(len(parts) + len(folder) - 2 * len(os.path.commonprefix([parts, folder]))
+                   for folder in folders)
+
+    candidates = [
+        item for path, item in metadata.items()
+        if path not in edited and path.casefold().endswith(_PUBLIC_NAME_SUFFIXES)
+        and _is_program_source(path)
+    ]
+    # Without reading them: what the analysis left out, and what is too large to be given.
+    unsearched = [
+        {"path": item["path"], "omission_reason": item["reason"]}
+        for item in (analysis.get("summary") or {}).get("omission_details", [])
+        if item.get("reason") in _UNSEARCHED_ANALYSIS_REASONS
+        and str(item.get("path", "")).casefold().endswith(_PUBLIC_NAME_SUFFIXES)
+        and item["path"] not in edited
+    ]
+    unsearched += [
+        {"path": item["path"], "omission_reason": "reference_file_too_large_to_fit"}
+        for item in candidates if item["size"] > room
+    ]
+    fitting = sorted(
+        (item for item in candidates if item["size"] <= room),
+        key=lambda item: (is_test(item["path"]), distance(item["path"]), item["path"]),
     )
+    examined = fitting[:MAX_REFERENCE_CANDIDATES]
+    contents = _pinned_contents(repo, examined)
+    if examined and not contents:
+        raise sources.SourceError("Git could not read the files searched for public names")
     hits = {
         path: len(names.intersection(_IDENTIFIER_RE.findall(content)))
-        for path, content in _pinned_contents(repo, candidates).items()
+        for path, content in contents.items()
     }
-    return sorted(
+    ranked = sorted(
         (path for path, count in hits.items() if count),
         key=lambda path: (is_test(path), -hits[path], path),
     )
+    return ranked, unsearched[:MAX_REFERENCE_OMISSIONS], len(fitting) - len(examined)
 
 
 def _add_referencing_sources(
@@ -4198,27 +4251,45 @@ def _add_referencing_sources(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Add whole unchanged files that use what the candidate's files define, and say which did not go."""
     metadata = _analysis_file_metadata(analysis)
+    ranked, unsearched, unexamined = _referencing_paths(
+        repo, analysis, edits, max_bytes - _json_size(view)
+    )
     supplied: list[str] = []
     omitted: list[dict[str, str]] = []
-    for path in _referencing_paths(repo, analysis, edits):
+    attempts = 0
+    for path in ranked:
         if any(item.get("path") == path and isinstance(item.get("content"), str) for item in view):
             continue
-        if len(supplied) >= MAX_REFERENCING_FILES:
+        if len(supplied) >= MAX_REFERENCING_FILES or attempts >= MAX_REFERENCE_ATTEMPTS:
             reason = "reference_file_limit"
+        elif metadata[path]["size"] > max_bytes - _json_size(view):
+            reason = "requested_source_file_exceeds_serialized_context_byte_limit"
         else:
+            attempts += 1
             reason = _workspace_refusal(repo, revision, metadata, view, path)
-        if reason is None:
-            added, got, missed = _add_requested_sources(
-                repo, revision, analysis, view, [path], max_bytes=max_bytes
-            )
-            if got:
-                view = added
-                supplied.append(path)
-                continue
-            reason = missed[0]["omission_reason"] if missed else "unavailable"
+            if reason is None:
+                added, got, missed = _add_requested_sources(
+                    repo, revision, analysis, view, [path], max_bytes=max_bytes
+                )
+                if not got:
+                    reason = missed[0]["omission_reason"] if missed else "unavailable"
+                # The payload screen reads the whole row, not the file alone.
+                elif sources._contains_obvious_secret(
+                    _json_text([row for row in added if row.get("path") == path])
+                ):
+                    reason = "secret_content"
+                else:
+                    view = added
+                    supplied.append(path)
+                    continue
         if len(omitted) < MAX_REFERENCE_OMISSIONS:
             omitted.append({"path": path, "omission_reason": reason})
-    return view, {"supplied_paths": supplied, "omitted": omitted}
+    audit: dict[str, Any] = {"supplied_paths": supplied, "omitted": omitted}
+    if unsearched:
+        audit["not_searched"] = unsearched
+    if unexamined:
+        audit["candidates_over_limit"] = unexamined
+    return view, audit
 
 
 def _reference_audit(review: dict[str, Any]) -> dict[str, Any] | None:
@@ -10991,6 +11062,10 @@ class Factory:
             return review
         requested = [paths[identifier] for identifier in request_ids]
 
+        # Only the bytes that a --workspace worker added do not count. A retry gives these files
+        # again under the same limit, before the worker's files.
+        add_limit = MAX_SOURCE_CONTEXT_JSON_BYTES + (artifact.get("workspace") or {}).get("added_bytes", 0)
+
         def add(base: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], list[dict[str, str]]]:
             return _add_requested_sources(
                 self.repo,
@@ -10998,10 +11073,7 @@ class Factory:
                 state["stages"]["analyze"]["artifact"],
                 base,
                 requested,
-                # Only the bytes that a --workspace worker added do not count. A retry gives these
-                # files again under the same limit, before the worker's files.
-                max_bytes=MAX_SOURCE_CONTEXT_JSON_BYTES
-                + (artifact.get("workspace") or {}).get("added_bytes", 0),
+                max_bytes=add_limit,
             )
 
         view, supplied, omitted = add(initial_sources)
@@ -11011,20 +11083,34 @@ class Factory:
             *(references or {}).get("supplied_paths", []),
             *_recorded_paths(state, REFERENCE_SOURCE_AUDIT_PREFIX),
         } - set(_recorded_paths(state, EVIDENCE_RETRY_AUDIT_PREFIX))
-        if added_by_host and any(item["omission_reason"].endswith("byte_limit") for item in omitted):
+        displaced = [
+            row["path"] for row in initial_sources
+            if row.get("path") in added_by_host and isinstance(row.get("content"), str)
+        ]
+        if displaced:
             reason = "reference_file_displaced_by_requested_files"
-            view, supplied, omitted = add([
-                {**row, "content": None, "omission_reason": reason}
-                if row.get("path") in added_by_host else row
-                for row in initial_sources
-            ])
-            if references is not None:
-                shown = set(references["supplied_paths"])
+            # The selection comes first and keeps a metadata row. Rows after it are dropped.
+            base = [
+                row if row.get("path") not in displaced
+                else {**row, "content": None, "omission_reason": reason}
+                for index, row in enumerate(initial_sources)
+                if row.get("path") not in displaced or index < MAX_CONTEXT_FILES
+            ]
+            room = add_limit - _json_size(base)
+            metadata = _analysis_file_metadata(state["stages"]["analyze"]["artifact"])
+            # A file too large even without them takes nothing from them.
+            if any(
+                item["omission_reason"].endswith("byte_limit")
+                and metadata.get(item["path"], {}).get("size", room + 1) <= room
+                for item in omitted
+            ):
+                view, supplied, omitted = add(base)
                 references = {
+                    **(references or {}),
                     "supplied_paths": [],
                     "omitted": [
-                        *references["omitted"],
-                        *({"path": path, "omission_reason": reason} for path in sorted(shown)),
+                        *(references or {}).get("omitted", []),
+                        *({"path": path, "omission_reason": reason} for path in displaced),
                     ],
                 }
         audit = {
@@ -11883,7 +11969,7 @@ class Factory:
                     prerequisites["pinned_source_files"] = pinned_source_files
                 except Exception:
                     # Extra context only: a failure here must not stop a review that can run without it.
-                    reference_audit = None
+                    reference_audit = {"supplied_paths": [], "omitted": [], "search_failed": True}
             if include_evidence_catalog and run_id is not None:
                 analysis = state["stages"]["analyze"]["artifact"]
                 source_catalog = _available_source_evidence(

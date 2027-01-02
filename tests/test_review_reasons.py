@@ -2757,6 +2757,23 @@ class NumberedIssueItemsTests(unittest.TestCase):
         [item] = workflow._numbered_issue_items("1) Use a colour, e.g. red, from 1.5 on.")
         self.assertEqual(item["statements"], ["Use a colour, e.g. red, from 1.5 on."])
 
+    def test_a_statement_that_the_credential_screen_would_read_is_left_out(self):
+        body = "1. 設定を読み込む\n・token: 'session-id' は画面に出さない\n"
+        self.assertFalse(workflow.sources._contains_obvious_secret(workflow._json_text({"body": body})))
+
+        items = workflow._numbered_issue_items(body)
+
+        self.assertEqual(items, [{"item": "1", "statements": ["設定を読み込む"]}])
+        self.assertFalse(workflow.sources._contains_obvious_secret(
+            workflow._json_text({"numbered_issue_items": items})
+        ))
+
+    def test_an_omitted_range_ends_a_code_fence(self):
+        body = "```\nunclosed\n[omitted body range]\n1. Still an item.\n"
+        self.assertEqual(
+            workflow._numbered_issue_items(body), [{"item": "1", "statements": ["Still an item."]}]
+        )
+
     def test_a_very_long_body_is_bounded(self):
         body = "".join(f"{number}. " + "Synthetic sentence. " * 20 + "\n" for number in range(1, 200))
         items = workflow._numbered_issue_items(body)
@@ -2775,7 +2792,7 @@ class _NumberedItemAgents(refusal._QueueAgents):
         items = data["prerequisites"].get("numbered_issue_items", [])
         missing = [
             statement for item in items for statement in item["statements"]
-            if statement.split('"')[-2] not in texts
+            if statement.count('"') == 2 and statement.split('"')[1] not in texts
         ]
         if missing:
             response = {**response, "verdict": "BLOCK", "reason_code": "requirement_mismatch",
@@ -2818,6 +2835,12 @@ class RequirementsReviewEndToEndTests(unittest.TestCase):
         self.assertEqual(item["statements"][0], 'While the lamp is warming, the panel shows "warming".')
         self.assertIn("numbered_issue_items", call["instructions"])
         self.assertEqual(review["verdict"], "BLOCK")
+
+    def test_a_credential_shaped_bullet_does_not_refuse_the_review(self):
+        self.issue["body"] = "1. 設定を読み込む\n・token: 'session-id' は画面に出さない\n"
+        review, _call = self.review("設定を読み込む。token は画面に出さない。")
+
+        self.assertEqual(review["verdict"], "PASS")
 
     def test_requirements_that_keep_both_phases_pass(self):
         review, _call = self.review(

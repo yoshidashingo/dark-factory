@@ -378,6 +378,7 @@ class ImplementEvidenceRetryTests(unittest.TestCase):
 
 
 _PART = "ui/palette.js"
+_LATE_NOTE = "m11.txt"
 _AUTOSAVE = "ui/zz_autosave.js"
 _REFERENCE_PREFIX = "reference_source_audit_json:"
 _BEFORE = "window.Palette = { colour: 'red' };\n"
@@ -398,6 +399,17 @@ class PublicNameTests(unittest.TestCase):
             workflow._public_names(source),
             {"Palette", "ToolBar", "loadDraft", "Canvas", "ZOOM_STEP", "undoStack", "redoStack", "saveDraft"},
         )
+
+    def test_browser_property_names_can_still_be_exported(self):
+        source = "export const status = 1;\nexport { title, once };\nexports.name = 'x';\n"
+        self.assertEqual(workflow._public_names(source), {"status", "title", "once", "name"})
+
+    def test_requested_files_come_before_reference_files_in_later_attempts(self):
+        def items(prefix, path):
+            return {"stage": "implement", "items": [prefix + json.dumps({"supplied_paths": [path]})]}
+
+        state = {"evidence": [items(_REFERENCE_PREFIX, "reference.js"), items(_PREFIX, "requested.js")]}
+        self.assertEqual(workflow._earlier_supplied_paths(state), ["requested.js", "reference.js"])
 
     def test_other_text_defines_nothing(self):
         source = (
@@ -483,8 +495,8 @@ class ReferenceSourceTests(unittest.TestCase):
     def test_secret_and_oversized_files_are_not_given(self):
         secret = "ghp_" + "a1B2" * 9
         self.extra = {
-            "ui/zz_secret.js": f"Palette.token = '{secret}';\n",
-            "ui/zz_huge.js": "Palette;\n" + "x" * 255_000 + "\n",
+            "ui/zz_keys.js": f"Palette.token = '{secret}';\n",
+            "ui/zz_huge.js": "Palette;\n" + "x" * 256_000 + "\n",
         }
         # A second reviewer answers when the change risk of the fixture is high or unknown.
         factory, run_id = self.start([_PASS, _PASS])
@@ -497,8 +509,12 @@ class ReferenceSourceTests(unittest.TestCase):
         self.assertEqual(rows[_AUTOSAVE]["content"], _SAVE)
         [audit] = self.audits(factory, run_id)
         self.assertEqual(audit["supplied_paths"], [_AUTOSAVE])
-        # The analysis already leaves a file with a secret out, so it is not even a candidate.
-        self.assertEqual([item["path"] for item in audit["omitted"]], ["ui/zz_huge.js"])
+        self.assertEqual(audit["omitted"], [])
+        # Neither is read: the analysis left one out, and the other cannot fit.
+        self.assertEqual(
+            {item["path"]: item["omission_reason"] for item in audit["not_searched"]},
+            {"ui/zz_keys.js": "obvious_secret_content", "ui/zz_huge.js": "reference_file_too_large_to_fit"},
+        )
         self.assertLessEqual(
             len(workflow._json_text(reviewer["data"]["prerequisites"]["pinned_source_files"]).encode()),
             workflow.MAX_SOURCE_CONTEXT_JSON_BYTES,
@@ -536,10 +552,73 @@ class ReferenceSourceTests(unittest.TestCase):
         self.assertIsNotNone(_sources(first)["ui/zz_user.js"]["content"])
         rows = _sources(second)
         self.assertIsNotNone(rows["zz_wanted.txt"]["content"])
-        self.assertIsNone(rows["ui/zz_user.js"]["content"])
+        # The whole row goes, and the reason is kept in the record.
+        self.assertNotIn("ui/zz_user.js", rows)
         final = self.audits(factory, run_id)[-1]
         self.assertIn("ui/zz_user.js", [item["path"] for item in final["omitted"]])
         self.assertNotIn("ui/zz_user.js", final["supplied_paths"])
+
+    def test_a_requested_file_that_can_never_fit_leaves_the_reference_files(self):
+        self.extra = {"zz_wanted.txt": "y" * 255_990 + "\n"}
+        factory, run_id = self.start([_request("zz_wanted.txt", _LATE_NOTE), _PASS])
+        factory.run_stage(run_id, "implement")
+
+        second = self.calls(factory, "reviewer")[1]
+        self.assertEqual(_sources(second)[_AUTOSAVE]["content"], _SAVE)
+        self.assertEqual(self.audits(factory, run_id)[-1]["supplied_paths"], [_AUTOSAVE])
+
+    def test_a_row_that_the_credential_screen_would_read_is_left_out(self):
+        # The file passes the screen line by line; its JSON row, with the break escaped, does not.
+        risky = "Palette; // to" "ken: 'first\nsecond part'\n"
+        self.assertFalse(workflow.sources._contains_obvious_secret(risky))
+        self.extra = {"ui/zz_risky.js": risky}
+        factory, run_id = self.start([_PASS, _PASS])
+        factory.run_stage(run_id, "implement")
+
+        rows = _sources(self.calls(factory, "reviewer")[0])
+        self.assertNotIn("ui/zz_risky.js", rows)
+        self.assertEqual(rows[_AUTOSAVE]["content"], _SAVE)
+        self.assertEqual(
+            self.audits(factory, run_id)[0]["omitted"],
+            [{"path": "ui/zz_risky.js", "omission_reason": "secret_content"}],
+        )
+
+    def test_the_number_of_files_searched_is_bounded(self):
+        self.extra = {"ui/zz_user.js": "Palette.colour;\n"}
+        factory, run_id = self.start([_PASS])
+        with patch.object(workflow, "MAX_REFERENCE_CANDIDATES", 1):
+            factory.run_stage(run_id, "implement")
+
+        [audit] = self.audits(factory, run_id)
+        # The closest folder is searched first; of its files, the first by name.
+        self.assertEqual(audit["supplied_paths"], [_AUTOSAVE] if _AUTOSAVE < "ui/zz_user.js" else ["ui/zz_user.js"])
+        self.assertGreater(audit["candidates_over_limit"], 0)
+
+    def test_a_failed_search_is_recorded_and_does_not_stop_the_review(self):
+        factory, run_id = self.start([_PASS])
+        with patch.object(workflow, "_referencing_paths", side_effect=OSError("synthetic")):
+            factory.run_stage(run_id, "implement")
+
+        self.assertEqual(
+            self.audits(factory, run_id), [{"supplied_paths": [], "omitted": [], "search_failed": True}]
+        )
+
+    def test_a_name_that_the_change_removes_is_still_followed(self):
+        factory, run_id = self.start([_PASS], content="const none = 1;\n")
+        factory.run_stage(run_id, "implement")
+
+        self.assertEqual(_sources(self.calls(factory, "reviewer")[0])[_AUTOSAVE]["content"], _SAVE)
+
+    def test_the_second_review_after_a_follow_up_keeps_the_reference_record(self):
+        self.extra = {"zz_wanted.txt": "Synthetic.\n"}
+        factory, run_id = self.start([_request("zz_wanted.txt"), _PASS, _PASS])
+        state = factory.store.load(run_id)
+        artifact = factory._implement(state, run_id)
+        artifact = {**artifact, "change_risk": {**artifact["change_risk"], "band": "high"}}
+        result = factory._review("implement", artifact, state, run_id)
+
+        self.assertEqual(len(self.calls(factory, "reviewer")), 3)
+        self.assertEqual(sum(item.startswith(_REFERENCE_PREFIX) for item in result["evidence"]), 1)
 
     def test_both_change_risk_reviews_see_the_file_and_the_record_is_kept(self):
         factory, run_id = self.start([_PASS, _PASS])
