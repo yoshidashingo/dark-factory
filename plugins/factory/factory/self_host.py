@@ -153,6 +153,7 @@ _ORDINARY_PATHS = frozenset(
         "docs/codekb.md",
         "docs/acceptance-evidence.md",
         "docs/compatibility.md",
+        "docs/decisions/adoption-pstack-takt.md",
         "docs/entry-points.md",
         "docs/features-ja.md",
         "docs/features.md",
