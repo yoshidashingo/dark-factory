@@ -44,7 +44,7 @@ flowchart TB
 ```
 
 - **得られるもの**: ローカルブランチ `factory/<RUN_ID>` と、レビューの判定や検査結果をまとめた `report.md`。
-- **しないこと**: push、Pull Requestの作成、デプロイ、GitHubへの書き込み。既存のPull Requestやブランチを起点にすることもできません（[依頼の始め方](docs/entry-points.md)）。
+- **しないこと**: マージとデプロイ。pushとPull Requestの作成は、指示したときだけ行います。合格後の `delivery pr-create` か、開始時の `start --create-pr` です（[公開の条件](docs/delivery.md#publish-a-passed-run-as-a-pull-request)、英語）。既存のPull Requestやブランチを起点にすることもできません（[依頼の始め方](docs/entry-points.md)）。
 - **最後に判断するのは人です**: レビューや検査にも見落としはあります。期待どおりに動くかどうかは、現場の具体例を使って人が確認してください。
 
 この文書でよく使う用語は3つです。**run**は、特定のコミットを対象に上の工程を進める1回分の実行です。**ゲート**は、次の工程へ進むために満たす必要がある条件です。**レシピ**は、アプリをDockerでプレビューし、テストする方法を利用者が書いたJSONファイルです。
@@ -71,6 +71,7 @@ flowchart TB
 | 概要を見る | GitとPython 3.12か3.14（ほかの版はサポート対象外） |
 | アプリを分析する | サインイン済みのモデルCLIを1つ。Codex CLI 0.162.1（既定）、またはClaude Code 2.1.351以降の2.x |
 | GitHub Issueを読み込む | サインイン済みの `gh` と、`origin` がIssueと同じ `github.com` のリポジトリを指すアプリ |
+| Pull Requestを作成する | `origin` のリポジトリへのpushとPull Requestの作成ができる、サインイン済みの `gh` |
 | プレビュー、検証、ローカル表示 | ローカルのDocker Engine、レシピ、レシピで指定した取得済みのイメージ |
 
 対象のアプリは、コミットが1つ以上あるGitリポジトリに置いてください。名前か内容が認証情報の検査に当たるファイルがコミットされていると、分析は止まります（[対処方法](docs/runtime-controls.md#files-that-stop-source-analysis)）。
@@ -452,7 +453,7 @@ OpenCode v2.7.0の実際のCLIで、0.17.4の新規導入、更新、8つのス�
 | 業務ルール | 型付きの業務ルールを承認し、検査します。 | [業務ルール](docs/business-rules.md) |
 | 受け入れの根拠と期待値 | 条件ごとの確認状況を示し、実装の前に期待値を固定します。検査が要件違反に気づくかも確かめられます。 | [受け入れの根拠](docs/acceptance-evidence.md) |
 | 追跡の照会 | 要求、業務知識、実装の対応をたどります。 | [追跡の照会](docs/traceability.md) |
-| 受け渡し記録 | 検証の受領記録と、オフラインのDraft PR計画を作ります。 | [受け渡し記録](docs/delivery.md)（英語） |
+| 受け渡し記録 | 検証の受領記録と、オフラインのDraft PR計画を作ります。指示すると、合格したrunをPull Requestにします。 | [受け渡し記録](docs/delivery.md)（英語） |
 | 振り返りと改善候補 | 人の操作を記録し、runを振り返って改善候補を残します。 | [runの振り返りと改善候補](docs/run-review.md) |
 | ソースと知識のツール | 固定したコミットを読み取り、影響を確認し、知識を記録します。 | [ソースグラフとツール](docs/source-tools.md)（英語） |
 | 根拠情報の事前取得 | 分析レビューに先に渡すファイルを学習します。既定では無効です。 | [根拠情報の事前取得](docs/evidence-learning.md)（英語） |

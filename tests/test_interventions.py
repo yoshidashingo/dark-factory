@@ -604,7 +604,8 @@ class InterventionTests(unittest.TestCase):
         recorded = {"interventions", "queue", "clarify", "issue-release", "approval", "expectations"}
         not_observed = {"domain": "domain_knowledge_approval", "codekb": "codekb_save",
                         "improvement": "improvement_candidate_decision",
-                        "scaffold": "starter_file_creation"}
+                        "scaffold": "starter_file_creation",
+                        **dict.fromkeys(("start", "stage", "delivery"), "pull_request_publication")}
         command, found = None, set()
         source = Path(cli.__file__).read_text(encoding="utf-8").split("confirm_human = ", 1)[1]
         for line in source.splitlines()[1:]:
