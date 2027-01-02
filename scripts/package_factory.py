@@ -344,6 +344,7 @@ def _package_paths(
         "plugins/factory/factory/split_trace.py",
         "plugins/factory/factory/domain_knowledge.py",
         "plugins/factory/factory/issue_refine.py",
+        "plugins/factory/factory/publish.py",
     }
     if not required_modules.issubset(python_files):
         raise PackageError(f"Missing required Factory modules: {sorted(required_modules - set(python_files))}")

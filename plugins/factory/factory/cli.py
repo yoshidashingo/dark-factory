@@ -39,6 +39,7 @@ from . import (
     issue_intake,
     issue_refine,
     knowledge,
+    publish,
     retrospective,
     scaffold,
     sources,
@@ -586,6 +587,15 @@ def _within(value: str, maximum: int) -> int:
     return int(value)
 
 
+def _add_create_pr(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--create-pr", action="store_true",
+        help="for a new run: confirm now at your terminal, and push and open a draft pull request "
+        "when every stage has passed",
+    )
+    parser.add_argument("--pr-base", help="base branch for --create-pr; default: the repository's default branch")
+
+
 def _codekb_parallel(value: str) -> int:
     return _within(value, codekb_draft.MAX_PARALLEL)
 
@@ -903,6 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auto_repair(start)
     _add_workspace(start)
     _add_consent(start)
+    _add_create_pr(start)
 
     stage = commands.add_parser("stage", help="run one stage directly on a gated run")
     stage.add_argument("phase", choices=STAGES)
@@ -921,6 +932,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_workspace(stage)
     _add_consent(stage)
+    _add_create_pr(stage)
 
     issue = commands.add_parser("issue", help="bind one issue and resume the workflow")
     _add_repo(issue)
@@ -1164,6 +1176,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr_plan.add_argument("--target-sha", required=True)
     pr_plan.add_argument("--receipt", type=Path)
     _add_holdout_scenario(pr_plan)
+    pr_create = delivery_actions.add_parser(
+        "pr-create", help="push the reviewed commit and open a pull request after your confirmation"
+    )
+    _add_repo(pr_create)
+    _add_run(pr_create)
+    pr_create.add_argument("--base", help="base branch; default: the repository's default branch")
+    pr_create.add_argument("--title", help="required unless the run is bound to a live GitHub Issue")
+    pr_create.add_argument("--ready", action="store_true", help="create a pull request that is not a draft")
+    _add_holdout_scenario(pr_create)
     provider = delivery_actions.add_parser(
         "provider", help="manage the offline local provider lifecycle"
     )
@@ -4628,6 +4649,12 @@ def _dispatch(
                 )
                 _emit(plan)
                 return 0
+            if args.delivery_action == "pr-create":
+                _emit(publish.create_pr(
+                    repo, store, run_id, confirm=confirm_human, scenario_sha256=scenario_sha256,
+                    base=args.base, title=args.title, ready=args.ready,
+                ))
+                return 0
             if args.delivery_action == "provider":
                 adapter = delivery.LocalProviderAdapter(repo, store, run_id)
                 if args.provider_action == "start":
@@ -4757,6 +4784,7 @@ def _dispatch(
             current_stage = "analyze"
             starter = _starter_hint(args)
             if run_id is None:
+                opt_in = publish.before_new_run(args, repo, confirm_human)
                 recovery_from = getattr(args, "recover_from", None)
                 if recovery_from is None:
                     run_id = factory.new_run(**workspace)
@@ -4764,7 +4792,9 @@ def _dispatch(
                     run_id = factory.new_run(recovery_from=recovery_from, **workspace)
                 run_initialized = True
                 bound_before = False
+                publish.after_new_run(args, repo, run_id, opt_in)
             else:
+                publish.refuse_saved_run(args)
                 existing_status = factory.status(run_id)
                 if not isinstance(existing_status, dict):
                     raise ValueError("Unknown run ID")
@@ -4858,7 +4888,11 @@ def _dispatch(
 
         if args.command == "stage":
             if run_id is None:
+                opt_in = publish.before_new_run(args, repo, confirm_human)
                 run_id = factory.new_run(**workspace)
+                publish.after_new_run(args, repo, run_id, opt_in)
+            else:
+                publish.refuse_saved_run(args)
             current_stage = args.phase
             pending_clarification = Store(repo.state_dir).load(run_id).get("clarification")
             # Direct stage runs pass the same issue decision gate as start/issue
@@ -5001,9 +5035,13 @@ def _dispatch(
                     if args.rollback_plan is not None
                     else None
                 )
+                notice = publish.approval_notice(repo, run_id)
+                shown = [] if rollback_plan is None else [f"rollback plan:\n{rollback_plan}"]
+                if notice is not None:
+                    shown.append(notice)
                 confirm_human(
                     f"approve stage {args.stage} for run {run_id}",
-                    None if rollback_plan is None else f"rollback plan:\n{rollback_plan}",
+                    "\n\n".join(shown) or None,
                 )
                 if rollback_plan is None:
                     result = factory.approve_stage(run_id, args.stage)
@@ -5011,6 +5049,8 @@ def _dispatch(
                     result = factory.approve_stage(
                         run_id, args.stage, rollback_plan=rollback_plan
                     )
+                    if args.stage == "implement":
+                        publish.record_notice(repo, run_id, notice)
             else:
                 raise ValueError("Unsupported operator approval action")
             _emit({"run_id": run_id, "result": result})
@@ -5259,6 +5299,14 @@ def _dispatch(
             diagnostic.update(
                 {"reason_code": "workspace_not_chosen_at_creation", "message": _WORKSPACE_NOT_CHOSEN}
             )
+        if isinstance(exc, HumanConfirmationError) and (
+            getattr(args, "create_pr", False) or getattr(args, "delivery_action", None) == "pr-create"
+        ):
+            diagnostic.update({"message": f"{exc}. Nothing was published.",
+                               "reason_code": "human_confirmation_required"})
+        if isinstance(exc, publish.PublishError):
+            # Fixed text only: gh and git output is never repeated.
+            diagnostic.update({"message": f"{exc}.", "reason_code": exc.reason_code})
         if args.command == "delivery" and isinstance(exc, delivery.DeliveryError):
             # The message and the advice are fixed sentences without run data.
             diagnostic["message"] = f"{exc}."
@@ -5304,6 +5352,8 @@ def _dispatch(
             and not run_initialized
             and not isinstance(exc, AgentRuntimeError)
             and not resuming_with_bad_recipe
+            and not isinstance(exc, publish.PublishError)
+            and not (getattr(args, "create_pr", False) and isinstance(exc, HumanConfirmationError))
         ):
             diagnostic.update(
                 {
@@ -5350,7 +5400,10 @@ def main(
             stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
     try:
-        return _dispatch(args, factory_factory)
+        code = _dispatch(args, factory_factory)
+        if code == 0:
+            publish.after_command(args)
+        return code
     except (KeyboardInterrupt, SystemExit) as exc:
         leftover = _preview_leftover(exc)
         details: dict[str, Any] = {} if leftover is None else {"preview_leftover": leftover}

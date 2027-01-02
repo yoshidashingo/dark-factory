@@ -44,7 +44,7 @@ flowchart TB
 ```
 
 - **You get** a local branch named `factory/<RUN_ID>` and a `report.md` with the review decisions and check results.
-- **It does not** push, open pull requests, deploy or write to GitHub. It cannot start from an existing pull request or branch ([entry points](docs/entry-points.md)).
+- **It does not** merge or deploy. It pushes and opens a pull request only when you ask: `delivery pr-create` after the run passed, or `start --create-pr` when you start it ([publishing](docs/delivery.md#publish-a-passed-run-as-a-pull-request)). It cannot start from an existing pull request or branch ([entry points](docs/entry-points.md)).
 - **You still decide.** Reviews and checks can miss problems. Have a person confirm the behavior against real-world examples.
 
 Three terms appear throughout. A **run** is one pass through these stages, pinned to one commit. A **gate** is a condition that must pass before the next stage. A **recipe** is a JSON file you write that says how to preview and test your application in Docker.
@@ -71,6 +71,7 @@ It cannot start from an existing pull request or branch, or read Jira or Backlog
 | Look around | Git and Python 3.12 or 3.14 (no other version is supported) |
 | Analyze an application | One signed-in model CLI: Codex CLI 0.162.1 (default), or Claude Code 2.1.351 or later 2.x |
 | Read a GitHub Issue | `gh`, signed in, and an application whose `origin` is the Issue's `github.com` repository |
+| Create a pull request | `gh`, signed in with permission to push to the `origin` repository and open pull requests |
 | Preview, verify and serve | A local Docker Engine, a recipe, and the image it names already on your computer |
 
 The application must be a Git repository with at least one commit. Analysis stops if the name or content of a committed file matches the credential check ([what to do](docs/runtime-controls.md#files-that-stop-source-analysis)).
@@ -439,7 +440,7 @@ These apply only when you ask for them or run a separate command.
 | Business rules | Approves and checks typed business rules. | [Business rules](docs/business-rules.md) |
 | Acceptance evidence and expected results | Shows evidence per condition and fixes expected results before implementation. It can also test whether your checks notice a broken requirement. | [Acceptance evidence](docs/acceptance-evidence.md) |
 | Traceability queries | Follows requirements, knowledge and code. | [Traceability queries](docs/traceability.md) |
-| Delivery records | Creates verification receipts and an offline Draft PR plan. | [Delivery records](docs/delivery.md) (EN) |
+| Delivery records | Creates verification receipts and an offline Draft PR plan, and publishes a passed run as a pull request when you ask. | [Delivery records](docs/delivery.md) (EN) |
 | Run review and improvements | Records human operations, looks back at a run and keeps improvement candidates. | [Run review and improvements](docs/run-review.md) |
 | Source and knowledge tools | Reads a pinned commit, reviews impact and records knowledge. | [Source graph and tools](docs/source-tools.md) (EN) |
 | Evidence prefetch | Learns which file to give the analyze reviewer first. It is off by default. | [Evidence prefetch](docs/evidence-learning.md) (EN) |

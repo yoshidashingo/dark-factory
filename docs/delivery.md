@@ -1,9 +1,10 @@
 # Local delivery evidence
 
 Factory can export a portable verification receipt, prepare an offline Draft PR
-plan, and exercise the provider input contract with a local adapter. These
-commands read local Git and run state only; they do not contact GitHub or
-another provider.
+plan, and exercise the provider input contract with a local adapter. The
+`receipt`, `verify`, `pr-plan` and `provider` commands read local Git and run
+state only; they do not contact GitHub or another provider. Only
+[`pr-create` and `--create-pr`](#publish-a-passed-run-as-a-pull-request) publish.
 
 ## Verification receipt
 
@@ -153,6 +154,86 @@ approve`. It saves `draft-pr-plan.json` in the run directory.
 Repeating the same request returns the same plan; a different request for that
 run is rejected. This creates no remote pull request and invokes no remote
 bridge.
+
+## Publish a passed run as a pull request
+
+```sh
+factory delivery pr-create --repo . --run RUN_ID [--base BRANCH] [--title TITLE] [--ready]
+```
+
+Add `--holdout-scenario PATH` if the run used one. The command pushes the
+reviewed commit to `factory/RUN_ID` on the `origin` repository and opens a
+draft pull request (`--ready`: not a draft). It never merges, deletes, reopens
+or overwrites a branch, and Factory never deploys.
+
+> **Warning.** Pushing a branch can run model-written code in the repository's
+> CI, with CI's permissions and secrets. A draft does not prevent this. Check
+> which workflows react to pushes and pull requests before you confirm.
+
+It refuses unless all of this holds:
+
+- All eight stages passed with a `PASS` review, no operator approval is missing
+  or stale, and `delivery receipt` would succeed (including a current
+  high-risk approval and the business rule check). Self-host runs are refused.
+- `origin` is a `github.com` repository and `gh` is signed in.
+- The tip of the base branch (`--base`, otherwise the default branch) on GitHub
+  is the commit the run is pinned to. If it moved, start a new run.
+- The candidate is one commit on that base with the verified tree.
+- `factory/RUN_ID` does not exist on GitHub, unless this run pushed that commit.
+
+You then type the code shown on your terminal. The screen shows the repository,
+its visibility, the base, the commit, the changed files, the risk band, the
+title and the body. There is no option or environment variable that skips it.
+
+The title is the Issue title plus `(#N)` for a run bound to a live GitHub
+Issue. Other runs, including `--issue-fixture` runs, need `--title`; fixture
+text is not published. The body lists only `Refs #N`, the run ID, base,
+candidate and tree SHAs, the receipt digest, check IDs with outcomes, the risk
+band, the stage review verdicts and a line saying a person must review it. The
+Issue body, review text, report, logs, rollback plan, answers, local paths and
+preview URL are not included. A title or body that matches a secret pattern is
+refused, and `@` is replaced with the full-width `＠` so nobody is mentioned.
+
+The push uses `gh auth git-credential` from a temporary repository, so the
+target repository's configuration and hooks do not apply, and your global and
+system Git configuration are ignored too (a proxy or CA must come from the
+environment, for example `HTTPS_PROXY` or `GIT_SSL_CAINFO`). Factory does not
+read, store or log a token. Workflow files are only accepted if your `gh` token
+may change workflows.
+
+Running the command again returns the open pull request, or continues after an
+interrupted attempt. A closed or merged pull request from the branch is not
+replaced. `base_moved: true` in the result means the base moved after the
+check. A refusal prints a `reason_code`.
+
+### Choose publication when the run starts
+
+```sh
+factory start --repo . --issue 123 --recipe PATH --through report \
+  --allow-model-data --create-pr [--pr-base BRANCH]
+```
+
+Before any model call, Factory runs the `gh`, `origin` and base checks, shows
+the repository, visibility, base, the warning above and the workflow files
+under `.github/workflows` that a push or pull request may trigger (best effort:
+branch and path filters are not evaluated, and other CI is not listed), and
+asks for the terminal code once. `stage analyze` that creates a run accepts the
+same flag. A saved run cannot be opted in, and `queue` never publishes.
+
+When a later `start`, `stage`, `issue` or `approval approve` command leaves the
+run fully passed, Factory creates the draft pull request without asking again.
+The result is printed to standard error as `{"create_pr": ...}`. All conditions
+above apply. It also leaves the run for manual `pr-create` when:
+
+- `origin`, or the repository's default branch, differs from the one recorded;
+- the change edits `.github/workflows` or `.github/actions`;
+- a high-risk approval was not given on a screen that announced the publication
+  (`approval approve` shows that notice for a run that opted in);
+- the run has no live Issue title, or a required `--holdout-scenario` was not
+  given to the command that completed the run.
+
+A failure changes nothing in the run: it stays passed, and `delivery pr-create`
+can be run. Without `--create-pr`, nothing is published.
 
 ## Local provider contract
 

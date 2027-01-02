@@ -40,7 +40,7 @@ A model writes wrong content in the same tone as right content. You cannot tell 
 | [16. Add conditions as the risk rises, and never pass a change that could not be analyzed](#16-add-conditions-as-the-risk-rises-and-never-pass-a-change-that-could-not-be-analyzed) | Every run |
 | [17. A person approves in their own terminal, bound to the content](#17-a-person-approves-in-their-own-terminal-bound-to-the-content) | Every run, when an approval is needed |
 | [18. Require consent and a credential check before sending data to a model](#18-require-consent-and-a-credential-check-before-sending-data-to-a-model) | Every run |
-| [19. Stop at a plan, and never publish](#19-stop-at-a-plan-and-never-publish) | Every run |
+| [19. Publish only when a person asks, never merge or deploy](#19-publish-only-when-a-person-asks-never-merge-or-deploy) | Every run |
 | **Part 6. Keep evidence and use it next time (feedback loop)** | |
 | [20. Hand over evidence that can be checked later](#20-hand-over-evidence-that-can-be-checked-later) | When chosen |
 | [21. Claim only what was checked, and measure quality with fixed problems](#21-claim-only-what-was-checked-and-measure-quality-with-fixed-problems) | Not counting unrun checks as passes: every run. Evaluation: development |
@@ -323,12 +323,12 @@ A run created with `--workspace` sends more: the pinned files that the `implemen
 - **In the code**: [`sources.py`](../plugins/factory/factory/sources.py), [Files that stop source analysis](runtime-controls.md#files-that-stop-source-analysis).
 - **Limits**: a secret in a format outside the list is not found. For example, `DB_PASSWORD=...` in a file with an ordinary name passes and is sent to the model.
 
-### 19. Stop at a plan, and never publish
+### 19. Publish only when a person asks, never merge or deploy
 
-Factory hands over a change as a local branch and a report. It does not push, open a pull request, merge or deploy. What is made public cannot be taken back, and a person is responsible for publishing it. A draft of the pull request text and the information for an external review environment can be written to local files.
+Factory hands over a change as a local branch and a report. It pushes that branch and opens a pull request only on a person's explicit instruction at their terminal: `delivery pr-create` for a passed run, or `--create-pr` confirmed when the run is started. It never merges or deploys. What is made public cannot be taken back, and a person is responsible for publishing it.
 
-- **Source**: our own decision (#31, #32). The AI-Native SDLC Playbook has the same principle: an agent may act up to the production gate and cannot pass it.
-- **In the code**: [`delivery.py`](../plugins/factory/factory/delivery.py), [Entry points and what is out of scope](entry-points.md), [Delivery records](delivery.md).
+- **Source**: our own decision (#31, #32, #255). The AI-Native SDLC Playbook has the same principle: an agent may act up to the production gate and cannot pass it.
+- **In the code**: [`publish.py`](../plugins/factory/factory/publish.py), [`delivery.py`](../plugins/factory/factory/delivery.py), [Entry points and what is out of scope](entry-points.md), [Delivery records](delivery.md).
 - **What it writes to the target repository**: the review branch and `codekb/`. In `codekb/`, Factory stages `docs/`, `graphs/`, `issues/`, `knowledge/` and `domain/`, and a person commits them. `state/`, which holds the run history, reports and approval records, and `drafts/`, which holds CodeKB drafts, are outside Git.
 
 ## Part 6. Keep evidence and use it next time

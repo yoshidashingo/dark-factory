@@ -112,6 +112,7 @@ def write_test_zip(
         "plugins/factory/factory/expectations.py": (b"VALUE = 'expectations'\n", "100644"),
         "plugins/factory/factory/improvements.py": (b"VALUE = 'improvements'\n", "100644"),
         "plugins/factory/factory/interventions.py": (b"VALUE = 'interventions'\n", "100644"),
+        "plugins/factory/factory/publish.py": (b"VALUE = 'publish'\n", "100644"),
         "plugins/factory/factory/knowledge_trace.py": (b"VALUE = 'knowledge_trace'\n", "100644"),
         "plugins/factory/factory/retrospective.py": (b"VALUE = 'retrospective'\n", "100644"),
         "plugins/factory/factory/split_trace.py": (b"VALUE = 'split_trace'\n", "100644"),

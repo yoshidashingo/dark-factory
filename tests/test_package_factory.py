@@ -99,6 +99,7 @@ def create_fixture_repository(
         "plugins/factory/factory/expectations.py": "VALUE = 'expectations'\n",
         "plugins/factory/factory/improvements.py": "VALUE = 'improvements'\n",
         "plugins/factory/factory/interventions.py": "VALUE = 'interventions'\n",
+        "plugins/factory/factory/publish.py": "VALUE = 'publish'\n",
         "plugins/factory/factory/knowledge_trace.py": "VALUE = 'knowledge_trace'\n",
         "plugins/factory/factory/retrospective.py": "VALUE = 'retrospective'\n",
         "plugins/factory/factory/split_trace.py": "VALUE = 'split_trace'\n",

@@ -38,6 +38,7 @@ _RUNTIME_MODULE_NAMES = (
     "issue_intake",
     "knowledge",
     "preview",
+    "publish",
     "queue_dispatch",
     "risk",
     "retry_policy",
