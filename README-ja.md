@@ -44,7 +44,7 @@ flowchart TB
 ```
 
 - **得られるもの**: ローカルブランチ `factory/<RUN_ID>` と、レビューの判定や検査結果をまとめた `report.md`。
-- **しないこと**: マージとデプロイ。pushとPull Requestの作成は、指示したときだけ行います。合格後の `delivery pr-create` か、開始時の `start --create-pr` です（[公開の条件](docs/delivery.md#publish-a-passed-run-as-a-pull-request)、英語）。既存のPull Requestやブランチを起点にすることもできません（[依頼の始め方](docs/entry-points.md)）。
+- **しないこと**: マージとデプロイ。pushとPull Requestの作成は、指示したときだけ行います。合格後の `delivery pr-create` か、開始時の `start --create-pr` です（[公開の条件](docs/delivery.md#publish-a-passed-run-as-a-pull-request)、英語）。作ったあとは `delivery pr-status` で、CIとレビューの状態を読み取りだけで確かめます（[追跡](docs/delivery.md#follow-up-the-pull-request)、英語）。既存のPull Requestやブランチを起点にすることもできません（[依頼の始め方](docs/entry-points.md)）。
 - **最後に判断するのは人です**: レビューや検査にも見落としはあります。期待どおりに動くかどうかは、現場の具体例を使って人が確認してください。
 
 この文書でよく使う用語は3つです。**run**は、特定のコミットを対象に上の工程を進める1回分の実行です。**ゲート**は、次の工程へ進むために満たす必要がある条件です。**レシピ**は、アプリをDockerでプレビューし、テストする方法を利用者が書いたJSONファイルです。

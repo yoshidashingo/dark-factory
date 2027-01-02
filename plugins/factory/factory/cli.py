@@ -39,6 +39,7 @@ from . import (
     issue_intake,
     issue_refine,
     knowledge,
+    pr_status,
     publish,
     retrospective,
     scaffold,
@@ -1185,6 +1186,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr_create.add_argument("--title", help="required unless the run is bound to a live GitHub Issue")
     pr_create.add_argument("--ready", action="store_true", help="create a pull request that is not a draft")
     _add_holdout_scenario(pr_create)
+    pr_follow = delivery_actions.add_parser(
+        "pr-status", help="read the checks and reviews of the run's pull request; writes nothing"
+    )
+    _add_repo(pr_follow)
+    _add_run(pr_follow)
+    pr_follow.add_argument("--wait", action="store_true", help="poll until no check is pending")
+    pr_follow.add_argument("--timeout", type=int, help="seconds to wait with --wait; default: 1800")
     provider = delivery_actions.add_parser(
         "provider", help="manage the offline local provider lifecycle"
     )
@@ -4670,10 +4678,13 @@ def _dispatch(
                 _emit(plan)
                 return 0
             if args.delivery_action == "pr-create":
-                _emit(publish.create_pr(
+                _emit(publish.with_status_command(publish.create_pr(
                     repo, store, run_id, confirm=confirm_human, scenario_sha256=scenario_sha256,
                     base=args.base, title=args.title, ready=args.ready,
-                ))
+                ), args.repo))
+                return 0
+            if args.delivery_action == "pr-status":
+                _emit(pr_status.status(repo, store, run_id, wait=args.wait, timeout=args.timeout))
                 return 0
             if args.delivery_action == "provider":
                 adapter = delivery.LocalProviderAdapter(repo, store, run_id)
