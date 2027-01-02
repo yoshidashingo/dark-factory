@@ -60,6 +60,8 @@ F="$PWD/factory/plugins/factory/launcher/factory"
 python3 "$F" workflow
 ```
 
+0.18.8 以前の版に固定した場合は、起動スクリプトの場所が違うため、`F` を `"$PWD/factory/plugins/factory/bin/factory"` にします。
+
 以降は Claude Code で実行する例です。Codex CLI を使う場合は `--agent-runtime claude-code` を外します。
 
 ## 題材の試作を用意する

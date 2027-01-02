@@ -29,7 +29,7 @@ The report records the operating system, architecture, Python and Git versions u
 
 ## Install the OpenCode package
 
-The `opencode` target uses the [local skills configuration](https://opencode.ai/docs/skills/) of OpenCode v2.7.0. It ships Skills and the Factory CLI. There is no JavaScript plugin or marketplace registration. Neither `opencode plugin add` nor `opencode plugin update` applies to this ZIP. Factory model stages still use Codex CLI or Claude Code. These instructions describe the target version. Record actual CLI results separately.
+The `opencode` target uses the [local skills configuration](https://opencode.ai/docs/skills/) of OpenCode v2.7.0. It ships Skills and the Factory CLI. There is no JavaScript plugin or marketplace registration. Neither `opencode plugin add` nor `opencode plugin update` applies to this ZIP. Factory model stages still use Codex CLI or Claude Code. These instructions describe the target version. Record actual CLI results separately. A ZIP of 0.18.8 or earlier keeps the launcher at `plugins/factory/bin/factory`, so use that path in the commands below for such a ZIP.
 
 1. Obtain the ZIP and its adjacent `.provenance.json` from a trusted release. Compare the target (`opencode`), version (`0.18.8`), full source commit and ZIP SHA-256 with independently trusted values. Stop on any mismatch or missing value. From a trusted source checkout, set `SOURCE_COMMIT` to the approved full commit and run the archive check before extracting.
 
