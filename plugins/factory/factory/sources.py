@@ -129,14 +129,28 @@ _QUOTED_CREDENTIAL_RE = re.compile(
     r"password|passwd|secret|token|aws_secret_access_key)"
     r"(?:[\"']?)\s*[:=]\s*([\"'])([^\"'\r\n]{8,})\1"
 )
-# Only for files that _AUTH_WORD_RE no longer holds back by name. It also reads
-# compound names (apiToken, API_TOKEN), type annotations, ":=" and "=>".
-_AUTH_SOURCE_CREDENTIAL_RE = re.compile(
-    r"(?i)(?:token|password|passwd|secret|api[_-]?key)[\w$-]{0,64}"
+# The stricter check, only for files that _AUTH_WORD_RE no longer holds back by
+# name. Each name is taken once and what follows it is matched in place, and every
+# repeat is bounded, so that the search time grows only with the size of the file.
+_NAME_RE = re.compile(r"[\w$-]+")
+_AUTH_NAME_RE = re.compile(r"(?i)token|password|passwd|secret|api[_-]?key")
+_AUTH_LITERAL = r"(?:[rRuUbB]{1,2}(?=[\"']))?([\"'`])((?:(?!\$\{)[^\"'`\s]){8,4096})\1"
+_AUTH_ASSIGNED_RE = re.compile(
+    # the end of a quoted key or subscript
     r"[\"']?\]?(?:\[[\w\"']{0,64}\])?[?!]?"
-    r"(?:(?::\s*[^=\r\n;\"`(){},]{1,80}?|[ \t]+\*?(?:string|\[\]byte))\s*=|\s*(?::=|=>|=|:))"
-    r"\s*(?:[rub]{1,2}(?=[\"']))?([\"'`])((?:(?!\$\{)[^\"'`\s]){8,})\1"
+    # "=", ":=", "=>", ":", or a type annotation and "="
+    r"(?:(?::\s{0,40}[^=\s;\"`(){},][^=\r\n;\"`(){},]{0,80}?"
+    r"|[ \t]{1,40}\*?(?:string|\[\]byte)[ \t]{0,40})=(?!=)"
+    r"|\s{0,40}(?::=|=>|=(?!=)|:))\s{0,200}"
+    # optionally another value first, then "||", "??" or "or"
+    r"(?:\(?(?:[^;,(){}\r\n]|\([^()\r\n]{0,120}\)){0,120}?"
+    r"\s{0,200}(?:\|\||\?\?|(?<![\w$.])or(?![\w$]))\s{0,200})?"
+    + _AUTH_LITERAL
 )
+_AUTH_DEFINED_RE = re.compile(r"[ \t]{1,40}" + _AUTH_LITERAL)
+_DEFINE_RE = re.compile(r"#[ \t]{0,8}define[ \t]{1,8}\Z")
+# Field names, routes and keys such as "access_token", "/oauth/token" or "current-password".
+_LOWERCASE_NAME_RE = re.compile(r"/?[a-z]+(?:[_./-][a-z]+)+/?|/[a-z]+/?|password|passwd")
 _PLACEHOLDER_SECRET_RE = re.compile(
     r"^(?:changeme|change[-_ ]?me|example|dummy|placeholder|replace[-_ ]?me|"
     r"todo|your[-_ ]?.*|x+|\*+|<[^>]+>)$",
@@ -1507,10 +1521,27 @@ def _secret_offsets(text: str, path: str | None = None) -> Iterator[tuple[int, s
             yield start, "quoted_credential"
             break
     if path is not None and _is_auth_named_source(path):
-        for match in _AUTH_SOURCE_CREDENTIAL_RE.finditer(text):
-            if not _PLACEHOLDER_SECRET_RE.fullmatch(match.group(2)):
-                yield match.start(), "quoted_credential"
-                break
+        if (start := _auth_source_credential(text)) is not None:
+            yield start, "quoted_credential"
+
+
+def _auth_source_credential(text: str) -> int | None:
+    """Return where a token or password name first receives a quoted value."""
+    for name in _NAME_RE.finditer(text):
+        if not _AUTH_NAME_RE.search(name.group()):
+            continue
+        match = _AUTH_ASSIGNED_RE.match(text, name.end())
+        if match is None and _DEFINE_RE.search(text, max(0, name.start() - 24), name.start()):
+            match = _AUTH_DEFINED_RE.match(text, name.end())
+        if match is None:
+            continue
+        value = match.group(2)
+        # A message in another language or a plain name is not a credential.
+        if value.isascii() and not (
+            _LOWERCASE_NAME_RE.fullmatch(value) or _PLACEHOLDER_SECRET_RE.fullmatch(value)
+        ):
+            return name.start()
+    return None
 
 
 def _windows_component_violations(component: str) -> list[str]:

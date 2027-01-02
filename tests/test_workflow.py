@@ -1032,7 +1032,16 @@ class WorkflowTests(unittest.TestCase):
         quote = "No database."
         for lines, marked in (
             (("## 対象外", "", "- No database."), True),
-            (("## Out of scope:", "```", "## Notes", "```", "No database."), True),
+            (("## Out of scope:", "```", "code", "```", "No database."), True),
+            (("## Out of scope:", "```", "## Notes", "```", "No database."), False),
+            (("## 対象外", "- 画面", "", "受け入れ条件", "---", "- No database."), False),
+            (("## 対象外", "- 画面", "", "No database.", "==="), False),
+            (("## 対象外", "- 画面 <!--", "## Rules", "No database."), False),
+            (("## 対象外", "<h2>Rules</h2>", "No database."), False),
+            (("## 対象外", "**受け入れ条件**", "- No database."), False),
+            (("## 対象外", "受け入れ条件：", "- No database."), False),
+            (("## 対象外", "> ## Rules", "> No database."), False),
+            (("## 対象外", "- **API**", "- No database."), True),
             (("対象外： No database.",), True),
             (("1. **Out of scope:** No database.",), True),
             (("No database.",), False),

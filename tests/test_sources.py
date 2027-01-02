@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import tokenize
 import unittest
 from pathlib import Path
@@ -335,6 +336,43 @@ class SourcesTests(unittest.TestCase):
         self.assertIn("src/token.ts", [item["path"] for item in analysis["files"]])
         with self.assertRaisesRegex(SourceError, "secret pattern"):
             sources.read_pinned_blob(self.repo, analysis["revision"], "src/0/token.ts")
+
+    def test_issue259_stricter_check_covers_fallbacks_and_defines_and_passes_names(self):
+        value = "Zq81hd" + "Ke92LmXa"
+        held = (
+            f'const apiToken = process.env.API_TOKEN || "{value}";',
+            f'const apiToken = process.env.API_TOKEN ?? "{value}";',
+            f'password = os.environ.get("DB_PASSWORD") or "{value}"',
+            f'apiToken =\n  process.env["A"] ||\n  "{value}"', f'#define API_TOKEN "{value}"',
+        )
+        passed = (
+            'passwordError = "パスワードが違います。"', 'ACCESS_TOKEN_FIELD = "access_token"',
+            'const tokenUrl = "/oauth/token";', 'passwordAutocomplete: "current-password",',
+            f'if (token === other || "{value}") return;', f'const token = read(); log(x || "{value}");',
+            f'{{ token: userToken, label: name || "{value}" }}',
+        )
+        for text in held:
+            with self.subTest(text=text):
+                self.assertTrue(sources._contains_obvious_secret(text, "src/token.ts"))
+        for text in passed:
+            with self.subTest(text=text):
+                self.assertFalse(sources._contains_obvious_secret(text, "src/token.ts"))
+        # The older check for every file is not weakened.
+        self.assertTrue(sources._contains_obvious_secret('password = "current-password"'))
+        self.assertTrue(sources._contains_obvious_secret('password = "current-password"', "src/token.ts"))
+
+    def test_issue259_stricter_check_is_quick_on_adversarial_text(self):
+        size = 1 << 20
+        for head, unit in (
+            ("token:", " "), ("token:", "\t"), ("token", " "), ("", "token"), ("", "token "),
+            ("", "token="), ("", "token:"), ("token=", "||"), ("", "token=||"), ("", "token = a or "),
+            ("token=", "(a)"), ("#define token", " "), ("", 'token="'), ("token:a", " "),
+        ):
+            text = head + unit * (size // len(unit))
+            with self.subTest(head=head, unit=unit):
+                started = time.monotonic()
+                sources._auth_source_credential(text)
+                self.assertLess(time.monotonic() - started, 15)
 
     def test_graph_has_resolvable_import_documentation_and_test_edges(self):
         self.write("README.md", "# Project\n\n[guide](docs/guide.md)\n")

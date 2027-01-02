@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import difflib
 import fnmatch
@@ -1357,26 +1358,69 @@ def _issue_quote_location(
     return None
 
 
+# Anything that may be a heading ends an out-of-scope section, also inside code or a comment.
+_SECTION_HEADING = re.compile(
+    r"^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?#{1,6}(?:\s|$)|<h[1-6](?![\w])|<summary", re.I
+)
+_SECTION_UNDERLINE = re.compile(r"[ \t]*(?:>[ \t]*)*(?:=+|-+|(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})\s*")
+_SECTION_LIST_ITEM = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:\s|$)|・")
+
+
+def _is_section_label(line: str) -> bool:
+    """Tell whether a line that is not a list item reads as the title of a new part."""
+    text = line.strip()
+    if not text or _SECTION_LIST_ITEM.match(text):
+        return False
+    return (
+        text.rstrip("*_ ").endswith((":", "："))
+        or (text.startswith(("**", "__")) and text.rstrip(":： ").endswith(("**", "__")))
+        or (text.startswith("【") and text.endswith("】"))
+        or text.startswith(("■", "□", "◆", "◇", "▼"))
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _unmarked_lines(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return the start and end of each line that the issue does not mark as out of scope."""
+    lines = text.splitlines(keepends=True)
+    boundaries = [bool(_SECTION_HEADING.search(line)) or _is_section_label(line) for line in lines]
+    for index, line in enumerate(lines):
+        if not _SECTION_UNDERLINE.fullmatch(line):
+            continue
+        boundaries[index] = True
+        # The lines above an underline are the title of a setext heading.
+        above = index - 1
+        while above >= 0 and not boundaries[above]:
+            title = lines[above].strip()
+            if not title or _SECTION_LIST_ITEM.match(title):
+                break
+            boundaries[above] = True
+            above -= 1
+    starts: list[int] = []
+    ends: list[int] = []
+    excluded = False
+    offset = 0
+    # Only text outside code and comments can open a section or carry a label.
+    masked = sources._markdown_link_text(text, False).splitlines(keepends=True)
+    for line, shown, boundary in zip(lines, masked, boundaries):
+        if boundary:
+            excluded = bool(_SCOPE_EXCLUDED_HEADING.fullmatch(shown.strip()))
+        if line.strip() and not excluded and not _SCOPE_EXCLUSION_LINE.match(shown):
+            starts.append(offset)
+            ends.append(offset + len(line))
+        offset += len(line)
+    return tuple(starts), tuple(ends)
+
+
 def _in_scope_exclusion(text: str, start: int, end: int) -> bool:
     """Tell whether every line of a passage is marked as out of scope by the issue itself.
 
     A line is marked when it is under an out-of-scope heading or starts with an
-    out-of-scope label. Headings and labels in code blocks and comments do not count.
+    out-of-scope label. Anything that may end the section ends it.
     """
-    excluded = False
-    offset = 0
-    for line in sources._markdown_link_text(text, False).splitlines(keepends=True):
-        stripped = line.strip()
-        if re.match(r"#{1,6}(?:\s|$)", stripped):
-            excluded = bool(_SCOPE_EXCLUDED_HEADING.fullmatch(stripped))
-        line_end = offset + len(line)
-        if (
-            offset < end and line_end > start and text[offset:line_end].strip()
-            and not excluded and not _SCOPE_EXCLUSION_LINE.match(line)
-        ):
-            return False
-        offset = line_end
-    return True
+    starts, ends = _unmarked_lines(text)
+    first = bisect.bisect_right(ends, start)
+    return first == len(starts) or starts[first] >= end
 
 
 # Hex runs that are not part of a longer word.
