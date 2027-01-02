@@ -479,6 +479,18 @@ class UnverifiedStatementAgents(FixtureAgents):
         return response, metadata
 
 
+def _advisory(stage):
+    return {"text": f"ADVISORY_CANARY_206 the {stage} candidate uses an unclear name", "reason": "A preference, not a requirement."}
+
+
+class AdvisoryAgents(FixtureAgents):
+    def respond(self, stage, role, instructions, data, schema):
+        response, metadata = super().respond(stage, role, instructions, data, schema)
+        if "advisories" in schema.get("properties", {}):
+            response = {**response, "advisories": [_advisory(stage)]}
+        return response, metadata
+
+
 class _DeadThread:
     @staticmethod
     def is_alive():
@@ -2974,6 +2986,76 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("## Unverified statements (未確認)", markdown)
         self.assertIn("| UNV-001 | reading_scope | issue_body 2-2 | 未確認 (unverified) |", markdown)
         self.assertNotIn(_SCOPE_LINE, markdown)
+
+    def test_issue206_the_option_only_adds_to_the_review_requests_of_three_stages(self):
+        plain, plain_run = self.run_to_verify("Changed the heading.")
+        plain_status = cli._safe_status(self.factory.status(plain_run))
+        self.factory.run_stage(plain_run, "report")
+        plain_report = self.factory.store.get_artifact(plain_run, "report")["markdown"]
+        self.assertNotIn("review_advisories", plain_status)
+        self.assertNotIn("review_advisories", self.factory.store.load(plain_run))
+        self.assertNotIn("## Review advisories", plain_report)
+        self.assertIsNone(self.factory.store.review_advisories_report(plain_run))
+
+        original = Factory.new_run
+        with patch.object(Factory, "new_run", lambda factory: original(factory, review_advisories=True)):
+            chosen, _run_id = self.run_to_verify("Changed the heading.", AdvisoryAgents())
+
+        def requests(agents):
+            return [(call["stage"], call["role"], call["instructions"], call["schema"]) for call in agents.calls]
+
+        stripped = []
+        for stage, role, instructions, schema in requests(chosen):
+            if "advisories" in schema["properties"]:
+                self.assertEqual(role, "reviewer")
+                self.assertIn(stage, ("requirements", "spec", "implement"))
+                self.assertIn("List every blocking shortfall in evidence", instructions)
+                instructions = instructions.replace(workflow._ADVISORY_REPORT_INSTRUCTIONS, "").replace(
+                    "every blocking shortfall you can find", "every shortfall you can find"
+                )
+                properties = {key: value for key, value in schema["properties"].items() if key != "advisories"}
+                schema = {**schema, "properties": properties,
+                          "required": [key for key in schema["required"] if key != "advisories"]}
+            stripped.append((stage, role, instructions, schema))
+        self.assertEqual(
+            json.dumps(stripped, sort_keys=True), json.dumps(requests(plain)[:len(stripped)], sort_keys=True)
+        )
+
+    def test_issue206_advisories_are_counted_in_the_report_and_never_sent_again(self):
+        agents = AdvisoryAgents()
+        original = Factory.new_run
+        with patch.object(Factory, "new_run", lambda factory: original(factory, review_advisories=True)):
+            agents, run_id = self.run_to_verify("Changed the heading.", agents)
+        self.factory.run_stage(run_id, "report")
+
+        asked = [
+            call["stage"] for call in agents.calls
+            if call["role"] == "reviewer" and "advisories" in call["schema"]["properties"]
+        ]
+        self.assertEqual(asked, ["requirements", "spec", "implement"])
+        sent = json.dumps([[call["instructions"], call["data"]] for call in agents.calls], default=str)
+        self.assertNotIn("ADVISORY_CANARY_206", sent)
+        markdown = self.factory.store.get_artifact(run_id, "report")["markdown"]
+        self.assertIn(
+            "## Review advisories\n\n| Stage | Advisories |\n|---|---:|\n"
+            "| requirements | 1 |\n| spec | 1 |\n| implement | 1 |\n", markdown,
+        )
+        shown = cli._safe_status(self.factory.status(run_id))
+        self.assertEqual(shown["review_advisories"], {"requirements": 1, "spec": 1, "implement": 1})
+        for value in (markdown, self.factory.store.load(run_id), shown):
+            self.assertNotIn("ADVISORY_CANARY_206", json.dumps(value, default=str))
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["review-notes", "--repo", str(self.repo.root), "--run", run_id]), 0)
+        listed = json.loads(output.getvalue())["advisories"]
+        self.assertEqual(
+            [(item["stage"], item["status"], item["advisories"]) for item in listed],
+            [(stage, "passed", [_advisory(stage)]) for stage in ("requirements", "spec", "implement")],
+        )
+        self.assertTrue(improvements._copies_private_text(
+            self.factory.store, self.factory.store.load(run_id), [_advisory("spec")["text"]]
+        ))
 
     def test_report_blocked_before_the_summary_was_dated_can_be_reviewed_again(self):
         agents, run_id = self.run_to_verify("Changed the heading. The checks were not run.")

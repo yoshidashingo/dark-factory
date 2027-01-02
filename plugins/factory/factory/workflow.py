@@ -82,6 +82,12 @@ from .state import (
     AutoRepairStopped,
     ReviewUnreadError,
     StageOwnershipLostError,
+    ADVISORY_STAGES,
+    MAX_ADVISORY_REASON_CHARS,
+    MAX_ADVISORY_TEXT_CHARS,
+    MAX_ATTEMPT_ADVISORIES,
+    MAX_REVIEW_ADVISORIES_PER_REVIEW,
+    bounded_review_advisories,
 )
 from .state import _FEEDBACK_PROVENANCE_CODES, _expected_stop_source
 from . import runtime_profile
@@ -2018,6 +2024,38 @@ _PRIOR_BLOCK_RESOLUTION_SCHEMA = _object(
         ),
     }
 )
+
+
+# Only for a run created with --review-advisories. The host cuts and screens the text, so that an answer that is
+# too long never changes a verdict.
+_ADVISORY_ITEM_SCHEMA = _object({"text": {"type": "string"}, "reason": {"type": "string"}})
+_ADVISORIES_SCHEMA = {
+    "type": "array",
+    "items": _ADVISORY_ITEM_SCHEMA,
+    "description": (
+        "Findings that do not block this stage, each with the reason it does not block. Empty when there are "
+        f"none. At most {MAX_REVIEW_ADVISORIES_PER_REVIEW} items; text at most {MAX_ADVISORY_TEXT_CHARS} and "
+        f"reason at most {MAX_ADVISORY_REASON_CHARS} characters. More or longer is cut."
+    ),
+}
+_ADVISORY_REPORT_INSTRUCTIONS = (
+    " List every blocking shortfall in evidence and put the rest in advisories. BLOCK only for: a requirement "
+    "or acceptance criterion of the approved inputs that is missing, wrong, unmet or, where this stage has "
+    "tests, untested; a secret, credential or authentication problem; an unsafe edit; a regression, which is "
+    "anything the candidate breaks or makes worse; a failed check; a violation of an explicit constraint; or "
+    "anything that these instructions already tell you to BLOCK for. Do not add criteria of your own. What is "
+    "only an advisory: a preference, naming or style, a risk that only a later change would trigger, a problem "
+    "that was there before this change, a backward-compatible addition that nobody asked for, and unnecessary "
+    "configuration or abstraction. An advisory never covers a blocking shortfall; when in doubt, treat it as "
+    "blocking. Advisories do not change your verdict rules, are never given to a worker and clear nothing."
+)
+
+
+def _merged_advisories(*reviews: dict[str, Any]) -> list[dict[str, str]]:
+    """Keep the advisories of the reviews of one attempt, in order and without exact repeats."""
+    return bounded_review_advisories(
+        [item for review in reviews for item in review.get("review_advisories", [])], MAX_ATTEMPT_ADVISORIES
+    )
 
 
 def _with_prior_block_resolution(schema: dict[str, Any]) -> dict[str, Any]:
@@ -5981,11 +6019,14 @@ class Factory:
             )
         return unknown, None
 
-    def new_run(self, *, recovery_from: str | None = None, workspace: bool = False) -> str:
+    def new_run(
+        self, *, recovery_from: str | None = None, workspace: bool = False, review_advisories: bool = False
+    ) -> str:
         """Create a fresh run, optionally recording verified candidate provenance.
 
         ``workspace`` is fixed here for the life of the run: its implement worker may ask for
-        more pinned files, so more is sent to the model.
+        more pinned files, so more is sent to the model. ``review_advisories`` is fixed the same way:
+        the reviewers of requirements, spec and implement list findings that do not block apart.
         """
         revision = self.repo.revision
         self._check_self_host(revision)
@@ -6035,6 +6076,10 @@ class Factory:
             if record is not None:
                 raise WorkflowError("--workspace cannot be used with a self-host grant")
             create_kwargs["workspace"] = True
+        if review_advisories:
+            if record is not None:
+                raise WorkflowError("--review-advisories cannot be used with a self-host grant")
+            create_kwargs["review_advisories"] = True
         return self.store.create(revision, **create_kwargs)
 
     def preflight_snapshot_capacity(self, run_id: str) -> None:
@@ -7158,6 +7203,8 @@ class Factory:
             result["recovery"] = state["recovery"]
         if "workspace" in state:
             result["workspace"] = True
+        if "review_advisories" in state:
+            result["review_advisories"] = self.store.review_advisory_counts(run_id)
         if "codekb_reference" in state:
             result["codekb_reference"] = {
                 "start": state["codekb_reference"],
@@ -11371,6 +11418,8 @@ class Factory:
                     **review_kwargs
                 )
             second_record = self._change_risk_review_record(second)
+            if "review_advisories" in state:
+                second["review_advisories"] = _merged_advisories(review, second)
             records = [first_record, second_record]
             second["change_risk_reviews"] = records
             evidence = second.get("evidence")
@@ -11511,6 +11560,8 @@ class Factory:
             return None
         audit["retry_status"] = "reviewed"
         audit["final"] = self._review_audit_projection(retried)
+        if stage in ADVISORY_STAGES and "review_advisories" in state:
+            retried["review_advisories"] = _merged_advisories(review, retried)
         retried["evidence"].append(
             "prior_reviewer_session_sha256:" + audit["initial"]["session_sha256"]
         )
@@ -12960,12 +13011,14 @@ class Factory:
             "Copy exact current IDs only, at most 10 of them. An empty feedback_ids list is required for PASS, but it is never "
             "evidence for PASS; an unidentified list also cannot support PASS."
         )
+        advisories_on = stage in ADVISORY_STAGES and "review_advisories" in state
         base_instructions = (
             f"Independently review the {stage} artifact against its prerequisites and policy. "
             "Return PASS only when current evidence supports the exact stage artifact. Use concise "
             "evidence that refers to IDs, digests, or checks rather than quoting input text. "
             f"{review_scope} {_review_reason_guidance(stage)}"
-            " Report every shortfall you can find in this one review: do not stop at the first one. "
+            f" Report every {'blocking ' if advisories_on else ''}shortfall you can find in this one review: "
+            "do not stop at the first one. "
             f"evidence takes at most {MAX_REQUIREMENTS} items of at most 500 characters each, and a longer "
             "answer is dropped, so group several shortfalls into one item when needed."
         )
@@ -12987,6 +13040,8 @@ class Factory:
                 " For BLOCK, make each evidence item say in your own words what is missing or wrong in the "
                 "candidate, and name the requirement or criterion ID when there is one."
             )
+        if advisories_on:
+            base_instructions += _ADVISORY_REPORT_INSTRUCTIONS
         review_schema = (
             _REQUIREMENTS_REVIEW_SCHEMA
             if stage == "requirements"
@@ -13095,6 +13150,8 @@ class Factory:
                     "into feedback_ids and nothing else, and name the unmet requirement or criterion IDs in "
                     "evidence. Factory then runs one further independent review with those whole files added."
                 )
+        if advisories_on:
+            review_schema = _object({**review_schema["properties"], "advisories": _ADVISORIES_SCHEMA})
         prior_block_audit: dict[str, Any] | None = None
         frozen_review_data = copy.deepcopy(data) if stage == "graph" else data
         graph_recheck_audit: dict[str, Any] | None = None
@@ -13361,6 +13418,11 @@ class Factory:
             }
         if spec_repair_findings is not None:
             review["spec_repair_findings"] = spec_repair_findings
+        if advisories_on:
+            # Kept for a PASS and a BLOCK alike. The state store takes it out before it saves the review.
+            review["review_advisories"] = bounded_review_advisories(
+                response.get("advisories"), MAX_REVIEW_ADVISORIES_PER_REVIEW
+            )
         if requested_evidence_ids:
             # _review takes this out again.
             review["requested_evidence_ids"] = requested_evidence_ids
@@ -14486,6 +14548,14 @@ class Factory:
             lines.append(
                 f"| {_markdown_cell(stage)} | {_markdown_cell(record['status'])} | {record['attempts']} |"
             )
+        if "review_advisories" in state:
+            # Counts only: the text stays in the private records.
+            counts = self.store.review_advisory_counts(run_id) or {}
+            lines.extend(["", "## Review advisories", "", "| Stage | Advisories |", "|---|---:|"])
+            lines.extend(
+                f"| {stage} | {'unavailable' if count is None else count} |" for stage, count in counts.items()
+            )
+            lines.extend(["", "These findings did not block. Read them with `factory review-notes`."])
         lines.extend(
             [
                 "",

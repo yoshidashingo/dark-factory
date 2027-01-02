@@ -19,7 +19,7 @@
 | `clarify` | 要件の質問を表示し、回答する |
 | `approval` / `expectations` | 人の承認 / 実装前の期待値の固定 |
 | `requirement-evidence` | `BLOCK` になった試行の要件案を読む |
-| `review-notes` | 各工程が `BLOCK` になった理由、その試行を実行した Factory の版、次の試行で変わったことを読む |
+| `review-notes` | 各工程が `BLOCK` になった理由、その試行を実行した Factory の版、次の試行で変わったこと、レビューのメモを読む |
 | `serve` | 検証済みのプレビューを開く |
 | `graph` | ソースグラフの検索、書き出し、公開 |
 | `codekb` | CodeKBの下書き、表示、保存、鮮度の確認、検査 |
@@ -32,6 +32,8 @@
 | `self-host` | 自己ホスト用runnerの確認 |
 
 `start`、`stage`、`queue add` は、runを作るときに `--workspace` を指定できます。そのrunの `implement` の作業役は、固定コミットの追加のファイルと、指定した文字列がある場所を要求でき、受け取った内容もモデルに送られます（[追加のファイルの読み取り](runtime-controls.md#reading-more-files)）。recipeがあれば、変更案には、変更リスクの帯にかかわらず、レビューの前に `static` の検査を、ネットワークのないローカルのコンテナで実行し、失敗した検査の出力の一部をその作業役に送ります（[レビュー前の静的検査](runtime-controls.md#static-checks-before-review)）。これにはDockerとrecipeのイメージが必要です。既定ではオフで、runの間は変わりません。保存済みのrunには後から付けられず、self-hostのgrantとも併用できません。
+
+`start`、`stage`、`queue add` は、runを作るときに `--review-advisories` も指定できます。そのrunの `requirements`、`spec`、`implement` のレビュー役は、不合格の理由にしない指摘を分けて挙げ、`review-notes` がそれを表示します（[レビューのメモ](runtime-controls.md#review-advisories)）。初期状態は無効で、runの終わりまで変わりません。保存済みのrunには追加できず、self-host grantとは併用できません。
 
 ## エラーと停止理由の一覧
 

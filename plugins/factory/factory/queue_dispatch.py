@@ -40,7 +40,8 @@ def _file_binding(path, repo_root):
     return {"path": str(p), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _config(repo, through, recipe, fixture, depends_on, auto_repair=True, workspace=False):
+def _config(repo, through, recipe, fixture, depends_on, auto_repair=True, workspace=False,
+            review_advisories=False):
     if through not in STAGES[STAGES.index("requirements"):]:
         raise intake.IssueIntakeError("queue target must be requirements or later")
     if STAGES.index(through) >= STAGES.index("preview") and recipe is None:
@@ -59,13 +60,17 @@ def _config(repo, through, recipe, fixture, depends_on, auto_repair=True, worksp
     if workspace:
         config["workspace"] = True
         config["version"] = 2
+    if review_advisories:
+        config["review_advisories"] = True
+        config["version"] = 3
     return config
 
 
 def add(repo, issue, *, through="requirements", recipe=None, fixture=None,
-        depends_on=(), rerun=False, max_attempts=3, auto_repair=True, workspace=False):
+        depends_on=(), rerun=False, max_attempts=3, auto_repair=True, workspace=False,
+        review_advisories=False):
     issue = intake.normalize_issue_id(issue)
-    config = _config(repo, through, recipe, fixture, depends_on, auto_repair, workspace)
+    config = _config(repo, through, recipe, fixture, depends_on, auto_repair, workspace, review_advisories)
     if issue in config["depends_on"]:
         raise intake.IssueIntakeError("queue item cannot depend on itself")
     store = intake.IssueIntakeStore(repo.state_dir)
@@ -75,7 +80,7 @@ def add(repo, issue, *, through="requirements", recipe=None, fixture=None,
 
 
 def _binding_matches(config, repo):
-    version = 2 if config.get("workspace") is True else 1
+    version = 3 if config.get("review_advisories") is True else 2 if config.get("workspace") is True else 1
     if config.get("version") != version or config.get("base") != repo.revision:
         return False
     # Require the same checkout as well as the same committed revision.
@@ -368,7 +373,9 @@ def _execute(repo, item, store, agent_runtime=None, agent_timeout=()):
             _update(store, item, "held", "agent_runtime_choice_required")
             return
     if run_id is None:
-        run_id = factory.new_run(**({"workspace": True} if config.get("workspace") is True else {}))
+        run_id = factory.new_run(**{
+            key: True for key in ("workspace", "review_advisories") if config.get(key) is True
+        })
         _update(store, item, "claimed", "running", run_id=run_id)
         item["run_id"] = run_id
         factory.run_stage(run_id, "analyze")

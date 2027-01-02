@@ -16,7 +16,7 @@ from contextlib import closing
 from typing import Any, Callable, Iterator
 
 from . import domain_knowledge, interventions, issue_intake, retrospective, sources, storage
-from .state import STAGES, StateError, requirement_repair_context
+from .state import ADVISORY_STAGES, STAGES, StateError, requirement_repair_context
 
 
 SCHEMA_VERSION = 1
@@ -102,6 +102,14 @@ def _private_texts(store: Any, state: dict[str, Any], *, partial: bool) -> list[
                                 [finding.get("quote"), finding.get("explanation")]
                                 for finding in (notes["findings"] if notes else [])
                             ]))
+                        except unreadable:
+                            if not partial:
+                                raise
+            for stage in ADVISORY_STAGES:
+                for entry in state["stages"][stage]["history"]:
+                    if entry.get("status") in {"blocked", "passed"}:
+                        try:
+                            candidates.extend(_prose(store._read_review_advisories(db, state, stage, entry)))
                         except unreadable:
                             if not partial:
                                 raise

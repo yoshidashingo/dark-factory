@@ -19,7 +19,7 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 | `clarify` | Show and answer a requirements question |
 | `approval` / `expectations` | Operator approval / fix expected results before implementation |
 | `requirement-evidence` | Read the candidate requirements of a blocked attempt |
-| `review-notes` | Read why attempts of any stage were blocked, which Factory version ran them, and what changed next |
+| `review-notes` | Read why attempts of any stage were blocked, which Factory version ran them, what changed next, and review advisories |
 | `serve` | Open a verified preview |
 | `graph` | Query, export and publish the source graph |
 | `codekb` | Draft, show, save, check freshness and check candidates |
@@ -32,6 +32,8 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 | `self-host` | Inspect the self-host runner |
 
 `start`, `stage` and `queue add` accept `--workspace` when they create a run. The `implement` worker of that run may ask for more files of the pinned commit and for the places where a literal string occurs, and what it receives is also sent to the model ([reading more files](runtime-controls.md#reading-more-files)). With a recipe, Factory also runs its `static` checks on the proposal, of any change-risk band, before review, in a local container without network, and sends parts of the output of failed checks to that worker ([static checks before review](runtime-controls.md#static-checks-before-review)); this needs Docker and the recipe's image. It is off by default, is fixed for the life of the run, and cannot be added to a saved run or used with a self-host grant.
+
+`start`, `stage` and `queue add` also accept `--review-advisories` when they create a run. The `requirements`, `spec` and `implement` reviewers of that run list findings that do not block apart, and `review-notes` shows them ([review advisories](runtime-controls.md#review-advisories)). It is off by default, is fixed for the life of the run, and cannot be added to a saved run or used with a self-host grant.
 
 ## Error and stop codes
 

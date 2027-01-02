@@ -181,6 +181,16 @@ _TEST_BASELINE_TABLE = "repository_test_baseline"
 # Why an attempt of any stage but implement was blocked, for the operator. Only the requirements
 # and spec workers receive it on a retry.
 _REVIEW_NOTES_TABLE = "blocked_review_notes"
+# Findings that did not block, in a run created with --review-advisories. Private, and never sent to a model.
+_REVIEW_ADVISORIES_TABLE = "review_advisories"
+_REVIEW_ADVISORIES_RECORD_VERSION = 1
+ADVISORY_STAGES = ("requirements", "spec", "implement")
+MAX_REVIEW_ADVISORIES_PER_REVIEW = 10
+# One attempt holds the advisories of at most three reviews: the first, its evidence follow-up and the
+# second change-risk review.
+MAX_ATTEMPT_ADVISORIES = 3 * MAX_REVIEW_ADVISORIES_PER_REVIEW
+MAX_ADVISORY_TEXT_CHARS = 500
+MAX_ADVISORY_REASON_CHARS = 300
 MAX_REVIEW_QUOTE_CHARS = 300
 MAX_REVIEW_EXPLANATION_CHARS = 500
 SPEC_REPAIR_GAP_KINDS = (
@@ -1000,6 +1010,43 @@ def _bounded_review_texts(value: Any) -> list[str]:
         if size <= MAX_IMPLEMENT_FINDING_BYTES and not sources._contains_obvious_secret(item):
             texts.append(item)
     return texts
+
+
+def bounded_review_advisories(value: Any, limit: int) -> list[dict[str, str]]:
+    """Cut and screen advisories. Screened like the text of a BLOCK: a credential drops the whole item."""
+    items: list[dict[str, str]] = []
+    for item in value if isinstance(value, list) else []:
+        if len(items) >= limit:
+            break
+        text, reason = (item.get("text"), item.get("reason")) if isinstance(item, dict) else (None, None)
+        if not isinstance(text, str) or not isinstance(reason, str) or not text.strip():
+            continue
+        try:
+            (text + reason).encode("utf-8", "strict")
+        except UnicodeEncodeError:
+            continue
+        if sources._contains_obvious_secret(text) or sources._contains_obvious_secret(reason):
+            continue
+        entry = {"text": text[:MAX_ADVISORY_TEXT_CHARS], "reason": reason[:MAX_ADVISORY_REASON_CHARS]}
+        if entry not in items:
+            items.append(entry)
+    return items
+
+
+def _review_advisories_record(
+    *, run_id: str, revision: str, stage: str, attempt: int, artifact_sha256: str,
+    review_sha256: str, advisories: list[dict[str, str]],
+) -> dict[str, Any]:
+    record = {
+        "run_id": run_id,
+        "revision": revision,
+        "stage": stage,
+        "attempt": attempt,
+        "artifact_sha256": artifact_sha256,
+        "review_sha256": review_sha256,
+        "advisories": advisories,
+    }
+    return {**record, "record_sha256": _digest(record)}
 
 
 def _review_notes_record(
@@ -2877,6 +2924,7 @@ class Store:
         recovery: dict[str, Any] | None = None,
         codekb_reference: dict[str, str] | None = None,
         workspace: bool = False,
+        review_advisories: bool = False,
     ) -> str:
         """Create a run pinned to a nonempty source revision and return its ID."""
         revision = _revision(revision)
@@ -2891,6 +2939,8 @@ class Store:
                 raise StateError("Self-host scope base does not match the run revision")
         if workspace and scope is not None:
             raise StateError("A self-host run cannot add files beyond its grant")
+        if review_advisories and scope is not None:
+            raise StateError("A self-host run cannot use review advisories")
         storage.ensure_private(self.state_dir)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(8):
@@ -2926,6 +2976,8 @@ class Store:
                 state["codekb_reference"] = codekb_reference
             if workspace:
                 state["workspace"] = {"version": _WORKSPACE_RECORD_VERSION}
+            if review_advisories:
+                state["review_advisories"] = {"version": _REVIEW_ADVISORIES_RECORD_VERSION}
             db_path = run_dir / _DB_NAME
             try:
                 with closing(
@@ -3543,6 +3595,88 @@ class Store:
         ):
             raise StateError("Saved review notes do not match their attempt")
         return record
+
+    @staticmethod
+    def _read_review_advisories(
+        db: sqlite3.Connection, state: dict[str, Any], stage: str, entry: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        """Return the advisories of one reviewed attempt; a run keeps no record of an attempt without any."""
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (_REVIEW_ADVISORIES_TABLE,),
+        ).fetchone() is None:
+            return []
+        row = db.execute(
+            f"SELECT payload FROM {_REVIEW_ADVISORIES_TABLE} WHERE stage = ? AND attempt = ?",
+            (stage, entry.get("attempt")),
+        ).fetchone()
+        if row is None:
+            return []
+        record = json.loads(row[0])
+        if not isinstance(record, dict):
+            raise StateError("Saved review advisories do not match their attempt")
+        body = {key: value for key, value in record.items() if key != "record_sha256"}
+        bound = {
+            "run_id": state.get("run_id"),
+            "revision": state.get("revision"),
+            "stage": stage,
+            "attempt": entry.get("attempt"),
+            "artifact_sha256": entry.get("artifact_sha256"),
+            "review_sha256": entry.get("review_sha256"),
+        }
+        items = body.get("advisories")
+        if (
+            record.get("record_sha256") != _digest(body)
+            or any(body.get(key) != value for key, value in bound.items())
+            or not isinstance(items, list)
+            or bounded_review_advisories(items, MAX_ATTEMPT_ADVISORIES) != items
+        ):
+            raise StateError("Saved review advisories do not match their attempt")
+        return items
+
+    def review_advisories_report(
+        self, run_id: str, *, self_host: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]] | None:
+        """List the advisories of each attempt for a local read, or None for a run without the option."""
+        self._assert_private_run_storage(run_id)
+        report: list[dict[str, Any]] = []
+        with closing(self._connect(run_id, read_only=True)) as db:
+            db.execute("BEGIN")
+            state = self._read_state(db, run_id)
+            self._validate_state(state, run_id)
+            self._check_self_host_scope(state, self_host)
+            if "review_advisories" not in state:
+                return None
+            for stage in ADVISORY_STAGES:
+                for entry in state["stages"][stage].get("history", []):
+                    if entry.get("status") not in {"blocked", "passed"}:
+                        continue
+                    item = {"stage": stage, "attempt": entry["attempt"], "status": entry["status"]}
+                    try:
+                        advisories = self._read_review_advisories(db, state, stage, entry)
+                    except (StateError, sqlite3.Error, TypeError, KeyError, ValueError, RecursionError):
+                        report.append({**item, "available": False, "advisories": []})
+                        continue
+                    if advisories:
+                        report.append({**item, "available": True, "advisories": advisories})
+        return report
+
+    def review_advisory_counts(self, run_id: str) -> dict[str, int | None] | None:
+        """Count advisories per stage, without their text. None for a stage that cannot be read."""
+        try:
+            report = self.review_advisories_report(run_id)
+        except (OSError, StateError, sqlite3.Error, TypeError, KeyError, ValueError, RecursionError):
+            return {stage: None for stage in ADVISORY_STAGES}
+        if report is None:
+            return None
+        counts: dict[str, int | None] = {stage: 0 for stage in ADVISORY_STAGES}
+        for item in report:
+            stage = item["stage"]
+            if not item["available"]:
+                counts[stage] = None
+            elif counts[stage] is not None:
+                counts[stage] += len(item["advisories"])
+        return counts
 
     def review_note_for_retry(self, run_id: str, stage: str, attempt: int) -> dict[str, Any] | None:
         """Read one blocked attempt's notes as help for the next worker, not as gate evidence."""
@@ -4415,6 +4549,7 @@ class Store:
                     # Reviewer text never enters the run state, which status and reports read.
                     findings = review_state.pop("implement_findings", None)
                     notes = review_state.pop("review_notes", None)
+                    advisories = review_state.pop("review_advisories", None)
                     repair_projection = None
                     if stage == "spec" and "spec_repair_findings" in review_state:
                         requirements_stage = callback_state.get("stages", {}).get("requirements", {})
@@ -4536,6 +4671,7 @@ class Store:
                 # Passed only when there is something, which only an implement review gives.
                 **({} if findings is None else {"implement_findings": findings}),
                 **({} if notes is None else {"review_notes": notes}),
+                **({} if not advisories else {"review_advisories": advisories}),
             )
             unsaved.attempt = None
             self._emit_event(
@@ -5198,6 +5334,7 @@ class Store:
         review_note: str | None = None,
         implement_findings: Any = None,
         review_notes: Any = None,
+        review_advisories: Any = None,
     ) -> None:
         with closing(self._connect(run_id)) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -5368,6 +5505,28 @@ class Store:
                         f"INSERT OR REPLACE INTO {_REVIEW_NOTES_TABLE} "
                         "(stage, attempt, payload) VALUES (?, ?, ?)",
                         (stage, entry["attempt"], _json_text(notes_record, sort_keys=True)),
+                    )
+                advisories = bounded_review_advisories(review_advisories, MAX_ATTEMPT_ADVISORIES)
+                if advisories and stage in ADVISORY_STAGES and "review_advisories" in state:
+                    # Kept for a PASS too, outside the run state, which status and reports read.
+                    advisory_record = _review_advisories_record(
+                        run_id=run_id,
+                        revision=state["revision"],
+                        stage=stage,
+                        attempt=entry["attempt"],
+                        artifact_sha256=entry["artifact_sha256"],
+                        review_sha256=entry["review_sha256"],
+                        advisories=advisories,
+                    )
+                    db.execute(
+                        f"CREATE TABLE IF NOT EXISTS {_REVIEW_ADVISORIES_TABLE} ("
+                        "stage TEXT NOT NULL, attempt INTEGER NOT NULL, payload TEXT NOT NULL, "
+                        "PRIMARY KEY (stage, attempt))"
+                    )
+                    db.execute(
+                        f"INSERT OR REPLACE INTO {_REVIEW_ADVISORIES_TABLE} "
+                        "(stage, attempt, payload) VALUES (?, ?, ?)",
+                        (stage, entry["attempt"], _json_text(advisory_record, sort_keys=True)),
                     )
                 if blocked and review_attempt is not None:
                     self._save_blocked_checks(db, stage, entry, review_state["checks"])
@@ -5567,6 +5726,13 @@ class Store:
             required.add("workspace")
             if state["workspace"] != {"version": _WORKSPACE_RECORD_VERSION} or version != _SCHEMA_VERSION:
                 raise StateError("Workspace run record is invalid")
+        if "review_advisories" in state:
+            required.add("review_advisories")
+            if (
+                state["review_advisories"] != {"version": _REVIEW_ADVISORIES_RECORD_VERSION}
+                or version != _SCHEMA_VERSION
+            ):
+                raise StateError("Review advisories run record is invalid")
         if "clarification" in state:
             required.add("clarification")
             self._validate_clarification_state(state, expected_run_id)
