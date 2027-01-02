@@ -201,7 +201,7 @@ runは、始めたときのコミットを最後まで使います。途中で `
 
 - **出どころ**: 途中から再開できる実行は[Temporal](https://docs.temporal.io/durable-execution)（#17、#18、#21、#23）。CIでの直しを1、2回で打ち切り、人に渡す考え方は[StripeのMinions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2)（#21）。並行するrunを混ぜない方法は[Cursor](https://prod.cursor.com/changelog/3-0)とSWE-agent（#43）。
 - **実装**: [`state.py`](../plugins/factory/factory/state.py)、[`retry_policy.py`](../plugins/factory/factory/retry_policy.py)、[再試行の条件](runtime-controls.md#timeouts-attempts-and-progress)。
-- **限界**: レビューで不合格になった要件定義と実装を再試行するときは、前回の指摘の本文と不合格になった案を、信頼できない参考情報としてモデルに渡します（[#187](https://github.com/yoshidashingo/factory/issues/187)、[#205](https://github.com/yoshidashingo/factory/issues/205)）。仕様の再試行には、理由コードとIDに加えて、レビュアーの指摘の本文を信頼できない参考情報として渡します。指摘の本文は、runの非公開の記録にだけ残します。`status` とレポートには出ず、`factory review-notes` で読みます。変更案が第9章の検査で拒否されたときは、何が、どの規則で拒否されたかは渡りません。
+- **限界**: レビューで不合格になった要件定義と実装を再試行するときは、前回の指摘の本文と不合格になった案を、信頼できない参考情報としてモデルに渡します（[#187](https://github.com/yoshidashingo/factory/issues/187)、[#205](https://github.com/yoshidashingo/factory/issues/205)）。実装を再試行するときのレビュアーにも、前回の指摘の本文と不合格になった案を、信頼できない過去の記録として渡します。仕様の再試行には、理由コードとIDに加えて、レビュアーの指摘の本文を信頼できない参考情報として渡します。指摘の本文は、runの非公開の記録にだけ残します。`status` とレポートには出ず、`factory review-notes` で読みます。変更案が第9章の検査で拒否されたときは、何が、どの規則で拒否されたかは渡りません。
 
 ## 第4部 作った側とは別に確かめる
 

@@ -6,7 +6,7 @@ Commands, stop codes, the doctor and the recipe check, files to list in `regress
 
 ## Commands
 
-`python3 plugins/factory/bin/factory <command> --help` shows the options. `start`, `stage`, `issue` and `queue add` repair a `BLOCK` of `requirements`, `spec` and `implement` by default, with up to three attempts per stage, each making separate worker and reviewer requests to the model, plus one [premise check](runtime-controls.md#premise-check) request before a third attempt that follows a review `BLOCK`; `--no-auto-repair` turns off the automatic repair only, not the premise check ([automatic repair](runtime-controls.md#automatic-repair)).
+`python3 plugins/factory/launcher/factory <command> --help` shows the options. `start`, `stage`, `issue` and `queue add` repair a `BLOCK` of `requirements`, `spec` and `implement` by default, with up to three attempts per stage, each making separate worker and reviewer requests to the model, plus one [premise check](runtime-controls.md#premise-check) request before a third attempt that follows a review `BLOCK`; `--no-auto-repair` turns off the automatic repair only, not the premise check ([automatic repair](runtime-controls.md#automatic-repair)).
 
 | Command | What it does |
 | --- | --- |
@@ -201,7 +201,7 @@ Claude Code's update command replaces the plugin only when its version number ch
 Review the committed part of `codekb/` before you commit it, because anyone who can read the repository can then read it. Committed metadata is for reference and never authorizes a run. To search it:
 
 ```sh
-python3 plugins/factory/bin/factory assets show --repo /path/to/application --term src
+python3 plugins/factory/launcher/factory assets show --repo /path/to/application --term src
 ```
 
 If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and `dark-factory/` in the Git directory), run `factory storage migrate --repo /path/to/application` once. `git clean -fdx` deletes the private records. See [compatibility](compatibility.md#保存先の統合0171).
@@ -211,7 +211,7 @@ If a repository still has the storage of 0.17.0 or earlier (`.dark-factory/` and
 | Path | Contents |
 | --- | --- |
 | [`plugins/factory/factory/`](../plugins/factory/factory) | The Python package that does the work |
-| [`plugins/factory/bin/factory`](../plugins/factory/bin/factory) | Command-line entry point |
+| [`plugins/factory/launcher/factory`](../plugins/factory/launcher/factory) | Command-line entry point |
 | [`plugins/factory/skills/`](../plugins/factory/skills) | Skills for Claude Code and Codex, also used to generate the OpenCode skills |
 | [`scripts/`](../scripts) | Helper tools, such as the doctor, the recipe check and the packager |
 | [`tests/`](../tests) | Tests |

@@ -18,9 +18,9 @@ Invoke the plugin executable using that root. Never execute a target
 repository's similarly named program. Replace placeholders with quoted paths.
 
 ```text
-python3 <plugin-root>/bin/factory domain show --repo <target-repository>
-python3 <plugin-root>/bin/factory domain propose --repo <target-repository> < proposal.json
-python3 <plugin-root>/bin/factory domain apply --repo <target-repository> --approve <digest> < proposal.json
+python3 <plugin-root>/launcher/factory domain show --repo <target-repository>
+python3 <plugin-root>/launcher/factory domain propose --repo <target-repository> < proposal.json
+python3 <plugin-root>/launcher/factory domain apply --repo <target-repository> --approve <digest> < proposal.json
 ```
 
 Provide JSON on standard input. For example, a proposal file can contain

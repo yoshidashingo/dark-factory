@@ -88,7 +88,7 @@ When the Docker CLI points at a local Docker daemon, the doctor (`factory_doctor
 ```sh
 git clone https://github.com/yoshidashingo/factory.git
 cd factory
-python3 plugins/factory/bin/factory workflow
+python3 plugins/factory/launcher/factory workflow
 # Dedicated, isolated environment only
 python3 -I -S -B scripts/factory_doctor.py --json
 ```
@@ -98,14 +98,14 @@ Next, analyze an application. Run the `factory` and `scripts/` commands below fr
 > **`--allow-model-data` is your consent to send data to a model.** The data includes committed source code, Issue text and your answers to questions. It goes through Codex CLI by default. To use Claude Code instead, add `--agent-runtime claude-code` to every command that has `--allow-model-data`. Do not use Claude Code where your organization manages its hooks, because a hook can receive the data. See [agent runtime](docs/runtime-controls.md#agent-runtime). A stage that a review blocks is [repaired and reviewed again](docs/runtime-controls.md#automatic-repair), so one stage of `requirements`, `spec` or `implement` can take up to three attempts, each making separate worker and reviewer requests; `--no-auto-repair` stops at the `BLOCK`.
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --through graph --allow-model-data
 ```
 
 This builds a graph of definitions, references and dependencies, then stops. It also stages `codekb/graphs/graph.json` in the application repository. Search the graph with the `run_id` from the output.
 
 ```sh
-python3 plugins/factory/bin/factory graph query \
+python3 plugins/factory/launcher/factory graph query \
   --repo /path/to/application --run RUN_ID checkout
 ```
 
@@ -123,9 +123,9 @@ These steps start with no code at all. In the example, the first feature creates
 
    ```sh
    # List the files. Nothing is written
-   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci
+   python3 plugins/factory/launcher/factory scaffold --repo /path/to/my-app --language python --manifest --ci
    # Run this in your own terminal. It shows the content and writes after you type the code shown
-   python3 plugins/factory/bin/factory scaffold --repo /path/to/my-app --language python --manifest --ci --apply
+   python3 plugins/factory/launcher/factory scaffold --repo /path/to/my-app --language python --manifest --ci --apply
    ```
 
    | Options | Files |
@@ -214,7 +214,7 @@ These steps continue development from a working prototype. The step numbers matc
 3. **Build the source graph.** Step 6 uses the `run_id` from the output.
 
    ```sh
-   python3 plugins/factory/bin/factory start \
+   python3 plugins/factory/launcher/factory start \
      --repo /path/to/prototype --through graph --allow-model-data
    ```
 
@@ -231,7 +231,7 @@ These steps continue development from a working prototype. The step numbers matc
 6. **Attach the Issue to the run from step 3 and continue to the specification.**
 
    ```sh
-   python3 plugins/factory/bin/factory issue \
+   python3 plugins/factory/launcher/factory issue \
      --repo /path/to/prototype --run RUN_ID --issue "owner/repository#123" \
      --recipe /path/to/recipe.json --through spec --allow-model-data
    ```
@@ -280,7 +280,7 @@ With `--agent-runtime claude-code`, calls request the effort `high`; [`FACTORY_C
 Pass the recipe now: a run whose specification passed without one cannot reach preview.
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --issue "owner/repository#123" \
   --recipe /path/to/recipe.json --through spec --allow-model-data
 ```
@@ -294,7 +294,7 @@ An agent and an independent reviewer must both decide `adopt`; otherwise the run
 Read the specification result, then continue the same run without `--issue`. This produces a proposed diff and a risk assessment.
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --run RUN_ID \
   --recipe /path/to/recipe.json --through implement --allow-model-data
 ```
@@ -304,7 +304,7 @@ python3 plugins/factory/bin/factory start \
 Skip this step unless `status` reports that rollback approval is required. A person runs it in their own terminal and types the code shown there. See [change risk](docs/change-risk.md) for what the plan must say. If it reports only `recipe_required`, go to step 5, which supplies the recipe.
 
 ```sh
-cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval approve \
+cat /path/to/rollback-plan.txt | python3 plugins/factory/launcher/factory approval approve \
   --repo /path/to/application --run RUN_ID --stage implement \
   --recipe /path/to/recipe.json --rollback-plan -
 ```
@@ -314,7 +314,7 @@ cat /path/to/rollback-plan.txt | python3 plugins/factory/bin/factory approval ap
 This creates the review branch, runs the recipe's checks in Docker and writes the report.
 
 ```sh
-python3 plugins/factory/bin/factory start \
+python3 plugins/factory/launcher/factory start \
   --repo /path/to/application --run RUN_ID \
   --recipe /path/to/recipe.json --through report --allow-model-data
 ```
@@ -324,9 +324,9 @@ python3 plugins/factory/bin/factory start \
 `status` prints the location of the report as `report_path`. `serve` opens the preview on your computer only and stops after one hour by default.
 
 ```sh
-python3 plugins/factory/bin/factory status --repo /path/to/application --run RUN_ID
+python3 plugins/factory/launcher/factory status --repo /path/to/application --run RUN_ID
 git -C /path/to/application show factory/RUN_ID
-python3 plugins/factory/bin/factory serve \
+python3 plugins/factory/launcher/factory serve \
   --repo /path/to/application --run RUN_ID --recipe /path/to/recipe.json
 ```
 
@@ -367,6 +367,8 @@ Update:
 codex plugin marketplace upgrade factory
 codex plugin add factory@factory
 ```
+
+**If you run the launcher directly:** in the versions after 0.18.8 it moves from `plugins/factory/bin/factory` to `plugins/factory/launcher/factory`. Update scripts and notes that point at an installed copy. claude.ai, including the desktop app, refuses a plugin that has a top-level `bin/` directory. Claude Code also no longer adds a bare `factory` command to `PATH`.
 
 **If you installed 0.17.x or earlier:** the marketplace was renamed from `dark-factory` to `factory` in 0.18.0, so the update commands above do not move an old installation. Remove it once and install again, for each client you use. Stored data and keys stay where they are. A run from 0.17.x whose change risk was rated `medium` or `high` cannot continue to preview or delivery; start a new run ([change risk](docs/change-risk.md)).
 
@@ -486,7 +488,7 @@ The [reference](docs/reference.md#error-and-stop-codes) lists the stop codes and
 Use this after [automatic repair](docs/runtime-controls.md#automatic-repair) has stopped, or when you ran with `--no-auto-repair`. `--retry-reason` belongs to `stage`, not to `start`. Without a reason, a plain rerun of a blocked `requirements`, `spec` or `implement` repairs it or records why it cannot.
 
 ```sh
-python3 plugins/factory/bin/factory stage STAGE \
+python3 plugins/factory/launcher/factory stage STAGE \
   --repo /path/to/application --run RUN_ID \
   --retry-reason review_feedback_applied --allow-model-data
 ```

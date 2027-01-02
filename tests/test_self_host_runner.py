@@ -36,14 +36,14 @@ class SelfHostRunnerTests(unittest.TestCase):
 
     def copy_runner(self, name="runner"):
         root = self.temp_root / name
-        for directory in (root / "bin", root / "factory"):
+        for directory in (root / "launcher", root / "factory"):
             directory.mkdir(parents=True, exist_ok=True)
         for relative in sorted(self_host._RUNTIME_EXECUTABLE_FILES | self_host._RUNTIME_SOURCE_FILES):
             source = PLUGIN_ROOT / relative
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
-        (root / "bin" / "factory").chmod(0o755)
+        (root / "launcher" / "factory").chmod(0o755)
         return root
 
     def clean_environment(self):
@@ -65,7 +65,7 @@ class SelfHostRunnerTests(unittest.TestCase):
         command = [sys.executable]
         if isolated:
             command.extend(("-I", "-S", "-B"))
-        command.extend((str(root / "bin" / "factory"), *arguments))
+        command.extend((str(root / "launcher" / "factory"), *arguments))
         result = subprocess.run(
             command,
             stdout=subprocess.PIPE,
@@ -78,7 +78,7 @@ class SelfHostRunnerTests(unittest.TestCase):
 
     def run_executable(self, root, *arguments, environment=None):
         result = subprocess.run(
-            [str(root / "bin" / "factory"), *arguments],
+            [str(root / "launcher" / "factory"), *arguments],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment or self.clean_environment(),
@@ -331,7 +331,7 @@ class SelfHostRunnerTests(unittest.TestCase):
 # Which Python versions run Factory itself: 3.12 and 3.14 (issue #150).
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins" / "factory"
-LAUNCHER = PLUGIN / "bin" / "factory"
+LAUNCHER = PLUGIN / "launcher" / "factory"
 
 
 def load_script(name, path):
@@ -352,6 +352,12 @@ def run_clean(command, **environment):
     return subprocess.run(
         command, env=support_environment(**environment), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
     )
+
+
+class PluginLayoutTests(unittest.TestCase):
+    def test_plugin_has_no_top_level_bin_directory(self) -> None:
+        # claude.ai and Cowork refuse a plugin that has one; Claude Code does not.
+        self.assertFalse((ROOT / "plugins" / "factory" / "bin").exists())
 
 
 class DeclarationTests(unittest.TestCase):

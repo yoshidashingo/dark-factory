@@ -860,13 +860,19 @@ def _without_private_keys(text: str) -> str:
 def _without_cut_line(text: str) -> str:
     """Drop a first line whose start, and so perhaps a credential's name, was truncated away."""
     first, _, rest = text.partition("\n")
-    if _VALUE_FOLLOWS_RE.search(first):
-        # Its value is on the next line, or in the indented lines of a YAML block.
-        following, _, rest = rest.partition("\n")
-        if following[:1] in {" ", "\t"}:
-            while rest[:1] in {" ", "\t"}:
-                rest = rest.partition("\n")[2]
-    return rest
+    if not _VALUE_FOLLOWS_RE.search(first):
+        return rest
+    # Its value is on the next line with text, or in the indented lines of a YAML block.
+    # Blank lines can come before it and inside the block.
+    lines = rest.split("\n")
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    indented = index < len(lines) and lines[index][:1] in {" ", "\t"}
+    index += 1
+    while indented and index < len(lines) and (not lines[index].strip() or lines[index][:1] in {" ", "\t"}):
+        index += 1
+    return "\n".join(lines[index:])
 
 
 def safe_output_tail(result: dict[str, Any]) -> str:

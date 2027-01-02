@@ -733,7 +733,7 @@ class BranchTests(unittest.TestCase):
             ".github/settings.yml",
             "plugins/factory/factory/self_host.py",
             "plugins/factory/skills/stage/SKILL.md",
-            "plugins/factory/bin/factory",
+            "plugins/factory/launcher/factory",
         ):
             with self.subTest(denied=denied), self.assertRaises(BranchError):
                 validate_edits(

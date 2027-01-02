@@ -330,12 +330,19 @@ def _previous_marketplace(contents: dict[str, bytes], target: str) -> str:
     return name
 
 
+# claude.ai refuses a plugin with a top-level bin/, so only older archives use this.
+_BIN_LAUNCHER = "bin/factory"
+
+
 def inspect_previous_package(zip_path: Path, *, target: str) -> dict[str, Any]:
     """Inspect an older release, which has other required files than this version."""
     metadata, members, contents = _read_archive(zip_path, target=target, previous=True)
     if target == "opencode":
         # OpenCode has no legacy archives predating the versioned skill layout.
-        return _inspect_contents(metadata, members, contents, require_license=False)
+        launcher = "launcher/factory"
+        if f"plugins/factory/{launcher}" not in contents:
+            launcher = _BIN_LAUNCHER  # releases up to 0.18.8
+        return _inspect_contents(metadata, members, contents, require_license=False, launcher=launcher)
     if not _packaged_skills(contents):
         raise SmokeError("The previous package has no Factory skills")
     return {"version": metadata["version"], "source_commit": metadata["source_commit"],
@@ -356,7 +363,9 @@ def inspect_package(
     return _inspect_contents(metadata, expected_members, contents)
 
 
-def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
+def _opencode_skill(
+    contents: dict[str, bytes], skill: str, launcher: str = "launcher/factory"
+) -> tuple[str, str]:
     """Read the two plain frontmatter fields emitted by the OpenCode packager."""
     try:
         text = contents[f"plugins/factory/skills/{skill}/SKILL.md"].decode("utf-8")
@@ -365,7 +374,7 @@ def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
     match = re.fullmatch(
         rf"---\nname: {re.escape(skill)}\ndescription: ([^\n]+)\n---\n(.*)", text, re.DOTALL
     )
-    if not match or not match[1].strip() or "OpenCode" not in match[2] or "../../bin/factory" not in match[2]:
+    if not match or not match[1].strip() or "OpenCode" not in match[2] or f"../../{launcher}" not in match[2]:
         raise SmokeError(f"Invalid OpenCode skill format or launcher: {skill}")
     # The skill API returns the entire body following the frontmatter line.
     return match[1].strip(), match[2]
@@ -373,7 +382,7 @@ def _opencode_skill(contents: dict[str, bytes], skill: str) -> tuple[str, str]:
 
 def _inspect_contents(
     metadata: dict[str, Any], expected_members: list[dict[str, Any]], contents: dict[str, bytes],
-    *, require_license: bool = True,
+    *, require_license: bool = True, launcher: str = "launcher/factory",
 ) -> dict[str, Any]:
     target = metadata["target"]
     skills = OPENCODE_SKILLS if target == "opencode" else SKILLS
@@ -402,7 +411,7 @@ def _inspect_contents(
         "plugins/factory/factory/issue_refine.py",
         "plugins/factory/factory/queue_dispatch.py",
         "plugins/factory/factory/risk.py",
-        "plugins/factory/bin/factory",
+        f"plugins/factory/{launcher}",
         "plugins/factory/factory/__init__.py",
         "plugins/factory/factory/__main__.py",
         *skill_paths,
@@ -444,13 +453,12 @@ def _inspect_contents(
     )
     if not python_modules:
         raise SmokeError("ZIP has no Factory Python modules")
-    launcher = contents["plugins/factory/bin/factory"]
-    launcher_mode = modes["plugins/factory/bin/factory"]
-    if launcher_mode != "100755" or not launcher.startswith(b"#!"):
+    entry = f"plugins/factory/{launcher}"
+    if modes[entry] != "100755" or not contents[entry].startswith(b"#!"):
         raise SmokeError("Factory launcher must be an executable script")
     for skill in skills:
         if target == "opencode":
-            _opencode_skill(contents, skill)
+            _opencode_skill(contents, skill, launcher)
             continue
         skill_path = f"plugins/factory/skills/{skill}/SKILL.md"
         try:
@@ -471,6 +479,7 @@ def _inspect_contents(
         "python_modules": python_modules,
         "members": expected_members,
         "contents": contents,
+        "launcher": launcher,
     }
 
 
@@ -730,7 +739,7 @@ def _find_installed_plugin(
         if manifest.get("name") != "factory" or manifest.get("version") != version:
             continue
         plugin_root = manifest_path.parent.parent if manifest_path.parent.name == ".claude-plugin" else manifest_path.parent
-        if (plugin_root / "plugins/factory/bin/factory").exists():
+        if any((plugin_root / "plugins/factory" / name).exists() for name in ("launcher/factory", _BIN_LAUNCHER)):
             # A repository-root manifest is not the loaded plugin root.
             continue
         skills = {path.parent.name for path in plugin_root.glob("skills/*/SKILL.md")}
@@ -830,7 +839,7 @@ def _verify_installed_runner(
     cwd: Path,
 ) -> dict[str, Any]:
     byte_count = _verify_loaded_payload(package, plugin_root)
-    launcher = plugin_root / "bin/factory"
+    launcher = plugin_root / "launcher/factory"
     # Windows cannot start a script by its shebang line.
     command = [str(launcher)] if os.name == "posix" else [sys.executable, "-I", "-S", "-B", str(launcher)]
     help_result = _run([*command, "--help"], env, cwd)
@@ -1263,7 +1272,7 @@ def _check_opencode_skills(raw: str, plugin: Path, package: dict[str, Any]) -> l
             continue
         if skill not in OPENCODE_SKILLS or skill in visible:
             raise SmokeError("Duplicate or unexpected OpenCode Factory skill")
-        description, content = _opencode_skill(package["contents"], skill)
+        description, content = _opencode_skill(package["contents"], skill, package["launcher"])
         expected = plugin / "skills" / skill / "SKILL.md"
         if (
             row.get("name") != skill

@@ -315,7 +315,8 @@ class LongNameCredentialTests(unittest.TestCase):
 
     def test_a_first_line_cut_by_the_size_limit_is_dropped(self):
         for text in ("ssword=v4lue9\nok 1", "word:\n  v4lue9\nok 1", "KEY: |\n  one\n  v4lue9\nok 1",
-                     "v4lue9"):
+                     "password: |\n\n  v4lue9\nok 1", "word: |\n  one\n\n  v4lue9\nok 1",
+                     "word:\n \n\nv4lue9\nok 1", "v4lue9"):
             tail = self.tail(text, stdout_truncated=True)
             self.assertNotIn("v4lue9", tail, text)
             self.assertEqual("ok 1" in tail, "ok 1" in text, text)
@@ -538,6 +539,27 @@ class ImplementStageTests(unittest.TestCase):
             self.assertNotIn("OUTPUT_CANARY", json.dumps(saved))
         self.assertIn("it passed; artifact.repository_test", review["instructions"])
 
+    def test_text_written_after_test_output_reaches_no_later_review_and_is_not_saved(self):
+        # The candidate written after a test failure is blocked, then reviewed against.
+        factory, model, run_id = self.prepared(True, False, True, True, reviews=["block"])
+        respond = model.respond
+
+        def echo(stage, role, instructions, data, schema):
+            response, metadata = respond(stage, role, instructions, data, schema)
+            if (stage, role) == ("implement", "worker") and "repository_test_failure" in data:
+                response = {**response, "summary": data["repository_test_failure"]["output_tail"]}
+            return response, metadata
+
+        model.respond = echo
+        artifact = factory.run_stage(run_id, "implement")
+        history = factory.store.load(run_id)["stages"]["implement"]["history"]
+        self.assertEqual([item["status"] for item in history], ["failed", "blocked", "passed"])
+        blocked_review, retry_review = self.calls(model, "reviewer")
+        self.assertIn("previous_attempt", retry_review["data"])
+        for saved in (artifact, blocked_review["data"], retry_review["data"], factory.store.load(run_id),
+                      factory.status(run_id), factory.store.implement_rejection(run_id, 2)):
+            self.assertNotIn("OUTPUT_CANARY", json.dumps(saved))
+
     def test_a_retry_is_given_the_named_tests_and_the_edited_files(self):
         (self.repo.root / "test").mkdir()
         (self.repo.root / "test/lobby.test.mjs").write_text("LOBBY_TEST\n")
@@ -590,6 +612,13 @@ class ImplementStageTests(unittest.TestCase):
         self.assertIn("Start from it:", third["instructions"])
         second = self.calls(model, "worker")[1]
         self.assertIn("Start from the candidate shown in rejected_attempt", second["instructions"])
+        # The reviewer of the retry sees the blocked candidate and findings, never test output.
+        first_review, retry_review = self.calls(model, "reviewer")
+        self.assertIn("previous_attempt", retry_review["data"])
+        for review in (first_review, retry_review):
+            shown = json.dumps(review["data"]) + review["instructions"]
+            self.assertNotIn("OUTPUT_CANARY", shown)
+            self.assertNotIn("repository_test_failure", shown)
 
     def test_the_premise_counts_a_failed_test_only_as_a_used_attempt(self):
         for name, results, reviews, asked in (

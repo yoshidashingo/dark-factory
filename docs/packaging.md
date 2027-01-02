@@ -1,6 +1,6 @@
 # Packaging
 
-`scripts/package_factory.py` creates deterministic target archives from committed Git blobs. All three ZIPs include the MIT `LICENSE` (at the archive root and inside `plugins/factory/`, so an installed plugin keeps it), every `docs/*.md` guide linked by `README.md`, every Lean root declared in `formal/lakefile.toml`, the Lean toolchain and project file, and the static support files used by `tests/test_lean.py`. They share the committed `factory` Python package, portable `bin/factory` launcher and `plugins/factory/plugin.json` identity file that the isolated launcher fingerprints. Codex and Claude Code retain their native marketplace manifests and eight skills. Claude Code also receives its native `plugins/factory/.claude-plugin/plugin.json` manifest. The version must agree across both plugin manifests and the Claude Code marketplace entry. OpenCode receives eight local skills with `factory-` IDs and launcher instructions specific to OpenCode.
+`scripts/package_factory.py` creates deterministic target archives from committed Git blobs. All three ZIPs include the MIT `LICENSE` (at the archive root and inside `plugins/factory/`, so an installed plugin keeps it), every `docs/*.md` guide linked by `README.md`, every Lean root declared in `formal/lakefile.toml`, the Lean toolchain and project file, and the static support files used by `tests/test_lean.py`. They share the committed `factory` Python package, portable `launcher/factory` launcher and `plugins/factory/plugin.json` identity file that the isolated launcher fingerprints. Codex and Claude Code retain their native marketplace manifests and eight skills. Claude Code also receives its native `plugins/factory/.claude-plugin/plugin.json` manifest. The version must agree across both plugin manifests and the Claude Code marketplace entry. OpenCode receives eight local skills with `factory-` IDs and launcher instructions specific to OpenCode.
 
 All three ZIPs ship the committed `scripts/factory_doctor.py` and `scripts/factory_recipe_check.py` at the archive root. Each copy under `plugins/factory/scripts/` changes only the `PLUGIN_ROOT` line so it works after installation. Direct marketplace installs from Git have these scripts only in the source checkout at its root. Other repository scripts and `examples/` are excluded from the ZIPs. See [operator tools](operator-tools.md) for invocation and Docker precautions.
 
@@ -29,7 +29,7 @@ The report records the operating system, architecture, Python and Git versions u
 
 ## Install the OpenCode package
 
-The `opencode` target uses the [local skills configuration](https://opencode.ai/docs/skills/) of OpenCode v2.7.0. It ships Skills and the Factory CLI. There is no JavaScript plugin or marketplace registration. Neither `opencode plugin add` nor `opencode plugin update` applies to this ZIP. Factory model stages still use Codex CLI or Claude Code. These instructions describe the target version. Record actual CLI results separately.
+The `opencode` target uses the [local skills configuration](https://opencode.ai/docs/skills/) of OpenCode v2.7.0. It ships Skills and the Factory CLI. There is no JavaScript plugin or marketplace registration. Neither `opencode plugin add` nor `opencode plugin update` applies to this ZIP. Factory model stages still use Codex CLI or Claude Code. These instructions describe the target version. Record actual CLI results separately. A released ZIP of 0.18.8 or earlier keeps the launcher at `plugins/factory/bin/factory`, so use that path in the commands below for such a ZIP.
 
 1. Obtain the ZIP and its adjacent `.provenance.json` from a trusted release. Compare the target (`opencode`), version (`0.19.0`), full source commit and ZIP SHA-256 with independently trusted values. Stop on any mismatch or missing value. From a trusted source checkout, set `SOURCE_COMMIT` to the approved full commit and run the archive check before extracting.
 
@@ -45,8 +45,8 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
    ```sh
    DIR="$(mktemp -d "$HOME/factory-0.19.0-opencode.XXXXXXXX")" &&
      unzip -q "$ZIP" -d "$DIR" &&
-     python3 -I -S -B "$DIR/plugins/factory/bin/factory" --help &&
-     python3 -I -S -B "$DIR/plugins/factory/bin/factory" self-host identity &&
+     python3 -I -S -B "$DIR/plugins/factory/launcher/factory" --help &&
+     python3 -I -S -B "$DIR/plugins/factory/launcher/factory" self-host identity &&
      printf '%s\n' "$DIR/plugins/factory/skills"
    ```
 
@@ -69,7 +69,7 @@ The `opencode` target uses the [local skills configuration](https://opencode.ai/
            print(item["id"], item["path"])'
    ```
 
-   Expect exactly one entry for each of `@factory-start`, `@factory-issue`, `@factory-status`, `@factory-stage`, `@factory-graph`, `@factory-serve`, `@factory-issue-refine` and `@factory-knowledge-update`. The API omits the leading `@`. Each path must match the absolute `<registered-directory>/<id>/SKILL.md` under this installation. The skill resolves `../../bin/factory` from that file's directory. If only entries are missing, repeat the query on that server for up to 30 seconds. Stop on any error, unexpected or duplicate Factory ID, path mismatch or timeout. Stop the temporary server and clear its credentials in both terminals when finished, including on failure. Inspect user and project settings, parent directories, `.opencode` and compatibility sources such as `.agents/skills` and `.claude/skills` for conflicts. Resolve conflicting registrations and restart before using a skill.
+   Expect exactly one entry for each of `@factory-start`, `@factory-issue`, `@factory-status`, `@factory-stage`, `@factory-graph`, `@factory-serve`, `@factory-issue-refine` and `@factory-knowledge-update`. The API omits the leading `@`. Each path must match the absolute `<registered-directory>/<id>/SKILL.md` under this installation. The skill resolves `../../launcher/factory` from that file's directory. If only entries are missing, repeat the query on that server for up to 30 seconds. Stop on any error, unexpected or duplicate Factory ID, path mismatch or timeout. Stop the temporary server and clear its credentials in both terminals when finished, including on failure. Inspect user and project settings, parent directories, `.opencode` and compatibility sources such as `.agents/skills` and `.claude/skills` for conflicts. Resolve conflicting registrations and restart before using a skill.
 
 To update, verify the new release and extract to a separate versioned directory. Replace just the previous Factory entry in `skills`, then restart and repeat the path checks. Keep the previous directory and configuration backup. To roll back, restore the previous path, restart and repeat the checks. For a first install, remove only the new entry to undo registration.
 

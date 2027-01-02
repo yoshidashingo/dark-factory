@@ -1884,7 +1884,7 @@ class CliTests(unittest.TestCase):
 
     def test_launcher_help_works_without_installing_plugin(self):
         repo_root = Path(__file__).resolve().parents[1]
-        launcher = repo_root / "plugins" / "factory" / "bin" / "factory"
+        launcher = repo_root / "plugins" / "factory" / "launcher" / "factory"
         result = subprocess.run(
             [sys.executable, str(launcher), "--help"],
             cwd=repo_root,
@@ -2603,7 +2603,7 @@ class SnapshotCapacityCliTests(unittest.TestCase):
                 with patch.object(Store, "run_stage", return_value={}):
                     code, output, error = fixture.start()
                 self.assertEqual((code, error), (0, None))
-                launcher = [sys.executable, "-I", "-S", "-B", str(fixture.project / "plugins/factory/bin/factory")]
+                launcher = [sys.executable, "-I", "-S", "-B", str(fixture.project / "plugins/factory/launcher/factory")]
                 status = subprocess.run([
                     *launcher, "status", "--repo", str(fixture.repo), "--run", output["run_id"],
                 ], env=fixture.git_env, capture_output=True, text=True, timeout=30)
@@ -2663,7 +2663,7 @@ class SnapshotCapacityCliTests(unittest.TestCase):
         (bin_dir / "git").symlink_to(git)
         (bin_dir / "python3.14").symlink_to(sys.executable)
         env = dict(os.environ, PATH=str(bin_dir))
-        launcher = [sys.executable, "-I", "-S", "-B", str(self.project / "plugins/factory/bin/factory")]
+        launcher = [sys.executable, "-I", "-S", "-B", str(self.project / "plugins/factory/launcher/factory")]
         result = subprocess.run([
             *launcher, "start", "--repo", str(self.repo), "--recipe", str(self.recipe),
             "--through", "analyze", "--allow-model-data", "--agent-runtime", "codex",

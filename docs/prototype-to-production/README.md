@@ -5,7 +5,7 @@ AIとの対話で作った試作（バイブコーディングの成果物）に
 2つの小さなアプリで実際に試した結果を載せています。
 
 > **版について。** このガイドは 0.19.0 向けです。実行結果は、0.17.0 の公開前に
-> `main` の `e74d7cd`（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2、0.17.4、0.18.0、0.18.1、0.18.3、0.18.4、0.18.5、0.18.6、0.18.7、0.19.0 では再確認していません。
+> `main` の `e74d7cd`（版番号 0.16.0）で確かめたもので、0.17.0、0.17.1、0.17.2、0.17.4、0.18.0、0.18.1、0.18.3、0.18.4、0.18.5、0.18.6、0.18.7、0.18.8、0.19.0 では再確認していません。
 > ファイルの保存先の記述は 0.17.1 に合わせて書き換えたもので、実行して確かめてはいません。
 > その後 [#142](https://github.com/yoshidashingo/factory/pull/142) がマージされた `main`（`382a96a`）では、
 > モデルを使う工程を再実行していません。
@@ -56,9 +56,11 @@ Codex CLI、macOS、WSL、Python 3.14 以降では、この手順を確かめて
 mkdir trial
 cd trial
 git clone https://github.com/yoshidashingo/factory.git
-F="$PWD/factory/plugins/factory/bin/factory"
+F="$PWD/factory/plugins/factory/launcher/factory"
 python3 "$F" workflow
 ```
+
+0.18.8 以前の版に固定した場合は、起動スクリプトの場所が違うため、`F` を `"$PWD/factory/plugins/factory/bin/factory"` にします。
 
 以降は Claude Code で実行する例です。Codex CLI を使う場合は `--agent-runtime claude-code` を外します。
 

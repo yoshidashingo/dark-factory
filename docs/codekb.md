@@ -15,9 +15,9 @@ CodeKBは、1つのリポジトリの目的、構成、API、依存関係など�
 ## 作成して保存する
 
 ```sh
-plugins/factory/bin/factory codekb draft --repo "$APP" --language ja --allow-model-data
-plugins/factory/bin/factory codekb show --repo "$APP" --draft "$DRAFT"
-plugins/factory/bin/factory codekb save --repo "$APP" --draft "$DRAFT" --approve "$DIGEST"
+plugins/factory/launcher/factory codekb draft --repo "$APP" --language ja --allow-model-data
+plugins/factory/launcher/factory codekb show --repo "$APP" --draft "$DRAFT"
+plugins/factory/launcher/factory codekb save --repo "$APP" --draft "$DRAFT" --approve "$DIGEST"
 ```
 
 1. `draft` は、開始時のコミットのソースを、利用者が選んだモデルのCLI（`--agent-runtime` の `codex` か `claude-code`）へ送ります。`--allow-model-data` がなければ実行しません。結果には、下書きのID、`digest`、解析範囲、レビュー結果、次に実行するコマンドが入ります。レビューでBLOCKになった下書きは、[続きから直せます](#blockになった下書きを続ける)。
@@ -71,7 +71,7 @@ plugins/factory/bin/factory codekb save --repo "$APP" --draft "$DRAFT" --approve
 ### BLOCKになった下書きを続ける
 
 ```sh
-plugins/factory/bin/factory codekb draft --repo "$APP" --continue-draft "$DRAFT" --allow-model-data
+plugins/factory/launcher/factory codekb draft --repo "$APP" --continue-draft "$DRAFT" --allow-model-data
 ```
 
 BLOCKの結果には、このコマンドが `continue_command` として入ります。元の下書きの候補と未解決の指摘を引き継ぎ、修正から始めて、さらに5ラウンドまで進めます。調査と文書の作成はやり直しません。
@@ -185,7 +185,7 @@ BLOCKの下書きを何度も続けると、そのたびに別の修正とレビ
 ## 最新かどうかを確認する
 
 ```sh
-plugins/factory/bin/factory codekb status --repo "$APP"
+plugins/factory/launcher/factory codekb status --repo "$APP"
 ```
 
 | `status` | 意味 |
@@ -202,7 +202,7 @@ plugins/factory/bin/factory codekb status --repo "$APP"
 ## 候補を検査する
 
 ```sh
-plugins/factory/bin/factory codekb check --repo "$APP" < candidate.json
+plugins/factory/launcher/factory codekb check --repo "$APP" < candidate.json
 ```
 
 候補は次の形のJSONです。`documents` には下の表の8文書とすべての項目が必要です。9つ目の `reverse-engineering-timestamp.md` は、対象コミットや解析範囲を記録するためにFactoryが作ります。
