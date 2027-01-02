@@ -5049,6 +5049,17 @@ def _validate_graph_review_artifact(
         raise WorkflowError("Python symbol graph does not match deterministic pinned parsing")
 
 
+def _candidate_review_specification(spec: dict[str, Any]) -> dict[str, Any]:
+    """Return the approved specification that implement and verify reviews judge a candidate against.
+
+    The Lean consideration record is left out: the implementation worker never receives it, so it is
+    not a deliverable. Lean work that the issue asks for is in the requirements and criteria.
+    """
+    summary = _review_summary("spec", spec)
+    del summary["lean"]
+    return summary
+
+
 def _review_summary(
     stage: str,
     artifact: dict[str, Any],
@@ -13636,8 +13647,8 @@ class Factory:
                 "approved_requirements": _review_summary(
                     "requirements", state["stages"]["requirements"]["artifact"]
                 ),
-                "approved_specification": _review_summary(
-                    "spec", state["stages"]["spec"]["artifact"]
+                "approved_specification": _candidate_review_specification(
+                    state["stages"]["spec"]["artifact"]
                 ),
                 "configured_acceptance_checks": _configured_acceptance_checks(recipe_snapshot),
                 "pinned_source_files": scoped_context,
@@ -13663,8 +13674,8 @@ class Factory:
         if stage == "verify":
             pinned = state["stages"]["preview"]["artifact"]
             return {
-                "approved_specification": _review_summary(
-                    "spec", state["stages"]["spec"]["artifact"]
+                "approved_specification": _candidate_review_specification(
+                    state["stages"]["spec"]["artifact"]
                 ),
                 "approved_preview": _review_summary("preview", pinned),
                 "configured_checks": [

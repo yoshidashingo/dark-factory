@@ -2957,6 +2957,40 @@ class WorkflowTests(unittest.TestCase):
             self.factory.run_stage(run_id, "verify")
         return agents, run_id
 
+    def test_lean_consideration_record_is_not_given_to_candidate_reviews(self):
+        record = {
+            "decision": "formalize",
+            "property": "The heading never becomes empty.",
+            "rationale": "Recorded while the specification was written.",
+            "scope": "The checkout heading.",
+        }
+        agents = FixtureAgents()
+        original = agents.respond
+
+        def respond(stage, role, *arguments):
+            response, metadata = original(stage, role, *arguments)
+            if (stage, role) == ("spec", "worker"):
+                response["lean"] = dict(record)
+            return response, metadata
+
+        agents.respond = respond
+        agents, run_id = self.run_to_verify("Changed the heading.", agents)
+        self.factory.run_stage(run_id, "report")
+
+        [spec_review] = self._requests(agents, "spec", "reviewer")
+        self.assertEqual(spec_review["data"]["artifact"]["lean"], record)
+        [worker] = self._requests(agents, "implement", "worker")
+        self.assertNotIn(record["property"], json.dumps(worker["data"]))
+        for stage in ("implement", "verify"):
+            with self.subTest(stage=stage):
+                [review] = self._requests(agents, stage, "reviewer")
+                specification = review["data"]["prerequisites"]["approved_specification"]
+                self.assertEqual(specification["criteria"][0]["id"], "AC-001")
+                self.assertNotIn("lean", specification)
+                self.assertNotIn(record["property"], json.dumps(review["data"]))
+        [report_review] = self._requests(agents, "report", "reviewer")
+        self.assertEqual(report_review["data"]["prerequisites"]["approved_specification"]["lean"], record)
+
     def test_report_dates_the_worker_summary_and_keeps_its_text(self):
         # The false claim is for the reviewer to judge: it stays visible next to the results.
         for summary in ("Changed the heading. The checks were not run.", "All 99 checks passed, also no-such-check."):
