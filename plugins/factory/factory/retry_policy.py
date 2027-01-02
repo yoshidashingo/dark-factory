@@ -78,6 +78,23 @@ def should_retry_transient(
     )
 
 
+def pending_test_failure(history: Any) -> dict[str, Any] | None:
+    """The repository test failure that the next implement attempt has to repair.
+
+    Model timeouts since then change nothing, so the failure still stands.
+    """
+    if not isinstance(history, list):
+        return None
+    for entry in reversed(history):
+        if not isinstance(entry, dict) or entry.get("status") != "failed":
+            return None
+        if entry.get("failure_class") == "repository_test_failed":
+            return entry
+        if entry.get("failure_class") != "model_timeout":
+            return None
+    return None
+
+
 def _strings(entry: Any, key: str) -> set[str]:
     value = entry.get(key) if isinstance(entry, dict) else None
     return {item for item in value if isinstance(item, str)} if isinstance(value, list) else set()
@@ -126,7 +143,8 @@ def auto_repair_decision(
     """Decide whether to make another attempt after a BLOCK.
 
     None leaves the normal behaviour. The decision only picks the next action;
-    it never changes a verdict. ``record`` is the persisted stage record,
+    it never changes a verdict. A failed repository test is repaired the same
+    way, although no review was made. ``record`` is the persisted stage record,
     ``continued_from`` the BLOCK attempt that the latest attempt was an automatic
     repair of. ``previous_failed`` is passed to ``resolved_findings`` for the BLOCK before the latest.
     Malformed input stops.
@@ -144,6 +162,10 @@ def auto_repair_decision(
         return malformed
     if record.get("status") == "running":
         return None
+    if record.get("status") == "failed" and pending_test_failure(history) is not None:
+        if attempts >= max_attempts:
+            return "stop", "attempts_exhausted"
+        return "continue", "test_failed"
     blocked = [item for item in history if item.get("status") == "blocked"]
     if not blocked or record.get("status") == "passed":
         return None

@@ -47,6 +47,8 @@ These are the main codes. A command error appears in `reason_code` or `error`; a
 | `asset_publication_failed` | There are three main causes: `codekb/graphs/graph.json` was unstaged and left there, it was edited by hand, or `codekb/` is in `.gitignore`. If it is in `.gitignore`, remove it from there first. To keep the content as Factory made it, run `git add codekb/graphs` and commit. To discard it, run `git add codekb/graphs && git restore --staged --worktree codekb/graphs`, which returns it to the last commit. Then rerun the stage |
 | `unsupported_platform` | Not macOS, Linux or WSL |
 | `agent_runtime_unavailable` | The model CLI cannot be used. Check its version, sign-in and connection ([#155](https://github.com/yoshidashingo/factory/issues/155)) |
+| `repository_test_required` | The repository declares a test command and the recipe neither runs nor waives it. See [repository tests](runtime-controls.md#repository-tests-and-sandbox-limits) |
+| `repository_test_baseline_failed` / `repository_test_unavailable` | The tests already fail on the unchanged base / could not be run |
 | `recipe_required` / `recipe_invalid` | The recipe is missing or refused. Read `recipe_error` and fix it. A new `start` reports `reason_code` `run_not_created` with `next_action` `correct_recipe_then_retry_start` |
 | `issue_scope_incomplete` | The files declared by the Issue could not all be supplied. Fix the declaration or split the Issue |
 | `review_blocked` / `spec_review_blocked` | A review failed. Fix the cause, then [rerun the stage](../README.md#rerun-a-stage-after-a-block) |

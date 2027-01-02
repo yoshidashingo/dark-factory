@@ -36,7 +36,10 @@ _MAX_ELAPSED_MS = 86_400_000
 _OUTCOMES = frozenset({"completed", "timed_out", "failed", "preflight_failed"})
 _OBSERVATION_STATUSES = frozenset({"observed", "unobserved"})
 CLAUDE_MODEL = "claude-opus-5-5"
-CLAUDE_EFFORT = "max"
+# The default effort of every Claude Code call; FACTORY_CLAUDE_EFFORT overrides it.
+CLAUDE_EFFORT = "high"
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CLAUDE_EFFORT_VARIABLE = "FACTORY_CLAUDE_EFFORT"
 _CLAUDE_MIN_VERSION = (2, 1, 351)
 
 
@@ -79,6 +82,7 @@ _EXECUTORS = {
     "claude-code": _Executor(
         CLAUDE_MODEL, CLAUDE_EFFORT, claude_version_supported,
         "claude --version", "claude stream-json events", is_claude_model,
+        other_efforts=CLAUDE_EFFORTS,
     ),
 }
 

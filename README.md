@@ -173,6 +173,8 @@ These steps start with no code at all. In the example, the first feature creates
    - Python: you do not need to add any of the created files, even with `--manifest`, `--ci` and `--license`.
    - Node.js (JavaScript): besides the files to create, list `.gitignore`, `.gitattributes`, `.editorconfig`, and `package.json` and `.github/workflows/tests.yml` if you created them. `README.md`, `AGENTS.md`, `CLAUDE.md` and `LICENSE.txt` are documents and are not listed.
 
+   A `package.json` created by `--manifest --language node` declares a test command (`npm test`), so the recipe also needs `repository_test`: the check that runs it, or the reason to leave it out ([repository tests](docs/runtime-controls.md#repository-tests-and-sandbox-limits)).
+
    If a check's command (`argv`) contains the path of a file to create, the change is rated `high`. Instead of `["python3", "price.py"]`, import the file and check it like this.
 
    ```json
@@ -263,6 +265,15 @@ python3 -I -S -B scripts/factory_recipe_check.py \
 ```
 
 This command checks the recipe format, and the number of files and total size of the current commit (`HEAD`). It does not look at uncommitted changes. When `accepted` in the output is `false`, look up the values of `errors` in the [reference](docs/reference.md#doctor-and-recipe-check-tools).
+
+If the application declares tests (`package.json` `scripts.test`), the recipe must name the check that runs them, or waive them with a reason. `implement` runs that check on the candidate before the independent review. A `sandbox` entry raises the memory, CPU, process and `/tmp` limits when the tests need more. See [repository tests and sandbox limits](docs/runtime-controls.md#repository-tests-and-sandbox-limits).
+
+```json
+"repository_test": {"check_id": "repository-test"},
+"sandbox": {"memory_mb": 4096, "cpus": 4, "pids": 1024, "tmpfs_mb": 1024}
+```
+
+With `--agent-runtime claude-code`, calls request the effort `high`; [`FACTORY_CLAUDE_EFFORT`](docs/runtime-controls.md#agent-runtime) changes it.
 
 ### 2. Create the specification
 

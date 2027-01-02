@@ -31,6 +31,8 @@ from . import clarification
 from .runtime_profile import (
     RuntimeProfileError,
     CLAUDE_EFFORT,
+    CLAUDE_EFFORT_VARIABLE,
+    CLAUDE_EFFORTS,
     CODEX_EFFORT_VARIABLE,
     CODEX_EFFORTS,
     CLAUDE_MODEL,
@@ -1687,7 +1689,9 @@ def _claude_answers(raw: bytes, *, text: bool = False) -> list[Any]:
     ]
 
 
-def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) -> None:
+def _note_refused_block(
+    exc: BaseException, raw: bytes, schema: dict[str, Any], effort: str = CLAUDE_EFFORT
+) -> None:
     """Attach a BLOCK of this session to its failure. A session that was not isolated has none.
 
     One without a single valid identity proves nothing, but a BLOCK in it leaves the verdict unknown."""
@@ -1698,7 +1702,7 @@ def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) 
     if broken:
         exc.unread_output = True
     try:
-        metadata, response = _read_claude_events(raw, failed=True)
+        metadata, response = _read_claude_events(raw, failed=True, effort=effort)
         answers = [*_claude_answers(raw, text=True), response]
     except AgentError:
         return
@@ -1713,7 +1717,7 @@ def _note_refused_block(exc: BaseException, raw: bytes, schema: dict[str, Any]) 
         exc.rejected_block = block, metadata
 
 
-def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, Any] | None, Any]:
+def _read_claude_events(raw: bytes, *, failed: bool = False, effort: str = CLAUDE_EFFORT) -> tuple[dict[str, Any] | None, Any]:
     """Return session metadata and the still untrusted structured output.
 
     ``failed`` reads a session that may have ended in any way, only to look for a BLOCK in it. The metadata
@@ -1809,7 +1813,7 @@ def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, 
     metadata = None if not identified else {
         "session_id": session_id,
         "requested_model": CLAUDE_MODEL,
-        "requested_effort": CLAUDE_EFFORT,
+        "requested_effort": effort,
         "provider_model_status": "observed",
         "provider_model": provider_model,
         "provider_model_source": "claude stream-json events",
@@ -1821,6 +1825,14 @@ def _read_claude_events(raw: bytes, *, failed: bool = False) -> tuple[dict[str, 
     return metadata, None if result is None else result.get("structured_output")
 
 
+def claude_effort() -> str:
+    """The effort of every Claude Code call: the operator's override or the default."""
+    effort = os.environ.get(CLAUDE_EFFORT_VARIABLE) or CLAUDE_EFFORT
+    if effort not in CLAUDE_EFFORTS:
+        raise AgentRuntimeError(f"{CLAUDE_EFFORT_VARIABLE} must be one of {', '.join(CLAUDE_EFFORTS)}")
+    return effort
+
+
 class ClaudeAgents(CodexAgents):
     """Run the same isolated requests through ``claude -p`` instead of Codex."""
 
@@ -1829,6 +1841,15 @@ class ClaudeAgents(CodexAgents):
     version_source = "claude --version"
     model = CLAUDE_MODEL
     effort = CLAUDE_EFFORT
+
+    def __init__(
+        self,
+        allow_model_data: bool,
+        *,
+        timeout_overrides: dict[tuple[str, str], int] | None = None,
+    ):
+        super().__init__(allow_model_data, timeout_overrides=timeout_overrides)
+        self.effort = claude_effort()
 
     def _execute(
         self,
@@ -1878,7 +1899,7 @@ class ClaudeAgents(CodexAgents):
                     "--model",
                     CLAUDE_MODEL,
                     "--effort",
-                    CLAUDE_EFFORT,
+                    self.effort,
                     "--system-prompt",
                     _CLAUDE_SYSTEM_PROMPT,
                     "--json-schema",
@@ -1898,7 +1919,7 @@ class ClaudeAgents(CodexAgents):
             failure = _claude_failure(event_bytes)
             if returncode != 0 or isinstance(failure, AgentResponseContractError):
                 raise failure
-            metadata, response = _read_claude_events(event_bytes)
+            metadata, response = _read_claude_events(event_bytes, effort=self.effort)
             session_sha256 = hashlib.sha256(
                 metadata["session_id"].encode("utf-8", "replace")
             ).hexdigest()
@@ -1923,6 +1944,7 @@ class ClaudeAgents(CodexAgents):
                 stage=stage,
                 role=role,
                 executor_kind=self.executor_kind,
+                requested_effort=self.effort,
                 requested_timeout_seconds=timeout_seconds,
                 effective_timeout_seconds=timeout_seconds,
                 elapsed_ms=_elapsed_ms(call_started),
@@ -1937,7 +1959,8 @@ class ClaudeAgents(CodexAgents):
         except AgentError as exc:
             if call_started is not None:
                 _note_observed_sessions(exc, event_bytes)
-                _note_refused_block(exc, exc.received if event_bytes is None else event_bytes, schema)
+                _note_refused_block(
+                    exc, exc.received if event_bytes is None else event_bytes, schema, self.effort)
             self._record_failure(
                 exc, stage, role, timeout_seconds, adapter_started, call_started, executor_version
             )
@@ -1945,7 +1968,7 @@ class ClaudeAgents(CodexAgents):
         except (KeyboardInterrupt, SystemExit) as exc:
             if call_started is not None:
                 _note_observed_sessions(exc, event_bytes)
-                _note_refused_block(exc, _stopped_output(exc, event_bytes), schema)
+                _note_refused_block(exc, _stopped_output(exc, event_bytes), schema, self.effort)
             else:
                 exc.unread_output = False  # no model was asked
             raise
