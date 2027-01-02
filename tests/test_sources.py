@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import tokenize
 import unittest
 from pathlib import Path
@@ -276,6 +277,109 @@ class SourcesTests(unittest.TestCase):
         })
         for text in (shaped, header, "replacement", "quoted_credential", "sensitive_locations"):
             self.assertNotIn(text, json.dumps(analysis))
+
+    def test_issue259_auth_words_alone_do_not_hold_back_program_source(self):
+        for path in (
+            "src/auth/token.ts", "test/token.test.ts", "app/password_reset.py", "ui/Tokens.TSX",
+            "web/reset-password.scss", "pkg/passwd.go",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(sources._is_sensitive_path(path))
+        for path in (
+            "token", "token.json", "password.txt", "tokens.yaml", "passwd", "deploy/token.sh",
+            "docs/password.md", "config/token.toml", "token.ini", ".token", "src/secret.ts",
+            "secret_token.ts", "token_secret.ts", "token.secrets.py", "src/credentials.js",
+            "password-credential.java", "secrets/token.ts", "token.env", "token.pem",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(sources._is_sensitive_path(path))
+
+    def test_issue259_analyze_reads_source_named_token_and_still_checks_its_content(self):
+        self.write("src/token.ts", "export const readToken = (header: string) => header.slice(7);\n")
+        self.write("src/password.ts", "const password = " + "'synthetic-value-123';\n")
+        self.commit_all()
+        paths = []
+        analysis = analyze(self.repo, "HEAD", sensitive_paths=paths)
+        self.assertIn("src/token.ts", [item["path"] for item in analysis["files"]])
+        self.assertEqual(paths, [("src/password.ts", "obvious_secret_content")])
+        self.assertNotIn("synthetic-value-123", json.dumps(analysis))
+
+    def test_issue259_token_named_source_gets_a_stricter_assignment_check(self):
+        value = "synthetic" + "-value-123"
+        held = (
+            f'const apiToken = "{value}";', f'password: string = "{value}";', f'apiToken := "{value}"',
+            f"var dbPassword string = '{value}'", f"API_KEY = b'{value}'", f'{{ "clientSecret": "{value}" }}',
+            f"process.env['AUTH_TOKEN'] = `{value}`;", f"'password_confirm' => '{value}'",
+        )
+        passed = (
+            'const token = /^Bearer (.+)$/i.exec(header ?? "")?.[1];',
+            'if (typeof sub !== "string") throw new Error("token subject");',
+            'if (typeof token === "undefined") return;', 'const tokenType: "Bearer" = kind;',
+            'const tokenUrl = `${base}/oauth`;', 'apiToken = "changeme"', 'passwordHint = "use a long one"',
+        )
+        for text in held:
+            with self.subTest(text=text):
+                self.assertTrue(sources._contains_obvious_secret(text, "src/auth/token.ts"))
+        for text in passed:
+            with self.subTest(text=text):
+                self.assertFalse(sources._contains_obvious_secret(text, "src/auth/token.ts"))
+        # Other files are judged as before.
+        self.assertFalse(sources._contains_obvious_secret(held[0], "src/auth/session.ts"))
+        self.assertFalse(sources._contains_obvious_secret(held[0]))
+        for index, text in enumerate(held[:3]):
+            self.write(f"src/{index}/token.ts", text + "\n")
+        self.write("src/token.ts", "\n".join(passed[:2]) + "\n")
+        self.commit_all()
+        paths = []
+        analysis = analyze(self.repo, "HEAD", sensitive_paths=paths)
+        self.assertEqual(paths, [(f"src/{index}/token.ts", "obvious_secret_content") for index in range(3)])
+        self.assertIn("src/token.ts", [item["path"] for item in analysis["files"]])
+        with self.assertRaisesRegex(SourceError, "secret pattern"):
+            sources.read_pinned_blob(self.repo, analysis["revision"], "src/0/token.ts")
+
+    def test_issue259_stricter_check_covers_fallbacks_and_defines_and_passes_names(self):
+        value = "Zq81hd" + "Ke92LmXa"
+        held = (
+            f'const apiToken = process.env.API_TOKEN || "{value}";',
+            f'const apiToken = process.env.API_TOKEN ?? "{value}";',
+            f'password = os.environ.get("DB_PASSWORD") or "{value}"',
+            f'apiToken =\n  process.env["A"] ||\n  "{value}"', f'#define API_TOKEN "{value}"',
+        )
+        passed = (
+            'passwordError = "パスワードが違います。"', 'ACCESS_TOKEN_FIELD = "access_token"',
+            'const tokenUrl = "/oauth/token";', 'passwordAutocomplete: "current-password",',
+            f'if (token === other || "{value}") return;', f'const token = read(); log(x || "{value}");',
+            f'{{ token: userToken, label: name || "{value}" }}',
+        )
+        for text in held:
+            with self.subTest(text=text):
+                self.assertTrue(sources._contains_obvious_secret(text, "src/token.ts"))
+        for text in passed:
+            with self.subTest(text=text):
+                self.assertFalse(sources._contains_obvious_secret(text, "src/token.ts"))
+        long = value * 1_000
+        for text in (f'const apiToken = "{long}";', f'apiToken = env || "{long}${{"', f'#define API_TOKEN "{long}"'):
+            with self.subTest(length=len(text)):
+                self.assertEqual(sources._contains_obvious_secret(text, "src/token.ts"), "${" not in text)
+        # The older check for every file is not weakened.
+        self.assertTrue(sources._contains_obvious_secret('password = "current-password"'))
+        self.assertTrue(sources._contains_obvious_secret('password = "current-password"', "src/token.ts"))
+
+    def test_issue259_stricter_check_is_quick_on_adversarial_text(self):
+        size = 1 << 20
+        for head, unit in (
+            ("token:", " "), ("token:", "\t"), ("token", " "), ("", "token"), ("", "token "),
+            ("", "token="), ("", "token:"), ("token=", "||"), ("", "token=||"), ("", "token = a or "),
+            ("token=", "(a)"), ("#define token", " "), ("", 'token="'), ("token:a", " "),
+            ("", "token=" + " " * 320 + "x\n"), ("", "token:" + " " * 320 + "x\n"),
+            ("", "token=a" + " " * 320 + "x\n"), ("", "token=||" + " " * 320 + "x\n"),
+            ("", "token" + " " * 320 + "x\n"), ("", "token=" + "\n" * 320 + "x"), ("token=\"", "a$"),
+        ):
+            text = head + unit * (size // len(unit))
+            with self.subTest(head=head, unit=unit):
+                started = time.monotonic()
+                sources._auth_source_credential(text)
+                self.assertLess(time.monotonic() - started, 15)
 
     def test_graph_has_resolvable_import_documentation_and_test_edges(self):
         self.write("README.md", "# Project\n\n[guide](docs/guide.md)\n")

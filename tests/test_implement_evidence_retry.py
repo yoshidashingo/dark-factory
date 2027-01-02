@@ -627,6 +627,30 @@ class ReferenceSourceTests(unittest.TestCase):
         rows = _sources(self.calls(factory, "reviewer")[0])
         self.assertEqual({"ui/zz_user.mts", "ui/zz_user.cts"} - set(rows), set())
 
+    def test_a_login_named_reference_file_gets_the_same_content_check_as_other_sources(self):
+        plain = "Palette;\n"
+        # Only a file with this name is held to the stricter check of the value.
+        risky = "Palette;\nconst apiTo" "ken: string = 'S3cretValue99';\n"
+        self.assertFalse(workflow.sources._contains_obvious_secret(risky))
+        self.extra = {"ui/token.js": plain, "ui/password.ts": risky}
+        factory, run_id = self.start([_PASS, _PASS])
+        factory.run_stage(run_id, "implement")
+
+        rows = _sources(self.calls(factory, "reviewer")[0])
+        self.assertEqual(rows["ui/token.js"]["content"], plain)
+        self.assertNotIn("ui/password.ts", rows)
+        # Even if the analysis listed it, reading it for the reviewer refuses it.
+        analysis = factory.store.load(run_id)["stages"]["analyze"]["artifact"]
+        blob = self.git_text("rev-parse", f"{self.revision}:ui/password.ts")
+        entry = {"path": "ui/password.ts", "blob": blob, "size": len(risky), "excerpt": ""}
+        analysis = {**analysis, "files": [*analysis["files"], entry]}
+        view, audit = workflow._add_referencing_sources(
+            self.repo, self.revision, analysis, [], [{"path": _PART, "content": _AFTER}],
+            max_bytes=workflow.MAX_SOURCE_CONTEXT_JSON_BYTES,
+        )
+        self.assertNotIn("ui/password.ts", [row["path"] for row in view])
+        self.assertIn({"path": "ui/password.ts", "omission_reason": "secret_content"}, audit["omitted"])
+
     def test_a_requested_file_that_can_never_fit_leaves_the_reference_files(self):
         self.extra = {"zz_wanted.txt": "y" * 255_990 + "\n"}
         factory, run_id = self.start([_request("zz_wanted.txt", _LATE_NOTE), _PASS])

@@ -999,8 +999,97 @@ class WorkflowTests(unittest.TestCase):
             "how the author goes about the work",
             "which commit to start from",
             "stays a requirement even when no configured check can run it",
+            "BLOCK with requirement_mismatch a candidate requirement that only lists what is not built",
         ):
             self.assertIn(part, review["instructions"])
+
+    def test_issue260_scope_exclusion_is_listed_apart_and_checked_against_the_change(self):
+        line = "- Out of scope: HTTP API, database"
+        agents = UnverifiedStatementAgents((("scope_exclusion", "HTTP API, database"),))
+        # The first occurrence is not marked; the recorded place is the marked one.
+        factory, run_id = self._unverified_run(agents, "The HTTP API, database stay as they are.", line)
+        artifact = factory.run_stage(run_id, "requirements")
+        self.assertEqual([item["id"] for item in artifact["requirements"]], ["REQ-001"])
+        [statement] = artifact["unverified_statements"]
+        self.assertEqual((statement["kind"], statement["location"]["line_start"]), ("scope_exclusion", 3))
+        factory.run_stage(run_id, "spec")
+        factory.run_stage(run_id, "implement")
+        [review] = self._requests(agents, "requirements", "reviewer")
+        self.assertIn("Approve a scope_exclusion only when", review["instructions"])
+        [worker] = self._requests(agents, "spec", "worker")
+        self.assertIn("Write no criterion for them", worker["instructions"])
+        [worker] = self._requests(agents, "implement", "worker")
+        self.assertEqual(worker["data"]["requirements"]["scope_exclusions"], ["HTTP API, database"])
+        self.assertIn("do not build or change anything that it excludes", worker["instructions"])
+        block = "BLOCK with requirement_mismatch when the candidate builds or changes something"
+        for stage in ("spec", "implement"):
+            [review] = self._requests(agents, stage, "reviewer")
+            self.assertEqual(block in review["instructions"], stage == "implement")
+        [row] = self._safe_status(factory, run_id)["unverified_statements"]
+        self.assertEqual((row["kind"], row["status"]), ("scope_exclusion", "unverified"))
+
+    def test_issue260_scope_exclusion_must_be_marked_as_out_of_scope_by_the_issue(self):
+        quote = "No database."
+        for lines, marked in (
+            (("## 対象外", "", "- No database."), True),
+            (("## Out of scope:", "```", "code", "```", "No database."), True),
+            (("## Out of scope:", "```", "## Notes", "```", "No database."), False),
+            (("## 対象外", "- 画面", "", "受け入れ条件", "---", "- No database."), False),
+            (("## 対象外", "- 画面", "", "No database.", "==="), False),
+            (("## 対象外", "- 画面 <!--", "## Rules", "No database."), False),
+            (("## 対象外", "<h2>Rules</h2>", "No database."), False),
+            (("## 対象外", "**受け入れ条件**", "- No database."), False),
+            (("## 対象外", "受け入れ条件：", "- No database."), False),
+            (("## 対象外", "> ## Rules", "> No database."), False),
+            (("## 対象外", "- **API**", "- No database."), True),
+            (("対象外： No database.",), True),
+            (("1. **Out of scope:** No database.",), True),
+            (("No database.",), False),
+            (("## 対象外", "- API", "## Rules", "No database."), False),
+            (("## 対象外", "## `rules`", "No database."), False),
+            (("```", "## 対象外", "```", "No database."), False),
+            (("<!--", "## 対象外", "-->", "No database."), False),
+            (("```", "対象外: No database.", "```"), False),
+            (("Keep this: 対象外: No database.",), False),
+        ):
+            with self.subTest(lines=lines):
+                text = "\n".join(lines)
+                start = text.index(quote)
+                self.assertEqual(workflow._in_scope_exclusion(text, start, start + len(quote)), marked)
+        factory, run_id = self._unverified_run(
+            UnverifiedStatementAgents((("scope_exclusion", quote),)), quote
+        )
+        with self.assertRaisesRegex(StateError, "not in an out-of-scope section"):
+            factory.run_stage(run_id, "requirements", auto_repair=False)
+        record = factory.store.load(run_id)["stages"]["requirements"]
+        self.assertEqual(record["history"][-1]["failure_class"], "response_contract")
+
+    def test_issue260_unusual_line_breaks_do_not_hide_the_end_of_a_section(self):
+        quote = "監査ログを残すこと"
+        for mark in ("\u2028", "\u2029", "\x85"):
+            for hidden in (f"`a{mark}b`", f"<!-- a{mark}b -->", f"`{mark * 20}`"):
+                text = f"## 対象外\n- 画面\n{hidden}\n## 受け入れ条件\n- {quote}"
+                start = text.index(quote)
+                with self.subTest(hidden=hidden):
+                    self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
+            for separator in (mark, "\x0c"):
+                text = f"## Out of scope{separator} requirements\n- {quote}"
+                start = text.index(quote)
+                with self.subTest(heading=repr(separator)):
+                    self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
+            text = f"Keep this:{mark}対象外: {quote}"
+            start = text.index(quote)
+            self.assertFalse(workflow._in_scope_exclusion(text, start, start + len(quote)))
+
+    def test_issue260_section_scan_is_quick_on_adversarial_lines(self):
+        for line in (
+            "- - -" + " " * 200_000 + "x", "***" + " " * 200_000 + "x", "## 対象外" + " " * 200_000 + "x",
+            "対象外" + " " * 200_000 + "x", "> " * 100_000 + "x", "-" + " " * 200_000 + "x",
+        ):
+            with self.subTest(line=line[:8]):
+                started = time.monotonic()
+                workflow._in_scope_exclusion("## 対象外\n" + line, 0, 1)
+                self.assertLess(time.monotonic() - started, 15)
 
     def test_issue226_comment_statements_are_told_apart(self):
         location = {"source": "issue_comment", "comment_id": 42, "line_start": 1, "line_end": 1}

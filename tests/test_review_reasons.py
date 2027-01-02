@@ -2778,6 +2778,23 @@ class NumberedIssueItemsTests(unittest.TestCase):
         body = "````\n```\n~~~~\n1. Code.\n`````\n2. Text.\n~~~\n```\n3. Code.\n~~~ not a close\n~~~\n4. Text.\n"
         self.assertEqual([item["item"] for item in workflow._numbered_issue_items(body)], ["2", "4"])
 
+    def test_statements_that_the_issue_marks_out_of_scope_are_not_split_out(self):
+        body = (
+            "1. The lamp shows red.\n   - 対象外: a buzzer.\n   - It blinks once.\n"
+            "2. Out of scope: a remote switch.\n3. 対象外:\n   - Listed under a bare label.\n\n"
+            "## 対象外\n\n4. A dimmer. A timer.\n\n## Notes\n\n5. Keep the old colours.\n"
+        )
+
+        self.assertEqual(
+            workflow._numbered_issue_items(body),
+            [
+                {"item": "1", "statements": ["The lamp shows red.", "It blinks once."]},
+                # The host does not mark the list under a bare label, so it stays a requirement.
+                {"item": "3", "statements": ["Listed under a bare label."]},
+                {"item": "5", "statements": ["Keep the old colours."]},
+            ],
+        )
+
     def test_a_very_long_body_is_bounded(self):
         body = "".join(f"{number}. " + "Synthetic sentence. " * 20 + "\n" for number in range(1, 200))
         items = workflow._numbered_issue_items(body)
@@ -2845,6 +2862,18 @@ class RequirementsReviewEndToEndTests(unittest.TestCase):
         review, _call = self.review("設定を読み込む。token は画面に出さない。")
 
         self.assertEqual(review["verdict"], "PASS")
+
+    def test_a_listed_non_goal_is_not_demanded_as_a_requirement(self):
+        self.issue["body"] = '1. The panel shows "ready".\n\n## Out of scope\n\n1. A "dimmer".\n'
+        review, call = self.review("The panel shows ready.")
+
+        self.assertEqual(review["verdict"], "PASS")
+        self.assertEqual(
+            call["data"]["prerequisites"]["numbered_issue_items"],
+            [{"item": "1", "statements": ['The panel shows "ready".']}],
+        )
+        self.assertNotIn("constraint or exclusion", call["instructions"])
+        self.assertIn("scope_exclusion", call["instructions"])
 
     def test_requirements_that_keep_both_phases_pass(self):
         review, _call = self.review(

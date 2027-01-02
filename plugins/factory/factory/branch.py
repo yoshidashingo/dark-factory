@@ -359,7 +359,7 @@ def _normalized_edits(
             content_bytes = content.encode("utf-8", "strict")
         except UnicodeEncodeError as exc:
             raise EditValidationError("Edit content is not valid UTF-8 text") from exc
-        if sources._contains_obvious_secret(content):
+        if sources._contains_obvious_secret(content, path):
             raise EditValidationError(
                 f"Edit content contains material matching a secret pattern: {path!r}",
                 reason_code="sensitive_path",
@@ -456,7 +456,7 @@ def _validate_scoped_edits(
         if item["content"] is None:
             raise EditValidationError("Scoped self-host changes cannot delete files")
         content = item["content"]
-        if sources._contains_obvious_secret(content):
+        if sources._contains_obvious_secret(content, path):
             raise EditValidationError(f"Scoped edit contains content matching a secret pattern: {path!r}")
         current = base.get(path)
         if current is not None and current[0] == item["mode"]:
@@ -844,7 +844,7 @@ def check_scoped_branch(
             content = raw.decode("utf-8", "strict")
         except UnicodeDecodeError as exc:
             raise BranchError("Scoped review branch contains a non-UTF-8 blob") from exc
-        if sources._contains_obvious_secret(content):
+        if sources._contains_obvious_secret(content, path):
             raise BranchError(f"Scoped review branch contains a secret pattern: {path!r}")
         actual_records.append(
             {
@@ -947,7 +947,7 @@ def scoped_source_context(
             content = raw.decode("utf-8", "strict")
         except UnicodeDecodeError as exc:
             raise BranchError(f"Granted context blob is not UTF-8 text: {path!r}") from exc
-        if sources._contains_obvious_secret(content):
+        if sources._contains_obvious_secret(content, path):
             raise BranchError(f"Granted context contains a secret pattern: {path!r}")
         result.append({"path": path, "blob": blob_id, "content": content})
         if not allow_omissions:
@@ -987,7 +987,7 @@ def _validate_export_tree(
         blob = _git(repo, "cat-file", "blob", item["blob"]).stdout
         if len(blob) != item["size"]:
             raise BranchError("Git blob size did not match its tree entry")
-        if sources._contains_obvious_secret(blob.decode("utf-8", "ignore")):
+        if sources._contains_obvious_secret(blob.decode("utf-8", "ignore"), item["path"]):
             raise BranchError(f"Snapshot contains content matching a secret pattern: {item['path']!r}")
         item["sha256"] = hashlib.sha256(blob).hexdigest()
         item["content"] = blob
