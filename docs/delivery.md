@@ -289,9 +289,9 @@ a failed request is an error. `verdict` is the first of these that applies:
 | `checks_pending` | One of them has not finished, including an Actions run whose later jobs have no check run yet |
 | `unknown` | Something could not be read completely, or the pull request or base changed while it was read |
 | `no_checks` | GitHub lists nothing for the head commit |
+| `unresolved_threads` | A review thread is not resolved |
 | `apps_without_checks` | An app opened a check suite and reported nothing in it (see below) |
 | `no_successful_checks` | Every check was skipped or neutral |
-| `unresolved_threads` | A review thread is not resolved |
 | `checks_passed` | None of the above. At least one check succeeded |
 
 GitHub opens a check suite for every app that may write checks, and one that
@@ -315,7 +315,9 @@ is open, the evidence applies, and a check is pending or none is listed, for at
 most `--timeout` seconds (default 1800, maximum 21600). The first report is
 always completed and a request in progress may take up to 60 seconds more.
 `wait.timed_out` says whether it gave up. Up to three failed polls in a row are
-retried; after that the last report is printed with `wait.error`.
+retried, including one in which only the check suites, Actions runs or earlier
+attempts could not be read; after that the last report is printed with
+`wait.error`.
 
 A record without its base (`pr_record_outdated`) is completed by running
 `delivery pr-create` again while the pull request is open, with `--base` if the

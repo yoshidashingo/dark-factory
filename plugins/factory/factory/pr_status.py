@@ -126,12 +126,13 @@ def _pages(
 
 
 def _optional_pages(
-    repo: sources.Repository, route: str, size: int, key: str, check: Callable[[], None]
+    repo: sources.Repository, route: str, size: int, key: str, check: Callable[[], None], failed: list[str]
 ) -> tuple[list[Any], bool]:
     """Like ``_pages``, but a list that cannot be read at all is incomplete, not an error."""
     try:
         return _pages(repo, route, size, key, check)
-    except PublishError:
+    except PublishError as exc:
+        failed.append(exc.reason_code)
         return [], False
 
 
@@ -150,11 +151,11 @@ def _item(kind: str, name: Any, issuer: str | None, status: Any, conclusion: Any
 
 
 def _workflow_runs(
-    repo: sources.Repository, name: str, sha: str, check: Callable[[], None]
+    repo: sources.Repository, name: str, sha: str, check: Callable[[], None], failed: list[str]
 ) -> tuple[list[dict[str, Any]], bool]:
     """GitHub Actions runs of the commit. A job behind ``needs:`` has no check run yet, but its run is unfinished."""
     runs, complete = _optional_pages(
-        repo, f"repos/{name}/actions/runs?head_sha={sha}", 20, "workflow_runs", check)
+        repo, f"repos/{name}/actions/runs?head_sha={sha}", 20, "workflow_runs", check, failed)
     items = []
     for run in runs:
         items.append(_item("workflow_run", run.get("name"), "github-actions", run.get("status"), run.get("conclusion")))
@@ -169,7 +170,9 @@ def _workflow_runs(
                 earlier = publish._api(repo, f"repos/{name}/actions/runs/{identifier}/attempts/{number}")
                 row = _item("workflow_run", earlier["name"], "github-actions",
                             earlier["status"], earlier["conclusion"])
-            except (PublishError, KeyError, TypeError):
+            except (PublishError, KeyError, TypeError) as exc:
+                if isinstance(exc, PublishError):
+                    failed.append(exc.reason_code)
                 complete = False
                 continue
             if row["result"] == "failed":
@@ -178,7 +181,7 @@ def _workflow_runs(
 
 
 def _suites(
-    repo: sources.Repository, name: str, sha: str, check: Callable[[], None]
+    repo: sources.Repository, name: str, sha: str, check: Callable[[], None], failed: list[str]
 ) -> tuple[list[dict[str, Any]], list[str], bool]:
     """Suites that failed or have not finished, and the apps whose suite holds nothing.
 
@@ -186,7 +189,7 @@ def _suites(
     reports stays queued for good. It is neither waited for nor counted as passed.
     """
     suites, complete = _optional_pages(
-        repo, f"repos/{name}/commits/{sha}/check-suites", 30, "check_suites", check)
+        repo, f"repos/{name}/commits/{sha}/check-suites", 30, "check_suites", check, failed)
     items, silent = [], []
     for suite in suites:
         issuer = _app(suite)
@@ -203,8 +206,9 @@ def _checks(repo: sources.Repository, name: str, sha: str, check: Callable[[], N
     runs, runs_complete = _pages(
         repo, f"repos/{name}/commits/{sha}/check-runs?filter=all", _RUN_PAGE, "check_runs", check)
     statuses, statuses_complete = _pages(repo, f"repos/{name}/commits/{sha}/statuses", 100, None, check)
-    suites, silent, suites_complete = _suites(repo, name, sha, check)
-    workflows, workflows_complete = _workflow_runs(repo, name, sha, check)
+    failed: list[str] = []  # reads that did not answer; --wait tries them again
+    suites, silent, suites_complete = _suites(repo, name, sha, check, failed)
+    workflows, workflows_complete = _workflow_runs(repo, name, sha, check, failed)
     items = [
         _item("check_run", run.get("name"), _app(run), run.get("status"), run.get("conclusion")) for run in runs
     ]
@@ -243,7 +247,7 @@ def _checks(repo: sources.Repository, name: str, sha: str, check: Callable[[], N
     order = {"failed": 0, "pending": 1, "passed": 2}
     items.sort(key=lambda item: order[item["result"]])
     return {
-        "sha": sha, "state": state, "complete": complete, "counts": counts,
+        "sha": sha, "state": state, "complete": complete, "read_failed": bool(failed), "counts": counts,
         "items": items[:_MAX_LISTED], "omitted": max(0, len(items) - _MAX_LISTED),
         "apps_without_checks": sorted(set(silent))[:_MAX_LOGINS], "required_checks": "unknown",
     }
@@ -390,9 +394,9 @@ def _report(
         ("unknown", moved_during_read or checks["state"] == "unknown"
          or not reviews["complete"] or not threads["complete"]),
         ("no_checks", checks["state"] == "none"),
+        ("unresolved_threads", bool(threads["unresolved"])),
         ("apps_without_checks", checks["state"] == "apps_silent"),
         ("no_successful_checks", checks["state"] == "no_success"),
-        ("unresolved_threads", bool(threads["unresolved"])),
         ("checks_passed", True),
     ) if applies)
     tip = live["tip"]
@@ -443,13 +447,15 @@ def status(
                     raise
                 return {**last, "wait": {"timed_out": False, "error": exc.reason_code}}
         else:
-            failures, last = 0, report
-            checks = report["checks"]
+            last, checks = report, report["checks"]
+            failures = failures + 1 if checks["read_failed"] else 0
             # Just after a push no check may be registered yet, so "none" is waited for too.
-            unfinished = (
-                report["pull_request"]["state"] == "open" and report["evidence"]["applies"]
-                and (checks["counts"]["pending"] > 0 or checks["state"] == "none")
+            live = report["pull_request"]["state"] == "open" and report["evidence"]["applies"]
+            unfinished = live and (
+                checks["read_failed"] or checks["counts"]["pending"] > 0 or checks["state"] == "none"
             )
+            if live and failures > _MAX_TRANSIENT:
+                return {**report, "wait": {"timed_out": False, "error": "github_request_failed"}}
             if not unfinished:
                 return {**report, "wait": {"timed_out": False}}
         remaining = deadline - _clock()

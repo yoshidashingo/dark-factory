@@ -326,6 +326,51 @@ class PrStatusTests(unittest.TestCase):
         with self.clock(), self.assertRaises(publish.PublishError):
             self.status(wait=True)  # no report at all: the error stays an error
 
+    def test_wait_retries_the_lists_it_can_do_without(self):
+        for route in ("/check-suites", "/actions/runs", "/attempts/"):
+            self.set(runs=[workflow(attempt=2)], attempts={"1": workflow()}, fail=[route, 3])
+            with self.clock() as (_, slept):
+                report = self.status(wait=True)
+            self.assertEqual((report["verdict"], len(slept)), ("checks_passed", 3), route)
+            self.set(fail=[route, 99])
+            with self.clock() as (_, slept):
+                report = self.status(wait=True)
+            self.assertEqual((report["verdict"], len(slept)), ("unknown", 3), route)
+            self.assertEqual(report["wait"], {"timed_out": False, "error": "github_request_failed"})
+        self.assert_only_reads()
+
+    def test_wait_counts_only_failures_in_a_row(self):
+        pending = [check(status="queued", conclusion=None)]
+        for route in ("/statuses", "/check-suites"):
+            self.set(check_runs=pending, fail=[route, 2])
+
+            def again(count):
+                if count == 3:
+                    self.set(fail=[route, 2])
+                if count == 5:
+                    self.set(check_runs=[check()])
+
+            with self.clock(again):
+                report = self.status(wait=True)
+            self.assertEqual((report["verdict"], report["wait"]), ("checks_passed", {"timed_out": False}), route)
+
+    def test_wait_does_not_retry_another_refusal(self):
+        self.set(check_runs=[check(status="queued", conclusion=None)])
+        real, broken = publish._api, []
+
+        def api(repo, route):
+            if broken:
+                raise publish.PublishError("gh_unavailable")
+            return real(repo, route)
+
+        with self.clock(lambda count: broken.append(count)) as (_, slept), patch.object(publish, "_api", api):
+            report = self.status(wait=True)
+        self.assertEqual((report["wait"]["error"], len(slept)), ("gh_unavailable", 1))
+
+    def test_unresolved_threads_rank_before_silent_apps(self):
+        self.set(suites=[suite("silent-app", "queued", None, 0)], threads=[[False, "a"]])
+        self.assertEqual(self.status()["verdict"], "unresolved_threads")
+
     def test_wait_keeps_the_deadline_between_requests(self):
         self.set(check_runs=[check(status="queued", conclusion=None)])
         with self.clock() as (now, _):
