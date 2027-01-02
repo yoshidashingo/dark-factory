@@ -226,7 +226,10 @@ under `.github/workflows` that a push, a new branch, a pull request or a
 `workflow_run` may trigger (best effort: branch and path filters are not
 evaluated, and other CI is not listed), shows the pull request title when
 `--issue` is given, and asks for the terminal code once. `stage analyze` that
-creates a run accepts the same flag; no title is known then. A saved run cannot be opted in, and `queue` never publishes.
+creates a run accepts the same flag; no title is known then. The choice is
+signed with the runtime key, so `--create-pr` needs macOS or Linux and a key
+directory only you can read; otherwise it stops with `signing_key_unavailable`
+before asking for the code. A saved run cannot be opted in, and `queue` never publishes.
 
 When a later `start`, `stage`, `issue` or `approval approve` command leaves the
 run fully passed, Factory creates the draft pull request without asking again.
@@ -251,7 +254,9 @@ in the main worktree. The run and its results are not affected.
 
 The choice is signed with the runtime key outside the repository
 (`runtime-auth.key`), so a file written by hand, or copied from another run or
-repository, is refused. This is not authentication: any process that runs as you
+repository, is refused. Whoever sets `FACTORY_AUTH_DIR` (or `HOME` or
+`XDG_CONFIG_HOME`) for the command chooses the signing key, so this refusal does
+not hold against them. This is not authentication: any process that runs as you
 can read that key, or drive a pseudo-terminal to answer the confirmation. Other
 Factory approvals are plain records in the run history with the same limit.
 

@@ -77,6 +77,8 @@ _MESSAGES = {
     "opt_in_unsupported": "--create-pr cannot be used with --self-host-grant or --issue-fixture",
     "origin_changed": "origin differs from the one recorded when the run was started",
     "visibility_changed": "The repository visibility differs from the one shown when the run was started",
+    "signing_key_unavailable": "--create-pr needs the operator's runtime key, which needs macOS or Linux and "
+    "a private key directory outside the repository",
     "opt_in_invalid": "The saved publication choice was not written by the confirmation at the start of this run",
     "opt_in_expired": "The publication choice is more than 24 hours old",
     "title_changed": "The title differs from the one shown when the run was started",
@@ -293,8 +295,11 @@ def _inert(text: str) -> str:
     text = re.sub(r"#(?=\d)", "\uff03", text)  # #N and owner/repo#N
     text = re.sub(r"(?i)\b(GH)-(?=\d)", "\\1\u2011", text)
     text = re.sub(r"(?i)\[([^\[\]]*\b(?:ci|skip|actions)\b[^\[\]]*)\]", r"(\1)", text)
-    text = re.sub(r"(?i)\*+\s*(NO_CI)\s*\*+", r"\1", text)
-    # A keyword at the end would stand right before the appended (#N).
+    return re.sub(r"(?i)\*+\s*(NO_CI)\s*\*+", r"\1", text)
+
+
+def _no_final_keyword(text: str) -> str:
+    """A closing keyword at the end would stand right before the appended (#N)."""
     return re.sub(r"(?i)\b(close[sd]?|fix(?:es|ed)?|resolve[sd]?)(\s*:?)$", r"\1\2.", text)
 
 
@@ -325,7 +330,8 @@ def _title(state: dict[str, Any], given: str | None, repository: str) -> tuple[s
     if not text or (given is not None and len(text) > _MAX_TITLE):
         raise PublishError("title_invalid")
     if given is None:
-        text = _inert(text[: _MAX_TITLE - len(suffix) - 1].rstrip())
+        # Cut after _inert, which can lengthen the text, and leave room for the period.
+        text = _no_final_keyword(_inert(text)[: _MAX_TITLE - len(suffix) - 1].rstrip())
     return _no_mentions(text[: _MAX_TITLE - len(suffix)].rstrip() + suffix), number
 
 
@@ -681,11 +687,11 @@ def before_new_run(args: Any, repo: sources.Repository, confirm: Confirmer) -> d
         if getattr(args, "pr_base", None) is not None:
             raise ValueError("--pr-base needs --create-pr")
         return None
-    if (
-        getattr(args, "self_host_grant", None) is not None or getattr(args, "issue_fixture", None) is not None
-        or not runtime_auth.supported()
-    ):
+    if getattr(args, "self_host_grant", None) is not None or getattr(args, "issue_fixture", None) is not None:
         raise PublishError("opt_in_unsupported")
+    # Create the key now, so that a failure comes before the confirmation and before a run exists.
+    if not runtime_auth.supported() or _opt_in_mac(repo, {}, create=True) is None:
+        raise PublishError("signing_key_unavailable")
     _require_git()
     url, configured = _origin(repo)
     github = _github_repository(repo, configured)
@@ -716,9 +722,6 @@ def before_new_run(args: Any, repo: sources.Repository, confirm: Confirmer) -> d
         + (f"Title: {title}" if title is not None else
            "Title: not known yet; it will be made from the title of the Issue bound later."),
     )
-    # Create the key now, so that a failure happens before a run exists.
-    if _opt_in_mac(repo, {}, create=True) is None:
-        raise PublishError("opt_in_unsupported")
     return {
         "visibility": github["visibility"], "title": title, "confirmed_at": int(time.time()),
         "schema_version": 1, "origin_url": url, "repository": github["full_name"],

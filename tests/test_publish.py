@@ -242,6 +242,15 @@ class PublishTests(unittest.TestCase):
             "(skip ci) Closes \uff033 and other/repo\uff034, GH\u20115, (link) NO_CI fixes. (#7)",
         )
 
+    def test_cut_title_never_ends_in_a_closing_keyword(self):
+        issue = {**self.state["issue"]}
+        for title in ("www.a " * 30 + "x" * 60 + " fix", "x" * 246 + " fixes more", "y" * 300 + " close"):
+            for length in range(238, 256):
+                issue["title"] = title[-length:]
+                text, _ = publish._title({"issue": issue}, None, "example/repo")
+                self.assertLessEqual(len(text), 256)
+                self.assertNotRegex(text, r"(?i)\b(close[sd]?|fix(es|ed)?|resolve[sd]?)\s*:? \(#7\)$")
+
     def test_issue_of_another_repository_is_not_referenced(self):
         self.state["issue"].update(repository="other/private", url="https://github.com/other/private/issues/7")
         self.refused("issue_repository_mismatch")
@@ -743,6 +752,28 @@ class OptInTests(unittest.TestCase):
         command = publish._manual_command(args, self.repo, RUN_ID, "draft_unsupported")
         self.assertTrue(command.endswith("--title TITLE --holdout-scenario '/tmp/a b.json' --ready"), command)
 
+    def test_issue_retitled_after_the_start_screen_is_refused(self):
+        confirm = self.confirm
+
+        def retitle(action, details=None):
+            confirm(action, details)
+            self.github.set(issue={**self.github.read()["issue"], "title": "Something else"})
+
+        self.confirm = retitle
+        code, _, error, reports = self.start("--create-pr")
+        self.assertEqual((code, reports[0]["reason_code"]), (0, "title_changed"), error)
+        self.assertEqual(self.github.posts(), [])
+
+    def test_unavailable_key_stops_before_the_confirmation(self):
+        for patcher in (
+            patch.object(publish.runtime_auth, "supported", return_value=False),
+            patch.object(publish, "_opt_in_mac", return_value=None),
+        ):
+            with patcher:
+                code, _, error, _ = self.start("--create-pr")
+            self.assertEqual((code, json.loads(error)["reason_code"]), (1, "signing_key_unavailable"), error)
+        self.assertEqual((self.shown, self.base.agent.calls), ([], []))
+
     def test_start_refusals_create_no_run(self):
         for reason, prepare, extra in (
             ("opt_in_unsupported", lambda: None, ("--issue-fixture", str(self.base.fixture))),
@@ -787,12 +818,9 @@ class NoticeTests(unittest.TestCase):
         directory = Path(self.temporary.name)
         self.repo = type("Repo", (), {
             "state_dir": directory, "root": directory, "common_dir": directory, "main_root": directory})()
-        for patcher in (
-            patch.object(publish.runtime_auth, "load_key", lambda **_: b"k" * 32),
-            patch.object(publish.runtime_auth, "repository_identity", lambda *_: "id"),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(publish.runtime_auth, "load_key", lambda **_: b"k" * 32)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.opt_in = self.signed({
             "origin_url": "url", "repository": "o/n", "revision": "a" * 40,
             "confirmed_at": int(publish.time.time())})
@@ -849,6 +877,19 @@ class NoticeTests(unittest.TestCase):
         self.check()
         self.state["risk_approvals"]["implement"] = {**self.approval, "approved_at_ms": 2}
         self.refused("high_risk_needs_notice")
+
+    def test_record_from_another_repository_or_the_future_is_refused(self):
+        self.receipt["verification"]["change_risk"]["approval"] = "not_required"
+        self.check()
+        original = self.repo
+        other = Path(self.temporary.name) / "other"
+        other.mkdir()
+        self.repo = type("Repo", (), {
+            "state_dir": other, "root": other, "common_dir": other, "main_root": other})()
+        self.refused("opt_in_invalid")
+        self.repo = original
+        self.opt_in = self.signed({**self.opt_in, "confirmed_at": int(publish.time.time()) + 3600})
+        self.refused("opt_in_expired")
 
     def test_moved_revision_is_refused(self):
         self.receipt["verification"]["change_risk"]["approval"] = "not_required"
