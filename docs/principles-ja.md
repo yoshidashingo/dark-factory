@@ -325,7 +325,7 @@ GitHubから読むのは、指定したIssueと、選んだコメントだけで
 
 ### 19. 公開は人が指示したときだけにし、マージもデプロイもしない
 
-作った変更は、手元のブランチとレポートで渡します。そのブランチのpushとPull Requestの作成は、人が端末で明示的に指示したときだけ行います。合格したrunへの `delivery pr-create` か、runの開始時に確認する `--create-pr` です。マージとデプロイはしません。外に公開したものは取り消せず、公開する責任は人にあるためです。
+作った変更は、手元のブランチとレポートで渡します。そのブランチのpushとPull Requestの作成は、人が端末で明示的に指示したときだけ行います。合格したrunへの `delivery pr-create` か、runの開始時に確認する `--create-pr` です。開始時の確認は24時間で失効します。マージとデプロイはしません。外に公開したものは取り消せず、公開する責任は人にあるためです。
 
 - **出どころ**: 独自の判断（#31、#32、#255）。The AI-Native SDLC Playbookにも、エージェントが動けるのは本番のゲートの手前までで、ゲートは越えられない、という原則があります。
 - **実装**: [`publish.py`](../plugins/factory/factory/publish.py)、[`delivery.py`](../plugins/factory/factory/delivery.py)、[依頼の始め方と、扱わない範囲](entry-points.md)、[受け渡し記録](delivery.md)。

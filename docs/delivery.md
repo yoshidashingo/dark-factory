@@ -175,7 +175,9 @@ It refuses unless all of this holds:
 - All eight stages passed with a `PASS` review, no operator approval is missing
   or stale, and `delivery receipt` would succeed (including a current
   high-risk approval and the business rule check). Self-host runs are refused.
-- `origin` is a `github.com` repository and `gh` is signed in.
+- `origin` is a `github.com` repository, `gh` is signed in, and Git is 2.32 or
+  later (older versions ignore `GIT_CONFIG_GLOBAL`, which keeps your global
+  configuration out of the push).
 - The tip of the base branch (`--base`, otherwise the default branch) on GitHub
   is the commit the run is pinned to. If it moved, start a new run.
 - The candidate is one commit on that base with the verified tree.
@@ -186,7 +188,10 @@ its visibility, the base, the commit, the changed files, the risk band, the
 title and the body. There is no option or environment variable that skips it.
 
 The title is the Issue title plus `(#N)` for a run bound to a live GitHub
-Issue. Other runs, including `--issue-fixture` runs, need `--title`; fixture
+Issue of the `origin` repository. In the Issue title, links, `#N`,
+`owner/repo#N`, `GH-N` and `[skip ci]`-style tokens are changed so that they
+link nothing, close nothing and do not switch CI off; only the appended `(#N)`
+stays. Other runs, including `--issue-fixture` runs, need `--title`; fixture
 text is not published. The body lists only `Refs #N`, the run ID, base,
 candidate and tree SHAs, the receipt digest, check IDs with outcomes, the risk
 band, the stage review verdicts and a line saying a person must review it. The
@@ -204,7 +209,9 @@ may change workflows.
 Running the command again returns the open pull request, or continues after an
 interrupted attempt. A closed or merged pull request from the branch is not
 replaced. `base_moved: true` in the result means the base moved after the
-check. A refusal prints a `reason_code`.
+check; `null` means it could not be looked up. A refusal prints a
+`reason_code`. If the repository does not support draft pull requests
+(`draft_unsupported`), run the command with `--ready`.
 
 ### Choose publication when the run starts
 
@@ -215,17 +222,20 @@ factory start --repo . --issue 123 --recipe PATH --through report \
 
 Before any model call, Factory runs the `gh`, `origin` and base checks, shows
 the repository, visibility, base, the warning above and the workflow files
-under `.github/workflows` that a push or pull request may trigger (best effort:
-branch and path filters are not evaluated, and other CI is not listed), and
-asks for the terminal code once. `stage analyze` that creates a run accepts the
-same flag. A saved run cannot be opted in, and `queue` never publishes.
+under `.github/workflows` that a push, a new branch, a pull request or a
+`workflow_run` may trigger (best effort: branch and path filters are not
+evaluated, and other CI is not listed), shows the pull request title when
+`--issue` is given, and asks for the terminal code once. `stage analyze` that
+creates a run accepts the same flag; no title is known then. A saved run cannot be opted in, and `queue` never publishes.
 
 When a later `start`, `stage`, `issue` or `approval approve` command leaves the
 run fully passed, Factory creates the draft pull request without asking again.
 The result is printed to standard error as `{"create_pr": ...}`. All conditions
 above apply. It also leaves the run for manual `pr-create` when:
 
-- `origin`, or the repository's default branch, differs from the one recorded;
+- more than 24 hours have passed since the confirmation;
+- `origin`, the repository's visibility or default branch, or the title shown at
+  the start differs from the one recorded;
 - the change edits `.github/workflows` or `.github/actions`;
 - a high-risk approval was not given on a screen that announced the publication
   (`approval approve` shows that notice for a run that opted in);
@@ -233,7 +243,17 @@ above apply. It also leaves the run for manual `pr-create` when:
   given to the command that completed the run.
 
 A failure changes nothing in the run: it stays passed, and `delivery pr-create`
-can be run. Without `--create-pr`, nothing is published.
+can be run; `next_action` in the report gives the command with the options it
+needs. Without `--create-pr`, nothing is published.
+
+**Revoke the choice** by deleting `codekb/state/.git/runs/RUN_ID/pr-opt-in.json`
+in the main worktree. The run and its results are not affected.
+
+The choice is signed with the runtime key outside the repository
+(`runtime-auth.key`), so a file written by hand, or copied from another run or
+repository, is refused. This is not authentication: any process that runs as you
+can read that key, or drive a pseudo-terminal to answer the confirmation. Other
+Factory approvals are plain records in the run history with the same limit.
 
 ## Local provider contract
 

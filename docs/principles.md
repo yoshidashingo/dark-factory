@@ -325,7 +325,7 @@ A run created with `--workspace` sends more: the pinned files that the `implemen
 
 ### 19. Publish only when a person asks, never merge or deploy
 
-Factory hands over a change as a local branch and a report. It pushes that branch and opens a pull request only on a person's explicit instruction at their terminal: `delivery pr-create` for a passed run, or `--create-pr` confirmed when the run is started. It never merges or deploys. What is made public cannot be taken back, and a person is responsible for publishing it.
+Factory hands over a change as a local branch and a report. It pushes that branch and opens a pull request only on a person's explicit instruction at their terminal: `delivery pr-create` for a passed run, or `--create-pr` confirmed when the run is started, which lasts 24 hours. It never merges or deploys. What is made public cannot be taken back, and a person is responsible for publishing it.
 
 - **Source**: our own decision (#31, #32, #255). The AI-Native SDLC Playbook has the same principle: an agent may act up to the production gate and cannot pass it.
 - **In the code**: [`publish.py`](../plugins/factory/factory/publish.py), [`delivery.py`](../plugins/factory/factory/delivery.py), [Entry points and what is out of scope](entry-points.md), [Delivery records](delivery.md).

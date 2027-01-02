@@ -2,13 +2,16 @@
 
 This is the one module that publishes. ``delivery pr-create`` asks for a terminal
 confirmation each time. ``start --create-pr`` asks for it once, before the first
-model call, and records that choice in the run directory. Nothing here merges,
+model call, and records that choice, signed with the operator's runtime key, in
+the run directory for one day. Nothing here merges,
 deletes, reopens or overwrites anything, and no token is read or stored: ``gh``
 holds the operator's credentials.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -17,11 +20,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
 
-from . import delivery, sources
+from . import delivery, runtime_auth, sources
 from .state import STAGES, Store
 
 
@@ -34,6 +38,8 @@ _MAX_RESPONSE_BYTES = 4_194_304
 _MAX_WORKFLOW_BYTES = 262_144
 _TIMEOUT = 60
 _MAX_TITLE = 256
+OPT_IN_SECONDS = 86_400
+_MIN_GIT = (2, 32)  # the first version that honours GIT_CONFIG_GLOBAL
 _CHANGES_CI = (".github/workflows/", ".github/actions/")
 
 CI_WARNING = (
@@ -70,6 +76,15 @@ _MESSAGES = {
     "opt_in_at_creation": "--create-pr is chosen when a run is created, not for a saved run",
     "opt_in_unsupported": "--create-pr cannot be used with --self-host-grant or --issue-fixture",
     "origin_changed": "origin differs from the one recorded when the run was started",
+    "visibility_changed": "The repository visibility differs from the one shown when the run was started",
+    "opt_in_invalid": "The saved publication choice was not written by the confirmation at the start of this run",
+    "opt_in_expired": "The publication choice is more than 24 hours old",
+    "title_changed": "The title differs from the one shown when the run was started",
+    "issue_unavailable": "The Issue could not be read",
+    "issue_repository_mismatch": "The Issue belongs to another repository than origin",
+    "git_too_old": "Publishing needs Git 2.32 or later",
+    "draft_unsupported": "This repository does not support draft pull requests; "
+    "run delivery pr-create with --ready",
     "base_changed": "The default branch or pinned revision differs from the one recorded when the run was started",
     "high_risk_needs_notice": "The high-risk approval was not given with the publication notice",
     "ci_files_changed": "The change edits CI workflows or actions, so a person must look at it first",
@@ -130,6 +145,9 @@ def _api(repo: sources.Repository, route: str, *, post: dict[str, Any] | None = 
     code, output = _run_gh(repo, *args, route, body=body)
     reason = "github_request_failed" if post is None else "pr_create_failed"
     if code != 0 or len(output) > _MAX_RESPONSE_BYTES:
+        # Only this fixed sentence is looked for; the response is never repeated.
+        if post is not None and b"Draft pull requests are not supported" in output:
+            reason = "draft_unsupported"
         raise PublishError(reason)
     try:
         return json.loads(output.decode("utf-8", "strict"))
@@ -269,10 +287,31 @@ def _no_mentions(text: str) -> str:
     return text.replace("@", "\uff20")
 
 
-def _title(state: dict[str, Any], given: str | None) -> tuple[str, int | None]:
+def _inert(text: str) -> str:
+    """Keep Issue text from linking or closing anything, or from switching CI off."""
+    text = re.sub(r"(?i)(?:\bhttps?://|\bwww\.|\bgithub\.com/)\S*", "(link)", text)
+    text = re.sub(r"#(?=\d)", "\uff03", text)  # #N and owner/repo#N
+    text = re.sub(r"(?i)\b(GH)-(?=\d)", "\\1\u2011", text)
+    text = re.sub(r"(?i)\[([^\[\]]*\b(?:ci|skip|actions)\b[^\[\]]*)\]", r"(\1)", text)
+    text = re.sub(r"(?i)\*+\s*(NO_CI)\s*\*+", r"\1", text)
+    # A keyword at the end would stand right before the appended (#N).
+    return re.sub(r"(?i)\b(close[sd]?|fix(?:es|ed)?|resolve[sd]?)(\s*:?)$", r"\1\2.", text)
+
+
+def _live_issue(state: dict[str, Any]) -> dict[str, Any] | None:
     issue = state.get("issue")
-    live = isinstance(issue, dict) and issue.get("source_kind") == "github_read_only"
-    number = issue["number"] if live else None
+    return issue if isinstance(issue, dict) and issue.get("source_kind") == "github_read_only" else None
+
+
+def _title(state: dict[str, Any], given: str | None, repository: str) -> tuple[str, int | None]:
+    issue = _live_issue(state)
+    number = None
+    if issue is not None:
+        if str(issue.get("repository")).casefold() == repository.casefold():
+            number = issue["number"]
+        elif given is None:
+            raise PublishError("issue_repository_mismatch")
+    live = number is not None
     if given is not None:
         text = given
     elif live and isinstance(issue.get("title"), str):
@@ -285,6 +324,8 @@ def _title(state: dict[str, Any], given: str | None) -> tuple[str, int | None]:
     suffix = f" (#{number})" if given is None else ""
     if not text or (given is not None and len(text) > _MAX_TITLE):
         raise PublishError("title_invalid")
+    if given is None:
+        text = _inert(text[: _MAX_TITLE - len(suffix) - 1].rstrip())
     return _no_mentions(text[: _MAX_TITLE - len(suffix)].rstrip() + suffix), number
 
 
@@ -347,6 +388,18 @@ def _pull_matches(value: Any, name: str, head: str, base: str, commit: str) -> b
         return False
 
 
+def _require_git() -> None:
+    try:
+        result = subprocess.run(
+            ["git", "--version"], env={k: v for k, v in os.environ.items() if not k.startswith("GIT_TRACE")},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PublishError("git_too_old") from exc
+    match = re.search(rb"(\d+)\.(\d+)", result.stdout)
+    if match is None or (int(match[1]), int(match[2])) < _MIN_GIT:
+        raise PublishError("git_too_old")
+
+
 def _push(repo: sources.Repository, repository: str, commit: str, ref: str) -> None:
     """Push one commit to a branch that must not exist, from a repository of our own.
 
@@ -354,6 +407,7 @@ def _push(repo: sources.Repository, repository: str, commit: str, ref: str) -> N
     of the target repository applies (url rewrites, pushurl, proxies, helpers).
     Global and system git configuration are ignored too.
     """
+    _require_git()
     url, protocol = _push_target(repository)
     keep = {"GIT_EXEC_PATH", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH"}
     environment = {
@@ -401,11 +455,52 @@ def _push(repo: sources.Repository, repository: str, commit: str, ref: str) -> N
         raise PublishError("push_failed") from exc
 
 
+def _opt_in_mac(repo: sources.Repository, record: dict[str, Any], *, create: bool = False) -> str | None:
+    """Sign a publication choice with the operator's key, which lies outside the repository.
+
+    A file written by hand or copied from another run or repository does not match.
+    Any process that runs as the operator can read the key, so this is no barrier
+    against such a process.
+    """
+    try:
+        key = runtime_auth.load_key(
+            repo_root=repo.root, state_dir=repo.state_dir,
+            protected=(repo.common_dir, repo.main_root), create=create,
+        )
+        if key is None:
+            return None
+        payload = {
+            "purpose": "factory-publish-opt-in",
+            "repo_id": runtime_auth.repository_identity(repo.root, repo.common_dir),
+            "record": {name: value for name, value in record.items() if name != "mac"},
+        }
+    except (OSError, ValueError):
+        return None
+    return hmac.new(key, json.dumps(payload, sort_keys=True).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _usable_opt_in(repo: sources.Repository, record: dict[str, Any]) -> str | None:
+    """Return why a saved choice cannot be used, or None."""
+    mac = _opt_in_mac(repo, record)
+    if mac is None or not isinstance(record.get("mac"), str) or not hmac.compare_digest(
+        mac.encode("ascii"), record["mac"].encode("utf-8", "replace")
+    ):
+        return "opt_in_invalid"
+    confirmed = record.get("confirmed_at")
+    if type(confirmed) is not int or not -60 <= time.time() - confirmed <= OPT_IN_SECONDS:
+        return "opt_in_expired"
+    return None
+
+
 def _check_opt_in(
     repo: sources.Repository, opt_in: dict[str, Any], state: dict[str, Any], receipt: dict[str, Any]
 ) -> None:
     """Extra conditions for publishing without a confirmation at that moment."""
-    if _origin(repo)[0] != opt_in.get("origin_url"):
+    refused = _usable_opt_in(repo, opt_in)
+    if refused is not None:
+        raise PublishError(refused)
+    url, configured = _origin(repo)
+    if url != opt_in.get("origin_url") or configured.casefold() != str(opt_in.get("repository")).casefold():
         raise PublishError("origin_changed")
     if state["revision"] != opt_in.get("revision"):
         raise PublishError("base_changed")
@@ -442,7 +537,10 @@ def create_pr(
         state, receipt = _passed_run(repo, store, run_id, scenario_sha256)
         if opt_in is not None:
             _check_opt_in(repo, opt_in, state, receipt)
+        _require_git()
         github = _github_repository(repo, _origin(repo)[1])
+        if opt_in is not None and github["visibility"] != opt_in.get("visibility"):
+            raise PublishError("visibility_changed")
         if opt_in is not None and github["default_branch"] != opt_in.get("default_branch"):
             raise PublishError("base_changed")
         target = opt_in.get("base") if opt_in is not None else base
@@ -463,10 +561,14 @@ def create_pr(
         url = pull.get("html_url")
         if not isinstance(url, str) or not url.startswith("https://github.com/"):
             raise PublishError("pr_unverified")
+        try:
+            moved: bool | None = _remote_tip(repo, name, target) != revision
+        except PublishError:
+            moved = None  # the pull request exists; this lookup only adds information
         return {
             "run_id": run_id, "repository": name, "base": target, "head": head, "candidate_sha": commit,
             "number": pull["number"], "url": url, "draft": bool(pull.get("draft")), "existing": existing,
-            "base_moved": _remote_tip(repo, name, target) != revision,
+            "base_moved": moved,
         }
 
     def absent_or_ours() -> bool:
@@ -493,7 +595,9 @@ def create_pr(
         return found
     check_base()
     absent_or_ours()
-    text, number = _title(current["state"], title)
+    text, number = _title(current["state"], title, name)
+    if opt_in is not None and opt_in.get("title") not in (None, text):
+        raise PublishError("title_changed")
     body = _body(current["state"], current["receipt"], target, number)
     if sources._contains_obvious_secret(text) or sources._contains_obvious_secret(body):
         raise PublishError("secret_in_text")
@@ -511,7 +615,7 @@ def create_pr(
         after = gather()
         if (
             after["receipt"] != current["receipt"] or after["base"] != target
-            or after["github"] != current["github"] or _title(after["state"], title)[0] != text
+            or after["github"] != current["github"] or _title(after["state"], title, name)[0] != text
         ):
             raise PublishError("changed_during_confirmation")
         check_base()
@@ -556,7 +660,7 @@ def _remember(store: Store, run_id: str, repository: str, commit: str, number: i
 
 
 def _ci_workflows(repo: sources.Repository, revision: str) -> list[str]:
-    """Best effort: workflow files whose ``on:`` block names a push or pull request event."""
+    """Best effort: workflow files whose ``on:`` block names an event that publishing can cause."""
     listing = _git_bytes(repo, "ls-tree", "-r", "-z", "--name-only", revision, "--", ".github/workflows")
     found = []
     for path in listing.decode("utf-8", "replace").split("\0"):
@@ -566,7 +670,7 @@ def _ci_workflows(repo: sources.Repository, revision: str) -> list[str]:
         text = re.sub(r"(?m)(^|\s)#.*$", "", blob.decode("utf-8", "replace"))
         block = re.search(r"""(?ms)^["']?on["']?[ \t]*:(.*?)(?=^[^\s#-]|\Z)""", text)
         # A file whose triggers cannot be found is listed, not left out.
-        if block is None or re.search(r"\b(push|pull_request|pull_request_target)\b", block.group(1)):
+        if block is None or re.search(r"\b(push|pull_request|pull_request_target|create|workflow_run)\b", block.group(1)):
             found.append(path)
     return found
 
@@ -577,8 +681,12 @@ def before_new_run(args: Any, repo: sources.Repository, confirm: Confirmer) -> d
         if getattr(args, "pr_base", None) is not None:
             raise ValueError("--pr-base needs --create-pr")
         return None
-    if getattr(args, "self_host_grant", None) is not None or getattr(args, "issue_fixture", None) is not None:
+    if (
+        getattr(args, "self_host_grant", None) is not None or getattr(args, "issue_fixture", None) is not None
+        or not runtime_auth.supported()
+    ):
         raise PublishError("opt_in_unsupported")
+    _require_git()
     url, configured = _origin(repo)
     github = _github_repository(repo, configured)
     base = _branch_name(repo, args.pr_base or github["default_branch"])
@@ -588,18 +696,31 @@ def before_new_run(args: Any, repo: sources.Repository, confirm: Confirmer) -> d
         raise PublishError("base_missing")
     if tip != revision:
         raise PublishError("base_moved")
+    title = None
+    if getattr(args, "issue", None) is not None:
+        try:
+            issue = sources.read_issue(repo, args.issue)
+        except sources.SourceError as exc:
+            raise PublishError("issue_unavailable") from exc
+        title = _title({"issue": {**issue, "source_kind": "github_read_only"}}, None, github["full_name"])[0]
     workflows = "\n".join(f"  {path}" for path in _ci_workflows(repo, revision)) or "  (none found)"
     confirm(
         "push and create a draft pull request when this run passes",
         f"{CI_WARNING}\n\nRepository: {github['full_name']}\nVisibility: {github['visibility']}\n"
         f"Base: {base} at {revision}\n"
-        "Workflow files that a push to factory/* or a pull request may trigger (best effort: branch and "
+        "Workflow files that a push to factory/*, a new branch or a pull request may trigger (best effort: branch and "
         f"path filters are not evaluated, and CI outside these files is not listed):\n{workflows}\n\n"
         "If every stage of this run passes, Factory pushes the reviewed commit and creates a draft pull "
-        "request without asking again. The title is the Issue title; the body lists only run identifiers, "
-        "check outcomes, risk and review verdicts.",
+        "request without asking again, within 24 hours from now. The body lists only run identifiers, "
+        "check outcomes, risk and review verdicts.\n"
+        + (f"Title: {title}" if title is not None else
+           "Title: not known yet; it will be made from the title of the Issue bound later."),
     )
+    # Create the key now, so that a failure happens before a run exists.
+    if _opt_in_mac(repo, {}, create=True) is None:
+        raise PublishError("opt_in_unsupported")
     return {
+        "visibility": github["visibility"], "title": title, "confirmed_at": int(time.time()),
         "schema_version": 1, "origin_url": url, "repository": github["full_name"],
         "default_branch": github["default_branch"], "base": base, "revision": revision,
     }
@@ -612,7 +733,14 @@ def after_new_run(args: Any, repo: sources.Repository, run_id: str, opt_in: dict
     store = Store(repo.state_dir)
     if store.load(run_id)["revision"] != opt_in["revision"]:
         raise PublishError("base_changed")
-    _write_record(store, run_id, OPT_IN_FILE, {**opt_in, "run_id": run_id})
+    _save_opt_in(repo, store, run_id, {**opt_in, "run_id": run_id})
+
+
+def _save_opt_in(repo: sources.Repository, store: Store, run_id: str, record: dict[str, Any]) -> None:
+    mac = _opt_in_mac(repo, record)
+    if mac is None:
+        raise PublishError("record_not_saved")
+    _write_record(store, run_id, OPT_IN_FILE, {**record, "mac": mac})
 
 
 def refuse_saved_run(args: Any) -> None:
@@ -634,7 +762,7 @@ def _saved_opt_in(repo: sources.Repository, run_id: str) -> dict[str, Any] | Non
 def approval_notice(repo: sources.Repository, run_id: str) -> str | None:
     """Text for the approval screen of a run that will publish by itself."""
     opt_in = _saved_opt_in(repo, run_id)
-    if opt_in is None:
+    if opt_in is None or _usable_opt_in(repo, opt_in) is not None:
         return None
     return (
         f"{CI_WARNING}\nThis run was started with --create-pr. After this approval, once every stage has "
@@ -650,9 +778,30 @@ def record_notice(repo: sources.Repository, run_id: str, notice: str | None) -> 
     store = Store(repo.state_dir)
     approval = store.load(run_id).get("risk_approvals", {}).get("implement")
     opt_in = _read_record(store, run_id, OPT_IN_FILE)
-    if opt_in is not None and isinstance(approval, dict):
+    # Never sign a record that was not already signed.
+    if opt_in is not None and _usable_opt_in(repo, opt_in) is None and isinstance(approval, dict):
         opt_in["notice_approval_sha256"] = delivery.canonical_sha256(approval)
-        _write_record(store, run_id, OPT_IN_FILE, opt_in)
+        _save_opt_in(repo, store, run_id, opt_in)
+
+
+def _manual_command(args: Any, repo: sources.Repository, run_id: str, reason: str) -> str:
+    """The delivery pr-create command that finishes this run, with the options it needs."""
+    command = f"factory delivery pr-create --repo {shlex.quote(str(args.repo))} --run {run_id}"
+    live, scenario_used = False, False
+    try:
+        store = Store(repo.state_dir)
+        live = _live_issue(store.load(run_id)) is not None
+        scenario_used = store.get_artifact(run_id, "preview").get("operator_scenario_sha256") is not None
+    except Exception:
+        pass
+    if not live or reason in {"title_required", "title_invalid", "secret_in_text", "issue_repository_mismatch"}:
+        command += " --title TITLE"
+    scenario = getattr(args, "holdout_scenario", None)
+    if scenario is not None:
+        command += f" --holdout-scenario {shlex.quote(str(scenario))}"
+    elif scenario_used:
+        command += " --holdout-scenario PATH"
+    return command + (" --ready" if reason == "draft_unsupported" else "")
 
 
 def after_command(args: Any) -> None:
@@ -692,6 +841,6 @@ def after_command(args: Any) -> None:
             "reason_code": getattr(exc, "reason_code", None) or "not_created",
             "message": f"{exc}." if isinstance(exc, (PublishError, delivery.DeliveryError)) else
             "The pull request was not created.",
-            "next_action": f"factory delivery pr-create --repo {shlex.quote(str(args.repo))} --run {run_id}",
         }
+        report["next_action"] = _manual_command(args, repo, run_id, report["reason_code"])
     print(json.dumps({"create_pr": report}, ensure_ascii=False), file=sys.stderr, flush=True)

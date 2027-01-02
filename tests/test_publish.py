@@ -35,7 +35,9 @@ path = Path(__file__).with_name("gh-state.json")
 state = json.loads(path.read_text())
 args = sys.argv[1:]
 body = sys.stdin.read() if "--input" in args else ""
-state["log"].append({"args": args, "body": body})
+import os
+state["log"].append({"args": args, "body": body,
+                     "env": sorted(set(os.environ) & {"GH_DEBUG", "DEBUG", "GH_HOST", "GH_REPO"})})
 
 def refs():
     out = subprocess.run(["git", "--git-dir", state["bare"], "for-each-ref", "--format=%(refname) %(objectname)"],
@@ -64,11 +66,15 @@ if route.casefold() == prefix.casefold():
 rest = route[len(prefix) + 1:]
 if rest.startswith("git/matching-refs/heads/"):
     wanted = "refs/heads/" + unquote(rest[len("git/matching-refs/heads/"):])
+    if state.get("tip_fails_after_create") and state["pulls"]:
+        done(code=1)
     done([{"ref": name, "object": {"sha": sha}} for name, sha in refs().items() if name.startswith(wanted)])
 if rest.startswith("pulls?"):
     head = rest.split("head=")[1].split("&")[0].split(":", 1)[1]
     done([pull for pull in state["pulls"] if pull["head"]["ref"] == head])
 if rest == "pulls" and post:
+    if state.get("no_drafts") and json.loads(body)["draft"]:
+        done({"message": "Draft pull requests are not supported in this repository."}, code=1)
     if state["fail_create"]:
         done(code=1)
     wanted = json.loads(body)
@@ -82,7 +88,8 @@ if rest == "pulls" and post:
     })
     done(state["pulls"][-1])
 if rest.startswith("pulls/"):
-    done(state["pulls"][int(rest.split("/")[1]) - 1])
+    pull = state["pulls"][int(rest.split("/")[1]) - 1]
+    done({**pull, "base": {"ref": "tampered"}} if state.get("tamper") else pull)
 done(code=1)
 '''
 
@@ -225,6 +232,106 @@ class PublishTests(unittest.TestCase):
             self.assertFalse({"DELETE", "PUT", "PATCH", "token"} & set(entry["args"]), entry)
             self.assertNotIn("merge", entry["args"][-1])
 
+    def test_issue_title_is_made_inert(self):
+        self.state["issue"]["title"] = (
+            "[skip ci] Closes #3 and other/repo#4, GH-5, https://github.com/o/r/issues/6 ***NO_CI*** fixes")
+        self.create()
+        [pull] = self.github.read()["pulls"]
+        self.assertEqual(
+            pull["title"],
+            "(skip ci) Closes \uff033 and other/repo\uff034, GH\u20115, (link) NO_CI fixes. (#7)",
+        )
+
+    def test_issue_of_another_repository_is_not_referenced(self):
+        self.state["issue"].update(repository="other/private", url="https://github.com/other/private/issues/7")
+        self.refused("issue_repository_mismatch")
+        self.assert_nothing_published()
+        self.create(title="Chosen")
+        self.assertNotIn("Refs", self.github.read()["pulls"][0]["body"])
+
+    def test_change_during_the_confirmation_is_refused(self):
+        def retitle(*_):
+            self.state["issue"]["title"] = "Another"
+
+        self.refused("changed_during_confirmation", confirm=retitle)
+        self.assert_nothing_published()
+
+    def test_gh_inside_the_repository_is_not_run(self):
+        inside = self.base.repo_root / "tools"
+        inside.mkdir()
+        (inside / "gh").write_text("#!/bin/sh\nexit 0\n")
+        (inside / "gh").chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{inside}{os.pathsep}{os.environ['PATH']}"}):
+            self.refused("gh_unavailable")
+
+    def test_gh_does_not_get_debug_or_destination_variables(self):
+        values = {"GH_DEBUG": "api", "DEBUG": "1", "GH_HOST": "example.invalid", "GH_REPO": "o/n"}
+        with patch.dict(os.environ, values):
+            self.create()
+        self.assertEqual([entry["env"] for entry in self.github.read()["log"] if entry["env"]], [])
+
+    def test_candidate_that_is_not_one_commit_on_the_base_is_refused(self):
+        second = self.base._git_text(
+            "commit-tree", self.base.tree_sha, "-p", self.base.candidate_sha, "-m", "second")
+        self.base._git("update-ref", REF, second)
+        self.base.artifacts["preview"]["commit"] = second
+        self.refused("candidate_mismatch")
+        self.assert_nothing_published()
+
+    def test_secret_anywhere_in_the_body_is_refused(self):
+        self.github.update_ref(f"refs/heads/{TOKEN}", self.base.base_sha)
+        self.refused("secret_in_text", base=TOKEN)
+        self.assert_nothing_published()
+
+    def test_push_that_did_not_arrive_is_not_followed_by_a_pull_request(self):
+        with patch.object(publish, "_push", lambda *_: None):
+            self.refused("push_failed")
+        self.assertEqual(self.github.posts(), [])
+
+    def test_pull_request_that_reads_back_differently_is_refused(self):
+        self.github.set(tamper=True)
+        self.refused("pr_unverified")
+
+    def test_failing_base_lookup_after_creation_is_not_an_error(self):
+        self.github.set(tip_fails_after_create=True)
+        with patch.object(publish, "_find_pull", lambda *_: None):
+            self.assertIsNone(self.create()["base_moved"])
+
+    def test_repository_without_drafts_is_finished_with_ready(self):
+        self.github.set(no_drafts=True)
+        self.assertIn("--ready", str(self.refused("draft_unsupported")))
+        self.assertFalse(self.create(ready=True)["draft"])
+
+    def test_old_git_is_refused(self):
+        with patch.object(publish, "_MIN_GIT", (999, 0)):
+            self.refused("git_too_old")
+            with self.assertRaises(publish.PublishError):
+                publish._push(self.repo, "example/repo", self.base.candidate_sha, REF)
+        self.assert_nothing_published()
+
+    def test_push_ignores_global_configuration(self):
+        home = Path(self.base.temporary.name) / "home"
+        home.mkdir()
+        elsewhere = home / "elsewhere.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(elsewhere)], check=True)
+        (home / ".gitconfig").write_text(f'[url "{elsewhere}"]\n\tinsteadOf = {self.github.bare}\n')
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home)}):
+            publish._push(self.repo, "example/repo", self.base.candidate_sha, REF)
+        self.assertEqual(self.github.ref(REF), self.base.candidate_sha)
+
+    def test_branch_recorded_for_something_else_or_a_foreign_record_is_refused(self):
+        self.github.receive(self.base.repo_root, self.base.candidate_sha)
+        self.github.update_ref(REF, self.base.candidate_sha)
+        record = self.base.run_dir / publish.INTENT_FILE
+        for repository, commit in (("other/repo", self.base.candidate_sha), ("example/repo", self.base.base_sha)):
+            record.write_text(json.dumps(
+                {"schema_version": 1, "run_id": RUN_ID, "repository": repository, "candidate_sha": commit}))
+            self.refused("remote_ref_exists")
+        record.write_text(json.dumps({
+            "schema_version": 1, "run_id": "f" * 32, "repository": "example/repo",
+            "candidate_sha": self.base.candidate_sha}))
+        self.refused("record_invalid")
+
     def test_ready_base_and_title_options(self):
         self.github.update_ref("refs/heads/release", self.base.base_sha)
         result = self.create(ready=True, base="release", title="Operator title")
@@ -353,6 +460,8 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(any(arg.startswith("+") or arg.startswith(":") for arg in push))
         self.assertIn(f"--force-with-lease={REF}:", push)  # create only
         self.assertIn("credential.helper=", push)
+        self.assertIn("http.followRedirects=false", push)
+        self.assertIn("http.sslVerify=true", push)
         self.assertTrue(any(arg.endswith(" auth git-credential") for arg in push))
 
     def test_resumes_after_each_crash_point(self):
@@ -466,6 +575,8 @@ class OptInTests(unittest.TestCase):
         workflows = self.base.repo_root / ".github" / "workflows"
         workflows.mkdir(parents=True)
         (workflows / "ci.yml").write_text("on: [push]\njobs: {}\n")
+        (workflows / "tag.yml").write_text("on: create\njobs: {}\n")
+        (workflows / "after.yml").write_text("on:\n  workflow_run:\n    workflows: [x]\njobs: {}\n")
         (workflows / "nightly.yml").write_text("on:\n  schedule:\n    - cron: '0 0 * * *'\njobs: {}\n")
         self.base.git("add", ".github")
         self.base.git("commit", "-m", "ci")
@@ -475,7 +586,8 @@ class OptInTests(unittest.TestCase):
         self.github.set(issue=json.loads(self.base.fixture.read_text()))
         pinned = test_workflow.recipe()
         # The change-risk rules also count the repository's workflow files as affected.
-        pinned["checks"][1]["regression_paths"] += [".github/workflows/ci.yml", ".github/workflows/nightly.yml"]
+        pinned["checks"][1]["regression_paths"] += [".github/workflows/ci.yml", ".github/workflows/nightly.yml",
+                                                 ".github/workflows/tag.yml", ".github/workflows/after.yml"]
         self.recipe = root / "recipe.json"
         self.recipe.write_text(json.dumps(pinned))
         self.base.factory = test_workflow.Factory(self.repo, self.base.agent, pinned)
@@ -519,7 +631,8 @@ class OptInTests(unittest.TestCase):
         [(_, details, model_calls)] = self.shown
         self.assertEqual(model_calls, 0)
         for expected in ("model-written code", "Repository: example/project", "Visibility: private",
-                         ".github/workflows/ci.yml", "best effort"):
+                         ".github/workflows/ci.yml", ".github/workflows/tag.yml", ".github/workflows/after.yml",
+                         "best effort", "Title: Update the checkout heading (#7)"):
             self.assertIn(expected, details)
         self.assertNotIn("nightly.yml", details)
         record = self.base.factory.store.run_dir(run_id) / publish.OPT_IN_FILE
@@ -535,7 +648,7 @@ class OptInTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         run_id = json.loads(output)["run_id"]
         self.assertEqual((reports[0]["created"], reports[0]["reason_code"]), (False, "pr_create_failed"))
-        self.assertIn("delivery pr-create", reports[0]["next_action"])
+        self.assertTrue(reports[0]["next_action"].endswith(f"--run {run_id}"), reports)
         self.assertNotIn(TOKEN, error)
         state = self.base.factory.store.load(run_id)
         self.assertEqual({record["status"] for record in state["stages"].values()}, {"passed"})
@@ -569,11 +682,19 @@ class OptInTests(unittest.TestCase):
                 create.assert_not_called()
 
     def test_changed_origin_or_default_branch_stops_the_automatic_publish(self):
+        real_time = publish.time.time
+        patcher = patch.object(publish.time, "time", lambda: real_time() + publish.OPT_IN_SECONDS + 5)
+        self.addCleanup(patch.stopall)
         for reason, change in (
             ("origin_changed", lambda: self.base.git(
                 "config", "remote.origin.url", "git@github.com:example/project.git")),
             ("base_changed", lambda: self.github.set(
                 repo={"full_name": "example/project", "default_branch": "dev", "visibility": "private"})),
+            ("visibility_changed", lambda: self.github.set(
+                repo={"full_name": "example/project", "default_branch": "main", "visibility": "public"})),
+            ("origin_changed", lambda: self.base.git(
+                "config", "remote.origin.url", "https://github.com/example/other.git")),
+            ("opt_in_expired", lambda: patcher.start()),
         ):
             with self.subTest(reason=reason):
                 original = publish.after_command
@@ -582,10 +703,45 @@ class OptInTests(unittest.TestCase):
                     change()
                     original(args)
 
+                self.base.git("config", "remote.origin.url", "https://github.com/example/project.git")
+                self.github.set(repo={"full_name": "example/project", "default_branch": "main",
+                                      "visibility": "private"})
                 with patch.object(publish, "after_command", changed):
                     _, _, error, reports = self.start("--create-pr")
                 self.assertEqual(reports[0]["reason_code"], reason, error)
                 self.assertEqual(self.github.posts(), [])
+
+    def test_handwritten_or_altered_choice_publishes_nothing(self):
+        _, output, _, _ = self.start()
+        run_id = json.loads(output)["run_id"]
+        path = self.base.factory.store.run_dir(run_id) / publish.OPT_IN_FILE
+        record = {
+            "schema_version": 1, "run_id": run_id, "repository": "example/project", "visibility": "private",
+            "origin_url": "https://github.com/example/project.git", "base": "main", "default_branch": "main",
+            "revision": self.repo.revision, "title": None, "confirmed_at": int(publish.time.time()),
+        }
+        again = ("stage", "report", "--repo", str(self.repo.root), "--run", run_id,
+                 "--recipe", str(self.recipe), "--allow-model-data")
+        for extra in ({}, {"mac": "0" * 64}):
+            path.write_text(json.dumps({**record, **extra}))
+            _, _, error, reports = self.cli(*again)
+            self.assertEqual(reports[0]["reason_code"], "opt_in_invalid", error)
+        publish._save_opt_in(self.repo, self.base.factory.store, run_id, {**record, "title": "Shown (#7)"})
+        _, _, error, reports = self.cli(*again)
+        self.assertEqual(reports[0]["reason_code"], "title_changed", error)
+        signed = json.loads(path.read_text())
+        path.write_text(json.dumps({**signed, "title": None}))
+        _, _, _, reports = self.cli(*again)
+        self.assertEqual(reports[0]["reason_code"], "opt_in_invalid")
+        self.assertEqual(self.github.posts(), [])
+        path.unlink()  # revoked
+        _, _, _, reports = self.cli(*again)
+        self.assertEqual(reports, [])
+
+    def test_manual_command_names_the_options_it_needs(self):
+        args = argparse.Namespace(repo=".", holdout_scenario="/tmp/a b.json")
+        command = publish._manual_command(args, self.repo, RUN_ID, "draft_unsupported")
+        self.assertTrue(command.endswith("--title TITLE --holdout-scenario '/tmp/a b.json' --ready"), command)
 
     def test_start_refusals_create_no_run(self):
         for reason, prepare, extra in (
@@ -628,7 +784,18 @@ class NoticeTests(unittest.TestCase):
             "identity": {"candidate_sha": "b" * 40},
             "verification": {"change_risk": {"approval": "approved"}},
         }
-        self.opt_in = {"origin_url": "url", "revision": "a" * 40}
+        directory = Path(self.temporary.name)
+        self.repo = type("Repo", (), {
+            "state_dir": directory, "root": directory, "common_dir": directory, "main_root": directory})()
+        for patcher in (
+            patch.object(publish.runtime_auth, "load_key", lambda **_: b"k" * 32),
+            patch.object(publish.runtime_auth, "repository_identity", lambda *_: "id"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.opt_in = self.signed({
+            "origin_url": "url", "repository": "o/n", "revision": "a" * 40,
+            "confirmed_at": int(publish.time.time())})
         self.changed = [("M", "index.html")]
         for patcher in (
             patch.object(publish, "_origin", lambda _repo: ("url", "o/n")),
@@ -637,8 +804,11 @@ class NoticeTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def signed(self, record):
+        return {**record, "mac": publish._opt_in_mac(self.repo, record)}
+
     def check(self):
-        publish._check_opt_in(None, self.opt_in, self.state, self.receipt)
+        publish._check_opt_in(self.repo, self.opt_in, self.state, self.receipt)
 
     def refused(self, reason):
         with self.assertRaises(publish.PublishError) as caught:
@@ -659,11 +829,18 @@ class NoticeTests(unittest.TestCase):
             def load(inner, _run_id):
                 return self.state
 
-        repo = type("Repo", (), {"state_dir": directory})()
+        repo = self.repo
         with patch.object(publish, "Store", Store):
             self.assertIsNone(publish.approval_notice(repo, RUN_ID))
-            publish._write_record(Store(None), RUN_ID, publish.OPT_IN_FILE, {
-                "schema_version": 1, "run_id": RUN_ID, "repository": "o/n", "base": "main", **self.opt_in})
+            record = {
+                "schema_version": 1, "run_id": RUN_ID, "base": "main",
+                **{name: value for name, value in self.opt_in.items() if name != "mac"}}
+            # A file nobody signed gets no notice and is never signed afterwards.
+            publish._write_record(Store(None), RUN_ID, publish.OPT_IN_FILE, record)
+            self.assertIsNone(publish.approval_notice(repo, RUN_ID))
+            publish.record_notice(repo, RUN_ID, "shown")
+            self.assertNotIn("mac", publish._read_record(Store(None), RUN_ID, publish.OPT_IN_FILE))
+            publish._save_opt_in(repo, Store(None), RUN_ID, record)
             notice = publish.approval_notice(repo, RUN_ID)
             self.assertIn("creates a draft pull request", notice)
             self.assertIn("model-written code", notice)
@@ -672,6 +849,11 @@ class NoticeTests(unittest.TestCase):
         self.check()
         self.state["risk_approvals"]["implement"] = {**self.approval, "approved_at_ms": 2}
         self.refused("high_risk_needs_notice")
+
+    def test_moved_revision_is_refused(self):
+        self.receipt["verification"]["change_risk"]["approval"] = "not_required"
+        self.state["revision"] = "c" * 40
+        self.refused("base_changed")
 
     def test_ci_changes_are_left_to_a_person(self):
         self.receipt["verification"]["change_risk"]["approval"] = "not_required"
